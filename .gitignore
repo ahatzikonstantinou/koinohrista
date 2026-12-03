@@ -1,0 +1,30 @@
+# Βάση δεδομένων & Backups (SQLite WAL + .bak)
+*.bak
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+data/
+backups/*.db
+
+# Προσωπικά αρχεία χρήστη & Logs
+app/frontend/assets/signature.*
+logs/
+*.log
+
+# Python & Virtual Environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.coverage
+
+# IDEs & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,1 @@
+"""Κοινόχρηστα — FastAPI application package."""

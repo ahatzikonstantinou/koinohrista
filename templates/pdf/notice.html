@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="el">
+<head>
+  <meta charset="utf-8">
+  <title>{{ title or 'Ειδοποίηση Κοινοχρήστων' }}</title>
+  <style>
+    @page { size: A4; margin: 18mm 16mm 16mm; }
+    body { font-family: 'DejaVu Sans', 'Liberation Sans', sans-serif; font-size: 11pt; color: #111; }
+    .header { border-bottom: 1.5pt solid #222; padding-bottom: 5mm; margin-bottom: 7mm; }
+    h1 { margin: 0; text-align: center; font-size: 17pt; }
+    .meta { width: 100%; margin-top: 5mm; border-collapse: collapse; }
+    .meta td { padding: 1.8mm 1mm; }
+    .label { width: 35mm; font-weight: bold; }
+    .body { line-height: 1.55; }
+    .body p { margin: 0 0 3mm; }
+    table.utilities { width: 100%; border-collapse: collapse; margin: 6mm 0; }
+    table.utilities th, table.utilities td { border: 1px solid #555; padding: 2mm; }
+    table.utilities th { background: #eee; }
+    .payable { font-weight: bold; }
+    .total { margin-top: 4mm; text-align: right; font-size: 13pt; font-weight: bold; }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <h1>{{ title or 'ΕΙΔΟΠΟΙΗΣΗ ΚΟΙΝΟΧΡΗΣΤΩΝ' }}</h1>
+    <table class="meta">
+      <tr><td class="label">Περίοδος:</td><td>{{ period_text or '' }}</td></tr>
+      <tr><td class="label">Ενοικιαστής:</td><td>{{ tenant_name or '' }}</td></tr>
+      <tr><td class="label">Διαμέρισμα:</td><td>{{ apartment_name or '' }}</td></tr>
+    </table>
+  </div>
+
+  {% if template_body %}
+    <section class="body">{{ template_body | safe }}</section>
+  {% else %}
+    <section class="body">
+      <p>Κύριε/κυρία, σας κοινοποιούμε τα κοινόχρηστα της περιόδου <strong>{{ period_text or '' }}</strong>.</p>
+    </section>
+  {% endif %}
+
+  {% if utility_rows is defined and utility_rows %}
+    <table class="utilities">
+      <thead><tr><th>Περιγραφή</th><th style="text-align:right">Ποσό (€)</th></tr></thead>
+      <tbody>
+      {% for row in utility_rows %}
+        <tr><td>{{ row.description or row.name or '' }}</td><td style="text-align:right" class="payable">{{ row.amount or '' }}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  {% endif %}
+
+  <div class="total">Σύνολο προς πληρωμή: {{ amount or '' }}</div>
+</body>
+</html>

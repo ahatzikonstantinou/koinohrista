@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="el">
+<head>
+  <meta charset="utf-8">
+  <title>Πίνακας Κοινοχρήστων Ευδόξου 26</title>
+  <style>
+    @page { size: A4 landscape; margin: 10mm 9mm; }
+    body { font-family: 'DejaVu Sans', 'Liberation Sans', sans-serif; font-size: 8.5pt; color: #111; }
+    h1 { margin: 0 0 3mm; text-align: center; font-size: 15pt; }
+    .period { margin-bottom: 3mm; text-align: center; font-weight: bold; }
+    table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+    th, td { border: 0.5pt solid #555; padding: 1.2mm 1mm; vertical-align: middle; }
+    th { background: #ececec; text-align: center; }
+    td.numeric, th.numeric { text-align: right; }
+    td.payable, .payable { font-weight: bold; }
+    .small { font-size: 7.5pt; }
+    .accounts { margin-top: 3mm; border: 0.6pt solid #777; padding: 2mm; }
+  </style>
+</head>
+<body>
+  <h1>ΠΙΝΑΚΑΣ ΚΟΙΝΟΧΡΗΣΤΩΝ — ΕΥΔΟΞΟΥ 26</h1>
+  <div class="period">{{ period_text or '' }}</div>
+
+  <table>
+    <thead>
+      <tr>
+        <th>Διαμ.</th><th>Ενοικιαστής</th><th>Κατ.</th>
+        <th class="numeric">Γενικό</th><th class="numeric">Πετρέλαιο</th>
+        <th class="numeric">Αγορά πετρελαίου</th><th class="numeric">Προηγ. υπόλοιπο</th>
+        <th class="numeric">Πληρωτέο</th><th class="numeric">Πληρωμές</th><th class="numeric">Νέο υπόλοιπο</th>
+      </tr>
+    </thead>
+    <tbody>
+    {% for row in rows or [] %}
+      <tr>
+        <td>{{ row.apartment_name or '' }}</td>
+        <td>{{ row.tenant_name or '' }}</td>
+        <td style="text-align:center">{{ row.status or '' }}</td>
+        <td class="numeric">{{ row.general_tenant_charge or '0,00' }}</td>
+        <td class="numeric">{{ row.heating_tenant_charge or '0,00' }}</td>
+        <td class="numeric">{{ row.oil_purchase_balance or '0,00' }}</td>
+        <td class="numeric">{{ row.previous_balance or '0,00' }}</td>
+        <td class="numeric payable">{{ row.monthly_charge or '0,00' }}</td>
+        <td class="numeric">{{ row.paid_amount or '0,00' }}</td>
+        <td class="numeric payable">{{ row.next_month_balance or '0,00' }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+
+  {% if utility_bills is defined and utility_bills %}
+    <div class="accounts">
+      <strong>Λογαριασμοί μήνα:</strong>
+      {% for bill in utility_bills %}
+        <div class="small">{{ bill.description or '' }} — {{ bill.amount or '' }}</div>
+      {% endfor %}
+    </div>
+  {% elif accounts is defined and accounts %}
+    <div class="accounts">
+      <strong>Λογαριασμοί μήνα:</strong>
+      {% for bill in accounts %}
+        <div class="small">{{ bill.description or bill.name or '' }} — {{ bill.amount or '' }}</div>
+      {% endfor %}
+    </div>
+  {% endif %}
+</body>
+</html>

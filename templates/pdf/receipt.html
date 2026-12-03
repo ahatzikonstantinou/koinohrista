@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="el">
+<head>
+  <meta charset="utf-8">
+  <title>{{ title or 'Απόδειξη Είσπραξης' }}</title>
+  <style>
+    @page { size: A4; margin: 18mm 16mm 16mm; }
+    @font-face { font-family: 'DejaVu Sans'; src: url('file:///usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'); }
+    @font-face { font-family: 'Liberation Sans'; src: url('file:///usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf'); }
+    body { font-family: 'DejaVu Sans', 'Liberation Sans', sans-serif; font-size: 11pt; color: #111; }
+    .document { min-height: 245mm; }
+    .header { border-bottom: 1.5pt solid #222; padding-bottom: 5mm; margin-bottom: 7mm; }
+    h1 { margin: 0; font-size: 18pt; text-align: center; }
+    .meta { width: 100%; margin-top: 5mm; border-collapse: collapse; }
+    .meta td { padding: 2mm 1mm; vertical-align: top; }
+    .meta .label { width: 38mm; font-weight: bold; }
+    .body { line-height: 1.55; white-space: normal; }
+    .body p { margin: 0 0 3mm; }
+    .amount-box { margin: 8mm 0; border: 1pt solid #333; padding: 4mm; }
+    .amount { font-size: 15pt; font-weight: bold; }
+    .signature { margin-top: 22mm; text-align: right; }
+  </style>
+</head>
+<body>
+  <div class="document">
+    <header class="header">
+      <h1>{{ title or 'ΑΠΟΔΕΙΞΗ ΕΙΣΠΡΑΞΗΣ ΕΝΟΙΚΙΟΥ &amp; ΚΟΙΝΟΧΡΗΣΤΩΝ' }}</h1>
+      <table class="meta">
+        <tr><td class="label">Ημερομηνία έκδοσης:</td><td>{{ issue_date or '' }}</td></tr>
+        <tr><td class="label">Ενοικιαστής:</td><td>{{ tenant_name or '' }}</td></tr>
+        <tr><td class="label">Διαμέρισμα:</td><td>{{ apartment_name or '' }}</td></tr>
+        <tr><td class="label">Περίοδος:</td><td>{{ period_text or '' }}</td></tr>
+      </table>
+    </header>
+
+    {% if template_body %}
+      <section class="body">{{ template_body | safe }}</section>
+    {% else %}
+      <section class="body">
+        <p>Ελήφθη από τον/την <strong>{{ tenant_name or '' }}</strong> το ποσό των
+        <strong>{{ amount_text or '' }}</strong> για {{ period_text or '' }}.</p>
+      </section>
+    {% endif %}
+
+    <div class="amount-box">
+      <span>Πληρωτέο / εισπραχθέν ποσό:</span>
+      <span class="amount">{{ amount or '' }}</span>
+    </div>
+
+    <div class="signature">Ο Εκδότης</div>
+  </div>
+</body>
+</html>

@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="el">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color"="#174f59">
+  <title>Κοινόχρηστα</title>
+  <link rel="stylesheet" href="/css/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <button class="icon-button menu-button" id="menuButton" type="button" aria-label="Άνοιγμα μενού" aria-expanded="false">☰</button>
+    <a class="brand" href="#/episkopisi" aria-label="Αρχική">Κοινόχρηστα</a>
+    <div class="period-controls" aria-label="Επιλογή περιόδου">
+      <button class="icon-button" id="previousPeriod" type="button" aria-label="Προηγούμενη περίοδος">‹</button>
+      <label><span class="sr-only">Τρέχων μήνας</span>
+        <select id="monthSelect" aria-label="Τρέχων μήνας">
+          <option value="1">1</option><option value="2">2</option><option value="3">3</option>
+          <option value="4">4</option><option value="5">5</option><option value="6">6</option>
+          <option value="7">7</option><option value="8">8</option><option value="9">9</option>
+          <option value="10">10</option><option value="11">11</option><option value="12">12</option>
+        </select>
+      </label>
+      <label><span class="sr-only">Τρέχον έτος</span>
+        <select id="yearSelect" aria-label="Τρέχον έτος"></select>
+      </label>
+      <button class="icon-button" id="nextPeriod" type="button" aria-label="Επόμενη περίοδος">›</button>
+    </div>
+  </header>
+
+  <aside class="sidebar" id="sidebar" aria-label="Κύρια πλοήγηση">
+    <nav class="side-nav">
+      <a href="#/episkopisi" data-route="episkopisi"><span>⌂</span>Επισκόπηση</a>
+      <a href="#/koina" data-route="koina"><span>▦</span>Πίνακας Κοινοχρήστων</a>
+      <a href="#/logariasmoi" data-route="logariasmoi"><span>▤</span>Λογαριασμοί</a>
+      <a href="#/pliromes" data-route="pliromes"><span>€</span>Πληρωμές &amp; Αποδείξεις</a>
+      <a href="#/petrelaio" data-route="petrelaio"><span>◉</span>Πετρέλαιο</a>
+      <a href="#/enoikiastes" data-route="enoikiastes"><span>♙</span>Ενοικιαστές</a>
+      <a href="#/koudounia" data-route="koudounia"><span>♬</span>Κουδούνια</a>
+      <a href="#/aerio" data-route="aerio"><span>♨</span>Φυσικό Αέριο</a>
+      <a href="#/akinita" data-route="akinita">🏢 Κτήρια & Διαμερίσματα</a>
+      <a href="#/schediasths" data-route="schediasths"><span>▧</span>Σχεδιαστής Εντύπων</a>
+      <a href="#/excel" data-route="excel">⇅ Εισαγωγή / Εξαγωγή</a>
+      <a href="#/odigos" data-route="odigos"><span>?</span>Οδηγός Χρήσης</a>
+    </nav>
+  </aside>
+  <button class="drawer-overlay" id="drawerOverlay" type="button" aria-label="Κλείσιμο μενού" hidden></button>
+
+  <main class="main-content" id="mainContent" tabindex="-1">
+    <div class="loading">Φόρτωση…</div>
+  </main>
+
+  <nav class="bottom-nav" aria-label="Mobile πλοήγηση">
+    <a href="#/episkopisi" data-route="episkopisi"><span>⌂</span><small>Επισκόπηση</small></a>
+    <a href="#/koina" data-route="koina"><span>▦</span><small>Κοινόχρηστα</small></a>
+    <a href="#/pliromes" data-route="pliromes"><span>€</span><small>Πληρωμές</small></a>
+    <button id="moreButton" type="button"><span>•••</span><small>Περισσότερα</small></button>
+  </nav>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

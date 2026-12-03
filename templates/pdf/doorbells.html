@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="el">
+<head>
+  <meta charset="utf-8">
+  <title>Ετικέτες κουδουνιών</title>
+  <style>
+    @page { size: 55mm 18mm; margin: 0; }
+    body { margin: 0; font-family: 'DejaVu Sans', 'Liberation Sans', sans-serif; }
+    .label { box-sizing: border-box; width: 55mm; height: 18mm; padding: 1.2mm 2mm; border-bottom: 0.25mm dashed #777; overflow: hidden; text-align: center; display: flex; align-items: center; justify-content: center; page-break-after: always; }
+    .label:last-child { page-break-after: avoid; }
+    .text { font-size: 8.5pt; line-height: 1.12; white-space: pre-line; }
+  </style>
+</head>
+<body>
+  {% for label in labels or [] %}
+    {% if not label.closed %}
+      <div class="label"><div class="text">{{ label.text or '' }}</div></div>
+    {% endif %}
+  {% endfor %}
+</body>
+</html>
