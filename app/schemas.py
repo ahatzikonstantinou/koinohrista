@@ -145,7 +145,7 @@ class OilPurchaseCreate(BaseModel):
     liters: Decimal
     level_before_cm: Decimal | None = None
     level_after_cm: Decimal | None = None
-    price_per_liter: Decimal
+    price_per_liter: Decimal | None = None
     total_cost: Decimal
 
 

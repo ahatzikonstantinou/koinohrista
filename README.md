@@ -34,10 +34,52 @@ koinohrista/
 └── requirements.txt
 ```
 
-## Execute
-```powershell
-py -3.11 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
-python -m uvicorn app.main:app --reload
+
+## Installation & Setup
+
+### Prerequisites
+- **Python 3.10+** (recommended: Python 3.11+)
+- No Node.js, npm, or frontend build tools are required.
+
+### Install Dependencies
+Create a virtual environment (optional) and install the required Python packages:
+
+```bash
+python -m venv .venv
+# On Windows (PowerShell):
+.venv\Scripts\Activate.ps1
+# On Linux / macOS:
+source .venv/bin/activate
+
+pip install -r requirements.txt
 ```
+
+> **Windows Note (Microsoft Store Python):** If you use Python installed via the Microsoft Store, run commands with:
+> ```powershell
+> & "\$env:LOCALAPPDATA\Microsoft\WindowsApps\python3.10.exe" -m pip install -r requirements.txt
+> ```
+
+### Run the Application
+```bash
+python3.10.exe -m uvicorn app.main:app --reload
+```
+Open `http://127.0.0.1:8000` in your browser.
+
+---
+
+## Running Tests
+
+Install `pytest` and `httpx` (if not already included in your environment):
+```bash
+pip install pytest httpx
+```
+
+Run the full unit and API test suite:
+```bash
+pytest -v
+```
+
+> **Windows Note (Microsoft Store Python):**
+> ```powershell
+> & "\$env:LOCALAPPDATA\Microsoft\WindowsApps\python3.10.exe" -m pytest -v
+> ```
