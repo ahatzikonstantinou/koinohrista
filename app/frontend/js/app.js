@@ -93,6 +93,7 @@ async function loadRoute() {
     }
 
     updatePeriodLabels();
+    refreshHeaderKpis();
     mainContent.querySelectorAll('table').forEach(table => table.classList.add('responsive-table'));
     mainContent.focus({ preventScroll: true });
   } catch (error) {
@@ -106,7 +107,135 @@ function updatePeriodLabels() {
   document.querySelectorAll('[data-period-label]').forEach(element => { element.textContent = label; });
 }
 
+/* --- Sticky Header KPIs μέσα στο .topbar --- */
+const headerFmt = new Intl.NumberFormat('el-GR', { style: 'currency', currency: 'EUR' });
+let selectedHeaderBuilding = 'all';
+let latestDashboardData = null;
+
+function ensureHeaderKpiBar() {
+  if (document.querySelector('#headerKpiBar')) return;
+  const topbar = document.querySelector('.topbar');
+  const periodControls = document.querySelector('.period-controls');
+  if (!topbar || !periodControls) return;
+
+  const style = document.createElement('style');
+  style.textContent = `
+    .topbar { flex-wrap: nowrap; gap: 10px; }
+    .topbar-kpis {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-left: 12px;
+      margin-right: auto;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    .topbar-kpis::-webkit-scrollbar { display: none; }
+    .topbar-kpis select {
+      min-height: 36px;
+      padding: 0 8px;
+      border: 1px solid rgba(255,255,255,.35);
+      border-radius: 8px;
+      background: var(--primary-2);
+      color: #fff;
+      font-size: 0.82rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .hkpi-pills { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; }
+    .hkpi-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 5px 9px;
+      border-radius: 8px;
+      background: rgba(255,255,255,.13);
+      color: #fff;
+      font-size: 0.79rem;
+      white-space: nowrap;
+      border: 1px solid rgba(255,255,255,.18);
+    }
+    .hkpi-pill strong { font-variant-numeric: tabular-nums; font-weight: 700; }
+    .hkpi-pill.has-debt { background: rgba(220, 38, 38, .85); border-color: rgba(254, 202, 202, .5); }
+    .hkpi-pill.is-clear { background: rgba(255,255,255,.11); color: rgba(255,255,255,.92); }
+    @media (max-width: 1280px) {
+      .topbar { height: auto; min-height: var(--topbar); flex-wrap: wrap; padding-top: 6px; padding-bottom: 6px; }
+      .topbar-kpis { order: 3; flex-basis: 100%; margin: 2px 0 0 0; }
+      .period-controls { margin-left: auto; }
+    }
+    @media (max-width: 767px) {
+      .topbar-kpis { gap: 6px; }
+      .topbar-kpis select { min-height: 32px; font-size: 0.76rem; }
+      .hkpi-pill { padding: 3px 7px; font-size: 0.73rem; }
+    }
+  `;
+  document.head.append(style);
+
+  const bar = document.createElement('div');
+  bar.id = 'headerKpiBar';
+  bar.className = 'topbar-kpis';
+  bar.innerHTML = `
+    <select id="headerBuildingFilter" aria-label="Φίλτρο κτηρίου">
+      <option value="all">Όλα τα κτήρια</option>
+    </select>
+    <div id="headerKpiPills" class="hkpi-pills"></div>
+  `;
+  topbar.insertBefore(bar, periodControls);
+
+  bar.querySelector('#headerBuildingFilter').addEventListener('change', (e) => {
+    selectedHeaderBuilding = e.target.value;
+    renderHeaderKpis();
+  });
+}
+
+function renderHeaderKpis() {
+  const pillsEl = document.querySelector('#headerKpiPills');
+  const selectEl = document.querySelector('#headerBuildingFilter');
+  if (!pillsEl || !selectEl || !latestDashboardData) return;
+
+  const buildingsList = latestDashboardData.by_building || [];
+  const currentVal = selectedHeaderBuilding;
+  selectEl.innerHTML = '<option value="all">Όλα τα κτήρια</option>' +
+    buildingsList.map(b => `<option value="${b.building_id}">${b.building_name}</option>`).join('');
+  if ([...selectEl.options].some(o => o.value === currentVal)) {
+    selectEl.value = currentVal;
+  } else {
+    selectedHeaderBuilding = 'all';
+    selectEl.value = 'all';
+  }
+
+  const src = selectedHeaderBuilding === 'all'
+    ? latestDashboardData
+    : (buildingsList.find(b => String(b.building_id) === String(selectedHeaderBuilding)) || latestDashboardData);
+
+  const items = [
+    ['Ενοίκια', Number(src.unpaid_rent || 0)],
+    ['Κοινόχρηστα', Number(src.unpaid_utilities || 0)],
+    ['Κοινές Παροχές', Number(src.shared_supplies_unpaid || 0)],
+    ['Πετρέλαιο', Number(src.oil_pending || 0)],
+  ];
+
+  pillsEl.innerHTML = items.map(([label, val]) => {
+    const cls = val > 0.005 ? 'has-debt' : 'is-clear';
+    return `<span class="hkpi-pill ${cls}" title="Ανεξόφλητα ${label}">${label}: <strong>${headerFmt.format(val)}</strong></span>`;
+  }).join('');
+}
+
+async function refreshHeaderKpis() {
+  ensureHeaderKpiBar();
+  try {
+    const r = await fetch(`/api/dashboard?year=${appState.year}&month=${appState.month}`, { cache: 'no-store' });
+    if (r.ok) {
+      latestDashboardData = await r.json();
+      renderHeaderKpis();
+    }
+  } catch (_) {}
+}
+
+window.refreshHeaderKpis = refreshHeaderKpis;
+
 syncPeriodControls();
+refreshHeaderKpis();
 window.addEventListener('hashchange', loadRoute);
 window.addEventListener('periodChanged', event => {
   syncPeriodControls();

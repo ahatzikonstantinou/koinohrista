@@ -54,6 +54,7 @@ function addDashboardStyles() {
     .grp-utilities { background: #fef3c7; color: #78350f; }
     .grp-oil       { background: #ffedd5; color: #7c2d12; }
     .grp-actions   { background: #f1f5f9; color: #334155; }
+    .grp-supplies  { background: #e0e7ff; color: #1e1b4b; }
 
     .dashboard-properties thead tr.sub-row th {
       background: #f8fafc;
@@ -123,6 +124,7 @@ export function renderDashboard(container, data = {}) {
   const cards = [
     ['Σύνολο Ανεξόφλητων Ενοικίων', data.unpaid_rent ?? 0],
     ['Σύνολο Ανεξόφλητων Κοινοχρήστων', data.unpaid_utilities ?? 0],
+    ['Σύνολο Ανεξόφλητων Κοινών Παροχών', data.shared_supplies_unpaid ?? 0],
     ['Συνολικές Εκκρεμότητες Πετρελαίου', data.oil_pending ?? 0],
   ];
 
@@ -153,6 +155,7 @@ export function renderDashboard(container, data = {}) {
         <th colspan="6" class="grp-lease">ΜΙΣΘΩΜΑ</th>
         <th colspan="3" class="grp-rent sec-start">ΕΝΟΙΚΙΟ</th>
         <th colspan="2" class="grp-utilities sec-start">ΚΟΙΝΟΧΡΗΣΤΑ</th>
+        <th colspan="3" class="grp-supplies sec-start">ΚΟΙΝΕΣ ΠΑΡΟΧΕΣ</th>
         <th colspan="6" class="grp-oil sec-start">ΠΕΤΡΕΛΑΙΟ</th>
         <th class="grp-actions sec-start">ΑΠΟΔΕΙΞΗ / ΕΙΔΟΠΟΙΗΣΗ</th>
       </tr>
@@ -170,6 +173,10 @@ export function renderDashboard(container, data = {}) {
 
         <th class="num sec-start">Τρέχον Υπόλοιπο</th>
         <th class="num">Ανεξόφλητα</th>
+
+        <th class="num sec-start">Χρέωση</th>
+        <th class="num">Πληρωμές</th>
+        <th class="num">Ανεξόφλητο</th>
 
         <th class="center sec-start">Αγορά</th>
         <th class="num">Χρέωση</th>
@@ -200,7 +207,8 @@ export function renderDashboard(container, data = {}) {
     const utilUnpaid = Number(row.utilities_unpaid || 0);
     const oilUnpaid = Number(row.oil_unpaid || 0);
     const oilUnused = Number(row.oil_unused_advances || 0);
-
+    const ssUnpaid = Number(row.shared_supplies_unpaid || 0);
+    
     const statusClass = isClosed ? 'cell-closed-badge' : 'cell-open-badge';
     const rentUnpaidClass = !isMuted && monthlyRent > 0
       ? (rentUnpaid > 0.005 ? 'cell-debt' : 'cell-paid')
@@ -209,6 +217,7 @@ export function renderDashboard(container, data = {}) {
     const utilUnpaidClass = !isMuted && hasUtilities && utilUnpaid > 0.005 ? 'cell-debt' : '';
     const oilUnpaidClass = !isMuted && oilUnpaid > 0.005 ? 'cell-debt' : '';
     const oilUnusedClass = oilUnused > 0.005 ? 'cell-credit' : '';
+    const ssUnpaidClass = !isMuted && ssUnpaid > 0.005 ? 'cell-debt' : '';
 
     tr.append(
       td('Οδός', row.building_name ?? '—'),
@@ -224,6 +233,10 @@ export function renderDashboard(container, data = {}) {
 
       td('Τρέχον Υπόλοιπο', isClosed || !hasUtilities ? '' : money(utilBal), ['num', 'sec-start', utilBalClass]),
       td('Ανεξόφλητα', isMuted || !hasUtilities ? '' : money(utilUnpaid, true), ['num', utilUnpaidClass]),
+
+      td('Χρέωση Κοινών Παροχών', money(row.shared_supplies_charge, true), ['num', 'sec-start']),
+      td('Πληρωμές Κοινών Παροχών', money(row.shared_supplies_paid, true), ['num']),
+      td('Ανεξόφλητο Κοινών Παροχών', money(ssUnpaid, true), ['num', ssUnpaidClass]),
 
       td('Αγορά', row.oil_purchase || '', ['center', 'sec-start']),
       td('Χρέωση', money(row.oil_charge, true), ['num']),

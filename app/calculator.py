@@ -18,6 +18,8 @@ from app.models.models import (
     OilPurchaseAllocation,
     OilTankBalance,
     Receipt,
+    SharedSupply,
+    SharedSupplyBill,
     TenantPayment,
     UtilityBill,
 )
@@ -294,14 +296,13 @@ def calculate_monthly_utilities(db, building_id, year, month):
 
 
 def calculate_dashboard(db, year, month):
-    """KPIs και 12 αναλυτικές γραμμές διαμερισμάτων (Επισκόπηση)."""
-    period_start = date(year, month, 1)
+    """KPIs συνολικά & ανά κτήριο, και αναλυτικές γραμμές διαμερισμάτων (Επισκόπηση)."""
     apartments = list(
         db.scalars(
             select(Apartment).order_by(Apartment.building_id, Apartment.sort_order, Apartment.id)
         )
     )
-    buildings = {b.id: b for b in db.scalars(select(Building))}
+    buildings = {b.id: b for b in db.scalars(select(Building).order_by(Building.id))}
 
     utilities_by_apt = {}
     purchase_by_building = {}
@@ -315,9 +316,49 @@ def calculate_dashboard(db, year, month):
     for r in db.scalars(select(OilTankBalance).where(OilTankBalance.paid_date.is_(None))):
         tank_pending_by_apt[r.apartment_id] = tank_pending_by_apt.get(r.apartment_id, ZERO) + _decimal(r.charge_amount)
 
+    # Υπολογισμός Κοινών Παροχών ανά διαμέρισμα (λογαριασμοί έως τον επιλεγμένο μήνα)
+    ss_charge_by_apt = {}
+    ss_paid_by_apt = {}
+    ss_unpaid_by_apt = {}
+    for sup in db.scalars(select(SharedSupply)):
+        bills_sup = list(
+            db.scalars(
+                select(SharedSupplyBill)
+                .where(SharedSupplyBill.shared_supply_id == sup.id)
+                .order_by(SharedSupplyBill.bill_date.asc(), SharedSupplyBill.id.asc())
+            )
+        )
+        for b, d in zip(bills_sup, calculate_shared_supply_distribution(sup, bills_sup)):
+            if (b.bill_date.year, b.bill_date.month) > (year, month):
+                continue
+            for item in d["breakdown"]:
+                aid = item["apartment_id"]
+                amt = _money(item["amount"])
+                if amt <= ZERO:
+                    continue
+                ss_charge_by_apt[aid] = ss_charge_by_apt.get(aid, ZERO) + amt
+                if item.get("paid_date"):
+                    ss_paid_by_apt[aid] = ss_paid_by_apt.get(aid, ZERO) + amt
+                else:
+                    ss_unpaid_by_apt[aid] = ss_unpaid_by_apt.get(aid, ZERO) + amt
+
     unpaid_rent_total = ZERO
     unpaid_utilities_total = ZERO
+    shared_supplies_unpaid_total = ZERO
     oil_pending_total = ZERO
+
+    building_totals = {
+        b.id: {
+            "building_id": b.id,
+            "building_name": b.name,
+            "unpaid_rent": ZERO,
+            "unpaid_utilities": ZERO,
+            "shared_supplies_unpaid": ZERO,
+            "oil_pending": ZERO,
+        }
+        for b in buildings.values()
+    }
+
     rows = []
 
     for apt in apartments:
@@ -348,7 +389,6 @@ def calculate_dashboard(db, year, month):
         )
         rent_paid = _money(sum((_decimal(p.rent_amount_paid) for p in curr_payments), ZERO))
 
-        # Ανεξόφλητο ενοίκιο βάσει των καταχωρημένων μηνών πληρωμών της τρέχουσας μίσθωσης έως τον επιλεγμένο μήνα
         rent_unpaid = ZERO
         if status == "Α" and lease and not is_owner_occupied and monthly_rent > ZERO:
             recorded_payments = list(
@@ -385,6 +425,11 @@ def calculate_dashboard(db, year, month):
         util_unpaid = util_balance if (util_balance > ZERO and not is_muted) else ZERO
         unpaid_utilities_total += util_unpaid
 
+        ss_charge = _money(ss_charge_by_apt.get(apt.id, ZERO))
+        ss_paid = _money(ss_paid_by_apt.get(apt.id, ZERO))
+        ss_unpaid = _money(ss_unpaid_by_apt.get(apt.id, ZERO)) if not is_muted else ZERO
+        shared_supplies_unpaid_total += ss_unpaid
+
         inc_purchase = purchase_by_building.get(apt.building_id)
         oil_purchase_label = ""
         oil_charge = ZERO
@@ -417,7 +462,15 @@ def calculate_dashboard(db, year, month):
             )
 
         tank_share = _money(tank_pending_by_apt.get(apt.id, ZERO)) if not is_closed else ZERO
-        oil_pending_total += oil_unpaid + tank_share
+        apt_oil_pending = oil_unpaid + tank_share
+        oil_pending_total += apt_oil_pending
+
+        if apt.building_id in building_totals:
+            bt = building_totals[apt.building_id]
+            bt["unpaid_rent"] += rent_unpaid
+            bt["unpaid_utilities"] += util_unpaid
+            bt["shared_supplies_unpaid"] += ss_unpaid
+            bt["oil_pending"] += apt_oil_pending
 
         rows.append({
             "building_id": apt.building_id,
@@ -435,6 +488,9 @@ def calculate_dashboard(db, year, month):
             "rent_unpaid": rent_unpaid,
             "utilities_balance": util_balance,
             "utilities_unpaid": util_unpaid,
+            "shared_supplies_charge": ss_charge,
+            "shared_supplies_paid": ss_paid,
+            "shared_supplies_unpaid": ss_unpaid,
             "oil_purchase": oil_purchase_label,
             "oil_charge": oil_charge,
             "oil_paid": oil_paid,
@@ -443,12 +499,26 @@ def calculate_dashboard(db, year, month):
             "oil_tank_share": tank_share,
         })
 
+    by_building = [
+        {
+            "building_id": bt["building_id"],
+            "building_name": bt["building_name"],
+            "unpaid_rent": _money(bt["unpaid_rent"]),
+            "unpaid_utilities": _money(bt["unpaid_utilities"]),
+            "shared_supplies_unpaid": _money(bt["shared_supplies_unpaid"]),
+            "oil_pending": _money(bt["oil_pending"]),
+        }
+        for bt in building_totals.values()
+    ]
+
     return {
         "year": year,
         "month": month,
         "unpaid_rent": _money(unpaid_rent_total),
         "unpaid_utilities": _money(unpaid_utilities_total),
+        "shared_supplies_unpaid": _money(shared_supplies_unpaid_total),
         "oil_pending": _money(oil_pending_total),
+        "by_building": by_building,
         "apartments": rows,
     }
 
