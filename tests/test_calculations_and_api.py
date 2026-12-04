@@ -131,3 +131,43 @@ def test_doorbells_and_template_html_preview(client):
     })
     assert preview.status_code == 200
     assert "τον κύριο Αρσένιο Γιαρμενίτη" in preview.text
+
+
+def test_shared_supplies_custom_types_and_delete_protection(client):
+    b_id = client.post("/api/buildings", json={"name": "Ποσειδώνος 65", "city": "Αθήνα", "includes_utilities": False}).json()["id"]
+    a1 = client.post("/api/apartments", json={"building_id": b_id, "name": "Α1", "owner_name": "Ιδ1"}).json()["id"]
+    a2 = client.post("/api/apartments", json={"building_id": b_id, "name": "Α2", "owner_name": "Ιδ2"}).json()["id"]
+    a3 = client.post("/api/apartments", json={"building_id": b_id, "name": "Α3", "owner_name": "Ιδ3"}).json()["id"]
+
+    st = client.post("/api/supply-types", json={"name": "Γεώτρηση"})
+    assert st.status_code == 201
+    st_id = st.json()["id"]
+
+    mt = client.post("/api/meter-types", json={"name": "Παροχόμετρο", "unit_name": "κυβικά/ώρα", "uses_readings": True})
+    assert mt.status_code == 201
+    mt_id = mt.json()["id"]
+
+    sup = client.post("/api/shared-supplies", json={
+        "building_id": b_id, "supply_type_id": st_id, "meter_type_id": mt_id, "name": "Γεώτρηση Κήπου",
+        "members": [{"apartment_id": a1}, {"apartment_id": a2}, {"apartment_id": a3}],
+    })
+    assert sup.status_code == 201
+    sup_id = sup.json()["id"]
+
+    # Προστασία διαγραφής τύπου παροχής & μετρητή όσο χρησιμοποιούνται (409)
+    assert client.delete(f"/api/supply-types/{st_id}").status_code == 409
+    assert client.delete(f"/api/meter-types/{mt_id}").status_code == 409
+
+    # Αρχική & εκκαθαριστική μέτρηση σε 3 διαμερίσματα (100, 50, 50 -> 50%, 25%, 25%)
+    client.post(f"/api/shared-supplies/{sup_id}/bills", json={
+        "bill_type": "Εκκαθαριστικός", "bill_date": "2026-01-01", "amount": "0",
+        "readings": [{"apartment_id": a1, "meter_reading": "0"}, {"apartment_id": a2, "meter_reading": "0"}, {"apartment_id": a3, "meter_reading": "0"}],
+    })
+    client.post(f"/api/shared-supplies/{sup_id}/bills", json={
+        "bill_type": "Εκκαθαριστικός", "bill_date": "2026-02-01", "amount": "200.00",
+        "readings": [{"apartment_id": a1, "meter_reading": "100"}, {"apartment_id": a2, "meter_reading": "50"}, {"apartment_id": a3, "meter_reading": "50"}],
+    })
+    bills = client.get(f"/api/shared-supplies/{sup_id}/bills").json()
+    amounts = {x["apartment_id"]: float(x["amount"]) for x in bills[0]["breakdown"]}
+    assert amounts == {a1: 100.0, a2: 50.0, a3: 50.0}
+    assert client.delete(f"/api/shared-supplies/{sup_id}").status_code == 409

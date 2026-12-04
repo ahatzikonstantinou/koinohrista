@@ -21,7 +21,10 @@ from app.models.models import (
     Lease,
     NaturalGasBill,
     OilPurchase,
-    OilPurchaseAllocation 
+    OilPurchaseAllocation,
+    SharedSupply, 
+    SharedSupplyApartment, 
+    SharedSupplyBill,
 )
 from app.schemas import (
     ApartmentResponse,
@@ -32,7 +35,12 @@ from app.schemas import (
     NaturalGasBillResponse,
     NaturalGasBillUpdate,
 )
-from app.calculator import calculate_gas_distribution, calculate_monthly_utilities, get_active_lease
+from app.calculator import (
+    calculate_gas_distribution, 
+    calculate_monthly_utilities, 
+    get_active_lease,
+    calculate_shared_supply_distribution,
+)
 from app.pdf_generator import (
     DEFAULT_NOTICE_HTML,
     DEFAULT_RECEIPT_HTML,
@@ -42,6 +50,7 @@ from app.pdf_generator import (
     render_custom_html_pdf,
     replace_custom_placeholders,
 )
+
 
 router = APIRouter()
 
@@ -502,6 +511,68 @@ def _build_document_context(db: Session, apartment_id: int, year: int, month: in
         "rent_balance_line": rent_balance_line,
         "signature_html": _signature_img_tag(),
     }
+    
+    prev_y = year - 1 if month == 1 else year
+    prev_m = 12 if month == 1 else month - 1
+    shared_blocks_html = []
+    apt_supplies = (
+        db.query(SharedSupply)
+        .join(SharedSupplyApartment, SharedSupplyApartment.shared_supply_id == SharedSupply.id)
+        .filter(SharedSupplyApartment.apartment_id == apartment_id)
+        .all()
+    )
+    for sup in apt_supplies:
+        bills_sup = (
+            db.query(SharedSupplyBill)
+            .filter(SharedSupplyBill.shared_supply_id == sup.id)
+            .order_by(SharedSupplyBill.bill_date.asc(), SharedSupplyBill.id.asc())
+            .all()
+        )
+        apt_names = {m.apartment_id: (m.apartment.name if m.apartment else str(m.apartment_id)) for m in sup.members}
+        unit = sup.meter_type.unit_name if sup.meter_type else ""
+        uses_r = bool(sup.meter_type.uses_readings) if sup.meter_type else True
+        s_type = sup.supply_type.name if sup.supply_type else sup.name
+
+        for b, d in zip(bills_sup, calculate_shared_supply_distribution(sup, bills_sup)):
+            if (b.bill_date.year, b.bill_date.month) != (prev_y, prev_m) or b.amount <= Decimal("0.00"):
+                continue
+            my_item = next((x for x in d["breakdown"] if x["apartment_id"] == apartment_id), None)
+            if not my_item or my_item["amount"] <= Decimal("0.00"):
+                continue
+
+            sub_rows = []
+            for x in d["breakdown"]:
+                aid = x["apartment_id"]
+                is_me = aid == apartment_id
+                st = ' style="font-weight:700;background:#f8fafc;"' if is_me else ' style="color:#475569;"'
+                curr_v = Decimal(str(x["meter_reading"]))
+                cons_v = Decimal(str(x["consumption"]))
+                prev_v = max(Decimal("0.00"), curr_v - cons_v)
+                pct_s = f"{Decimal(str(x['percentage'])):.2f}".replace(".", ",")
+                meter_col = (
+                    f"{prev_v:.2f} → {curr_v:.2f} (<strong>{cons_v:.2f} {escape(unit)}</strong>)"
+                    if uses_r else "Σταθερή κατανομή"
+                )
+                sub_rows.append(
+                    f"<tr{st}><td>{escape(apt_names.get(aid, ''))}{' (εσείς)' if is_me else ''}</td>"
+                    f"<td style='text-align:center'>{meter_col}</td>"
+                    f"<td class='num'>{pct_s}%</td>"
+                    f"<td class='num'>{format_money(x['amount'])}</td></tr>"
+                )
+
+            shared_blocks_html.append(
+                f'<table class="bills-tbl" style="margin-top:12px;border-top:1px dashed #cbd5e1;padding-top:6px">'
+                f'<thead><tr><th colspan="4" style="text-align:left;text-decoration:none;font-size:9.6pt">'
+                f'{escape(s_type)} — {escape(sup.name)} ({escape(b.bill_type)} {format_date(b.bill_date)}, Σύνολο: {format_money(b.amount)})'
+                f'</th></tr>'
+                f'<tr style="font-size:8.5pt;color:#475569"><th style="text-align:left">Διαμέρισμα</th>'
+                f'<th>Ένδειξη ({escape(unit)})</th><th style="text-align:right">Ποσοστό</th><th style="text-align:right">Ποσό</th></tr></thead>'
+                f'<tbody>{"".join(sub_rows)}</tbody></table>'
+            )
+
+    ctx["shared_supplies_section"] = "".join(shared_blocks_html)
+
+
     if not includes_utils:
         return ctx
 
@@ -619,11 +690,44 @@ def _build_document_context(db: Session, apartment_id: int, year: int, month: in
         if (ctx["oil_payments_table"] or ctx["oil_settlement_table"])
         else ""
     )
+
+    shared_rows_html = []
+    apt_supplies = (
+        db.query(SharedSupply)
+        .join(SharedSupplyApartment, SharedSupplyApartment.shared_supply_id == SharedSupply.id)
+        .filter(SharedSupplyApartment.apartment_id == apartment_id)
+        .all()
+    )
+    for sup in apt_supplies:
+        bills_sup = db.query(SharedSupplyBill).filter(SharedSupplyBill.shared_supply_id == sup.id).order_by(SharedSupplyBill.bill_date.asc(), SharedSupplyBill.id.asc()).all()
+        dist_list = calculate_shared_supply_distribution(sup, bills_sup)
+        for b, d in zip(bills_sup, dist_list):
+            if b.bill_date.year == year and b.bill_date.month == month and b.amount > Decimal("0.00"):
+                item = next((x for x in d["breakdown"] if x["apartment_id"] == apartment_id), None)
+                if item and item["amount"] > Decimal("0.00"):
+                    s_type = sup.supply_type.name if sup.supply_type else sup.name
+                    pct_txt = f"{Decimal(str(item['percentage'])):.2f}".replace(".", ",")
+                    paid_txt = f" (Πληρώθηκε: {format_date(item['paid_date'])})" if item.get("paid_date") else ""
+                    shared_rows_html.append(
+                        f'<tr><td class="desc-col">{escape(s_type)} ({escape(sup.name)}) — {pct_txt}%{paid_txt}</td>'
+                        f'<td class="date-col">{format_date(b.bill_date)}</td>'
+                        f'<td class="amt-col">{format_money(item["amount"])}</td></tr>'
+                    )
+
+    ctx["shared_supplies_section"] = (
+        '<table class="bills-tbl" style="margin-top:8px">'
+        '<colgroup><col style="width:64%"><col style="width:18%"><col style="width:18%"></colgroup>'
+        '<thead><tr><th>Κοινές Παροχές / Μετρητές</th><th colspan="2">Αναλογία Διαμερίσματος</th></tr></thead>'
+        f'<tbody>{"".join(shared_rows_html)}</tbody></table>'
+        if shared_rows_html else ""
+    )
+
     ctx["utilities_section"] = f"""<div class="util-box">
       <div class="util-summary">{ctx["utilities_summary"]}</div>
       <div class="util-status">{ctx["utilities_payment_status"]}</div>
       {ctx["utilities_next_balance_line"]}
       {ctx["utilities_bills_table"]}
+      {ctx["shared_supplies_section"]}
       {bottom_html}
     </div>"""
     return ctx

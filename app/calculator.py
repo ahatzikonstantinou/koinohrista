@@ -506,3 +506,97 @@ def calculate_gas_distribution(bills):
             previous_clearings["meter_4th"] = meter_4th
 
     return results
+
+
+def calculate_shared_supply_distribution(supply, bills):
+    """Υπολογίζει κατανομή λογαριασμών κοινής παροχής για N διαμερίσματα."""
+    members = sorted(list(supply.members), key=lambda m: (m.sort_order, m.id))
+    apt_ids = [m.apartment_id for m in members]
+    fixed_pct_map = {m.apartment_id: _decimal(m.fixed_percentage) for m in members}
+    uses_readings = bool(supply.meter_type.uses_readings) if supply.meter_type else True
+
+    ordered = sorted(list(bills), key=lambda b: (b.bill_date, b.id))
+    prev_any = {aid: None for aid in apt_ids}
+    prev_clearing = {aid: None for aid in apt_ids}
+
+    results = []
+    for bill in ordered:
+        readings_by_apt = {r.apartment_id: r for r in bill.readings}
+        bill_amount = _decimal(bill.amount)
+        breakdown = []
+
+        if uses_readings:
+            consumptions = {}
+            for aid in apt_ids:
+                r_obj = readings_by_apt.get(aid)
+                curr = _decimal(r_obj.meter_reading) if r_obj is not None else ZERO
+                base = prev_any[aid] if bill.bill_type == "Έναντι" else prev_clearing[aid]
+                diff = max(ZERO, curr - base) if base is not None else ZERO
+                consumptions[aid] = diff
+
+            total_units = sum(consumptions.values(), ZERO)
+            allocated_sum = ZERO
+            for idx, aid in enumerate(apt_ids):
+                r_obj = readings_by_apt.get(aid)
+                curr = _decimal(r_obj.meter_reading) if r_obj is not None else ZERO
+                units = consumptions[aid]
+                if total_units > ZERO:
+                    pct = (units / total_units * Decimal("100")).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+                    if idx == len(apt_ids) - 1:
+                        amt = _money(bill_amount - allocated_sum)
+                    else:
+                        amt = _money(bill_amount * units / total_units)
+                        allocated_sum += amt
+                else:
+                    pct = ZERO
+                    amt = ZERO
+
+                breakdown.append({
+                    "apartment_id": aid,
+                    "meter_reading": curr.quantize(CENT, rounding=ROUND_HALF_UP),
+                    "consumption": _money(units),
+                    "percentage": pct,
+                    "amount": amt,
+                    "paid_date": r_obj.paid_date if r_obj else None,
+                })
+
+            for aid in apt_ids:
+                r_obj = readings_by_apt.get(aid)
+                if r_obj is not None:
+                    val = _decimal(r_obj.meter_reading)
+                    if bill.bill_type == "Έναντι":
+                        prev_any[aid] = val
+                    elif bill.bill_type == "Εκκαθαριστικός":
+                        prev_clearing[aid] = val
+        else:
+            total_pct = sum(fixed_pct_map.values(), ZERO)
+            allocated_sum = ZERO
+            for idx, aid in enumerate(apt_ids):
+                r_obj = readings_by_apt.get(aid)
+                raw_p = fixed_pct_map.get(aid, ZERO)
+                share_ratio = (raw_p / total_pct) if total_pct > ZERO else (Decimal("1") / Decimal(len(apt_ids)) if apt_ids else ZERO)
+                pct = (share_ratio * Decimal("100")).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+                if idx == len(apt_ids) - 1 and bill_amount > ZERO:
+                    amt = _money(bill_amount - allocated_sum)
+                else:
+                    amt = _money(bill_amount * share_ratio)
+                    allocated_sum += amt
+
+                breakdown.append({
+                    "apartment_id": aid,
+                    "meter_reading": ZERO,
+                    "consumption": ZERO,
+                    "percentage": pct,
+                    "amount": amt,
+                    "paid_date": r_obj.paid_date if r_obj else None,
+                })
+
+        results.append({
+            "bill_id": bill.id,
+            "bill_type": bill.bill_type,
+            "bill_date": bill.bill_date,
+            "breakdown": breakdown,
+        })
+
+    return results
+

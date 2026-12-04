@@ -17,6 +17,7 @@ from app.routers.payments_receipts import router as payments_receipts_router
 from app.routers.oil import router as oil_router
 from app.routers.management import router as management_router
 from app.routers.buildings_apartments import router as buildings_apartments_router
+from app.routers.shared_supplies import router as shared_supplies_router
 
 logger = setup_logging()
 
@@ -132,5 +133,6 @@ app.include_router(dashboard_utilities_router)
 app.include_router(payments_receipts_router)
 app.include_router(oil_router)
 app.include_router(management_router)
+app.include_router(shared_supplies_router)
 
 app.mount("/", StaticFiles(directory="app/frontend", html=True), name="frontend")

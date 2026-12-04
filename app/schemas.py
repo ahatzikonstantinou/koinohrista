@@ -434,3 +434,88 @@ class DocumentTemplateResponse(ORMResponse):
     template_body: str
     default_body: str
     updated_at: datetime
+
+
+# UtilitySupplyType & MeterType
+class UtilitySupplyTypeCreate(BaseModel):
+    name: str
+
+
+class UtilitySupplyTypeResponse(ORMResponse):
+    id: int
+    name: str
+    can_delete: bool = True
+
+
+class MeterTypeCreate(BaseModel):
+    name: str
+    unit_name: str
+    uses_readings: bool = True
+
+
+class MeterTypeUpdate(BaseModel):
+    name: str | None = None
+    unit_name: str | None = None
+    uses_readings: bool | None = None
+
+
+class MeterTypeResponse(ORMResponse):
+    id: int
+    name: str
+    unit_name: str
+    uses_readings: bool
+    can_delete: bool = True
+
+
+# SharedSupply
+class SharedSupplyMemberIn(BaseModel):
+    apartment_id: int
+    fixed_percentage: Decimal = Decimal("0.0000")
+    sort_order: int = 0
+
+
+class SharedSupplyCreate(BaseModel):
+    building_id: int
+    supply_type_id: int
+    meter_type_id: int
+    name: str
+    notes: str | None = None
+    members: list[SharedSupplyMemberIn]
+
+
+class SharedSupplyUpdate(BaseModel):
+    supply_type_id: int | None = None
+    meter_type_id: int | None = None
+    name: str | None = None
+    notes: str | None = None
+    members: list[SharedSupplyMemberIn] | None = None
+
+
+class SharedSupplyReadingIn(BaseModel):
+    apartment_id: int
+    meter_reading: Decimal = Decimal("0.00")
+    paid_date: date | None = None
+
+
+class SharedSupplyBillCreate(BaseModel):
+    bill_type: str
+    bill_date: date
+    period_from: date | None = None
+    period_to: date | None = None
+    issue_date: date | None = None
+    due_date: date | None = None
+    amount: Decimal = Decimal("0.00")
+    payment_date: date | None = None
+    readings: list[SharedSupplyReadingIn] = []
+
+
+class SharedSupplyBillUpdate(BaseModel):
+    bill_type: str | None = None
+    bill_date: date | None = None
+    period_from: date | None = None
+    period_to: date | None = None
+    issue_date: date | None = None
+    due_date: date | None = None
+    amount: Decimal | None = None
+    payment_date: date | None = None
+    readings: list[SharedSupplyReadingIn] | None = None

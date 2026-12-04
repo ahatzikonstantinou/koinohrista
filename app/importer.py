@@ -19,19 +19,12 @@ from typing import Sequence
 
 from app.database import DATABASE_PATH, SessionLocal, init_database
 from app.models.models import (
-    Apartment,
-    Building,
-    Lease,
-    MonthlySetting,
-    NaturalGasBill,
-    OilPayment,
-    OilPurchase,
-    OilPurchaseAllocation,
-    OilTankBalance,
-    Receipt,
-    TenantPayment,
-    UtilityBill,
+    Apartment, Building, Lease, MeterType, MonthlySetting,
+    NaturalGasBill, OilPayment, OilPurchase, OilPurchaseAllocation,
+    OilTankBalance, Receipt, SharedSupply, SharedSupplyApartment,
+    SharedSupplyBill, SharedSupplyReading, TenantPayment, UtilityBill, UtilitySupplyType,
 )
+
 
 logger = logging.getLogger(__name__)
 
@@ -268,6 +261,10 @@ def _clear_transactional_data(session) -> None:
     session.query(UtilityBill).delete()
     session.query(NaturalGasBill).delete()
     session.query(Lease).delete()
+    session.query(SharedSupplyReading).delete()
+    session.query(SharedSupplyBill).delete()
+    session.query(SharedSupplyApartment).delete()
+    session.query(SharedSupply).delete()
     session.query(Apartment).delete()
     session.flush()
 
@@ -376,7 +373,7 @@ def import_file(path: str | Path, dry_run: bool = False) -> dict[str, int]:
             )
             session.add(apt)
             session.flush()
-            apartments_map[(b_name, a_name)] = apt
+            apartments_map[(_normalise(b_name), _normalise(a_name))] = apt
             counts["apartments"] += 1
 
         # 3. ΙΣΤΟΡΙΚΟ Μισθωτηρίων
@@ -392,7 +389,7 @@ def import_file(path: str | Path, dry_run: bool = False) -> dict[str, int]:
             s_date = _parse_date(_cell(row, 4))
             if not t_name or not b_name or not a_name or s_date is None:
                 continue
-            apt = apartments_map.get((b_name, a_name))
+            apt = apartments_map.get((_normalise(b_name), _normalise(a_name)))
             if apt is None:
                 continue
             e_date = _parse_date(_cell(row, 5))
@@ -420,7 +417,7 @@ def import_file(path: str | Path, dry_run: bool = False) -> dict[str, int]:
                 extra = _str(row, 1)
                 a_name = _str(row, 3)
                 if extra and a_name:
-                    apt = apartments_map.get(("Ευδόξου 26", a_name))
+                    apt = apartments_map.get(("Ευδόξου 26", _normalise(a_name)))                    
                     if apt:
                         apt.extra_doorbell_name = extra
                         counts["extra_doorbell_names"] += 1
@@ -489,7 +486,7 @@ def import_file(path: str | Path, dry_run: bool = False) -> dict[str, int]:
                 if alloc_date is None or not a_name:
                     continue
                 purchase = purchase_by_date.get(alloc_date)
-                apt = apartments_map.get((b_name, a_name))
+                apt = apartments_map.get((_normalise(b_name), _normalise(a_name)))
                 if purchase is None or apt is None:
                     continue
                 t_owner = _str(row, 15) or apt.owner_name
@@ -521,7 +518,7 @@ def import_file(path: str | Path, dry_run: bool = False) -> dict[str, int]:
                 amount = _decimal(_cell(row, 5))
                 if not p_type or not a_name or pay_date is None or amount <= 0:
                     continue
-                apt = apartments_map.get((b_name, a_name))
+                apt = apartments_map.get((_normalise(b_name), _normalise(a_name)))
                 if apt is None:
                     continue
                 if p_type not in {"Προκαταβολή", "Πληρωμή"}:
@@ -552,7 +549,7 @@ def import_file(path: str | Path, dry_run: bool = False) -> dict[str, int]:
                 a_name = _str(row, 9)
                 if m_date is None or not a_name:
                     continue
-                apt = apartments_map.get((b_name, a_name))
+                apt = apartments_map.get((_normalise(b_name), _normalise(a_name)))
                 if apt is None:
                     continue
                 candidates = [p for d, p in purchase_by_date.items() if d <= m_date]
@@ -588,7 +585,7 @@ def import_file(path: str | Path, dry_run: bool = False) -> dict[str, int]:
                 a_name = _str(row, 4)
                 if not year or not month or not b_name or not a_name:
                     continue
-                apt = apartments_map.get((b_name, a_name))
+                apt = apartments_map.get((_normalise(b_name), _normalise(a_name)))
                 if apt is None:
                     continue
                 r_date = _parse_date(_cell(row, 5))
@@ -628,7 +625,7 @@ def import_file(path: str | Path, dry_run: bool = False) -> dict[str, int]:
                 issue_d = _parse_date(_cell(row, 5))
                 if not year or not month or not b_name or not a_name or issue_d is None:
                     continue
-                apt = apartments_map.get((b_name, a_name))
+                apt = apartments_map.get((_normalise(b_name), _normalise(a_name)))
                 if apt is None:
                     continue
                 dedup_key = (apt.id, year, month, issue_d)
@@ -655,29 +652,60 @@ def import_file(path: str | Path, dry_run: bool = False) -> dict[str, int]:
                 )
                 counts["receipts"] += 1
 
-        # 11. Φυσικό αέριο
+        # 11. Φυσικό αέριο -> NaturalGasBill & γενικευμένο SharedSupply βάσει τίτλων στηλών
         gas_sheet = sheet_key.get(_normalise("Φυσικό αέριο"))
         if gas_sheet:
-            for row in list(sheets.get(gas_sheet, ()))[3:]:
+            gas_rows = list(sheets.get(gas_sheet, ()))
+            evdoxou = buildings.get("Ευδόξου 26") or next(iter(buildings.values()), None)
+            ev_apts = [a for a in apartments_map.values() if evdoxou and a.building_id == evdoxou.id]
+
+            # Αντιστοίχιση στηλών 4 (E) και 5 (F) με ονόματα διαμερισμάτων από τις κεφαλίδες (γραμμές 1-3)
+            apt_col_a, apt_col_b = None, None
+            for hdr_row in gas_rows[:5]:
+                h_a, h_b = _normalise(_str(hdr_row, 4)), _normalise(_str(hdr_row, 5))
+                if not apt_col_a and h_a:
+                    apt_col_a = next((a for a in ev_apts if _normalise(a.name) == h_a), None)
+                if not apt_col_b and h_b:
+                    apt_col_b = next((a for a in ev_apts if _normalise(a.name) == h_b), None)
+
+            gas_type = session.query(UtilitySupplyType).filter_by(name="Φυσικό Αέριο").first()
+            hour_meter = session.query(MeterType).filter_by(name="Ωρομετρητής").first()
+            supply_obj = None
+            if evdoxou and apt_col_a and apt_col_b and apt_col_a.id != apt_col_b.id and gas_type and hour_meter:
+                supply_obj = SharedSupply(
+                    building_id=evdoxou.id, supply_type_id=gas_type.id, meter_type_id=hour_meter.id,
+                    name=f"Φυσικό Αέριο ({apt_col_a.name} – {apt_col_b.name})", notes="Εισαγωγή από Excel",
+                )
+                session.add(supply_obj)
+                session.flush()
+                session.add(SharedSupplyApartment(shared_supply_id=supply_obj.id, apartment_id=apt_col_a.id, fixed_percentage=Decimal("50.0000"), sort_order=1))
+                session.add(SharedSupplyApartment(shared_supply_id=supply_obj.id, apartment_id=apt_col_b.id, fixed_percentage=Decimal("50.0000"), sort_order=2))
+
+            for row in gas_rows:
                 b_type = _str(row, 0)
                 b_date = _parse_date(_cell(row, 1))
                 if not b_type or b_date is None:
                     continue
-                session.add(
-                    NaturalGasBill(
-                        bill_type=b_type,
-                        bill_date=b_date,
-                        period_from=_parse_date(_cell(row, 2)),
-                        period_to=_parse_date(_cell(row, 3)),
-                        meter_5th=_decimal(_cell(row, 4)),
-                        meter_4th=_decimal(_cell(row, 5)),
-                        issue_date=_parse_date(_cell(row, 8)),
-                        due_date=_parse_date(_cell(row, 9)),
-                        amount=_decimal(_cell(row, 10)),
-                        payment_date=_parse_date(_cell(row, 15)),
+                p_from, p_to = _parse_date(_cell(row, 2)), _parse_date(_cell(row, 3))
+                m_a, m_b = _decimal(_cell(row, 4)), _decimal(_cell(row, 5))
+                i_date, d_date = _parse_date(_cell(row, 8)), _parse_date(_cell(row, 9))
+                amt, pay_date = _decimal(_cell(row, 10)), _parse_date(_cell(row, 15))
+
+                session.add(NaturalGasBill(
+                    bill_type=b_type, bill_date=b_date, period_from=p_from, period_to=p_to,
+                    meter_5th=m_a, meter_4th=m_b, issue_date=i_date, due_date=d_date, amount=amt, payment_date=pay_date,
+                ))
+                if supply_obj:
+                    sb = SharedSupplyBill(
+                        shared_supply_id=supply_obj.id, bill_type=b_type, bill_date=b_date,
+                        period_from=p_from, period_to=p_to, issue_date=i_date, due_date=d_date, amount=amt, payment_date=pay_date,
                     )
-                )
+                    session.add(sb)
+                    session.flush()
+                    session.add(SharedSupplyReading(bill_id=sb.id, apartment_id=apt_col_a.id, meter_reading=m_a, paid_date=pay_date))
+                    session.add(SharedSupplyReading(bill_id=sb.id, apartment_id=apt_col_b.id, meter_reading=m_b, paid_date=None))
                 counts["natural_gas_bills"] += 1
+
 
         if dry_run:
             session.rollback()

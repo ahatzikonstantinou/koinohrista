@@ -268,3 +268,94 @@ class DocumentTemplate(Base):
     template_body: Mapped[str] = mapped_column(Text, nullable=False)
     default_body: Mapped[str] = mapped_column(Text, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=func.now(), onupdate=func.now())
+
+
+class UtilitySupplyType(Base):
+    __tablename__ = "utility_supply_types"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(100), unique=True, nullable=False)
+
+    supplies: Mapped[list["SharedSupply"]] = relationship(back_populates="supply_type")
+
+
+class MeterType(Base):
+    __tablename__ = "meter_types"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(100), unique=True, nullable=False)
+    unit_name: Mapped[str] = mapped_column(String(50), nullable=False)
+    uses_readings: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+
+    supplies: Mapped[list["SharedSupply"]] = relationship(back_populates="meter_type")
+
+
+class SharedSupply(Base):
+    __tablename__ = "shared_supplies"
+    __table_args__ = (UniqueConstraint("building_id", "name", name="uq_shared_supplies_building_name"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    building_id: Mapped[int] = mapped_column(ForeignKey("buildings.id", ondelete="RESTRICT"), nullable=False)
+    supply_type_id: Mapped[int] = mapped_column(ForeignKey("utility_supply_types.id", ondelete="RESTRICT"), nullable=False)
+    meter_type_id: Mapped[int] = mapped_column(ForeignKey("meter_types.id", ondelete="RESTRICT"), nullable=False)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    building: Mapped["Building"] = relationship()
+    supply_type: Mapped["UtilitySupplyType"] = relationship(back_populates="supplies")
+    meter_type: Mapped["MeterType"] = relationship(back_populates="supplies")
+    members: Mapped[list["SharedSupplyApartment"]] = relationship(
+        back_populates="shared_supply", cascade="all, delete-orphan", order_by="SharedSupplyApartment.sort_order"
+    )
+    bills: Mapped[list["SharedSupplyBill"]] = relationship(
+        back_populates="shared_supply", cascade="all, delete-orphan"
+    )
+
+
+class SharedSupplyApartment(Base):
+    __tablename__ = "shared_supply_apartments"
+    __table_args__ = (UniqueConstraint("shared_supply_id", "apartment_id", name="uq_shared_supply_apt"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    shared_supply_id: Mapped[int] = mapped_column(ForeignKey("shared_supplies.id", ondelete="CASCADE"), nullable=False)
+    apartment_id: Mapped[int] = mapped_column(ForeignKey("apartments.id", ondelete="RESTRICT"), nullable=False)
+    fixed_percentage: Mapped[Decimal] = mapped_column(MONEY_4, nullable=False, default=Decimal("0.0000"))
+    sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+    shared_supply: Mapped["SharedSupply"] = relationship(back_populates="members")
+    apartment: Mapped["Apartment"] = relationship()
+
+
+class SharedSupplyBill(Base):
+    __tablename__ = "shared_supply_bills"
+    __table_args__ = (Index("idx_shared_supply_bills_date", "shared_supply_id", "bill_date"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    shared_supply_id: Mapped[int] = mapped_column(ForeignKey("shared_supplies.id", ondelete="CASCADE"), nullable=False)
+    bill_type: Mapped[str] = mapped_column(String(30), nullable=False)
+    bill_date: Mapped[date] = mapped_column(Date, nullable=False)
+    period_from: Mapped[date | None] = mapped_column(Date, nullable=True)
+    period_to: Mapped[date | None] = mapped_column(Date, nullable=True)
+    issue_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    due_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    amount: Mapped[Decimal] = mapped_column(MONEY_2, nullable=False, default=Decimal("0.00"))
+    payment_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+
+    shared_supply: Mapped["SharedSupply"] = relationship(back_populates="bills")
+    readings: Mapped[list["SharedSupplyReading"]] = relationship(
+        back_populates="bill", cascade="all, delete-orphan"
+    )
+
+
+class SharedSupplyReading(Base):
+    __tablename__ = "shared_supply_readings"
+    __table_args__ = (UniqueConstraint("bill_id", "apartment_id", name="uq_shared_supply_reading_bill_apt"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    bill_id: Mapped[int] = mapped_column(ForeignKey("shared_supply_bills.id", ondelete="CASCADE"), nullable=False)
+    apartment_id: Mapped[int] = mapped_column(ForeignKey("apartments.id", ondelete="RESTRICT"), nullable=False)
+    meter_reading: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False, default=Decimal("0.00"))
+    paid_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+
+    bill: Mapped["SharedSupplyBill"] = relationship(back_populates="readings")
+    apartment: Mapped["Apartment"] = relationship()

@@ -335,6 +335,7 @@ DEFAULT_RECEIPT_HTML = """<!doctype html>
     </div>
   </div>
   {{utilities_section}}
+  {{shared_supplies_section}}
 </div></body></html>"""
 
 
@@ -358,6 +359,7 @@ DEFAULT_NOTICE_HTML = """<!doctype html>
   <div class="notice-head"><span class="red-title">Ειδοποίηση κοινοχρήστων</span><span class="tenant-for">για <strong>{{salutation_accusative}}</strong></span></div>
   <div class="summary-line">{{utilities_summary}}</div>
   {{utilities_bills_table}}
+  {{shared_supplies_section}}
   {{oil_notice_block}}
 </div></body></html>"""
 

@@ -13,7 +13,7 @@ const routes = {
   petrelaio:   ['Πετρέλαιο', 'petrelaio.html', './views/oil.js'],
   enoikiastes: ['Ενοικιαστές', 'enoikiastes.html', './views/tenants.js'],
   koudounia:   ['Κουδούνια', 'koudounia.html', './views/doorbells.js'],
-  aerio:       ['Φυσικό Αέριο', 'aerio.html', './views/gas.js'],
+  paroxes:     ['Κοινές Παροχές', null, './views/shared_supplies.js'],
   schediasths: ['Σχεδιαστής Εντύπων', 'schediasths.html', './views/templates_editor.js'],
   excel:       ['Εισαγωγή Excel', 'excel.html', './views/import_excel.js'],
   odigos:      ['Οδηγός Χρήσης', 'odigos.html', './views/user_guide.js'],
@@ -76,9 +76,9 @@ async function loadRoute() {
 
   try {
     // Φορτώνουμε προαιρετικά το HTML κέλυφος αν υπάρχει
-    const response = await fetch(`/js/views/${fileName}`, { cache: 'no-store' });
-    if (response.ok) {
-      mainContent.innerHTML = await response.text();
+        if (fileName) {
+      const response = await fetch(`/js/views/${fileName}`, { cache: 'no-store' });
+      mainContent.innerHTML = response.ok ? await response.text() : '';
     } else {
       mainContent.innerHTML = '';
     }
