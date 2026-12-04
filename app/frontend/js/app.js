@@ -1,23 +1,24 @@
 import { appState } from './state.js';
 import { getGreekMonth } from './utils.js';
+import { initI18n, getLang, setLang, t, translateContainer, observeTranslations } from './i18n.js?v=2';
 
 // Κάνουμε διαθέσιμο το appState σε όλα τα views
 window.appState = appState;
 window.AppState = appState;
 
 const routes = {
-  episkopisi:  ['Επισκόπηση', 'episkopisi.html', './views/dashboard.js'],
-  koina:       ['Πίνακας Κοινοχρήστων', 'koina.html', './views/utilities_table.js'],
-  logariasmoi: ['Λογαριασμοί', 'logariasmoi.html', './views/bills.js'],
-  pliromes:    ['Πληρωμές & Αποδείξεις', 'pliromes.html', './views/payments.js'],
-  petrelaio:   ['Πετρέλαιο', 'petrelaio.html', './views/oil.js'],
-  enoikiastes: ['Ενοικιαστές', 'enoikiastes.html', './views/tenants.js'],
-  koudounia:   ['Κουδούνια', 'koudounia.html', './views/doorbells.js'],
-  paroxes:     ['Κοινές Παροχές', null, './views/shared_supplies.js'],
-  schediasths: ['Σχεδιαστής Εντύπων', 'schediasths.html', './views/templates_editor.js'],
-  excel:       ['Εισαγωγή Excel', 'excel.html', './views/import_excel.js'],
-  odigos:      ['Οδηγός Χρήσης', 'odigos.html', './views/user_guide.js'],
-  akinita:     ['Κτήρια & Διαμερίσματα', 'akinita.html', './views/properties.js'],
+  episkopisi:  ['nav_episkopisi', 'episkopisi.html', './views/dashboard.js'],
+  koina:       ['nav_koina', 'koina.html', './views/utilities_table.js'],
+  logariasmoi: ['nav_logariasmoi', 'logariasmoi.html', './views/bills.js'],
+  pliromes:    ['nav_pliromes', 'pliromes.html', './views/payments.js'],
+  petrelaio:   ['nav_petrelaio', 'petrelaio.html', './views/oil.js'],
+  enoikiastes: ['nav_enoikiastes', 'enoikiastes.html', './views/tenants.js'],
+  koudounia:   ['nav_koudounia', 'koudounia.html', './views/doorbells.js'],
+  paroxes:     ['nav_paroxes', null, './views/shared_supplies.js'],
+  schediasths: ['nav_schediasths', 'schediasths.html', './views/templates_editor.js'],
+  excel:       ['nav_excel', 'excel.html', './views/import_excel.js'],
+  odigos:      ['nav_odigos', 'odigos.html', './views/user_guide.js'],
+  akinita:     ['nav_akinita', 'akinita.html', './views/properties.js'],
 };
 
 const monthSelect = document.querySelector('#monthSelect');
@@ -60,7 +61,8 @@ let activeCleanup = null;
 
 async function loadRoute() {
   const route = currentRoute();
-  const [title, fileName, modulePath] = routes[route];
+  const [titleKey, fileName, modulePath] = routes[route];
+  const title = t(titleKey);
 
   if (typeof activeCleanup === 'function') {
     activeCleanup();
@@ -82,6 +84,7 @@ async function loadRoute() {
     } else {
       mainContent.innerHTML = '';
     }
+    translateContainer(mainContent);
 
     if (modulePath) {
       const module = await import(`${modulePath}?v=${Date.now()}`);
@@ -107,7 +110,7 @@ function updatePeriodLabels() {
   document.querySelectorAll('[data-period-label]').forEach(element => { element.textContent = label; });
 }
 
-/* --- Sticky Header KPIs μέσα στο .topbar --- */
+/* --- Sticky Header KPIs & Language Switcher μέσα στο .topbar --- */
 const headerFmt = new Intl.NumberFormat('el-GR', { style: 'currency', currency: 'EUR' });
 let selectedHeaderBuilding = 'all';
 let latestDashboardData = null;
@@ -158,6 +161,16 @@ function ensureHeaderKpiBar() {
     .hkpi-pill strong { font-variant-numeric: tabular-nums; font-weight: 700; }
     .hkpi-pill.has-debt { background: rgba(220, 38, 38, .85); border-color: rgba(254, 202, 202, .5); }
     .hkpi-pill.is-clear { background: rgba(255,255,255,.11); color: rgba(255,255,255,.92); }
+    .lang-select {
+      min-height: 44px;
+      border: 1px solid rgba(255,255,255,.35);
+      border-radius: 8px;
+      padding: 0 8px;
+      color: #fff;
+      background: var(--primary-2);
+      font-weight: 700;
+      cursor: pointer;
+    }
     @media (max-width: 1280px) {
       .topbar { height: auto; min-height: var(--topbar); flex-wrap: wrap; padding-top: 6px; padding-bottom: 6px; }
       .topbar-kpis { order: 3; flex-basis: 100%; margin: 2px 0 0 0; }
@@ -167,6 +180,7 @@ function ensureHeaderKpiBar() {
       .topbar-kpis { gap: 6px; }
       .topbar-kpis select { min-height: 32px; font-size: 0.76rem; }
       .hkpi-pill { padding: 3px 7px; font-size: 0.73rem; }
+      .lang-select { min-height: 44px; padding: 0 6px; font-size: 0.8rem; }
     }
   `;
   document.head.append(style);
@@ -175,8 +189,8 @@ function ensureHeaderKpiBar() {
   bar.id = 'headerKpiBar';
   bar.className = 'topbar-kpis';
   bar.innerHTML = `
-    <select id="headerBuildingFilter" aria-label="Φίλτρο κτηρίου">
-      <option value="all">Όλα τα κτήρια</option>
+    <select id="headerBuildingFilter" aria-label="${t('all_buildings')}">
+      <option value="all">${t('all_buildings')}</option>
     </select>
     <div id="headerKpiPills" class="hkpi-pills"></div>
   `;
@@ -186,6 +200,20 @@ function ensureHeaderKpiBar() {
     selectedHeaderBuilding = e.target.value;
     renderHeaderKpis();
   });
+
+  if (!document.querySelector('#langSelect')) {
+    const langSelect = document.createElement('select');
+    langSelect.id = 'langSelect';
+    langSelect.className = 'lang-select';
+    langSelect.setAttribute('aria-label', 'Language');
+    langSelect.innerHTML = '<option value="el">🇬🇷 ΕΛ</option><option value="en">🇬🇧 EN</option>';
+    langSelect.value = getLang();
+    topbar.append(langSelect);
+
+    langSelect.addEventListener('change', (e) => {
+      setLang(e.target.value);
+    });
+  }
 }
 
 function renderHeaderKpis() {
@@ -195,7 +223,7 @@ function renderHeaderKpis() {
 
   const buildingsList = latestDashboardData.by_building || [];
   const currentVal = selectedHeaderBuilding;
-  selectEl.innerHTML = '<option value="all">Όλα τα κτήρια</option>' +
+  selectEl.innerHTML = `<option value="all">${t('all_buildings')}</option>` +
     buildingsList.map(b => `<option value="${b.building_id}">${b.building_name}</option>`).join('');
   if ([...selectEl.options].some(o => o.value === currentVal)) {
     selectEl.value = currentVal;
@@ -209,15 +237,15 @@ function renderHeaderKpis() {
     : (buildingsList.find(b => String(b.building_id) === String(selectedHeaderBuilding)) || latestDashboardData);
 
   const items = [
-    ['Ενοίκια', Number(src.unpaid_rent || 0)],
-    ['Κοινόχρηστα', Number(src.unpaid_utilities || 0)],
-    ['Κοινές Παροχές', Number(src.shared_supplies_unpaid || 0)],
-    ['Πετρέλαιο', Number(src.oil_pending || 0)],
+    [t('kpi_rent'), Number(src.unpaid_rent || 0)],
+    [t('kpi_utilities'), Number(src.unpaid_utilities || 0)],
+    [t('kpi_shared_supplies'), Number(src.shared_supplies_unpaid || 0)],
+    [t('kpi_oil'), Number(src.oil_pending || 0)],
   ];
 
   pillsEl.innerHTML = items.map(([label, val]) => {
     const cls = val > 0.005 ? 'has-debt' : 'is-clear';
-    return `<span class="hkpi-pill ${cls}" title="Ανεξόφλητα ${label}">${label}: <strong>${headerFmt.format(val)}</strong></span>`;
+    return `<span class="hkpi-pill ${cls}" title="${t('kpi_unpaid_prefix')} ${label}">${label}: <strong>${headerFmt.format(val)}</strong></span>`;
   }).join('');
 }
 
@@ -234,12 +262,47 @@ async function refreshHeaderKpis() {
 
 window.refreshHeaderKpis = refreshHeaderKpis;
 
+function applyShellTranslations() {
+  const brand = document.querySelector('.brand');
+  if (brand) brand.textContent = t('brand');
+
+  document.querySelectorAll('.side-nav a[data-route]').forEach((a) => {
+    const icon = a.querySelector('span');
+    const key = `nav_${a.dataset.route}`;
+    if (icon) {
+      a.replaceChildren(icon, document.createTextNode(t(key)));
+    } else {
+      const emoji = a.textContent.trim().split(' ')[0];
+      a.textContent = `${emoji} ${t(key)}`;
+    }
+  });
+
+  const bnavMap = { episkopisi: 'nav_episkopisi', koina: 'bnav_koina', pliromes: 'bnav_pliromes' };
+  document.querySelectorAll('.bottom-nav a[data-route]').forEach((a) => {
+    const small = a.querySelector('small');
+    if (small && bnavMap[a.dataset.route]) small.textContent = t(bnavMap[a.dataset.route]);
+  });
+  const moreSmall = document.querySelector('#moreButton small');
+  if (moreSmall) moreSmall.textContent = t('bnav_more');
+}
+
+await initI18n();
+observeTranslations(document.body);
 syncPeriodControls();
+applyShellTranslations();
 refreshHeaderKpis();
-window.addEventListener('hashchange', loadRoute);
-window.addEventListener('periodChanged', event => {
+
+window.addEventListener('hashchange', () => { loadRoute(); refreshHeaderKpis(); });
+window.addEventListener('periodChanged', () => {
   syncPeriodControls();
   updatePeriodLabels();
+  loadRoute();
+  refreshHeaderKpis();
+});
+window.addEventListener('langChanged', () => {
+  applyShellTranslations();
+  updatePeriodLabels();
+  renderHeaderKpis();
   loadRoute();
 });
 

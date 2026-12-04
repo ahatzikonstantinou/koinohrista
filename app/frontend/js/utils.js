@@ -1,7 +1,4 @@
-const greekMonths = [
-  'Ιανουάριος', 'Φεβρουάριος', 'Μάρτιος', 'Απρίλιος', 'Μάιος', 'Ιούνιος',
-  'Ιούλιος', 'Αύγουστος', 'Σεπτέμβριος', 'Οκτώβριος', 'Νοέμβριος', 'Δεκέμβριος'
-];
+import { getMonthName } from './i18n.js?v=2';
 
 export function formatCurrency(value) {
   const number = Number(value || 0);
@@ -18,8 +15,7 @@ export function formatDate(value) {
 }
 
 export function getGreekMonth(month) {
-  const index = Number(month) - 1;
-  return greekMonths[index] || '';
+  return getMonthName(month);
 }
 
 export function escapeHTML(value) {

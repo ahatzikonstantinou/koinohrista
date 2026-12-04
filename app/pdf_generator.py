@@ -33,8 +33,8 @@ def _decimal(value: Any) -> Decimal:
         return Decimal("0.00")
 
 
-def format_money(value: Any) -> str:
-    """Format a numeric value as Greek-style euros (1.234,56 €)."""
+def format_money(value: Any, symbol: str = "€") -> str:
+    """Format a numeric value with the configured currency symbol (1.234,56 €)."""
     amount = _decimal(value).quantize(Decimal("0.01"))
     sign = "-" if amount < 0 else ""
     amount = abs(amount)
@@ -44,7 +44,7 @@ def format_money(value: Any) -> str:
         if index and index % 3 == 0:
             whole_with_separators = "." + whole_with_separators
         whole_with_separators = digit + whole_with_separators
-    return f"{sign}{whole_with_separators},{cents} €"
+    return f"{sign}{whole_with_separators},{cents} {symbol}"
 
 
 def format_date(value: Any) -> str:
@@ -67,13 +67,15 @@ def _lookup(context: Mapping[str, Any], dotted_name: str) -> Any:
 
 def replace_custom_placeholders(html: str, context: Mapping[str, Any]) -> str:
     """Replace {{placeholder}} tokens, while retaining unknown placeholders for a template preview."""
+    sym = str(context.get("currency_symbol") or "€")
+
     def replace(match: re.Match[str]) -> str:
         name = match.group(1)
         value = _lookup(context, name)
         if value is None:
             return match.group(0)
         if isinstance(value, (Decimal, int, float)):
-            return format_money(value) if isinstance(value, (Decimal, float)) else str(value)
+            return format_money(value, sym) if isinstance(value, (Decimal, float)) else str(value)
         if isinstance(value, (date, datetime)):
             return format_date(value)
         return str(value)
@@ -99,6 +101,7 @@ def prepare_context(context: Mapping[str, Any] | None = None, **kwargs: Any) -> 
 
     includes_utils = _has_utilities(data)
     data["includes_utilities"] = includes_utils
+    sym = data.get("currency_symbol", "€")
 
     if not includes_utils:
         data["row"] = None
@@ -122,7 +125,7 @@ def prepare_context(context: Mapping[str, Any] | None = None, **kwargs: Any) -> 
             data[key] = format_date(data[key])
 
     if "amount" in data:
-        data["amount"] = format_money(data["amount"])
+        data["amount"] = format_money(data["amount"], sym)
     if "amount_text" not in data and "amount" in data:
         data["amount_text"] = data["amount"]
 
@@ -138,7 +141,7 @@ def prepare_context(context: Mapping[str, Any] | None = None, **kwargs: Any) -> 
                 "previous_balance", "monthly_charge", "paid_amount", "next_month_balance",
             ):
                 if money_key in formatted:
-                    formatted[money_key] = format_money(formatted[money_key])
+                    formatted[money_key] = format_money(formatted[money_key], sym)
             formatted_rows.append(formatted)
         data["rows"] = formatted_rows
 
@@ -148,7 +151,7 @@ def prepare_context(context: Mapping[str, Any] | None = None, **kwargs: Any) -> 
             for item in data[list_key]:
                 formatted = dict(item) if isinstance(item, Mapping) else vars(item)
                 if "amount" in formatted:
-                    formatted["amount"] = format_money(formatted["amount"])
+                    formatted["amount"] = format_money(formatted["amount"], sym)
                 formatted_items.append(formatted)
             data[list_key] = formatted_items
 
@@ -304,18 +307,27 @@ DEFAULT_RECEIPT_HTML = """<!doctype html>
   .oil-pay-tbl { width: 35%; border-collapse: collapse; }
   .oil-pay-tbl th { text-decoration: underline; font-weight: 600; padding-bottom: 6px; text-align: center; font-size: 9.8pt; }
   .oil-pay-tbl td { padding: 3.5px 4px; font-size: 9pt; }
-  .oil-settle-tbl { width: 58%; margin-left: auto; border-collapse: collapse; }
+  .oil-settle-tbl { width: 42%; margin-left: auto; border-collapse: collapse; }
   .oil-settle-tbl th { text-decoration: underline; font-weight: 600; padding-bottom: 6px; font-size: 9.4pt; }
   .oil-settle-tbl td { padding: 4.5px 4px; font-size: 8.8pt; vertical-align: middle; }
   .oil-settle-tbl small { font-size: 7.8pt; color: #475569; }
   .num { text-align: right; font-variant-numeric: tabular-nums; }
-  .ss-block { margin-top: 16px; page-break-inside: avoid; }
+  .ss-block {
+    margin-top: 26px;
+    padding-top: 14px;
+    border-top: 1px dashed #cbd5e1;
+    page-break-inside: avoid;
+  }
   .ss-title { font-size: 9.6pt; font-weight: 700; color: #0f172a; margin-bottom: 8px; }
   .ss-meta { font-weight: 400; font-size: 8.5pt; color: #475569; }
   .ss-tbl { width: 100%; border-collapse: collapse; font-size: 8.3pt; }
-  .ss-tbl th { font-weight: 700; color: #0f172a; padding: 4px 4px; border-bottom: 1px solid #e2e8f0; text-decoration: none; }
-  .ss-tbl tr.ss-group-head th { border-bottom: none; padding-bottom: 2px; font-size: 8.4pt; }
-  .ss-tbl tr.ss-sub-head th { padding-top: 2px; padding-bottom: 6px; }
+  .ss-tbl th {
+    font-weight: 700;
+    color: #0f172a;
+    padding: 4px 4px 7px;
+    border-bottom: 1.5pt solid #cbd5e1;
+    text-decoration: none;
+  }
   .ss-tbl td { padding: 6px 4px; border-bottom: 1px solid #e2e8f0; color: #1e293b; }
   .ss-tbl tr.ss-me td { font-weight: 700; color: #0f172a; }
 </style></head><body><div class="outer-box">
@@ -328,7 +340,7 @@ DEFAULT_RECEIPT_HTML = """<!doctype html>
     </div>
   </div>
   <div class="amount-section">
-    <div class="line-wrap"><span class="seg"></span><span class="amount-val">{{rent_paid_amount_clean}} ευρώ</span><span class="seg"></span></div>
+    <div class="line-wrap"><span class="seg"></span><span class="amount-val">{{rent_paid_amount_clean}} {{currency_name}}</span><span class="seg"></span></div>
     <div class="line-wrap"><span class="seg"></span><span class="words-val">{{rent_paid_amount_words}}</span><span class="seg"></span></div>
   </div>
   <div class="purpose-text">{{rent_payment_purpose}} του διαμερίσματος {{apartment_name}} που βρίσκεται στην οδό {{building_name}}, {{building_city}} για {{rent_period_text}} με την επιφύλαξη κάθε δικαιώματός μου.</div>
@@ -365,13 +377,22 @@ DEFAULT_NOTICE_HTML = """<!doctype html>
   .bills-tbl td.amt-col { width: 18%; text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
   .oil-note { margin-top: 20px; padding-top: 12px; border-top: 1px dashed #cbd5e1; font-size: 9.5pt; color: #334155; }
   .num { text-align: right; font-variant-numeric: tabular-nums; }
-  .ss-block { margin-top: 16px; page-break-inside: avoid; }
+  .ss-block {
+    margin-top: 26px;
+    padding-top: 14px;
+    border-top: 1px dashed #cbd5e1;
+    page-break-inside: avoid;
+  }
   .ss-title { font-size: 9.6pt; font-weight: 700; color: #0f172a; margin-bottom: 8px; }
   .ss-meta { font-weight: 400; font-size: 8.5pt; color: #475569; }
   .ss-tbl { width: 100%; border-collapse: collapse; font-size: 8.3pt; }
-  .ss-tbl th { font-weight: 700; color: #0f172a; padding: 4px 4px; border-bottom: 1px solid #e2e8f0; text-decoration: none; }
-  .ss-tbl tr.ss-group-head th { border-bottom: none; padding-bottom: 2px; font-size: 8.4pt; }
-  .ss-tbl tr.ss-sub-head th { padding-top: 2px; padding-bottom: 6px; }
+  .ss-tbl th {
+    font-weight: 700;
+    color: #0f172a;
+    padding: 4px 4px 7px;
+    border-bottom: 1.5pt solid #cbd5e1;
+    text-decoration: none;
+  }
   .ss-tbl td { padding: 6px 4px; border-bottom: 1px solid #e2e8f0; color: #1e293b; }
   .ss-tbl tr.ss-me td { font-weight: 700; color: #0f172a; }
 </style></head><body><div class="notice-box">

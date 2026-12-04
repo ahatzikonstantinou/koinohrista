@@ -103,7 +103,7 @@ export async function initImportExcel(container = document.querySelector('#mainC
   exportPanel.className = 'panel';
   exportPanel.innerHTML = `
     <h2>Εξαγωγή & Αντίγραφο Ασφαλείας (Backup)</h2>
-    <p>Κατεβάστε όλα τα δεδομένα σε αρχείο <strong>.xlsx</strong> (έτοιμο για επανεισαγωγή ανά πάσα στιγμή) ή πλήρες αντίγραφο της βάσης δεδομένων <strong>.db</strong>.</p>
+    <p data-i18n-html="export_desc">Κατεβάστε όλα τα δεδομένα σε αρχείο <strong>.xlsx</strong> (έτοιμο για επανεισαγωγή ανά πάσα στιγμή) ή πλήρες αντίγραφο της βάσης δεδομένων <strong>.db</strong>.</p>
     <div class="actions" style="display:flex; gap:10px; flex-wrap:wrap; margin-top:10px;">
       <a href="/api/export/excel" class="button primary" download>⬇ Εξαγωγή σε Excel (.xlsx)</a>
       <a href="/api/export/db" class="button secondary" download>⬇ Backup Βάσης SQLite (.db)</a>
@@ -112,7 +112,7 @@ export async function initImportExcel(container = document.querySelector('#mainC
 
   const panel = document.createElement('section');
   panel.className = 'panel';
-  panel.innerHTML = '<h2>Εισαγωγή από Excel / Spreadsheet</h2><p>Επιλέξτε αρχείο <strong>.xlsx</strong>, <strong>.ods</strong> ή <strong>.xls</strong>. <em>Προσοχή: η κανονική εισαγωγή αντικαθιστά τα υπάρχοντα δεδομένα (κρατώντας αυτόματο .bak).</em></p>';
+  panel.innerHTML = '<h2>Εισαγωγή από Excel / Spreadsheet</h2><p data-i18n-html="import_desc">Επιλέξτε αρχείο <strong>.xlsx</strong>, <strong>.ods</strong> ή <strong>.xls</strong>. <em>Προσοχή: η κανονική εισαγωγή αντικαθιστά τα υπάρχοντα δεδομένα (κρατώντας αυτόματο .bak).</em></p>';
 
   const form = document.createElement('form');
   const fileLabel = document.createElement('label');

@@ -157,6 +157,41 @@ def _seed_and_migrate_shared_supplies(conn) -> None:
         )
 
 
+def _migrate_document_templates_lang(conn) -> None:
+    """Προσθέτει τη στήλη lang στον πίνακα document_templates και ενημερώνει το unique constraint σε (doc_type, lang)."""
+    cols = [r[1] for r in conn.execute(text("PRAGMA table_info(document_templates)"))]
+    if "lang" in cols:
+        return
+
+    conn.execute(text("ALTER TABLE document_templates RENAME TO _document_templates_old"))
+    conn.execute(
+        text(
+            """
+            CREATE TABLE document_templates (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                doc_type VARCHAR(30) NOT NULL,
+                lang VARCHAR(15) NOT NULL DEFAULT 'el',
+                title VARCHAR(100) NOT NULL,
+                template_body TEXT NOT NULL,
+                default_body TEXT NOT NULL,
+                updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                CONSTRAINT uq_doc_templates_type_lang UNIQUE (doc_type, lang)
+            )
+            """
+        )
+    )
+    conn.execute(
+        text(
+            """
+            INSERT INTO document_templates (id, doc_type, lang, title, template_body, default_body, updated_at)
+            SELECT id, doc_type, 'el', title, template_body, default_body, updated_at
+            FROM _document_templates_old
+            """
+        )
+    )
+    conn.execute(text("DROP TABLE _document_templates_old"))
+
+
 def init_database() -> None:
     """Create all model tables. Safe to call repeatedly."""
     # Importing the models registers every table with SQLAlchemy Base metadata.
@@ -185,8 +220,10 @@ def init_database() -> None:
             )
 
         _seed_and_migrate_shared_supplies(conn)
-
-
+        _migrate_document_templates_lang(conn)
+        conn.execute(
+            text("INSERT OR IGNORE INTO system_settings (key, value) VALUES ('currency', 'EUR')")
+        )
 
 
 def get_db() -> Iterator[Session]:

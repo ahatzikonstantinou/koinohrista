@@ -1,6 +1,6 @@
 const PLACEHOLDERS = [
   '{{owner_name}}', '{{salutation_accusative}}', '{{issue_date}}',
-  '{{monthly_rent}}', '{{rent_paid_amount}}', '{{rent_paid_amount_clean}}',
+  '{{monthly_rent}}', '{{rent_paid_amount}}', '{{rent_paid_amount_clean}}', '{{currency_name}}',
   '{{rent_paid_amount_words}}', '{{rent_payment_purpose}}', '{{rent_prev_line}}',
   '{{rent_balance_line}}', '{{apartment_name}}', '{{building_name}}',
   '{{building_city}}', '{{rent_period_text}}', '{{signature_html}}',

@@ -102,3 +102,145 @@ th { color: var(--muted); font-size: .88rem; }
   .card-grid { grid-template-columns: 1fr; }
   .period-controls select { min-width: 58px; padding: 0 4px; }
 }
+
+/* --- Ενιαίο Σύστημα Κουμπιών & Καρτελών (Design System) --- */
+.btn, button.primary, .btn-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 38px;
+  padding: 7px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--primary);
+  background: var(--primary);
+  color: #ffffff;
+  font-weight: 600;
+  font-size: 0.88rem;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+.btn:hover, button.primary:hover, .btn-primary:hover {
+  background: var(--primary-2);
+  border-color: var(--primary-2);
+}
+
+button.secondary, .btn-secondary {
+  background: #ffffff;
+  color: #1e293b;
+  border: 1px solid #cbd5e1;
+}
+button.secondary:hover, .btn-secondary:hover {
+  background: #f1f5f9;
+  border-color: #94a3b8;
+}
+
+button.danger, .btn-danger {
+  background: #ffffff;
+  color: #b91c1c;
+  border: 1px solid #fecaca;
+}
+button.danger:hover, .btn-danger:hover {
+  background: #fee2e2;
+  border-color: #fca5a5;
+}
+
+.btn:disabled, button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* Καθιερωμένο Underline Tab Bar */
+.tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-bottom: 2px solid #e2e8f0;
+  margin-bottom: 16px;
+  flex-wrap: wrap;
+}
+.tabs .tab {
+  appearance: none;
+  background: transparent;
+  border: none;
+  border-bottom: 3px solid transparent;
+  margin-bottom: -2px;
+  padding: 9px 16px;
+  font-size: 0.92rem;
+  font-weight: 600;
+  color: #64748b;
+  cursor: pointer;
+  border-radius: 6px 6px 0 0;
+  transition: color 0.15s, background 0.15s, border-color 0.15s;
+}
+.tabs .tab:hover {
+  color: #0f172a;
+  background: #f1f5f9;
+}
+.tabs .tab.active {
+  color: var(--primary);
+  border-bottom-color: var(--primary);
+  font-weight: 700;
+  background: transparent;
+}
+
+/* --- Ενιαία Κουμπιά Ενεργειών μέσα σε Πίνακες --- */
+table td button,
+table td .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 30px;
+  min-height: 30px;
+  padding: 0 11px;
+  border-radius: 6px;
+  font-size: 0.82rem;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  margin: 1px 2px;
+  cursor: pointer;
+}
+
+/* Κύριο κουμπί (π.χ. Δημιουργία Απόδειξης, PDF Απόδειξη) */
+table td .btn:not(.btn-secondary):not(.btn-danger):not(.secondary):not(.danger) {
+  background: var(--primary);
+  color: #ffffff;
+  border: 1px solid var(--primary);
+}
+table td .btn:not(.btn-secondary):not(.btn-danger):not(.secondary):not(.danger):hover {
+  background: var(--primary-2);
+  border-color: var(--primary-2);
+}
+
+/* Δευτερεύον κουμπί / Επεξεργασία */
+table td .btn-secondary,
+table td button.secondary {
+  background: #ffffff;
+  color: #1e293b;
+  border: 1px solid #cbd5e1;
+}
+table td .btn-secondary:hover,
+table td button.secondary:hover {
+  background: #f1f5f9;
+  border-color: #94a3b8;
+}
+
+/* Διαγραφή */
+table td .btn-danger,
+table td button.danger {
+  background: #ffffff;
+  color: #b91c1c;
+  border: 1px solid #fecaca;
+}
+table td .btn-danger:hover,
+table td button.danger:hover {
+  background: #fef2f2;
+  border-color: #fca5a5;
+}
+
+table td button:disabled,
+table td .btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}

@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from pydantic import BaseModel
 
 from app.database import get_db
 from app.models.models import (
@@ -11,6 +12,12 @@ from app.models.models import (
 from app.schemas import (
     ApartmentCreate, ApartmentResponse, ApartmentUpdate,
     BuildingCreate, BuildingResponse, BuildingUpdate,
+)
+from app.i18n_loader import (
+    get_system_currency,
+    list_available_locales,
+    set_system_currency,
+    SUPPORTED_CURRENCIES
 )
 
 router = APIRouter()
@@ -139,3 +146,30 @@ def delete_apartment(apartment_id: int, db: Session = Depends(get_db)):
         )
     db.delete(apt)
     db.commit()
+
+
+class CurrencyUpdate(BaseModel):
+    currency: str
+
+
+@router.get("/api/locales")
+def api_list_locales():
+    return list_available_locales()
+
+
+@router.get("/api/settings/currency")
+def api_get_currency(db: Session = Depends(get_db)):
+    current = get_system_currency(db)
+    return {
+        "current": current,
+        "supported": list(SUPPORTED_CURRENCIES.values()),
+    }
+
+
+@router.put("/api/settings/currency")
+def api_update_currency(payload: CurrencyUpdate, db: Session = Depends(get_db)):
+    try:
+        updated = set_system_currency(db, payload.currency)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"current": updated}

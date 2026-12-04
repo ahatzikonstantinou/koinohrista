@@ -261,9 +261,11 @@ class NaturalGasBill(Base):
 
 class DocumentTemplate(Base):
     __tablename__ = "document_templates"
+    __table_args__ = (UniqueConstraint("doc_type", "lang", name="uq_doc_templates_type_lang"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    doc_type: Mapped[str] = mapped_column(String(30), unique=True, nullable=False)
+    doc_type: Mapped[str] = mapped_column(String(30), nullable=False)
+    lang: Mapped[str] = mapped_column(String(15), nullable=False, default="el")
     title: Mapped[str] = mapped_column(String(100), nullable=False)
     template_body: Mapped[str] = mapped_column(Text, nullable=False)
     default_body: Mapped[str] = mapped_column(Text, nullable=False)
@@ -359,3 +361,11 @@ class SharedSupplyReading(Base):
 
     bill: Mapped["SharedSupplyBill"] = relationship(back_populates="readings")
     apartment: Mapped["Apartment"] = relationship()
+
+
+class SystemSetting(Base):
+    __tablename__ = "system_settings"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    key: Mapped[str] = mapped_column(String(80), unique=True, nullable=False)
+    value: Mapped[str] = mapped_column(String(255), nullable=False)

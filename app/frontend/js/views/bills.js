@@ -2,6 +2,25 @@
 
 const fmt = new Intl.NumberFormat('el-GR', { style: 'currency', currency: 'EUR' });
 
+function addBillsStyles() {
+  if (document.querySelector('#bills-table-styles')) return;
+  const s = document.createElement('style');
+  s.id = 'bills-table-styles';
+  s.textContent = `
+    .bills-table { border-collapse: collapse; width: 100%; font-size: 0.9rem; margin-top: 14px; background: #fff; }
+    .bills-table th, .bills-table td { border: 1px solid #cbd5e1; padding: 8px 11px; vertical-align: middle; }
+    .bills-table thead th { background: #f8fafc; color: #1e293b; font-weight: 600; border-bottom: 2px solid #94a3b8; text-align: left; }
+    .bills-table tbody tr:nth-child(even) td { background: #f8fafc; }
+    .bills-table tbody tr:hover td { background: #eff6ff; }
+    .bills-table .num { text-align: right; font-variant-numeric: tabular-nums; font-weight: 700; }
+    .bills-table .center { text-align: center; }
+    .bill-badge-gen { display: inline-block; padding: 2px 9px; border-radius: 999px; background: #e0f2fe; color: #0369a1; font-size: 0.8rem; font-weight: 600; }
+    .bill-badge-oil { display: inline-block; padding: 2px 9px; border-radius: 999px; background: #fef3c7; color: #92400e; font-size: 0.8rem; font-weight: 600; }
+    .bills-actions { display: flex; gap: 6px; justify-content: center; }
+  `;
+  document.head.append(s);
+}
+
 function period(detail = {}) {
   return {
     year: Number(detail.year ?? window.appState?.year ?? new Date().getFullYear()),
@@ -41,6 +60,7 @@ function field(label, name, type = 'text') {
 
 export async function initBills(container = document.querySelector('#mainContent, main'), detail = {}) {
   if (!container) return;
+  addBillsStyles();
   const p = period(detail);
   container.replaceChildren();
 
@@ -110,7 +130,7 @@ export async function initBills(container = document.querySelector('#mainContent
     submit.textContent = 'Αποθήκευση λογαριασμού';
   }
 
-  async function load() {
+    async function load() {
     const cur = period();
     const query = new URLSearchParams({ building_id: building.value || '1', year: String(cur.year), month: String(cur.month) });
     const bills = await api(`/api/bills?${query}`);
@@ -120,19 +140,39 @@ export async function initBills(container = document.querySelector('#mainContent
       const tr = document.createElement('tr');
       const bLabel = buildingsMap.get(Number(bill.building_id)) || 'Ευδόξου 26';
       const tLabel = bill.bill_type === 'Πετρελαίου' || bill.bill_type === 'oil' ? 'Πετρελαίου' : 'Γενικό';
+
+      const cYear = td('Έτος', bill.billing_year ?? cur.year);
+      cYear.className = 'center';
+      const cMonth = td('Μήνας', bill.billing_month ?? cur.month);
+      cMonth.className = 'center';
+      const cType = td('Τύπος', '');
+      cType.className = 'center';
+      cType.innerHTML = `<span class="${tLabel === 'Πετρελαίου' ? 'bill-badge-oil' : 'bill-badge-gen'}">${tLabel}</span>`;
+      const cDate = td('Ημ/νία', formatDate(bill.bill_date));
+      cDate.className = 'center';
+      const cAmt = td('Ποσό', fmt.format(Number(bill.amount || 0)));
+      cAmt.className = 'num';
+
       tr.append(
-        td('Έτος', bill.billing_year ?? cur.year),
-        td('Μήνας', bill.billing_month ?? cur.month),
+        cYear,
+        cMonth,
         td('Κτήριο', bLabel),
         td('Περιγραφή', bill.description ?? '—'),
-        td('Τύπος', tLabel),
-        td('Ημ/νία', formatDate(bill.bill_date)),
-        td('Ποσό', fmt.format(Number(bill.amount || 0))),
+        cType,
+        cDate,
+        cAmt,
       );
+
       const actionsCell = document.createElement('td');
       actionsCell.dataset.label = 'Ενέργειες';
+      actionsCell.className = 'center';
+      const actWrap = document.createElement('div');
+      actWrap.className = 'bills-actions';
+
       const edit = document.createElement('button');
-      edit.type = 'button'; edit.className = 'btn'; edit.textContent = 'Επεξεργασία';
+      edit.type = 'button';
+      edit.className = 'btn btn-secondary';
+      edit.textContent = 'Επεξεργασία';
       edit.addEventListener('click', () => {
         editingId = bill.id;
         if (bill.building_id) building.value = String(bill.building_id);
@@ -142,23 +182,33 @@ export async function initBills(container = document.querySelector('#mainContent
         amount.input.value = bill.amount ?? '';
         submit.textContent = 'Ενημέρωση λογαριασμού';
       });
+
       const remove = document.createElement('button');
-      remove.type = 'button'; remove.className = 'btn btn-danger'; remove.textContent = 'Διαγραφή';
+      remove.type = 'button';
+      remove.className = 'btn btn-danger';
+      remove.textContent = 'Διαγραφή';
       remove.addEventListener('click', async () => {
         if (!confirm('Να διαγραφεί ο λογαριασμός;')) return;
         await api(`/api/bills/${bill.id}`, { method: 'DELETE' });
         await load();
       });
-      actionsCell.append(edit, document.createTextNode(' '), remove);
+
+      actWrap.append(edit, remove);
+      actionsCell.append(actWrap);
       tr.append(actionsCell);
       tbody.append(tr);
     });
+
     if (!bills?.length) {
       const tr = document.createElement('tr');
       const cell = td('Λογαριασμοί', 'Δεν υπάρχουν λογαριασμοί για αυτή την περίοδο.');
-      cell.colSpan = 8; tr.append(cell); tbody.append(tr);
+      cell.className = 'center';
+      cell.colSpan = 8;
+      tr.append(cell);
+      tbody.append(tr);
     }
   }
+
 
   cancel.addEventListener('click', resetForm);
   building.addEventListener('change', load);

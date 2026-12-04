@@ -61,11 +61,13 @@ export async function initSharedSupplies(container = document.querySelector('#ma
       <section class="page gas-page">
         <div class="page-header">
           <div><p class="eyebrow">Κοινόχρηστα</p><h1>Κοινές Παροχές & Μετρητές</h1></div>
-          <div class="ss-tabs">
-            <button type="button" class="btn ${activeTab === 'bills' ? '' : 'btn-secondary'}" data-tab="bills">Λογαριασμοί & Κατανομή</button>
-            <button type="button" class="btn ${activeTab === 'setup' ? '' : 'btn-secondary'}" data-tab="setup">Ρολόγια, Παροχές & Μετρητές</button>
-            <button type="button" id="ss-help-btn" class="btn btn-secondary" style="border-radius:50%;width:32px;height:32px;padding:0;font-weight:700" title="Επεξήγηση υπολογισμού">?</button>
+          <div>
+            <button type="button" id="ss-help-btn" class="btn btn-secondary" style="border-radius:50%;width:34px;height:34px;padding:0;font-weight:700" title="Επεξήγηση υπολογισμού">?</button>
           </div>
+        </div>
+        <div class="tabs">
+          <button type="button" class="tab ${activeTab === 'bills' ? 'active' : ''}" data-tab="bills">Λογαριασμοί & Κατανομή</button>
+          <button type="button" class="tab ${activeTab === 'setup' ? 'active' : ''}" data-tab="setup">Ρολόγια, Παροχές & Μετρητές</button>
         </div>
         <div id="ss-body"></div>
       </section>`;
@@ -76,12 +78,13 @@ export async function initSharedSupplies(container = document.querySelector('#ma
       const dlg = document.createElement('dialog');
       dlg.style.cssText = 'border:1px solid #94a3b8;border-radius:10px;padding:18px;max-width:520px;width:92%';
       dlg.innerHTML = `<h3 style="margin-top:0">Επεξήγηση Επιμερισμού & Μετρήσεων</h3>
-        <p style="font-size:0.9rem;line-height:1.58;color:#334155">
+        <p data-i18n-html="ss_help_body" style="font-size:0.9rem;line-height:1.58;color:#334155">
           • <strong>Λογαριασμοί «Έναντι»:</strong> Η κατανάλωση υπολογίζεται από την <strong>αμέσως προηγούμενη μέτρηση</strong> (ανεξαρτήτως αν ο προηγούμενος λογαριασμός ήταν Έναντι ή Εκκαθαριστικός).<br><br>
           • <strong>«Εκκαθαριστικοί» λογαριασμοί:</strong> Η κατανάλωση υπολογίζεται από τον <strong>προηγούμενο Εκκαθαριστικό λογαριασμό</strong>, ώστε να αποτυπώνεται η συνολική πραγματική κατανάλωση της εκκαθαριστικής περιόδου.<br><br>
           • <strong>Αναλογία:</strong> Το ποσό του λογαριασμού μοιράζεται στα συμμετέχοντα διαμερίσματα ανάλογα με το ποσοστό της κατανάλωσής τους (ή βάσει σταθερών ποσοστών, αν η παροχή δεν έχει μετρητή).
         </p>
         <div style="text-align:right;margin-top:12px"><button type="button" class="btn">Κλείσιμο</button></div>`;
+
       document.body.append(dlg);
       dlg.querySelector('button').addEventListener('click', () => { dlg.close(); dlg.remove(); });
       dlg.showModal();
@@ -165,8 +168,8 @@ export async function initSharedSupplies(container = document.querySelector('#ma
               ${members.map((m) => `<td class="num"><strong>${money(byApt[m.apartment_id]?.amount, true)}</strong></td>`).join('')}
               ${members.map((m, i) => `<td class="center${i === 0 ? ' sec-start' : ''}">${fmtDate(byApt[m.apartment_id]?.paid_date)}</td>`).join('')}
               <td class="center sec-start">
-                <button type="button" class="btn btn-secondary edit-b" data-id="${b.id}">Επεξ.</button>
-                <button type="button" class="btn btn-danger del-b" data-id="${b.id}">Διαγρ.</button>
+                <button type="button" class="btn btn-secondary edit-b" data-id="${b.id}">Επεξεργασία</button>
+                <button type="button" class="btn btn-danger del-b" data-id="${b.id}">Διαγραφή</button>
               </td>
             </tr>`;
           }).join('')}</tbody>
@@ -253,29 +256,42 @@ export async function initSharedSupplies(container = document.querySelector('#ma
             <td><strong>${x.name}</strong></td><td>${x.supply_type_name}</td><td>${x.meter_type_name} (${x.unit_name})</td>
             <td>${x.members.map((m) => m.apartment_name).join(', ')}</td>
             <td class="center">
-              <button type="button" class="btn btn-secondary edit-sup" data-id="${x.id}">Επεξ.</button>
-              <button type="button" class="btn btn-danger del-sup" data-id="${x.id}" ${x.can_delete ? '' : 'disabled title="Υπάρχουν λογαριασμοί"'}>Διαγρ.</button>
+              <button type="button" class="btn btn-secondary edit-sup" data-id="${x.id}">Επεξεργασία</button>
+              <button type="button" class="btn btn-danger del-sup" data-id="${x.id}" ${x.can_delete ? '' : 'disabled title="Υπάρχουν λογαριασμοί"'}>Διαγραφή</button>
             </td>
           </tr>`).join('')}</tbody>
         </table>
       </div>
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px">
         <div class="card ss-form">
-          <h3 style="margin-top:0">Τύποι Παροχής</h3>
-          <form id="st-form" style="display:flex;gap:8px;margin-bottom:10px">
-            <input name="name" placeholder="π.χ. Γεώτρηση, Κήπος..." required><button type="submit" class="btn">Προσθήκη</button>
+          <h3 id="st-title" style="margin-top:0">Τύποι Παροχής</h3>
+          <form id="st-form" style="display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap">
+            <input type="hidden" name="id">
+            <input name="name" placeholder="π.χ. Γεώτρηση, Κήπος..." required style="flex:1;min-width:150px">
+            <button type="submit" id="st-sub" class="btn">Προσθήκη</button>
+            <button type="button" id="st-can" class="btn btn-secondary" hidden>Ακύρωση</button>
           </form>
-          <table class="ss-table"><tbody>${supplyTypes.map((t) => `<tr><td>${t.name}</td><td class="center"><button type="button" class="btn btn-danger del-st" data-id="${t.id}" ${t.can_delete ? '' : 'disabled'}>Διαγρ.</button></td></tr>`).join('')}</tbody></table>
+          <table class="ss-table"><tbody>${supplyTypes.map((t) => `<tr data-stid="${t.id}"><td>${t.name}</td><td class="center" style="width:190px">
+            <button type="button" class="btn btn-secondary edit-st" data-id="${t.id}">Επεξεργασία</button>
+            <button type="button" class="btn btn-danger del-st" data-id="${t.id}" ${t.can_delete ? '' : 'disabled'}>Διαγραφή</button>
+          </td></tr>`).join('')}</tbody></table>
         </div>
         <div class="card ss-form">
-          <h3 style="margin-top:0">Τύποι Μετρητών</h3>
+          <h3 id="mt-title" style="margin-top:0">Τύποι Μετρητών</h3>
           <form id="mt-form" class="form-grid">
+            <input type="hidden" name="id">
             <label>Όνομα<input name="name" placeholder="π.χ. Παροχόμετρο" required></label>
             <label>Μονάδα<input name="unit_name" placeholder="π.χ. κυβικά/ώρα" required></label>
             <label>Μετράει ενδείξεις;<select name="uses_readings"><option value="1">Ναι (Ενδείξεις)</option><option value="0">Όχι (Σταθερό %)</option></select></label>
-            <button type="submit" class="btn">Προσθήκη</button>
+            <div style="display:flex;gap:6px;align-items:end">
+              <button type="submit" id="mt-sub" class="btn">Προσθήκη</button>
+              <button type="button" id="mt-can" class="btn btn-secondary" hidden>Ακύρωση</button>
+            </div>
           </form>
-          <table class="ss-table"><tbody>${meterTypes.map((m) => `<tr><td>${m.name}</td><td>${m.unit_name}</td><td class="center"><button type="button" class="btn btn-danger del-mt" data-id="${m.id}" ${m.can_delete ? '' : 'disabled'}>Διαγρ.</button></td></tr>`).join('')}</tbody></table>
+          <table class="ss-table"><tbody>${meterTypes.map((m) => `<tr data-mtid="${m.id}"><td>${m.name}</td><td>${m.unit_name}</td><td class="center" style="width:130px">
+            <button type="button" class="btn btn-secondary edit-mt" data-id="${m.id}">Επεξεργασία</button>
+            <button type="button" class="btn btn-danger del-mt" data-id="${m.id}" ${m.can_delete ? '' : 'disabled'}>Διαγραφή</button>
+          </td></tr>`).join('')}</tbody></table>
         </div>
       </div>`;
 
@@ -300,7 +316,7 @@ export async function initSharedSupplies(container = document.querySelector('#ma
       if (!confirm('Διαγραφή κοινής παροχής;')) return;
       await api(`/api/shared-supplies/${b.dataset.id}`, { method: 'DELETE' }); await loadAll(); renderSetupTab();
     }));
-    
+
     body.querySelector('#sup-form').addEventListener('submit', async (e) => {
       e.preventDefault();
       const fd = new FormData(e.target);
@@ -322,25 +338,92 @@ export async function initSharedSupplies(container = document.querySelector('#ma
       }
     });
 
-    body.querySelector('#st-form').addEventListener('submit', async (e) => {
-      e.preventDefault();
-
-      await api('/api/supply-types', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: new FormData(e.target).get('name') }) });
-      await loadAll(); renderSetupTab();
-    });
-        body.querySelectorAll('.del-st').forEach((b) => b.addEventListener('click', async () => {
-      await api(`/api/supply-types/${b.dataset.id}`, { method: 'DELETE' });
-      await loadAll(); renderSetupTab();
+    /* --- CRUD Τύποι Παροχής --- */
+    const stForm = body.querySelector('#st-form');
+    const stCan = body.querySelector('#st-can');
+    function resetStForm() {
+      stForm.reset();
+      stForm.elements.id.value = '';
+      body.querySelector('#st-sub').textContent = 'Προσθήκη';
+      stCan.hidden = true;
+      body.querySelectorAll('[data-stid]').forEach((r) => r.classList.remove('row-highlight'));
+    }
+    stCan.addEventListener('click', resetStForm);
+    body.querySelectorAll('.edit-st').forEach((b) => b.addEventListener('click', () => {
+      const item = supplyTypes.find((x) => String(x.id) === b.dataset.id);
+      if (!item) return;
+      stForm.elements.id.value = item.id;
+      stForm.elements.name.value = item.name;
+      body.querySelector('#st-sub').textContent = 'Αποθήκευση';
+      stCan.hidden = false;
+      body.querySelectorAll('[data-stid]').forEach((r) => r.classList.toggle('row-highlight', r.dataset.stid === String(item.id)));
+      stForm.elements.name.focus();
     }));
-    body.querySelector('#mt-form').addEventListener('submit', async (e) => {
+    stForm.addEventListener('submit', async (e) => {
       e.preventDefault();
-      const fd = new FormData(e.target);
-      await api('/api/meter-types', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: fd.get('name'), unit_name: fd.get('unit_name'), uses_readings: fd.get('uses_readings') === '1' }) });
-      await loadAll(); renderSetupTab();
+      const fd = new FormData(stForm);
+      const id = fd.get('id');
+      try {
+        await api(id ? `/api/supply-types/${id}` : '/api/supply-types', {
+          method: id ? 'PUT' : 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: fd.get('name') }),
+        });
+        await loadAll();
+        renderSetupTab();
+      } catch (err) { alert(err.message); }
+    });
+    body.querySelectorAll('.del-st').forEach((b) => b.addEventListener('click', async () => {
+      await api(`/api/supply-types/${b.dataset.id}`, { method: 'DELETE' });
+      await loadAll();
+      renderSetupTab();
+    }));
+
+    /* --- CRUD Τύποι Μετρητών --- */
+    const mtForm = body.querySelector('#mt-form');
+    const mtCan = body.querySelector('#mt-can');
+    function resetMtForm() {
+      mtForm.reset();
+      mtForm.elements.id.value = '';
+      body.querySelector('#mt-sub').textContent = 'Προσθήκη';
+      mtCan.hidden = true;
+      body.querySelectorAll('[data-mtid]').forEach((r) => r.classList.remove('row-highlight'));
+    }
+    mtCan.addEventListener('click', resetMtForm);
+    body.querySelectorAll('.edit-mt').forEach((b) => b.addEventListener('click', () => {
+      const item = meterTypes.find((x) => String(x.id) === b.dataset.id);
+      if (!item) return;
+      mtForm.elements.id.value = item.id;
+      mtForm.elements.name.value = item.name;
+      mtForm.elements.unit_name.value = item.unit_name;
+      mtForm.elements.uses_readings.value = item.uses_readings ? '1' : '0';
+      body.querySelector('#mt-sub').textContent = 'Αποθήκευση';
+      mtCan.hidden = false;
+      body.querySelectorAll('[data-mtid]').forEach((r) => r.classList.toggle('row-highlight', r.dataset.mtid === String(item.id)));
+      mtForm.elements.name.focus();
+    }));
+    mtForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = new FormData(mtForm);
+      const id = fd.get('id');
+      try {
+        await api(id ? `/api/meter-types/${id}` : '/api/meter-types', {
+          method: id ? 'PUT' : 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: fd.get('name'),
+            unit_name: fd.get('unit_name'),
+            uses_readings: fd.get('uses_readings') === '1',
+          }),
+        });
+        await loadAll();
+        renderSetupTab();
+      } catch (err) { alert(err.message); }
     });
     body.querySelectorAll('.del-mt').forEach((b) => b.addEventListener('click', async () => {
       await api(`/api/meter-types/${b.dataset.id}`, { method: 'DELETE' });
-      await loadAll(); renderSetupTab();
+      await loadAll();
+      renderSetupTab();
     }));
   }
 

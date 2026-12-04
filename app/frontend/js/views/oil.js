@@ -564,9 +564,10 @@ export async function initOil(container = document.querySelector('#mainContent, 
     target.querySelector('#tank-help-btn').addEventListener('click', () => {
       const dlg = document.createElement('dialog'); dlg.className = 'oil-help-dlg';
       dlg.innerHTML = `<h3 style="margin-top:0">Οδηγίες Υπολοίπου Δεξαμενής</h3>
-        <p style="font-size:0.9rem;line-height:1.55;color:#334155"><strong>1. Καταμέτρηση:</strong> Καταχωρείτε τη μέτρηση της δεξαμενής (1 cm = 20 λίτρα) συνδεδεμένη με την αντίστοιχη αγορά πετρελαίου.<br><br>
+        <p data-i18n-html="tank_help_body" style="font-size:0.9rem;line-height:1.55;color:#334155"><strong>1. Καταμέτρηση:</strong> Καταχωρείτε τη μέτρηση της δεξαμενής (1 cm = 20 λίτρα) συνδεδεμένη με την αντίστοιχη αγορά πετρελαίου.<br><br>
         <strong>2. Συμμετοχή ενοίκου:</strong> Όταν έρχεται νέος ένοικος, καταχωρείτε τη συμμετοχή του επιλέγοντας τη μέτρηση, το διαμέρισμα και το ποσοστό του. Η συμμετοχή εμφανίζεται στην απόδειξη έως ότου συμπληρωθεί η ημερομηνία εξόφλησης.</p>
         <div style="text-align:right;margin-top:12px"><button type="button" class="btn">Κλείσιμο</button></div>`;
+
       document.body.append(dlg); dlg.querySelector('button').addEventListener('click', () => { dlg.close(); dlg.remove(); }); dlg.showModal();
     });
 

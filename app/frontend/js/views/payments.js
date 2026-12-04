@@ -70,18 +70,24 @@ export async function initPayments(container = document.querySelector('#mainCont
 
   container.innerHTML = `
     <section class="page payments-page">
+      <div class="page-header">
+        <div>
+          <p class="eyebrow">Διαχείριση</p>
+          <h1 id="pay-page-title">Πληρωμές Ενοικιαστών</h1>
+          <span class="period-label" data-period-label></span>
+        </div>
+        <div id="pay-header-actions" style="display:flex; gap:8px; flex-wrap:wrap">
+          <button type="button" id="init-month-btn" class="btn">Δημιουργία εγγραφών μήνα</button>
+          <button type="button" id="toggle-helpers-btn" class="btn btn-secondary">Εμφάνιση Helper στηλών</button>
+        </div>
+      </div>
+
       <div class="tabs">
         <button type="button" id="tab-pay" class="tab active">Πληρωμές Ενοικιαστών</button>
         <button type="button" id="tab-rec" class="tab">Ιστορικό Αποδείξεων</button>
       </div>
+
       <section id="pane-pay">
-        <div class="page-header">
-          <div><h1>Πληρωμές Ενοικιαστών</h1><span class="period-label" data-period-label></span></div>
-          <div style="display:flex; gap:8px; flex-wrap:wrap">
-            <button type="button" id="init-month-btn" class="btn">Δημιουργία εγγραφών μήνα</button>
-            <button type="button" id="toggle-helpers-btn" class="btn btn-secondary">Εμφάνιση Helper στηλών</button>
-          </div>
-        </div>
         <form id="pay-form" class="card payment-form">
           <div class="form-grid">
             <label>Οδός (Κτήριο)<select id="pay-building" required></select></label>
@@ -105,8 +111,8 @@ export async function initPayments(container = document.querySelector('#mainCont
         </form>
         <div id="pay-table-wrap" style="overflow-x:auto; margin-top:14px"></div>
       </section>
+
       <section id="pane-rec" hidden>
-        <div class="page-header"><div><h1>Ιστορικό Αποδείξεων</h1><span class="period-label" data-period-label></span></div></div>
         <form id="rec-edit-form" class="card payment-form" hidden>
           <h3>Επεξεργασία Απόδειξης</h3>
           <div class="form-grid">
@@ -134,13 +140,18 @@ export async function initPayments(container = document.querySelector('#mainCont
   const tabRec = container.querySelector('#tab-rec');
   const panePay = container.querySelector('#pane-pay');
   const paneRec = container.querySelector('#pane-rec');
+  const pageTitle = container.querySelector('#pay-page-title');
+  const headerActions = container.querySelector('#pay-header-actions');
   function switchTab(target) {
     const isPay = target === 'pay';
     tabPay.className = isPay ? 'tab active' : 'tab';
     tabRec.className = isPay ? 'tab' : 'tab active';
     panePay.hidden = !isPay;
     paneRec.hidden = isPay;
+    if (pageTitle) pageTitle.textContent = isPay ? 'Πληρωμές Ενοικιαστών' : 'Ιστορικό Αποδείξεων';
+    if (headerActions) headerActions.style.display = isPay ? 'flex' : 'none';
   }
+
   tabPay.addEventListener('click', () => switchTab('pay'));
   tabRec.addEventListener('click', () => switchTab('rec'));
 
