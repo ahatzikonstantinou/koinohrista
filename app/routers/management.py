@@ -443,6 +443,149 @@ def _signature_img_tag() -> str:
     return f'<img class="sig-img" src="data:image/png;base64,{b64}" alt="Υπογραφή">'
 
 
+def _fmt_gr_num(val: Decimal | float | int | None, decimals: int = 2) -> str:
+    if val is None:
+        return "—"
+    d = Decimal(str(val)).quantize(Decimal("1." + "0" * decimals))
+    sign = "-" if d < 0 else ""
+    whole, frac = f"{abs(d):.{decimals}f}".split(".")
+    whole_sep = ""
+    for i, ch in enumerate(reversed(whole)):
+        if i and i % 3 == 0:
+            whole_sep = "." + whole_sep
+        whole_sep = ch + whole_sep
+    return f"{sign}{whole_sep},{frac}"
+
+
+def _build_shared_supplies_html(db: Session, apartment_id: int, target_year: int, target_month: int) -> str:
+    shared_blocks_html: list[str] = []
+    apt_supplies = (
+        db.query(SharedSupply)
+        .join(SharedSupplyApartment, SharedSupplyApartment.shared_supply_id == SharedSupply.id)
+        .filter(SharedSupplyApartment.apartment_id == apartment_id)
+        .all()
+    )
+
+    for sup in apt_supplies:
+        bills_sup = (
+            db.query(SharedSupplyBill)
+            .filter(SharedSupplyBill.shared_supply_id == sup.id)
+            .order_by(SharedSupplyBill.bill_date.asc(), SharedSupplyBill.id.asc())
+            .all()
+        )
+        apt_names = {m.apartment_id: (m.apartment.name if m.apartment else str(m.apartment_id)) for m in sup.members}
+        unit = (sup.meter_type.unit_name if sup.meter_type else "") or ""
+        uses_r = bool(sup.meter_type.uses_readings) if sup.meter_type else True
+        s_type = (sup.supply_type.name if sup.supply_type else "").strip()
+        sup_name = (sup.name or "").strip()
+        full_title = sup_name if (not s_type or sup_name.lower().startswith(s_type.lower())) else f"{s_type} — {sup_name}"
+
+        dist_list = calculate_shared_supply_distribution(sup, bills_sup)
+
+        for idx, (b, d) in enumerate(zip(bills_sup, dist_list)):
+            if (b.bill_date.year, b.bill_date.month) != (target_year, target_month) or b.amount <= Decimal("0.00"):
+                continue
+            my_item = next((x for x in d["breakdown"] if x["apartment_id"] == apartment_id), None)
+            if not my_item or my_item["amount"] <= Decimal("0.00"):
+                continue
+
+            prev_breakdown_map = {}
+            if idx > 0:
+                prev_d = dist_list[idx - 1]
+                prev_breakdown_map = {px["apartment_id"]: px for px in prev_d["breakdown"]}
+
+            if uses_r:
+                thead = (
+                    "<thead>"
+                    '<tr class="ss-group-head">'
+                    "<th></th>"
+                    '<th colspan="3" style="text-align:left;">Προηγούμενη Περίοδος</th>'
+                    '<th colspan="4" style="text-align:left;">Τρέχουσα Περίοδος</th>'
+                    "</tr>"
+                    '<tr class="ss-sub-head">'
+                    '<th style="text-align:left;">Διαμέρισμα</th>'
+                    '<th style="text-align:left;">Ένδειξη</th>'
+                    '<th style="text-align:left;">Κατανάλωση</th>'
+                    '<th style="text-align:left;">Ποσοστό</th>'
+                    '<th style="text-align:left;">Ένδειξη</th>'
+                    '<th style="text-align:left;">Κατανάλωση</th>'
+                    '<th style="text-align:left;">Ποσοστό</th>'
+                    '<th class="num">Ποσό</th>'
+                    "</tr>"
+                    "</thead>"
+                )
+            else:
+                thead = (
+                    "<thead>"
+                    '<tr class="ss-sub-head">'
+                    '<th style="text-align:left;">Διαμέρισμα</th>'
+                    '<th class="num">Ποσοστό</th>'
+                    '<th class="num">Ποσό</th>'
+                    "</tr>"
+                    "</thead>"
+                )
+
+            sub_rows: list[str] = []
+            unit_lbl = f" {escape(unit)}" if unit else ""
+
+            for x in d["breakdown"]:
+                aid = x["apartment_id"]
+                is_me = aid == apartment_id
+                tr_cls = ' class="ss-me"' if is_me else ""
+                apt_lbl = escape(apt_names.get(aid, ""))
+
+                curr_v = Decimal(str(x["meter_reading"]))
+                cons_v = Decimal(str(x["consumption"]))
+                pct_v = Decimal(str(x["percentage"]))
+                amt_v = Decimal(str(x["amount"]))
+
+                if uses_r:
+                    px = prev_breakdown_map.get(aid)
+                    if px is not None:
+                        prev_reading_str = _fmt_gr_num(Decimal(str(px["meter_reading"])))
+                        prev_cons_str = f"{_fmt_gr_num(Decimal(str(px['consumption'])))}{unit_lbl}"
+                        prev_pct_str = f"{_fmt_gr_num(Decimal(str(px['percentage'])))}%"
+                    else:
+                        init_v = max(Decimal("0.00"), curr_v - cons_v)
+                        prev_reading_str = _fmt_gr_num(init_v)
+                        prev_cons_str = "—"
+                        prev_pct_str = "—"
+
+                    sub_rows.append(
+                        f"<tr{tr_cls}>"
+                        f"<td>{apt_lbl}</td>"
+                        f"<td>{prev_reading_str}</td>"
+                        f"<td>{prev_cons_str}</td>"
+                        f"<td>{prev_pct_str}</td>"
+                        f"<td>{_fmt_gr_num(curr_v)}</td>"
+                        f"<td>{_fmt_gr_num(cons_v)}{unit_lbl}</td>"
+                        f"<td>{_fmt_gr_num(pct_v)}%</td>"
+                        f'<td class="num">{format_money(amt_v)}</td>'
+                        f"</tr>"
+                    )
+                else:
+                    sub_rows.append(
+                        f"<tr{tr_cls}>"
+                        f"<td>{apt_lbl}</td>"
+                        f'<td class="num">{_fmt_gr_num(pct_v)}%</td>'
+                        f'<td class="num">{format_money(amt_v)}</td>'
+                        f"</tr>"
+                    )
+
+            paid_part = f" • Πληρωμή: {format_date(b.payment_date)}" if getattr(b, "payment_date", None) else ""
+            header_html = (
+                f'<div class="ss-block">'
+                f'<div class="ss-title">{escape(full_title)} '
+                f'<span class="ss-meta">({escape(b.bill_type)} {format_date(b.bill_date)}{paid_part} • Σύνολο: {format_money(b.amount)})</span>'
+                f"</div>"
+            )
+            shared_blocks_html.append(
+                f'{header_html}<table class="ss-tbl">{thead}<tbody>{"".join(sub_rows)}</tbody></table></div>'
+            )
+
+    return "".join(shared_blocks_html)
+
+
 def _build_document_context(db: Session, apartment_id: int, year: int, month: int) -> dict[str, Any]:
     apt = db.get(Apartment, apartment_id)
     if not apt:
@@ -514,64 +657,7 @@ def _build_document_context(db: Session, apartment_id: int, year: int, month: in
     
     prev_y = year - 1 if month == 1 else year
     prev_m = 12 if month == 1 else month - 1
-    shared_blocks_html = []
-    apt_supplies = (
-        db.query(SharedSupply)
-        .join(SharedSupplyApartment, SharedSupplyApartment.shared_supply_id == SharedSupply.id)
-        .filter(SharedSupplyApartment.apartment_id == apartment_id)
-        .all()
-    )
-    for sup in apt_supplies:
-        bills_sup = (
-            db.query(SharedSupplyBill)
-            .filter(SharedSupplyBill.shared_supply_id == sup.id)
-            .order_by(SharedSupplyBill.bill_date.asc(), SharedSupplyBill.id.asc())
-            .all()
-        )
-        apt_names = {m.apartment_id: (m.apartment.name if m.apartment else str(m.apartment_id)) for m in sup.members}
-        unit = sup.meter_type.unit_name if sup.meter_type else ""
-        uses_r = bool(sup.meter_type.uses_readings) if sup.meter_type else True
-        s_type = sup.supply_type.name if sup.supply_type else sup.name
-
-        for b, d in zip(bills_sup, calculate_shared_supply_distribution(sup, bills_sup)):
-            if (b.bill_date.year, b.bill_date.month) != (prev_y, prev_m) or b.amount <= Decimal("0.00"):
-                continue
-            my_item = next((x for x in d["breakdown"] if x["apartment_id"] == apartment_id), None)
-            if not my_item or my_item["amount"] <= Decimal("0.00"):
-                continue
-
-            sub_rows = []
-            for x in d["breakdown"]:
-                aid = x["apartment_id"]
-                is_me = aid == apartment_id
-                st = ' style="font-weight:700;background:#f8fafc;"' if is_me else ' style="color:#475569;"'
-                curr_v = Decimal(str(x["meter_reading"]))
-                cons_v = Decimal(str(x["consumption"]))
-                prev_v = max(Decimal("0.00"), curr_v - cons_v)
-                pct_s = f"{Decimal(str(x['percentage'])):.2f}".replace(".", ",")
-                meter_col = (
-                    f"{prev_v:.2f} → {curr_v:.2f} (<strong>{cons_v:.2f} {escape(unit)}</strong>)"
-                    if uses_r else "Σταθερή κατανομή"
-                )
-                sub_rows.append(
-                    f"<tr{st}><td>{escape(apt_names.get(aid, ''))}{' (εσείς)' if is_me else ''}</td>"
-                    f"<td style='text-align:center'>{meter_col}</td>"
-                    f"<td class='num'>{pct_s}%</td>"
-                    f"<td class='num'>{format_money(x['amount'])}</td></tr>"
-                )
-
-            shared_blocks_html.append(
-                f'<table class="bills-tbl" style="margin-top:12px;border-top:1px dashed #cbd5e1;padding-top:6px">'
-                f'<thead><tr><th colspan="4" style="text-align:left;text-decoration:none;font-size:9.6pt">'
-                f'{escape(s_type)} — {escape(sup.name)} ({escape(b.bill_type)} {format_date(b.bill_date)}, Σύνολο: {format_money(b.amount)})'
-                f'</th></tr>'
-                f'<tr style="font-size:8.5pt;color:#475569"><th style="text-align:left">Διαμέρισμα</th>'
-                f'<th>Ένδειξη ({escape(unit)})</th><th style="text-align:right">Ποσοστό</th><th style="text-align:right">Ποσό</th></tr></thead>'
-                f'<tbody>{"".join(sub_rows)}</tbody></table>'
-            )
-
-    ctx["shared_supplies_section"] = "".join(shared_blocks_html)
-
+    ctx["shared_supplies_section"] = _build_shared_supplies_html(db, apartment_id, prev_y, prev_m)
 
     if not includes_utils:
         return ctx
@@ -689,37 +775,6 @@ def _build_document_context(db: Session, apartment_id: int, year: int, month: in
         f'<div class="bottom-flex">{ctx["oil_payments_table"]}{ctx["oil_settlement_table"]}</div>'
         if (ctx["oil_payments_table"] or ctx["oil_settlement_table"])
         else ""
-    )
-
-    shared_rows_html = []
-    apt_supplies = (
-        db.query(SharedSupply)
-        .join(SharedSupplyApartment, SharedSupplyApartment.shared_supply_id == SharedSupply.id)
-        .filter(SharedSupplyApartment.apartment_id == apartment_id)
-        .all()
-    )
-    for sup in apt_supplies:
-        bills_sup = db.query(SharedSupplyBill).filter(SharedSupplyBill.shared_supply_id == sup.id).order_by(SharedSupplyBill.bill_date.asc(), SharedSupplyBill.id.asc()).all()
-        dist_list = calculate_shared_supply_distribution(sup, bills_sup)
-        for b, d in zip(bills_sup, dist_list):
-            if b.bill_date.year == year and b.bill_date.month == month and b.amount > Decimal("0.00"):
-                item = next((x for x in d["breakdown"] if x["apartment_id"] == apartment_id), None)
-                if item and item["amount"] > Decimal("0.00"):
-                    s_type = sup.supply_type.name if sup.supply_type else sup.name
-                    pct_txt = f"{Decimal(str(item['percentage'])):.2f}".replace(".", ",")
-                    paid_txt = f" (Πληρώθηκε: {format_date(item['paid_date'])})" if item.get("paid_date") else ""
-                    shared_rows_html.append(
-                        f'<tr><td class="desc-col">{escape(s_type)} ({escape(sup.name)}) — {pct_txt}%{paid_txt}</td>'
-                        f'<td class="date-col">{format_date(b.bill_date)}</td>'
-                        f'<td class="amt-col">{format_money(item["amount"])}</td></tr>'
-                    )
-
-    ctx["shared_supplies_section"] = (
-        '<table class="bills-tbl" style="margin-top:8px">'
-        '<colgroup><col style="width:64%"><col style="width:18%"><col style="width:18%"></colgroup>'
-        '<thead><tr><th>Κοινές Παροχές / Μετρητές</th><th colspan="2">Αναλογία Διαμερίσματος</th></tr></thead>'
-        f'<tbody>{"".join(shared_rows_html)}</tbody></table>'
-        if shared_rows_html else ""
     )
 
     ctx["utilities_section"] = f"""<div class="util-box">

@@ -23,11 +23,12 @@ function addStyles() {
     .ss-form input, .ss-form select { width:100%; box-sizing:border-box; }
     .ss-table { border-collapse:collapse; width:100%; font-size:0.83rem; }
     .ss-table th, .ss-table td { border:1px solid #cbd5e1; padding:6px 8px; white-space:nowrap; }
+    .ss-table td { background:#ffffff; }
     .g-cat { background:#1e40af; color:#fff; text-align:center; }
     .g-sub { background:#dbeafe; color:#1e3a8a; text-align:center; }
     .g-leaf { background:#f1f5f9; color:#1e293b; text-align:center; border-bottom:2px solid #64748b !important; }
     .sec-start { border-left:2px solid #475569 !important; }
-    .helper-cell { background:#f8fafc; color:#334155; }
+    .helper-cell { background:#f1f5f9 !important; color:#334155; }
     .num { text-align:right; font-variant-numeric:tabular-nums; } .center { text-align:center; }
     tr.row-highlight td { outline:2px solid #2563eb; background:#eff6ff !important; }
     .member-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:8px; margin:10px 0; }
@@ -145,10 +146,10 @@ export async function initSharedSupplies(container = document.querySelector('#ma
               <th colspan="${n}" class="g-sub sec-start">Ημ/νία εξόφλησης</th>
             </tr>
             <tr>
-              ${sup.uses_readings ? members.map((m) => `<th class="g-leaf sec-start">${m.apartment_name}</th>`).join('') + members.map((m) => `<th class="g-leaf">${m.apartment_name}</th>`).join('') : ''}
-              ${members.map((m) => `<th class="g-leaf sec-start">${m.apartment_name}</th>`).join('')}
+              ${sup.uses_readings ? members.map((m, i) => `<th class="g-leaf${i === 0 ? ' sec-start' : ''}">${m.apartment_name}</th>`).join('') + members.map((m) => `<th class="g-leaf">${m.apartment_name}</th>`).join('') : ''}
+              ${members.map((m, i) => `<th class="g-leaf${i === 0 ? ' sec-start' : ''}">${m.apartment_name}</th>`).join('')}
               ${members.map((m) => `<th class="g-leaf">${m.apartment_name}</th>`).join('')}
-              ${members.map((m) => `<th class="g-leaf sec-start">${m.apartment_name}</th>`).join('')}
+              ${members.map((m, i) => `<th class="g-leaf${i === 0 ? ' sec-start' : ''}">${m.apartment_name}</th>`).join('')}
             </tr>
           </thead>
           <tbody>${bills.map((b) => {
@@ -156,13 +157,13 @@ export async function initSharedSupplies(container = document.querySelector('#ma
             return `<tr data-bid="${b.id}">
               <td><strong>${b.bill_type}</strong></td><td class="center">${fmtDate(b.bill_date)}</td>
               <td class="center">${fmtDate(b.period_from)}</td><td class="center">${fmtDate(b.period_to)}</td>
-              ${sup.uses_readings ? members.map((m) => `<td class="num sec-start">${Number(byApt[m.apartment_id]?.meter_reading || 0).toFixed(2)}</td>`).join('') +
-                members.map((m) => `<td class="num helper-cell">${Number(byApt[m.apartment_id]?.consumption || 0).toFixed(2)}</td>`).join('') : ''}
+              ${sup.uses_readings ? members.map((m, i) => `<td class="num helper-cell${i === 0 ? ' sec-start' : ''}">${Number(byApt[m.apartment_id]?.meter_reading || 0).toFixed(2)}</td>`).join('') +
+                members.map((m) => `<td class="num">${Number(byApt[m.apartment_id]?.consumption || 0).toFixed(2)}</td>`).join('') : ''}
               <td class="center sec-start">${fmtDate(b.issue_date)}</td><td class="center">${fmtDate(b.due_date)}</td>
               <td class="num"><strong>${money(b.amount, true)}</strong></td>
-              ${members.map((m) => `<td class="num sec-start helper-cell">${Number(byApt[m.apartment_id]?.percentage || 0).toFixed(2)}%</td>`).join('')}
-              ${members.map((m) => `<td class="num helper-cell"><strong>${money(byApt[m.apartment_id]?.amount, true)}</strong></td>`).join('')}
-              ${members.map((m) => `<td class="center sec-start">${fmtDate(byApt[m.apartment_id]?.paid_date)}</td>`).join('')}
+              ${members.map((m, i) => `<td class="num helper-cell${i === 0 ? ' sec-start' : ''}">${Number(byApt[m.apartment_id]?.percentage || 0).toFixed(2)}%</td>`).join('')}
+              ${members.map((m) => `<td class="num"><strong>${money(byApt[m.apartment_id]?.amount, true)}</strong></td>`).join('')}
+              ${members.map((m, i) => `<td class="center${i === 0 ? ' sec-start' : ''}">${fmtDate(byApt[m.apartment_id]?.paid_date)}</td>`).join('')}
               <td class="center sec-start">
                 <button type="button" class="btn btn-secondary edit-b" data-id="${b.id}">Επεξ.</button>
                 <button type="button" class="btn btn-danger del-b" data-id="${b.id}">Διαγρ.</button>

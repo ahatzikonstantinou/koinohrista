@@ -308,6 +308,16 @@ DEFAULT_RECEIPT_HTML = """<!doctype html>
   .oil-settle-tbl th { text-decoration: underline; font-weight: 600; padding-bottom: 6px; font-size: 9.4pt; }
   .oil-settle-tbl td { padding: 4.5px 4px; font-size: 8.8pt; vertical-align: middle; }
   .oil-settle-tbl small { font-size: 7.8pt; color: #475569; }
+  .num { text-align: right; font-variant-numeric: tabular-nums; }
+  .ss-block { margin-top: 16px; page-break-inside: avoid; }
+  .ss-title { font-size: 9.6pt; font-weight: 700; color: #0f172a; margin-bottom: 8px; }
+  .ss-meta { font-weight: 400; font-size: 8.5pt; color: #475569; }
+  .ss-tbl { width: 100%; border-collapse: collapse; font-size: 8.3pt; }
+  .ss-tbl th { font-weight: 700; color: #0f172a; padding: 4px 4px; border-bottom: 1px solid #e2e8f0; text-decoration: none; }
+  .ss-tbl tr.ss-group-head th { border-bottom: none; padding-bottom: 2px; font-size: 8.4pt; }
+  .ss-tbl tr.ss-sub-head th { padding-top: 2px; padding-bottom: 6px; }
+  .ss-tbl td { padding: 6px 4px; border-bottom: 1px solid #e2e8f0; color: #1e293b; }
+  .ss-tbl tr.ss-me td { font-weight: 700; color: #0f172a; }
 </style></head><body><div class="outer-box">
   <div class="top-grid">
     <div class="owner-box">{{owner_name}}</div>
@@ -335,7 +345,6 @@ DEFAULT_RECEIPT_HTML = """<!doctype html>
     </div>
   </div>
   {{utilities_section}}
-  {{shared_supplies_section}}
 </div></body></html>"""
 
 
@@ -355,6 +364,16 @@ DEFAULT_NOTICE_HTML = """<!doctype html>
   .bills-tbl td.date-col { width: 18%; text-align: center; color: #334155; }
   .bills-tbl td.amt-col { width: 18%; text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
   .oil-note { margin-top: 20px; padding-top: 12px; border-top: 1px dashed #cbd5e1; font-size: 9.5pt; color: #334155; }
+  .num { text-align: right; font-variant-numeric: tabular-nums; }
+  .ss-block { margin-top: 16px; page-break-inside: avoid; }
+  .ss-title { font-size: 9.6pt; font-weight: 700; color: #0f172a; margin-bottom: 8px; }
+  .ss-meta { font-weight: 400; font-size: 8.5pt; color: #475569; }
+  .ss-tbl { width: 100%; border-collapse: collapse; font-size: 8.3pt; }
+  .ss-tbl th { font-weight: 700; color: #0f172a; padding: 4px 4px; border-bottom: 1px solid #e2e8f0; text-decoration: none; }
+  .ss-tbl tr.ss-group-head th { border-bottom: none; padding-bottom: 2px; font-size: 8.4pt; }
+  .ss-tbl tr.ss-sub-head th { padding-top: 2px; padding-bottom: 6px; }
+  .ss-tbl td { padding: 6px 4px; border-bottom: 1px solid #e2e8f0; color: #1e293b; }
+  .ss-tbl tr.ss-me td { font-weight: 700; color: #0f172a; }
 </style></head><body><div class="notice-box">
   <div class="notice-head"><span class="red-title">Ειδοποίηση κοινοχρήστων</span><span class="tenant-for">για <strong>{{salutation_accusative}}</strong></span></div>
   <div class="summary-line">{{utilities_summary}}</div>
