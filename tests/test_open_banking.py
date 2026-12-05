@@ -325,3 +325,93 @@ def test_unconfirm_blocked_when_receipt_issued_and_allowed_after_delete(ob_clien
     allowed = ob_client.post(f"/api/banking/transactions/{tx['id']}/unconfirm")
     assert allowed.status_code == 200
     assert allowed.json()["status"] == "pending_review"
+
+
+def test_production_oauth_connect_callback_and_sync(ob_client, monkeypatch):
+    import app.routers.open_banking as ob_mod
+
+    b_id, apt_id, lease = _seed_building_apt_lease(ob_client)
+
+    # 1. Mock των headers υπογραφής JWT ώστε να μη χρειάζεται .pem αρχείο στο test
+    monkeypatch.setattr(ob_mod, "_eb_headers", lambda: {"Authorization": "Bearer test-jwt", "Content-Type": "application/json"})
+
+    # 2. Mock του httpx.AsyncClient για τις κλήσεις /auth, /sessions και /transactions
+    class FakeResponse:
+        def __init__(self, status_code: int, payload: dict):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = str(payload)
+
+        def json(self):
+            return self._payload
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json=None, headers=None):
+            if url.endswith("/auth"):
+                return FakeResponse(200, {"url": "https://enablebanking.com"})
+            if url.endswith("/sessions"):
+                return FakeResponse(200, {
+                    "session_id": "eb-prod-sess-001",
+                    "aspsp": {"name": "National Bank of Greece", "country": "GR"},
+                    "accounts": [{"uid": "acc-nbg-999", "account_id": {"iban": "GR1601101250000000099999999"}}],
+                })
+            return FakeResponse(404, {})
+
+        async def get(self, url, headers=None):
+            if "/accounts/acc-nbg-999/transactions" in url:
+                return FakeResponse(200, {
+                    "transactions": [
+                        {
+                            "credit_debit_indicator": "CRDT",
+                            "transaction_id": "NBG-TX-2026-001",
+                            "booking_date": "2026-12-15",
+                            "transaction_amount": {"amount": "480.00", "currency": "EUR"},
+                            "remittance_information": [f"ΕΝΟΙΚΙΟ {lease['rent_reference_code']}"],
+                            "debtor": {"name": "ΠΑΠΑΔΟΠΟΥΛΟΣ ΓΕΩΡΓΙΟΣ"},
+                        },
+                        {
+                            "credit_debit_indicator": "DBIT",  # Χρεωστική κίνηση -> πρέπει να αγνοηθεί
+                            "transaction_id": "NBG-TX-2026-002",
+                            "booking_date": "2026-12-15",
+                            "transaction_amount": {"amount": "25.00", "currency": "EUR"},
+                            "remittance_information": ["ΠΡΟΜΗΘΕΙΑ ΤΡΑΠΕΖΑΣ"],
+                        },
+                    ]
+                })
+            return FakeResponse(404, {})
+
+    monkeypatch.setattr(ob_mod.httpx, "AsyncClient", FakeAsyncClient)
+
+    # 3. Έλεγχος POST /api/banking/connect
+    conn_res = ob_client.post("/api/banking/connect", json={"aspsp_name": "National Bank of Greece", "aspsp_country": "GR"})
+    assert conn_res.status_code == 200
+    assert conn_res.json()["url"] == "https://enablebanking.com"
+
+    # 4. Έλεγχος GET /api/banking/callback?code=... (χωρίς να ακολουθήσει το 302 redirect)
+    cb_res = ob_client.get("/api/banking/callback?code=AUTH_CODE_123", follow_redirects=False)
+    assert cb_res.status_code == 302
+    assert cb_res.headers["location"] == "/#/pliromes"
+
+    conns = ob_client.get("/api/banking/connections").json()
+    assert len(conns) == 1
+    assert conns[0]["aspsp_name"] == "National Bank of Greece"
+    assert conns[0]["account_uid"] == "acc-nbg-999"
+
+    # 5. Έλεγχος POST /api/banking/sync (εισάγει μόνο την CRDT συναλλαγή και αγνοεί την DBIT)
+    sync_res = ob_client.post("/api/banking/sync")
+    assert sync_res.status_code == 200
+    assert sync_res.json()["synced_new"] == 1
+
+    pending = ob_client.get("/api/banking/transactions?status=pending_review").json()
+    assert len(pending) == 1
+    assert pending[0]["transaction_id"] == "NBG-TX-2026-001"
+    assert pending[0]["confidence_score"] == 100
