@@ -3,7 +3,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from app.database import Base, get_db
+from app.database import Base, _migrate_open_banking, get_db
 from app.main import app
 
 
@@ -13,6 +13,8 @@ def client(tmp_path):
     engine = create_engine(f"sqlite:///{db_path}", connect_args={"check_same_thread": False})
     TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
     Base.metadata.create_all(bind=engine)
+    with engine.begin() as conn:
+        _migrate_open_banking(conn)
 
     def override_get_db():
         db = TestingSessionLocal()

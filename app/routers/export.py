@@ -84,11 +84,10 @@ def export_excel_workbook(db: Session = Depends(get_db)):
             _set_cell(ws_s1, s1_row, 19, float(a.heating_shares))
             s1_row += 1
 
-
     # 2. Ιστορικό Μισθωτηρίων
     hist_start = max(22, 7 + len(apartments) + 1)
     _set_cell(ws_ten, hist_start, 0, "ΙΣΤΟΡΙΚΟ")
-    headers_hist = ["Γένος", "Ενοικιαστής", "Οδός", "Διαμέρισμα", "Έναρξη", "Λήξη", "Ενοίκιο", "Σημειώσεις"]
+    headers_hist = ["Γένος", "Ενοικιαστής", "Οδός", "Διαμέρισμα", "Έναρξη", "Λήξη", "Ενοίκιο", "Σημειώσεις", "Κωδικός Πληρωμής"]
     for c, h in enumerate(headers_hist):
         _set_cell(ws_ten, hist_start + 1, c, h)
     for offset, l in enumerate(db.query(Lease).order_by(Lease.id).all(), start=hist_start + 2):
@@ -103,6 +102,7 @@ def export_excel_workbook(db: Session = Depends(get_db)):
         _set_cell(ws_ten, offset, 5, l.end_date)
         _set_cell(ws_ten, offset, 6, float(l.monthly_rent))
         _set_cell(ws_ten, offset, 7, l.notes or "")
+        _set_cell(ws_ten, offset, 8, getattr(l, "rent_reference_code", None) or "")
 
     # 3. Κουδούνια & 4. Λογαριασμοί κοινοχρήστων
     _set_cell(ws_bells, 0, 1, "Επιπλέον Κουδούνι"); _set_cell(ws_bells, 0, 3, "Διαμέρισμα")
@@ -123,7 +123,6 @@ def export_excel_workbook(db: Session = Depends(get_db)):
         _set_cell(ws_bills, r, 4, bill.bill_type)
         _set_cell(ws_bills, r, 5, bill.bill_date)
         _set_cell(ws_bills, r, 6, float(bill.amount))
-
 
     # 5. Αγορές πετρελαίου & Κατανομές
     purchases = db.query(OilPurchase).order_by(OilPurchase.purchase_date, OilPurchase.id).all()
@@ -163,7 +162,6 @@ def export_excel_workbook(db: Session = Depends(get_db)):
         _set_cell(ws_oil_pay, r, 6, ref_p.purchase_date if ref_p else None)
         _set_cell(ws_oil_pay, r, 8, op.notes or "")
 
-
     for r, tb in enumerate(db.query(OilTankBalance).order_by(OilTankBalance.measurement_date, OilTankBalance.id).all(), start=1):
         apt = apt_by_id.get(tb.apartment_id)
         if not apt:
@@ -179,7 +177,7 @@ def export_excel_workbook(db: Session = Depends(get_db)):
         _set_cell(ws_tank, r, 12, float(tb.charge_amount))
         _set_cell(ws_tank, r, 13, tb.paid_date)
 
-    # 8. Πληρωμές Ενοικιαστών, 9. Αποδείξεις & 10. Φυσικό Αέριο
+    # 8. Πληρωμές Ενοικιαστών, 9. Αποδείξεις & 10. Κοινές παροχές
     for r, tp in enumerate(db.query(TenantPayment).order_by(TenantPayment.billing_year, TenantPayment.billing_month, TenantPayment.id).all(), start=2):
         apt = apt_by_id.get(tp.apartment_id)
         if not apt:
@@ -190,6 +188,7 @@ def export_excel_workbook(db: Session = Depends(get_db)):
         _set_cell(ws_tp, r, 7, float(tp.utilities_initial_amount) if tp.utilities_initial_amount is not None else None)
         _set_cell(ws_tp, r, 8, tp.utilities_payment_date); _set_cell(ws_tp, r, 9, float(tp.utilities_amount_paid))
         _set_cell(ws_tp, r, 10, "Ναι" if tp.receipt_printed else "Όχι"); _set_cell(ws_tp, r, 14, tp.notes or "")
+        _set_cell(ws_tp, r, 15, getattr(tp, "source", None) or "manual")
 
     for r, rec in enumerate(db.query(Receipt).order_by(Receipt.id).all(), start=1):
         apt = apt_by_id.get(rec.apartment_id)
@@ -199,6 +198,7 @@ def export_excel_workbook(db: Session = Depends(get_db)):
         _set_cell(ws_rec, r, 2, bld_by_id[apt.building_id].name); _set_cell(ws_rec, r, 3, apt.name)
         _set_cell(ws_rec, r, 4, rec.tenant_name); _set_cell(ws_rec, r, 5, rec.issue_date)
         _set_cell(ws_rec, r, 6, float(rec.carryover_balance)); _set_cell(ws_rec, r, 7, rec.notes or "")
+        _set_cell(ws_rec, r, 8, getattr(rec, "notice_reference_code", None) or "")
 
     for r, gas in enumerate(db.query(NaturalGasBill).order_by(NaturalGasBill.bill_date, NaturalGasBill.id).all(), start=3):
         _set_cell(ws_gas, r, 0, gas.bill_type); _set_cell(ws_gas, r, 1, gas.bill_date)

@@ -192,6 +192,48 @@ def _migrate_document_templates_lang(conn) -> None:
     conn.execute(text("DROP TABLE _document_templates_old"))
 
 
+def _migrate_open_banking(conn) -> None:
+    """Δημιουργεί τους πίνακες Open Banking και τα πεδία κωδικών αναφοράς πληρωμών."""
+    conn.execute(text("""
+        CREATE TABLE IF NOT EXISTS bank_connections (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id VARCHAR(120) UNIQUE NOT NULL,
+            account_uid VARCHAR(120) NOT NULL,
+            iban VARCHAR(50),
+            aspsp_name VARCHAR(100) NOT NULL,
+            aspsp_country VARCHAR(5) NOT NULL DEFAULT 'GR',
+            consent_expires_at DATETIME NOT NULL,
+            last_synced_at DATETIME,
+            is_active BOOLEAN NOT NULL DEFAULT 1,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+    """))
+    conn.execute(text("""
+        CREATE TABLE IF NOT EXISTS bank_transactions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            connection_id INTEGER NOT NULL REFERENCES bank_connections(id) ON DELETE CASCADE,
+            transaction_id VARCHAR(150) UNIQUE NOT NULL,
+            booking_date VARCHAR(20) NOT NULL,
+            amount NUMERIC(10, 2) NOT NULL,
+            currency VARCHAR(10) NOT NULL DEFAULT 'EUR',
+            remittance_info TEXT,
+            debtor_name VARCHAR(150),
+            matched_type VARCHAR(20),
+            matched_apartment_id INTEGER,
+            matched_year INTEGER,
+            matched_month INTEGER,
+            confidence_score INTEGER NOT NULL DEFAULT 0,
+            status VARCHAR(25) NOT NULL DEFAULT 'pending_review',
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+    """))
+
+    pay_cols = [r[1] for r in conn.execute(text("PRAGMA table_info(tenant_payments)"))]
+    if "bank_transaction_id" not in pay_cols:
+        conn.execute(text("ALTER TABLE tenant_payments ADD COLUMN bank_transaction_id INTEGER"))
+
+
+
 def init_database() -> None:
     """Create all model tables. Safe to call repeatedly."""
     # Importing the models registers every table with SQLAlchemy Base metadata.
@@ -219,8 +261,29 @@ def init_database() -> None:
                 """
             )
 
+        pay_cols = [r[1] for r in conn.execute(text("PRAGMA table_info(tenant_payments)"))]
+        if "source" not in pay_cols:
+            conn.execute(text("ALTER TABLE tenant_payments ADD COLUMN source VARCHAR(20) NOT NULL DEFAULT 'manual'"))
+
+        lease_cols = [r[1] for r in conn.execute(text("PRAGMA table_info(leases)"))]
+        if lease_cols and "rent_reference_code" not in lease_cols:
+            conn.execute(text("ALTER TABLE leases ADD COLUMN rent_reference_code VARCHAR(40)"))
+            conn.execute(text("""
+                UPDATE leases
+                SET rent_reference_code = 'RENT-B' || COALESCE((SELECT building_id FROM apartments WHERE id = leases.apartment_id), 0)
+                    || '-A' || apartment_id || '-' || (100 + id)
+                WHERE rent_reference_code IS NULL
+            """))
+
+        rec_cols = [r[1] for r in conn.execute(text("PRAGMA table_info(receipts)"))]
+        if rec_cols and "notice_reference_code" not in rec_cols:
+            conn.execute(text("ALTER TABLE receipts ADD COLUMN notice_reference_code VARCHAR(40)"))
+
+
         _seed_and_migrate_shared_supplies(conn)
         _migrate_document_templates_lang(conn)
+        _migrate_open_banking(conn)
+
         conn.execute(
             text("INSERT OR IGNORE INTO system_settings (key, value) VALUES ('currency', 'EUR')")
         )

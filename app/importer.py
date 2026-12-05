@@ -395,6 +395,7 @@ def import_file(path: str | Path, dry_run: bool = False) -> dict[str, int]:
             e_date = _parse_date(_cell(row, 5))
             rent = _decimal(_cell(row, 6))
             notes = _str(row, 7) or None
+            ref_code = _str(row, 8) or None
             is_owner = bool(notes and ("ιδιοκατοικ" in _normalise(notes) or "ιδιοχρησ" in _normalise(notes)))
             session.add(
                 Lease(
@@ -406,8 +407,10 @@ def import_file(path: str | Path, dry_run: bool = False) -> dict[str, int]:
                     monthly_rent=rent,
                     is_owner_occupied=is_owner,
                     notes=notes,
+                    rent_reference_code=ref_code,
                 )
             )
+
             counts["leases"] += 1
 
         # 4. Κουδούνια
@@ -596,6 +599,7 @@ def import_file(path: str | Path, dry_run: bool = False) -> dict[str, int]:
                 u_amt = _decimal(_cell(row, 9))
                 printed = _normalise(_str(row, 10)) in {"ναι", "yes", "true", "1"}
                 notes = _str(row, 14) or None
+                src = _str(row, 15) or "excel_import"
                 tp = TenantPayment(
                     apartment_id=apt.id,
                     billing_year=year,
@@ -607,7 +611,9 @@ def import_file(path: str | Path, dry_run: bool = False) -> dict[str, int]:
                     utilities_amount_paid=u_amt,
                     receipt_printed=printed,
                     notes=notes,
+                    source=src,
                 )
+
                 session.add(tp)
                 session.flush()
                 payments_lookup.setdefault((apt.id, year, month), []).append(tp)
@@ -648,8 +654,10 @@ def import_file(path: str | Path, dry_run: bool = False) -> dict[str, int]:
                         issue_date=issue_d,
                         carryover_balance=_decimal(_cell(row, 6)),
                         notes=_str(row, 7) or None,
+                        notice_reference_code=_str(row, 8) or None,
                     )
                 )
+
                 counts["receipts"] += 1
 
         # 11. Φυσικό αέριο -> NaturalGasBill & γενικευμένο SharedSupply βάσει τίτλων στηλών

@@ -1,4 +1,5 @@
 /* Πληρωμές ενοικιαστών και ιστορικό αποδείξεων — Vanilla JS ES module */
+import { t } from '../i18n.js?v=2';
 
 const fmt = new Intl.NumberFormat('el-GR', { style: 'currency', currency: 'EUR' });
 
@@ -54,13 +55,27 @@ function addPaymentsStyles() {
     .sec-start { border-left: 2.5px solid #475569 !important; }
     .num { text-align: right; font-variant-numeric: tabular-nums; } .center { text-align: center; }
     .helper-col { background-color: #f1f5f9; color: #475569; } .pay-table.hide-helpers .helper-col { display: none; }
-    .badge-yes { background: #dcfce7; color: #166534; font-weight: 700; } .badge-no { background: #f1f5f9; color: #64748b; }
-    .rec-link { background: none; border: none; color: #166534; font-weight: 700; text-decoration: underline; cursor: pointer; padding: 0; font: inherit; }
+    .badge-yes { background: #dcfce7; color: #166534; font-weight: 400; } .badge-no { background: #f1f5f9; color: #64748b; }
+    .rec-link { background: none; border: none; color: #166534; font-weight: 400; text-decoration: underline; cursor: pointer; padding: 0; font: inherit; }
     tr.row-highlight td { outline: 2px solid #2563eb; background-color: #eff6ff !important; }
     dialog.rec-dialog { border: 1px solid #94a3b8; border-radius: 8px; padding: 18px; max-width: 420px; width: 92%; }
     dialog.rec-dialog::backdrop { background: rgba(15, 23, 42, 0.45); }
   `;
   document.head.append(style);
+}
+
+const SOURCE_META = {
+  open_banking: { icon: '🏛️', tip: 'Πηγή: Open Banking (Τράπεζα)' },
+  excel_import: { icon: '📊', tip: 'Πηγή: Εισαγωγή από Excel' },
+  manual:       { icon: '🖐️', tip: 'Πηγή: Χειροκίνητη καταχώρηση' },
+};
+
+function sourceBadgeHtml(source, amountVal) {
+  const formatted = money(amountVal, true);
+  if (!formatted) return '';
+  const meta = SOURCE_META[source] || { icon: '💳', tip: `Πηγή: ${source || 'Άλλη'}` };
+  const translatedTip = typeof t === 'function' ? t(meta.tip) : meta.tip;
+  return `<span class="pay-src-wrap"><button type="button" class="pay-src-btn" data-tip="${translatedTip}" aria-label="${translatedTip}">${meta.icon}</button>${formatted}</span>`;
 }
 
 export async function initPayments(container = document.querySelector('#mainContent, main'), detail = {}) {
@@ -85,6 +100,7 @@ export async function initPayments(container = document.querySelector('#mainCont
       <div class="tabs">
         <button type="button" id="tab-pay" class="tab active">Πληρωμές Ενοικιαστών</button>
         <button type="button" id="tab-rec" class="tab">Ιστορικό Αποδείξεων</button>
+        <button type="button" id="tab-bank" class="tab">Τραπεζική Σύνδεση & Κινήσεις</button>
       </div>
 
       <section id="pane-pay">
@@ -133,6 +149,30 @@ export async function initPayments(container = document.querySelector('#mainCont
         </form>
         <div id="rec-table-wrap" style="overflow-x:auto; margin-top:14px"></div>
       </section>
+
+      <section id="pane-bank" hidden>
+        <div id="bank-mock-slot"></div>
+        <div class="card banking-toolbar">
+          <div id="bank-conn-status"></div>
+          <div class="banking-controls">
+            <select id="bank-aspsp-select" aria-label="Επιλογή Τράπεζας">
+              <option value="National Bank of Greece">Εθνική Τράπεζα (NBG)</option>
+              <option value="Piraeus Bank">Τράπεζα Πειραιώς</option>
+              <option value="Alpha Bank">Alpha Bank</option>
+              <option value="Eurobank">Eurobank</option>
+            </select>
+            <button type="button" id="bank-connect-btn" class="btn">Σύνδεση Τράπεζας (PSD2)</button>
+            <button type="button" id="bank-sync-btn" class="btn btn-secondary">Συγχρονισμός Κινήσεων</button>
+          </div>
+        </div>
+        <div class="bank-filter-bar">
+          <button type="button" class="btn bank-status-filter" data-status="pending_review">Εκκρεμείς</button>
+          <button type="button" class="btn btn-secondary bank-status-filter" data-status="matched">Επιβεβαιωμένες</button>
+          <button type="button" class="btn btn-secondary bank-status-filter" data-status="ignored">Αγνοημένες</button>
+        </div>
+        <div id="bank-tx-wrap" style="overflow-x:auto"></div>
+      </section>
+
     </section>
   `;
 
@@ -142,16 +182,23 @@ export async function initPayments(container = document.querySelector('#mainCont
   const paneRec = container.querySelector('#pane-rec');
   const pageTitle = container.querySelector('#pay-page-title');
   const headerActions = container.querySelector('#pay-header-actions');
-  function switchTab(target) {
-    const isPay = target === 'pay';
-    tabPay.className = isPay ? 'tab active' : 'tab';
-    tabRec.className = isPay ? 'tab' : 'tab active';
-    panePay.hidden = !isPay;
-    paneRec.hidden = isPay;
-    if (pageTitle) pageTitle.textContent = isPay ? 'Πληρωμές Ενοικιαστών' : 'Ιστορικό Αποδείξεων';
-    if (headerActions) headerActions.style.display = isPay ? 'flex' : 'none';
-  }
+  const tabBank = container.querySelector('#tab-bank');
+  const paneBank = container.querySelector('#pane-bank');
 
+  function switchTab(target) {
+    tabPay.className = target === 'pay' ? 'tab active' : 'tab';
+    tabRec.className = target === 'rec' ? 'tab active' : 'tab';
+    tabBank.className = target === 'bank' ? 'tab active' : 'tab';
+    panePay.hidden = target !== 'pay';
+    paneRec.hidden = target !== 'rec';
+    paneBank.hidden = target !== 'bank';
+    if (pageTitle) {
+      pageTitle.textContent = target === 'pay' ? 'Πληρωμές Ενοικιαστών' : (target === 'rec' ? 'Ιστορικό Αποδείξεων' : 'Τραπεζική Σύνδεση & Κινήσεις');
+    }
+    if (headerActions) headerActions.style.display = target === 'pay' ? 'flex' : 'none';
+    if (target === 'bank') loadBankingView();
+  }
+  tabBank.addEventListener('click', () => switchTab('bank'));
   tabPay.addEventListener('click', () => switchTab('pay'));
   tabRec.addEventListener('click', () => switchTab('rec'));
 
@@ -296,11 +343,25 @@ export async function initPayments(container = document.querySelector('#mainCont
 
   async function loadPayments() {
     const cur = period();
-    const [payments, utilEvd] = await Promise.all([
+    const [payments, utilEvd, refCodes, paySources] = await Promise.all([
       api(`/api/payments?year=${cur.year}&month=${cur.month}`),
       api(`/api/utilities/sheet?building_id=1&year=${cur.year}&month=${cur.month}`).catch(() => ({ apartments: [] })),
+      api(`/api/banking/reference-codes?year=${cur.year}&month=${cur.month}`).catch(() => ({})),
+      api(`/api/banking/payment-sources?year=${cur.year}&month=${cur.month}`).catch(() => ({})),
     ]);
-    currentPaymentsCache = payments || [];
+
+    const aptOrderMap = new Map(aptList.map((a, idx) => [Number(a.apartment_id), idx]));
+    currentPaymentsCache = (payments || []).slice().sort((a, b) => {
+      const infoA = aptMap.get(Number(a.apartment_id)) || {};
+      const infoB = aptMap.get(Number(b.apartment_id)) || {};
+      const bCmp = String(infoA.building_name || '').localeCompare(String(infoB.building_name || ''), 'el');
+      if (bCmp !== 0) return bCmp;
+      const ordA = aptOrderMap.has(Number(a.apartment_id)) ? aptOrderMap.get(Number(a.apartment_id)) : 9999;
+      const ordB = aptOrderMap.has(Number(b.apartment_id)) ? aptOrderMap.get(Number(b.apartment_id)) : 9999;
+      if (ordA !== ordB) return ordA - ordB;
+      return Number(a.id) - Number(b.id);
+    });
+
     utilChargeMap = new Map((utilEvd.apartments || []).map((u) => [Number(u.apartment_id), u]));
     const leaseDateStr = `01/${String(cur.month).padStart(2, '0')}/${cur.year}`;
 
@@ -313,7 +374,7 @@ export async function initPayments(container = document.querySelector('#mainCont
             <th colspan="2" class="grp-rent sec-start">ΠΛΗΡΩΜΗ ΕΝΟΙΚΙΟΥ</th>
             <th colspan="3" class="grp-util sec-start">ΚΟΙΝΟΧΡΗΣΤΑ</th>
             <th colspan="2" class="grp-meta sec-start">ΑΠΟΔΕΙΞΗ & ΣΗΜΕΙΩΣΕΙΣ</th>
-            <th colspan="2" class="grp-help sec-start helper-col">HELPER ΣΤΗΛΕΣ</th>
+            <th colspan="3" class="grp-help sec-start helper-col">HELPER ΣΤΗΛΕΣ</th>
             <th class="grp-meta sec-start">ΕΝΕΡΓΕΙΕΣ</th>
           </tr>
           <tr class="sub-row">
@@ -322,6 +383,7 @@ export async function initPayments(container = document.querySelector('#mainCont
             <th class="num sec-start">Καταρχήν Ποσό</th><th class="center">Ημερομηνία</th><th class="num">Πληρωμή</th>
             <th class="center sec-start">Εκτυπώθηκε απόδειξη</th><th>Παρατηρήσεις</th>
             <th class="num sec-start helper-col">Ενοίκιο διαμερίσματος</th><th class="center helper-col">Ημερομηνία Μίσθωσης</th>
+            <th class="helper-col">Κωδικοί Αναφοράς Πληρωμής</th>
             <th class="center sec-start">Ενέργειες</th>
           </tr>
         </thead>
@@ -333,19 +395,31 @@ export async function initPayments(container = document.querySelector('#mainCont
             const recCellHtml = printed
               ? `<button type="button" class="rec-link goto-rec-btn" data-pay-id="${pay.id}" data-apt="${pay.apartment_id}" data-rdate="${pay.rent_payment_date || ''}" data-udate="${pay.utilities_payment_date || ''}" title="Μετάβαση στην απόδειξη">Ναι ↗</button>`
               : 'Όχι';
+            const codes = refCodes[Number(pay.apartment_id)] || {};
+            const codesHtml = (codes.rent_code || codes.koin_code)
+              ? `<span class="pay-ref-chips">
+                  ${codes.rent_code ? `<button type="button" class="ref-mini-chip" data-copy-code="${codes.rent_code}" title="Αντιγραφή κωδικού ενοικίου">${codes.rent_code}</button>` : ''}
+                  ${codes.koin_code ? `<button type="button" class="ref-mini-chip" data-copy-code="${codes.koin_code}" title="Αντιγραφή κωδικού κοινοχρήστων">${codes.koin_code}</button>` : ''}
+                </span>`
+              : '—';
+            const src = paySources[Number(pay.id)] || pay.source || 'manual';
+            const cleanNotes = (pay.notes || '').replace(/\[OB-TX#\d+\]\s*/g, '');            
             return `
               <tr data-pay-id="${pay.id}">
                 <td>${pay.billing_year}</td><td>${pay.billing_month}</td>
-                <td>${info.building_name || '—'}</td><td>${info.apartment_name || `#${pay.apartment_id}`}</td>
+                <td>${info.building_name || '—'}</td>
+                <td>${info.apartment_name || `#${pay.apartment_id}`}</td>
                 <td class="center sec-start">${formatDate(pay.rent_payment_date)}</td>
-                <td class="num">${money(pay.rent_amount_paid, true)}</td>
+                <td class="num">${sourceBadgeHtml(src, pay.rent_amount_paid)}</td>
                 <td class="num sec-start">${hasSnap ? money(pay.utilities_initial_amount) : ''}</td>
                 <td class="center">${formatDate(pay.utilities_payment_date)}</td>
-                <td class="num">${money(pay.utilities_amount_paid, true)}</td>
+                <td class="num">${sourceBadgeHtml(src, pay.utilities_amount_paid)}</td>
                 <td class="center sec-start ${printed ? 'badge-yes' : 'badge-no'}">${recCellHtml}</td>
+                <td>${cleanNotes}</td>
                 <td>${pay.notes || ''}</td>
                 <td class="num sec-start helper-col">${money(info.monthly_rent)}</td>
                 <td class="center helper-col">${leaseDateStr}</td>
+                <td class="helper-col">${codesHtml}</td>
                 <td class="center sec-start">
                   <button type="button" class="btn btn-secondary edit-pay-btn" data-id="${pay.id}">Επεξεργασία</button>
                   <button type="button" class="btn create-rec-btn" data-id="${pay.id}" ${printed ? 'disabled' : ''}>Δημιουργία Απόδειξης</button>
@@ -356,8 +430,39 @@ export async function initPayments(container = document.querySelector('#mainCont
               </tr>`;
           }).join('')}
         </tbody>
-      </table>`;
+      </table>
+      <div class="pay-source-legend">
+        <span><strong>Υπόμνημα πηγής πληρωμής:</strong></span>
+        <span>🖐️ Χειροκίνητη καταχώρηση</span>
+        <span>🏛️ Open Banking (Τράπεζα)</span>
+        <span>📊 Εισαγωγή από Excel</span>
+      </div>`;
 
+
+    wrap.querySelectorAll('.ref-mini-chip').forEach((btn) => btn.addEventListener('click', async () => {
+      const code = btn.dataset.copyCode;
+      await navigator.clipboard.writeText(code);
+      const orig = btn.textContent;
+      btn.textContent = 'Αντιγράφηκε ✓';
+      setTimeout(() => { btn.textContent = orig; }, 1200);
+    }));
+
+    let tipTimer = null;
+    const hideAllTips = () => {
+      wrap.querySelectorAll('.pay-src-btn.show-tip').forEach((el) => el.classList.remove('show-tip'));
+      if (tipTimer) { clearTimeout(tipTimer); tipTimer = null; }
+    };
+    wrap.querySelectorAll('.pay-src-btn').forEach((btn) => btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const wasOpen = btn.classList.contains('show-tip');
+      hideAllTips();
+      if (!wasOpen) {
+        btn.classList.add('show-tip');
+        tipTimer = setTimeout(hideAllTips, 2800);
+      }
+    }));
+    document.addEventListener('click', hideAllTips, { once: true });
+    
     wrap.querySelectorAll('.edit-pay-btn').forEach((b) => b.addEventListener('click', () => loadPaymentIntoForm(currentPaymentsCache.find((x) => String(x.id) === b.dataset.id))));
     wrap.querySelectorAll('.create-rec-btn').forEach((b) => b.addEventListener('click', () => openCreateReceiptDialog(currentPaymentsCache.find((x) => String(x.id) === b.dataset.id))));
     wrap.querySelectorAll('.goto-rec-btn').forEach((b) => b.addEventListener('click', () => {
@@ -367,6 +472,7 @@ export async function initPayments(container = document.querySelector('#mainCont
       switchTab('rec');
       focusReceiptRow(rec.id, true);
     }));
+
     wrap.querySelectorAll('.pdf-rec-btn').forEach((b) => b.addEventListener('click', () => window.open(`/api/pdf/receipt/${b.dataset.apt}?year=${period().year}&month=${period().month}`, '_blank', 'noopener')));
     wrap.querySelectorAll('.pdf-not-btn').forEach((b) => b.addEventListener('click', () => window.open(`/api/pdf/notice/${b.dataset.apt}?year=${period().year}&month=${period().month}`, '_blank', 'noopener')));
     wrap.querySelectorAll('.del-pay-btn').forEach((b) => b.addEventListener('click', async () => {
@@ -375,6 +481,7 @@ export async function initPayments(container = document.querySelector('#mainCont
       await Promise.all([loadPayments(), loadReceipts()]);
     }));
   }
+
 
   let editingReceipt = null;
   const recForm = container.querySelector('#rec-edit-form');
@@ -507,6 +614,135 @@ export async function initPayments(container = document.querySelector('#mainCont
     });
     resetPayForm();
     await loadPayments();
+  });
+
+  const formatAmt = (val) => (typeof window.formatCurrency === 'function' ? window.formatCurrency(val) : money(val));
+
+  let bankTxFilter = 'pending_review';
+  container.querySelectorAll('.bank-status-filter').forEach((btn) => btn.addEventListener('click', () => {
+    bankTxFilter = btn.dataset.status;
+    container.querySelectorAll('.bank-status-filter').forEach((b) => {
+      b.className = b.dataset.status === bankTxFilter ? 'btn bank-status-filter' : 'btn btn-secondary bank-status-filter';
+    });
+    loadBankingView();
+  }));
+
+  async function loadBankingView() {
+    const [cfg, conns, txs] = await Promise.all([
+      api('/api/banking/config').catch(() => ({ mock_enabled: false })),
+      api('/api/banking/connections').catch(() => []),
+      api(`/api/banking/transactions?status=${bankTxFilter}`).catch(() => []),
+    ]);
+
+    const mockSlot = container.querySelector('#bank-mock-slot');
+    if (cfg.mock_enabled && mockSlot && !mockSlot.dataset.mounted) {
+      mockSlot.dataset.mounted = '1';
+      const { mountBankingMockPanel } = await import('./banking_mock.js');
+      mountBankingMockPanel(mockSlot, { aptList, onSimulated: loadBankingView });
+    }
+
+    const statusEl = container.querySelector('#bank-conn-status');
+    statusEl.innerHTML = conns.length
+      ? `<span class="bank-status-pill">● ${conns[0].aspsp_name} (${conns[0].iban || 'Συνδεδεμένος'}) — Λήξη: ${formatDate(conns[0].consent_expires_at?.slice(0, 10))}</span>`
+      : `<span class="bank-status-pill disconnected">○ Καμία ενεργή τραπεζική σύνδεση</span>`;
+
+    const wrap = container.querySelector('#bank-tx-wrap');
+    if (!txs.length) {
+      wrap.innerHTML = `<div class="card"><p>Δεν βρέθηκαν κινήσεις σε αυτή την κατηγορία.</p></div>`;
+      return;
+    }
+
+    const isPending = bankTxFilter === 'pending_review';
+    wrap.innerHTML = `
+      <table class="responsive-table pay-table">
+        <thead>
+          <tr class="sub-row">
+            <th>Ημ/νία</th><th>Αποστολέας</th><th>Αιτιολογία</th><th class="num">Ποσό</th>
+            <th>Αντιστοίχιση</th><th class="center">Βεβαιότητα</th><th class="center">Ενέργεια</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${txs.map((tx) => {
+            const confCls = tx.confidence_score >= 85 ? 'conf-high' : (tx.confidence_score >= 60 ? 'conf-med' : 'conf-low');
+            const aptInfo = aptMap.get(Number(tx.matched_apartment_id));
+            const matchHtml = isPending
+              ? `<select class="tx-apt-sel" data-tx="${tx.id}">
+                  ${aptList.map((a) => `<option value="${a.apartment_id}" ${Number(a.apartment_id) === Number(tx.matched_apartment_id) ? 'selected' : ''}>${a.building_name} — ${a.apartment_name} (${a.tenant_name})</option>`).join('')}
+                </select>
+                <select class="tx-type-sel" data-tx="${tx.id}">
+                  <option value="rent" ${tx.matched_type !== 'utilities' ? 'selected' : ''}>Ενοίκιο</option>
+                  <option value="utilities" ${tx.matched_type === 'utilities' ? 'selected' : ''}>Κοινόχρηστα</option>
+                </select>`
+              : (aptInfo ? `${aptInfo.building_name} — ${aptInfo.apartment_name} (${tx.matched_type === 'utilities' ? 'Κοινόχρηστα' : 'Ενοίκιο'})` : '—');
+            const hasReceipt = Boolean(tx.receipt_printed);
+            const revokeTip = hasReceipt ? 'Έχει εκδοθεί απόδειξη — διαγράψτε πρώτα την απόδειξη' : '';
+            const actionHtml = isPending
+              ? `<button type="button" class="btn confirm-tx-btn" data-id="${tx.id}" data-year="${tx.matched_year}" data-month="${tx.matched_month}">Επιβεβαίωση Είσπραξης</button>
+                 <button type="button" class="btn btn-secondary ignore-tx-btn" data-id="${tx.id}">Αγνόηση</button>`
+              : (tx.status === 'matched'
+                ? `<span class="badge-yes" style="margin-right:6px">Επιβεβαιώθηκε ✓</span>
+                   <button type="button" class="btn btn-danger unconfirm-tx-btn" data-id="${tx.id}" ${hasReceipt ? 'disabled' : ''} title="${revokeTip}">Ανάκληση</button>`
+                : `<button type="button" class="btn btn-secondary restore-tx-btn" data-id="${tx.id}">Επαναφορά</button>`);
+            return `
+              <tr>
+                <td>${formatDate(tx.booking_date)}</td>
+                <td>${tx.debtor_name || '—'}</td>
+                <td>${tx.remittance_info || '—'}</td>
+                <td class="num">${formatAmt(tx.amount)}</td>
+                <td>${matchHtml}</td>
+                <td class="center"><span class="confidence-badge ${confCls}">${tx.confidence_score}%</span></td>
+                <td class="center">${actionHtml}</td>
+              </tr>`;
+          }).join('')}
+        </tbody>
+      </table>`;
+
+    wrap.querySelectorAll('.confirm-tx-btn').forEach((btn) => btn.addEventListener('click', async () => {
+      const id = btn.dataset.id;
+      await api(`/api/banking/transactions/${id}/confirm`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          apartment_id: Number(wrap.querySelector(`.tx-apt-sel[data-tx="${id}"]`).value),
+          matched_type: wrap.querySelector(`.tx-type-sel[data-tx="${id}"]`).value,
+          year: Number(btn.dataset.year),
+          month: Number(btn.dataset.month),
+        }),
+      });
+      await Promise.all([loadBankingView(), loadPayments()]);
+    }));
+
+    wrap.querySelectorAll('.ignore-tx-btn').forEach((btn) => btn.addEventListener('click', async () => {
+      await api(`/api/banking/transactions/${btn.dataset.id}/ignore`, { method: 'POST' });
+      await loadBankingView();
+    }));
+
+    wrap.querySelectorAll('.restore-tx-btn').forEach((btn) => btn.addEventListener('click', async () => {
+      await api(`/api/banking/transactions/${btn.dataset.id}/restore`, { method: 'POST' });
+      await loadBankingView();
+    }));
+
+    wrap.querySelectorAll('.unconfirm-tx-btn').forEach((btn) => btn.addEventListener('click', async () => {
+      if (!confirm('Να ανακληθεί η επιβεβαιωμένη είσπραξη και να αφαιρεθεί το ποσό από τις πληρωμές;')) return;
+      await api(`/api/banking/transactions/${btn.dataset.id}/unconfirm`, { method: 'POST' });
+      await Promise.all([loadBankingView(), loadPayments()]);
+    }));
+
+  }
+
+  container.querySelector('#bank-connect-btn').addEventListener('click', async () => {
+    const res = await api('/api/banking/connect', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ aspsp_name: container.querySelector('#bank-aspsp-select').value, aspsp_country: 'GR' }),
+    });
+    if (res?.url) window.location.href = res.url;
+  });
+
+  container.querySelector('#bank-sync-btn').addEventListener('click', async () => {
+    const res = await api('/api/banking/sync', { method: 'POST' });
+    alert(`Νέες κινήσεις: ${res.synced_new || 0}`);
+    await loadBankingView();
   });
 
   await Promise.all([loadPayments(), loadReceipts()]);

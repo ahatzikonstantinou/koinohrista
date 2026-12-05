@@ -376,6 +376,7 @@ DEFAULT_NOTICE_HTML = """<!doctype html>
   .bills-tbl td.date-col { width: 18%; text-align: center; color: #334155; }
   .bills-tbl td.amt-col { width: 18%; text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
   .oil-note { margin-top: 20px; padding-top: 12px; border-top: 1px dashed #cbd5e1; font-size: 9.5pt; color: #334155; }
+  .payment-ref-note { margin-top: 20px; padding-top: 12px; border-top: 1px dashed #cbd5e1; font-size: 9.5pt; color: #334155; }
   .num { text-align: right; font-variant-numeric: tabular-nums; }
   .ss-block {
     margin-top: 26px;
@@ -401,6 +402,7 @@ DEFAULT_NOTICE_HTML = """<!doctype html>
   {{utilities_bills_table}}
   {{shared_supplies_section}}
   {{oil_notice_block}}
+  {{notice_ref_block}}
 </div></body></html>"""
 
 

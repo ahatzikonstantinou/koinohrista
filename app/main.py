@@ -18,6 +18,8 @@ from app.routers.oil import router as oil_router
 from app.routers.management import router as management_router
 from app.routers.buildings_apartments import router as buildings_apartments_router
 from app.routers.shared_supplies import router as shared_supplies_router
+from app.routers.open_banking import ENABLE_MOCK_BANKING, router as open_banking_router
+from app.routers.export import router as export_router
 
 logger = setup_logging()
 
@@ -128,11 +130,19 @@ async def import_excel(
     finally:
         await file.close()
 
+app.include_router(export_router)
 app.include_router(buildings_apartments_router)
 app.include_router(dashboard_utilities_router)
 app.include_router(payments_receipts_router)
 app.include_router(oil_router)
 app.include_router(management_router)
 app.include_router(shared_supplies_router)
+app.include_router(shared_supplies_router)
+app.include_router(open_banking_router)
+if ENABLE_MOCK_BANKING:
+    from app.routers.open_banking_mock import mock_router as open_banking_mock_router
+    app.include_router(open_banking_mock_router)
+
+app.mount("/", StaticFiles(directory="app/frontend", html=True), name="frontend")
 
 app.mount("/", StaticFiles(directory="app/frontend", html=True), name="frontend")

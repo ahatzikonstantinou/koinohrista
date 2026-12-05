@@ -1,3 +1,5 @@
+from sqlalchemy import text
+from sqlalchemy.orm import Session
 from datetime import date
 from decimal import Decimal
 from html import escape
@@ -78,24 +80,49 @@ def _not_found(detail: str):
     raise HTTPException(status_code=404, detail=detail)
 
 
-@router.get("/api/leases/current", response_model=list[LeaseResponse])
+def _attach_rent_codes(db: Session, leases: list[Lease]) -> list[dict[str, Any]]:
+    if not leases:
+        return []
+    serialized = [LeaseResponse.model_validate(item).model_dump() for item in leases]
+    cols = [r[1] for r in db.execute(text("PRAGMA table_info(leases)")).fetchall()]
+    if "rent_reference_code" not in cols:
+        for d in serialized:
+            d["rent_reference_code"] = f"RENT-B0-A{d['apartment_id']}-{100 + d['id']}"
+        return serialized
+
+    db.execute(text("""
+        UPDATE leases
+        SET rent_reference_code = 'RENT-B' || COALESCE((SELECT building_id FROM apartments WHERE id = leases.apartment_id), 0)
+            || '-A' || apartment_id || '-' || (100 + id)
+        WHERE rent_reference_code IS NULL OR rent_reference_code = ''
+    """))
+    db.commit()
+    code_map = dict(db.execute(text("SELECT id, rent_reference_code FROM leases")).fetchall())
+    for d in serialized:
+        d["rent_reference_code"] = code_map.get(d["id"], "")
+    return serialized
+
+
+@router.get("/api/leases/current")
 def list_current_leases(as_of: date | None = Query(default=None), db: Session = Depends(get_db)):
     reference_date = as_of or date.today()
-    return (
+    rows = (
         db.query(Lease)
         .filter(Lease.start_date <= reference_date)
         .filter((Lease.end_date.is_(None)) | (Lease.end_date >= reference_date))
         .order_by(Lease.apartment_id, Lease.start_date)
         .all()
     )
+    return _attach_rent_codes(db, rows)
 
 
-@router.get("/api/leases/history", response_model=list[LeaseResponse])
+@router.get("/api/leases/history")
 def list_lease_history(apartment_id: int | None = Query(default=None), db: Session = Depends(get_db)):
     query = db.query(Lease)
     if apartment_id is not None:
         query = query.filter(Lease.apartment_id == apartment_id)
-    return query.order_by(Lease.apartment_id, Lease.start_date.desc()).all()
+    rows = query.order_by(Lease.apartment_id, Lease.start_date.desc()).all()
+    return _attach_rent_codes(db, rows)
 
 
 def _validate_lease_dates(
@@ -135,7 +162,7 @@ def _validate_lease_dates(
             )
 
 
-@router.post("/api/leases", response_model=LeaseResponse, status_code=201)
+@router.post("/api/leases", status_code=201)
 def create_lease(payload: LeaseCreate, db: Session = Depends(get_db)):
     if db.get(Apartment, payload.apartment_id) is None:
         _not_found("Apartment not found")
@@ -144,10 +171,10 @@ def create_lease(payload: LeaseCreate, db: Session = Depends(get_db)):
     db.add(lease)
     db.commit()
     db.refresh(lease)
-    return lease
+    return _attach_rent_codes(db, [lease])[0]
 
 
-@router.put("/api/leases/{lease_id}", response_model=LeaseResponse)
+@router.put("/api/leases/{lease_id}", status_code=200)
 def update_lease(lease_id: int, payload: LeaseUpdate, db: Session = Depends(get_db)):
     lease = db.get(Lease, lease_id)
     if lease is None:
@@ -163,7 +190,7 @@ def update_lease(lease_id: int, payload: LeaseUpdate, db: Session = Depends(get_
         setattr(lease, field, value)
     db.commit()
     db.refresh(lease)
-    return lease
+    return _attach_rent_codes(db, [lease])[0]
 
 
 @router.delete("/api/leases/{lease_id}", status_code=204)
@@ -616,6 +643,21 @@ def _build_document_context(db: Session, apartment_id: int, year: int, month: in
     all_pays = db.query(TenantPayment).filter(TenantPayment.apartment_id == apartment_id, TenantPayment.billing_year == year, TenantPayment.billing_month == month).order_by(TenantPayment.id.asc()).all()
     pay = all_pays[-1] if all_pays else None
     rec = db.query(Receipt).filter(Receipt.apartment_id == apartment_id, Receipt.billing_year == year, Receipt.billing_month == month).order_by(Receipt.id.desc()).first()
+    notice_ref_code = f"KOIN-B{bld.id}-A{apt.id}-{year % 100:02d}{month:02d}"
+    if rec:
+        db.execute(
+            text("UPDATE receipts SET notice_reference_code = :code WHERE id = :rid AND (notice_reference_code IS NULL OR notice_reference_code = '')"),
+            {"code": notice_ref_code, "rid": rec.id},
+        )
+        db.commit()
+
+    rent_ref_code = ""
+    if lease:
+        rent_ref_code = db.execute(text("SELECT rent_reference_code FROM leases WHERE id = :lid"), {"lid": lease.id}).scalar() or ""
+        if not rent_ref_code:
+            rent_ref_code = f"RENT-B{bld.id}-A{apt.id}-{100 + lease.id}"
+            db.execute(text("UPDATE leases SET rent_reference_code = :code WHERE id = :lid"), {"code": rent_ref_code, "lid": lease.id})
+            db.commit()
 
     monthly_rent = Decimal(str(lease.monthly_rent)) if lease else Decimal("0.00")
     rent_paid = Decimal(str(pay.rent_amount_paid)) if pay else monthly_rent
@@ -652,6 +694,9 @@ def _build_document_context(db: Session, apartment_id: int, year: int, month: in
         "rent_period_text": rent_period_text, "signature_html": _signature_img_tag(),
         "utilities_summary": "", "utilities_payment_status": "", "utilities_next_balance_line": "",
         "utilities_bills_table": "", "oil_payments_table": "", "oil_settlement_table": "", "oil_notice_block": "", "utilities_section": "",
+        "notice_reference_code": notice_ref_code,
+        "rent_reference_code": rent_ref_code,
+        "notice_ref_block": "",
     }
     prev_y = year - 1 if month == 1 else year
     ctx["shared_supplies_section"] = _build_shared_supplies_html(db, apartment_id, prev_y, prev_m, p_txt, sym)
@@ -722,7 +767,32 @@ def _build_document_context(db: Session, apartment_id: int, year: int, month: in
             </table>"""
 
     bottom_html = f'<div class="bottom-flex">{ctx["oil_payments_table"]}{ctx["oil_settlement_table"]}</div>' if (ctx["oil_payments_table"] or ctx["oil_settlement_table"]) else ""
-    ctx["utilities_section"] = f"""<div class="util-box"><div class="util-summary">{ctx["utilities_summary"]}</div><div class="util-status">{ctx["utilities_payment_status"]}</div>{ctx["utilities_next_balance_line"]}{ctx["utilities_bills_table"]}{ctx["shared_supplies_section"]}{bottom_html}</div>"""
+    if notice_ref_code:
+        koin_lbl = escape(p_txt.get("payment_ref_label", "Κωδικός Αιτιολογίας Κοινοχρήστων:"))
+        rent_lbl = escape(p_txt.get("rent_ref_label", "Κωδικός Αιτιολογίας Ενοικίου:"))
+        ref_hint = escape(p_txt.get("payment_ref_hint", "(Αναγράψτε τον αντίστοιχο κωδικό στην αιτιολογία κατάθεσης για αυτόματη εξόφληση)"))
+        rent_line = (
+            f'<div style="margin-top:3px;"><strong>{rent_lbl}</strong> '
+            f'<span style="font-family:monospace;font-size:10.5pt;font-weight:700;">{escape(rent_ref_code)}</span></div>'
+            if rent_ref_code else ""
+        )
+        ref_banner = (
+            f'<div class="payment-ref-note">'
+            f'<div><strong>{koin_lbl}</strong> <span style="font-family:monospace;font-size:10.5pt;font-weight:700;">{escape(notice_ref_code)}</span></div>'
+            f'{rent_line}'
+            f'<div style="color:#475569;font-size:8.6pt;margin-top:3px;">{ref_hint}</div></div>'
+        )
+    else:
+        ref_banner = ""
+
+    ctx["notice_ref_block"] = ref_banner
+    ctx["utilities_section"] = (
+        f'<div class="util-box"><div class="util-summary">{ctx["utilities_summary"]}</div>'
+        f'<div class="util-status">{ctx["utilities_payment_status"]}</div>'
+        f'{ctx["utilities_next_balance_line"]}{ctx["utilities_bills_table"]}'
+        f'{ctx["shared_supplies_section"]}{bottom_html}{ref_banner}</div>'
+    )
+
     return ctx
 
 

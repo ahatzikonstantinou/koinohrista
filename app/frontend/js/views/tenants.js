@@ -50,6 +50,15 @@ function salutationText(gender, name) {
   return "";
 }
 
+function renderRefCodeCell(code) {
+  if (!code) return "—";
+  return `
+    <span class="ref-code-wrap">
+      <code class="ref-code-badge">${code}</code>
+      <button type="button" class="secondary btn-copy-code" data-copy-code="${code}" title="Αντιγραφή κωδικού">Αντιγραφή</button>
+    </span>`;
+}
+
 function addTenantsStyles() {
   if (document.querySelector("#tenants-excel-styles")) return;
   const style = document.createElement("style");
@@ -206,7 +215,7 @@ export async function initTenants(root = document.querySelector("#mainContent, m
           <tr>
             <th>Οδός</th><th>Διαμέρισμα</th><th class="center">Ανοιχτό / Κλειστό</th>
             <th>Ενοικιαστής</th><th class="center">Έναρξη</th><th class="center">Λήξη</th>
-            <th class="num">Ενοίκιο €</th><th>Ιδιοκτήτης</th><th>Προσφώνηση (αιτιατική)</th><th>Σημειώσεις</th>
+            <th class="num">Ενοίκιο €</th><th>Κωδικός Πληρωμής</th><th>Ιδιοκτήτης</th><th>Προσφώνηση (αιτιατική)</th><th>Σημειώσεις</th>
           </tr>
         </thead>
         <tbody>
@@ -227,6 +236,7 @@ export async function initTenants(root = document.querySelector("#mainContent, m
                 <td data-label="Έναρξη" class="center">${hasLease ? formatDate(x.start_date) : ""}</td>
                 <td data-label="Λήξη" class="center">${hasLease && x.end_date ? formatDate(x.end_date) : ""}</td>
                 <td data-label="Ενοίκιο €" class="num">${!hasLease || isOwnerOcc ? "" : money(x.monthly_rent)}</td>
+                <td data-label="Κωδικός Πληρωμής">${!hasLease || isOwnerOcc ? "" : renderRefCodeCell(x.rent_reference_code)}</td>
                 <td data-label="Ιδιοκτήτης">${info.ownerName}</td>
                 <td data-label="Προσφώνηση">${!hasLease || isOwnerOcc ? "" : salutationText(gender, tenantName)}</td>
                 <td data-label="Σημειώσεις">${x.notes || ""}</td>
@@ -241,7 +251,7 @@ export async function initTenants(root = document.querySelector("#mainContent, m
           <tr>
             <th>Γένος</th><th>Ενοικιαστής</th><th>Οδός</th><th>Διαμέρισμα</th>
             <th class="center">Έναρξη</th><th class="center">Λήξη</th>
-            <th class="num">Ενοίκιο €</th><th>Σημειώσεις</th><th class="center">Ενέργειες</th>
+            <th class="num">Ενοίκιο €</th><th>Κωδικός Πληρωμής</th><th>Σημειώσεις</th><th class="center">Ενέργειες</th>
           </tr>
         </thead>
         <tbody>
@@ -257,6 +267,7 @@ export async function initTenants(root = document.querySelector("#mainContent, m
                 <td data-label="Έναρξη" class="center">${formatDate(x.start_date)}</td>
                 <td data-label="Λήξη" class="center">${x.end_date ? formatDate(x.end_date) : "Ανοιχτό"}</td>
                 <td data-label="Ενοίκιο €" class="num">${money(x.monthly_rent)}</td>
+                <td data-label="Κωδικός Πληρωμής">${isOwnerOcc ? "" : renderRefCodeCell(x.rent_reference_code)}</td>
                 <td data-label="Σημειώσεις">${x.notes || ""}</td>
                 <td data-label="Ενέργειες" class="center">
                   <button type="button" class="secondary edit-lease" data-id="${x.id}">Επεξεργασία</button>
@@ -267,6 +278,15 @@ export async function initTenants(root = document.querySelector("#mainContent, m
           }).join("")}
         </tbody>
       </table>`;
+
+    qsa(root, ".btn-copy-code").forEach((btn) => btn.addEventListener("click", async () => {
+      const code = btn.dataset.copyCode;
+      if (!code) return;
+      await navigator.clipboard.writeText(code);
+      const orig = btn.textContent;
+      btn.textContent = "Αντιγράφηκε ✓";
+      setTimeout(() => { btn.textContent = orig; }, 1500);
+    }));
 
     qsa(root, ".edit-lease").forEach((btn) => btn.addEventListener("click", () => {
       const lease = cachedHistory.find((item) => Number(item.id) === Number(btn.dataset.id));

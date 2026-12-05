@@ -244,3 +244,173 @@ table td .btn:disabled {
   opacity: 0.42;
   cursor: not-allowed;
 }
+
+/* Open Banking (PSD2) & Dev Mock UI */
+.banking-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 14px;
+}
+.banking-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.bank-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 0.82rem;
+  font-weight: 600;
+  background: #dcfce7;
+  color: #166534;
+}
+.bank-status-pill.disconnected {
+  background: #f1f5f9;
+  color: #475569;
+}
+.confidence-badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 0.78rem;
+  font-weight: 700;
+}
+.conf-high { background: #dcfce7; color: #166534; }
+.conf-med  { background: #fef3c7; color: #92400e; }
+.conf-low  { background: #fee2e2; color: #991b1b; }
+.mock-bank-box {
+  border: 1.5px dashed #f59e0b;
+  background: #fffbeb;
+  margin-bottom: 14px;
+}
+.mock-bank-header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+  color: #92400e;
+}
+
+/* Φίλτρα ιστορικού & Mini Reference Chips */
+.bank-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+/* Compact Reference Chips & Ναι ↗ fix στον πίνακα πληρωμών */
+.apt-cell-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.pay-ref-chips {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.ref-mini-chip {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.68rem;
+  padding: 1px 4px;
+  margin: 0;
+  min-height: 0;
+  height: auto;
+  line-height: 1.2;
+  border-radius: 3px;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  color: #475569;
+  cursor: pointer;
+}
+.ref-mini-chip:hover {
+  background: #e2e8f0;
+  color: #0f172a;
+}
+.pay-table button.rec-link {
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  min-height: 0 !important;
+  color: #166534 !important;
+  font-weight: 400;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+
+/* Εικονίδιο προέλευσης πληρωμής & Hybrid Tooltip (Hover + Mobile Tap) */
+.pay-src-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+}
+.pay-src-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  padding: 0 2px !important;
+  margin: 0 !important;
+  min-height: 0 !important;
+  font-size: 0.85rem;
+  line-height: 1;
+  cursor: pointer;
+}
+.pay-src-btn::after {
+  content: attr(data-tip);
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 50%;
+  transform: translateX(-50%);
+  background: #0f172a;
+  color: #fff;
+  font-family: system-ui, -apple-system, sans-serif;
+  font-size: 0.74rem;
+  font-weight: 500;
+  white-space: nowrap;
+  padding: 4px 8px;
+  border-radius: 5px;
+  box-shadow: 0 4px 10px rgba(15, 23, 42, 0.25);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.15s ease;
+  z-index: 30;
+}
+.pay-src-btn:hover::after,
+.pay-src-btn:focus-visible::after,
+.pay-src-btn.show-tip::after {
+  opacity: 1;
+}
+
+
+/* Υπόμνημα πηγής πληρωμής */
+.pay-source-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  align-items: center;
+  margin-top: 8px;
+  padding: 6px 10px;
+  font-size: 0.78rem;
+  color: #475569;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+}

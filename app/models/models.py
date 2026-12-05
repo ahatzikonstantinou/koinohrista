@@ -79,8 +79,8 @@ class Lease(Base):
     monthly_rent: Mapped[Decimal] = mapped_column(MONEY_2, nullable=False, default=Decimal("0.00"))
     is_owner_occupied: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
-
     apartment: Mapped["Apartment"] = relationship(back_populates="leases")
+    rent_reference_code: Mapped[str | None] = mapped_column(String(40), nullable=True)
 
 
 class UtilityBill(Base):
@@ -162,6 +162,11 @@ class TenantPayment(Base):
     apartment: Mapped["Apartment"] = relationship(back_populates="tenant_payments")
     receipts: Mapped[list["Receipt"]] = relationship(back_populates="tenant_payment")
 
+    source: Mapped[str] = mapped_column(String(20), default="manual", server_default="manual", nullable=False)
+
+    bank_transaction_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+
 
 class Receipt(Base):
     __tablename__ = "receipts"
@@ -183,6 +188,7 @@ class Receipt(Base):
 
     apartment: Mapped["Apartment"] = relationship(back_populates="receipts")
     tenant_payment: Mapped["TenantPayment | None"] = relationship(back_populates="receipts")
+    notice_reference_code: Mapped[str | None] = mapped_column(String(40), nullable=True)
 
 
 class OilPurchaseAllocation(Base):
@@ -369,3 +375,39 @@ class SystemSetting(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     key: Mapped[str] = mapped_column(String(80), unique=True, nullable=False)
     value: Mapped[str] = mapped_column(String(255), nullable=False)
+
+
+class BankConnection(Base):
+    __tablename__ = "bank_connections"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    session_id: Mapped[str] = mapped_column(String(120), unique=True, nullable=False)
+    account_uid: Mapped[str] = mapped_column(String(120), nullable=False)
+    iban: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    aspsp_name: Mapped[str] = mapped_column(String(100), nullable=False)
+    aspsp_country: Mapped[str] = mapped_column(String(5), default="GR", server_default="GR", nullable=False)
+    consent_expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    last_synced_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default="1", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.current_timestamp(), nullable=False)
+
+
+class BankTransaction(Base):
+    __tablename__ = "bank_transactions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    connection_id: Mapped[int] = mapped_column(ForeignKey("bank_connections.id", ondelete="CASCADE"), nullable=False)
+    transaction_id: Mapped[str] = mapped_column(String(150), unique=True, nullable=False)
+    booking_date: Mapped[str] = mapped_column(String(20), nullable=False)
+    amount: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
+    currency: Mapped[str] = mapped_column(String(10), default="EUR", server_default="EUR", nullable=False)
+    remittance_info: Mapped[str | None] = mapped_column(Text, nullable=True)
+    debtor_name: Mapped[str | None] = mapped_column(String(150), nullable=True)
+    matched_type: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    matched_apartment_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    matched_year: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    matched_month: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    confidence_score: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    status: Mapped[str] = mapped_column(String(25), default="pending_review", server_default="pending_review", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.current_timestamp(), nullable=False)
+
