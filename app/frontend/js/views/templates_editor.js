@@ -6,8 +6,7 @@ const PLACEHOLDERS = [
   '{{building_city}}', '{{rent_period_text}}', '{{signature_html}}',
   '{{utilities_summary}}', '{{utilities_payment_status}}', '{{utilities_next_balance_line}}',
   '{{utilities_bills_table}}', '{{oil_payments_table}}', '{{oil_settlement_table}}',
-  '{{utilities_section}}', '{{oil_notice_block}}','{{rent_current_label}}',
-  '{{rent_reference_code}}', '{{notice_reference_code}}', '{{notice_ref_block}}'
+  '{{utilities_section}}', '{{oil_notice_block}}', '{{rent_current_label}}'
 ];
 
 async function request(url, options = {}) {

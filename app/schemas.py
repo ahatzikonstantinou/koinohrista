@@ -1,7 +1,8 @@
 from datetime import date, datetime
 from decimal import Decimal
+from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class ORMResponse(BaseModel):
@@ -13,12 +14,14 @@ class BuildingCreate(BaseModel):
     name: str
     city: str = "Αθήνα"
     includes_utilities: bool = True
+    initial_reserve_fund: Decimal = Decimal("0.00")
 
 
 class BuildingUpdate(BaseModel):
     name: str | None = None
     city: str | None = None
     includes_utilities: bool | None = None
+    initial_reserve_fund: Decimal | None = None
 
 
 class BuildingResponse(ORMResponse):
@@ -26,6 +29,7 @@ class BuildingResponse(ORMResponse):
     name: str
     city: str
     includes_utilities: bool
+    initial_reserve_fund: Decimal = Decimal("0.00")
     can_delete: bool = True
 
 
@@ -77,6 +81,14 @@ class LeaseCreate(BaseModel):
     end_date: date | None = None
     monthly_rent: Decimal = Decimal("0.00")
     is_owner_occupied: bool = False
+    opening_balance: Decimal = Decimal("0.00")
+    deposit_amount: Decimal = Decimal("0.00")
+    deposit_deducted_amount: Decimal = Decimal("0.00")
+    deposit_deduction_notes: str | None = None
+    deposit_returned_amount: Decimal = Decimal("0.00")
+    deposit_status: Literal["held", "transferred", "settled"] = "held"
+    oil_refund_amount: Decimal = Decimal("0.00")
+    oil_refund_date: date | None = None
     notes: str | None = None
 
 
@@ -88,6 +100,14 @@ class LeaseUpdate(BaseModel):
     end_date: date | None = None
     monthly_rent: Decimal | None = None
     is_owner_occupied: bool | None = None
+    opening_balance: Decimal | None = None
+    deposit_amount: Decimal | None = None
+    deposit_deducted_amount: Decimal | None = None
+    deposit_deduction_notes: str | None = None
+    deposit_returned_amount: Decimal | None = None
+    deposit_status: Literal["held", "transferred", "settled"] | None = None
+    oil_refund_amount: Decimal | None = None
+    oil_refund_date: date | None = None
     notes: str | None = None
 
 
@@ -100,10 +120,36 @@ class LeaseResponse(ORMResponse):
     end_date: date | None
     monthly_rent: Decimal
     is_owner_occupied: bool
+    opening_balance: Decimal = Decimal("0.00")
+    deposit_amount: Decimal = Decimal("0.00")
+    deposit_deducted_amount: Decimal = Decimal("0.00")
+    deposit_deduction_notes: str | None = None
+    deposit_returned_amount: Decimal = Decimal("0.00")
+    deposit_status: str = "held"
+    oil_refund_amount: Decimal = Decimal("0.00")
+    oil_refund_date: date | None = None
     notes: str | None
+    final_end_balance: Decimal | None = None
 
 
-# UtilityBill
+class LeaseRenewRequest(BaseModel):
+    new_start_date: date
+    old_end_date: date | None = None
+    new_end_date: date | None = None
+    monthly_rent: Decimal | None = None
+    additional_deposit: Decimal = Decimal("0.00")
+    carry_balance: bool = True
+    notes: str | None = None
+
+
+class LeaseRenewResponse(BaseModel):
+    old_lease: LeaseResponse
+    new_lease: LeaseResponse
+    carried_balance: Decimal
+    transferred_deposit: Decimal
+
+
+# UtilityBill (deprecated — retained until /api/bills removal in Step 7)
 class UtilityBillCreate(BaseModel):
     building_id: int
     billing_year: int
@@ -178,13 +224,6 @@ class MonthlySettingCreate(BaseModel):
     included_oil_purchase_id: int | None = None
 
 
-class MonthlySettingUpdate(BaseModel):
-    building_id: int | None = None
-    billing_year: int | None = None
-    billing_month: int | None = None
-    included_oil_purchase_id: int | None = None
-
-
 class MonthlySettingResponse(ORMResponse):
     id: int
     building_id: int
@@ -194,6 +233,22 @@ class MonthlySettingResponse(ORMResponse):
 
 
 # TenantPayment
+class PaymentPinInput(BaseModel):
+    bill_id: int
+    amount: Decimal = Field(..., gt=Decimal("0"))
+    notes: str | None = None
+
+
+class PaymentBillAllocationResponse(ORMResponse):
+    id: int
+    tenant_payment_id: int
+    bill_id: int
+    amount: Decimal
+    allocation_type: str
+    is_locked: bool
+    notes: str | None = None
+
+
 class TenantPaymentCreate(BaseModel):
     apartment_id: int
     billing_year: int
@@ -203,6 +258,9 @@ class TenantPaymentCreate(BaseModel):
     utilities_initial_amount: Decimal | None = None
     utilities_payment_date: date | None = None
     utilities_amount_paid: Decimal = Decimal("0.00")
+    reserved_supply_id: int | None = None
+    settlement_source: Literal["payment", "deposit_offset", "write_off"] = "payment"
+    pins: list[PaymentPinInput] = []
     receipt_printed: bool = False
     notes: str | None = None
 
@@ -216,6 +274,9 @@ class TenantPaymentUpdate(BaseModel):
     utilities_initial_amount: Decimal | None = None
     utilities_payment_date: date | None = None
     utilities_amount_paid: Decimal | None = None
+    reserved_supply_id: int | None = None
+    settlement_source: Literal["payment", "deposit_offset", "write_off"] | None = None
+    pins: list[PaymentPinInput] | None = None
     receipt_printed: bool | None = None
     notes: str | None = None
 
@@ -230,8 +291,13 @@ class TenantPaymentResponse(ORMResponse):
     utilities_initial_amount: Decimal | None
     utilities_payment_date: date | None
     utilities_amount_paid: Decimal
+    reserved_supply_id: int | None = None
+    settlement_source: str = "payment"
     receipt_printed: bool
     notes: str | None
+    source: str = "manual"
+    bank_transaction_id: int | None = None
+    bill_allocations: list[PaymentBillAllocationResponse] = []
 
 
 # Receipt
@@ -412,30 +478,6 @@ class NaturalGasBillResponse(ORMResponse):
     payment_date: date | None
 
 
-# DocumentTemplate
-class DocumentTemplateCreate(BaseModel):
-    doc_type: str
-    title: str
-    template_body: str
-    default_body: str
-
-
-class DocumentTemplateUpdate(BaseModel):
-    doc_type: str | None = None
-    title: str | None = None
-    template_body: str | None = None
-    default_body: str | None = None
-
-
-class DocumentTemplateResponse(ORMResponse):
-    id: int
-    doc_type: str
-    title: str
-    template_body: str
-    default_body: str
-    updated_at: datetime
-
-
 # UtilitySupplyType & MeterType
 class UtilitySupplyTypeCreate(BaseModel):
     name: str
@@ -467,6 +509,38 @@ class MeterTypeResponse(ORMResponse):
     can_delete: bool = True
 
 
+# AllocationProfile
+class AllocationProfileMemberIn(BaseModel):
+    apartment_id: int
+    share_value: Decimal = Decimal("0.0000")
+    sort_order: int = 0
+
+
+class AllocationProfileCreate(BaseModel):
+    building_id: int
+    name: str
+    allocation_mode: str = "fixed_pct"
+    closed_owner_pct: Decimal = Field(default=Decimal("30.00"), ge=Decimal("0"), le=Decimal("100"))
+    notes: str | None = None
+    members: list[AllocationProfileMemberIn] = []
+
+
+class AllocationProfileUpdate(BaseModel):
+    name: str | None = None
+    allocation_mode: str | None = None
+    closed_owner_pct: Decimal | None = Field(default=None, ge=Decimal("0"), le=Decimal("100"))
+    notes: str | None = None
+    members: list[AllocationProfileMemberIn] | None = None
+
+
+class AllocationProfileMemberResponse(ORMResponse):
+    id: int
+    apartment_id: int
+    apartment_name: str = ""
+    share_value: Decimal
+    sort_order: int
+
+
 # SharedSupply
 class SharedSupplyMemberIn(BaseModel):
     apartment_id: int
@@ -476,19 +550,36 @@ class SharedSupplyMemberIn(BaseModel):
 
 class SharedSupplyCreate(BaseModel):
     building_id: int
-    supply_type_id: int
-    meter_type_id: int
+    supply_type_id: int | None = None
+    meter_type_id: int | None = None
+    allocation_profile_id: int | None = None
     name: str
+    allocation_mode: str = "fixed_pct"
+    include_in_monthly_sheet: bool = False
+    is_oil: bool = False
+    is_active: bool = True
+    sort_order: int = 0
     notes: str | None = None
-    members: list[SharedSupplyMemberIn]
+    members: list[SharedSupplyMemberIn] = []
 
 
 class SharedSupplyUpdate(BaseModel):
     supply_type_id: int | None = None
     meter_type_id: int | None = None
+    allocation_profile_id: int | None = None
     name: str | None = None
+    allocation_mode: str | None = None
+    include_in_monthly_sheet: bool | None = None
+    is_oil: bool | None = None
+    is_active: bool | None = None
+    sort_order: int | None = None
     notes: str | None = None
     members: list[SharedSupplyMemberIn] | None = None
+
+
+class SharedSupplyCopyAllocationIn(BaseModel):
+    source_supply_id: int | None = None
+    source_profile_id: int | None = None
 
 
 class SharedSupplyReadingIn(BaseModel):
@@ -497,25 +588,281 @@ class SharedSupplyReadingIn(BaseModel):
     paid_date: date | None = None
 
 
+class SharedSupplyBillAllocationIn(BaseModel):
+    apartment_id: int
+    tenant_or_owner_name: str | None = None
+    percentage: Decimal = Decimal("0.0000")
+    amount: Decimal = Decimal("0.00")
+    owner_amount: Decimal = Decimal("0.00")
+    paid_date: date | None = None
+    notes: str | None = None
+
+
 class SharedSupplyBillCreate(BaseModel):
-    bill_type: str
+    building_id: int | None = None
+    shared_supply_id: int | None = None
+    allocation_target: Literal["profile", "apartments", "owner_only"] = "profile"
+    allocation_profile_id: int | None = None
+    apartment_split_mode: Literal["equal", "general_shares", "heating_shares", "custom"] | None = None
+    owner_apartment_id: int | None = None
+    include_in_monthly_sheet: bool | None = None
+    track_settlement: bool = False
+    recurring_rule_id: int | None = None
+    target_apartment_ids: list[int] = []
+    bill_type: str = "Τακτικός"
     bill_date: date
+    billing_year: int | None = None
+    billing_month: int | None = None
+    description: str | None = None
     period_from: date | None = None
     period_to: date | None = None
     issue_date: date | None = None
     due_date: date | None = None
     amount: Decimal = Decimal("0.00")
+    liters: Decimal | None = None
+    level_before_cm: Decimal | None = None
+    level_after_cm: Decimal | None = None
+    price_per_liter: Decimal | None = None
     payment_date: date | None = None
     readings: list[SharedSupplyReadingIn] = []
+    allocations: list[SharedSupplyBillAllocationIn] | None = None
 
 
 class SharedSupplyBillUpdate(BaseModel):
+    building_id: int | None = None
+    shared_supply_id: int | None = None
+    allocation_target: Literal["profile", "apartments", "owner_only"] | None = None
+    allocation_profile_id: int | None = None
+    apartment_split_mode: Literal["equal", "general_shares", "heating_shares", "custom"] | None = None
+    owner_apartment_id: int | None = None
+    include_in_monthly_sheet: bool | None = None
+    track_settlement: bool | None = None
+    recurring_rule_id: int | None = None
+    target_apartment_ids: list[int] | None = None
     bill_type: str | None = None
     bill_date: date | None = None
+    billing_year: int | None = None
+    billing_month: int | None = None
+    description: str | None = None
     period_from: date | None = None
     period_to: date | None = None
     issue_date: date | None = None
     due_date: date | None = None
     amount: Decimal | None = None
+    liters: Decimal | None = None
+    level_before_cm: Decimal | None = None
+    level_after_cm: Decimal | None = None
+    price_per_liter: Decimal | None = None
     payment_date: date | None = None
     readings: list[SharedSupplyReadingIn] | None = None
+    allocations: list[SharedSupplyBillAllocationIn] | None = None
+
+
+# Recurring Expenses & Planning
+class RecurringExpenseWindowIn(BaseModel):
+    label: str | None = None
+    start_month: int = Field(..., ge=1, le=12)
+    end_month: int = Field(..., ge=1, le=12)
+    estimated_amount: Decimal | None = None
+    is_prepaid_or_free: bool = False
+    sort_order: int = 0
+
+
+class RecurringExpenseWindowResponse(ORMResponse):
+    id: int
+    rule_id: int
+    label: str | None = None
+    start_month: int
+    end_month: int
+    estimated_amount: Decimal | None = None
+    is_prepaid_or_free: bool
+    sort_order: int
+
+
+class RecurringExpenseRuleCreate(BaseModel):
+    building_id: int
+    shared_supply_id: int | None = None
+    title: str
+    schedule_type: Literal["fixed_cycle", "windowed"] = "windowed"
+    interval_months: int | None = Field(default=None, ge=1)
+    anchor_month: int | None = Field(default=None, ge=1, le=12)
+    estimated_amount: Decimal | None = None
+    allocation_target: Literal["profile", "apartments", "owner_only"] = "profile"
+    allocation_profile_id: int | None = None
+    track_settlement: bool = False
+    is_active: bool = True
+    notes: str | None = None
+    windows: list[RecurringExpenseWindowIn] = []
+
+
+class RecurringExpenseRuleUpdate(BaseModel):
+    shared_supply_id: int | None = None
+    title: str | None = None
+    schedule_type: Literal["fixed_cycle", "windowed"] | None = None
+    interval_months: int | None = Field(default=None, ge=1)
+    anchor_month: int | None = Field(default=None, ge=1, le=12)
+    estimated_amount: Decimal | None = None
+    allocation_target: Literal["profile", "apartments", "owner_only"] | None = None
+    allocation_profile_id: int | None = None
+    track_settlement: bool | None = None
+    is_active: bool | None = None
+    notes: str | None = None
+    windows: list[RecurringExpenseWindowIn] | None = None
+
+
+class RecurringExpenseRuleResponse(ORMResponse):
+    id: int
+    building_id: int
+    shared_supply_id: int | None = None
+    title: str
+    schedule_type: str
+    interval_months: int | None = None
+    anchor_month: int | None = None
+    estimated_amount: Decimal | None = None
+    allocation_target: str
+    allocation_profile_id: int | None = None
+    track_settlement: bool
+    is_active: bool
+    notes: str | None = None
+    created_at: datetime
+    windows: list[RecurringExpenseWindowResponse] = []
+
+
+class RecurringOccurrenceAction(BaseModel):
+    action: Literal["complete", "skip"]
+    occurrence_year: int
+    occurrence_month: int | None = Field(default=None, ge=1, le=12)
+    window_id: int | None = None
+    linked_bill_id: int | None = None
+    action_date: date | None = None
+    notes: str | None = None
+
+
+class RecurringOccurrenceLogResponse(ORMResponse):
+    id: int
+    rule_id: int
+    window_id: int | None = None
+    occurrence_year: int
+    occurrence_month: int | None = None
+    status: str
+    linked_bill_id: int | None = None
+    action_date: date
+    notes: str | None = None
+
+
+# Maintenance Tasks (To-Do)
+class MaintenanceTaskCreate(BaseModel):
+    building_id: int
+    apartment_id: int | None = None
+    title: str
+    description: str | None = None
+    priority: Literal["low", "normal", "high"] = "normal"
+    status: Literal["pending", "in_progress", "completed", "cancelled"] = "pending"
+    due_date: date | None = None
+    estimated_cost: Decimal | None = None
+
+
+class MaintenanceTaskUpdate(BaseModel):
+    apartment_id: int | None = None
+    title: str | None = None
+    description: str | None = None
+    priority: Literal["low", "normal", "high"] | None = None
+    status: Literal["pending", "in_progress", "completed", "cancelled"] | None = None
+    due_date: date | None = None
+    estimated_cost: Decimal | None = None
+    linked_bill_id: int | None = None
+
+
+class MaintenanceTaskResponse(ORMResponse):
+    id: int
+    building_id: int
+    apartment_id: int | None = None
+    title: str
+    description: str | None = None
+    priority: str
+    status: str
+    due_date: date | None = None
+    estimated_cost: Decimal | None = None
+    linked_bill_id: int | None = None
+    created_at: datetime
+    completed_at: datetime | None = None
+
+
+class MaintenanceTaskConvertToExpenseRequest(BaseModel):
+    bill_date: date
+    billing_year: int | None = None
+    billing_month: int | None = None
+    amount: Decimal = Field(..., ge=Decimal("0"))
+    description: str | None = None
+    shared_supply_id: int | None = None
+    allocation_target: Literal["profile", "apartments", "owner_only"] = "profile"
+    allocation_profile_id: int | None = None
+    apartment_split_mode: Literal["equal", "general_shares", "heating_shares", "custom"] | None = None
+    owner_apartment_id: int | None = None
+    target_apartment_ids: list[int] = []
+    include_in_monthly_sheet: bool | None = None
+    track_settlement: bool = False
+    payment_date: date | None = None
+
+
+# Departed Tenant Debts & Oil Departure Refund
+class DepartedDebtSettlementRequest(BaseModel):
+    lease_id: int
+    bill_id: int | None = None
+    amount: Decimal = Field(..., gt=Decimal("0"))
+    settlement_source: Literal["payment", "deposit_offset", "write_off"]
+    settlement_date: date | None = None
+    notes: str | None = None
+
+
+class OilDepartureRefundRequest(BaseModel):
+    lease_id: int
+    refund_amount: Decimal = Field(..., ge=Decimal("0"))
+    refund_date: date
+    notes: str | None = None
+
+
+class OilTankSharePreviewResponse(BaseModel):
+    building_id: int
+    apartment_id: int
+    apartment_name: str
+    active_lease_id: int | None = None
+    tenant_name: str
+    heating_shares: Decimal
+    total_heating_shares: Decimal
+    percentage: Decimal
+    remaining_liters: Decimal
+    price_per_liter: Decimal
+    remaining_value: Decimal
+    share_amount: Decimal
+    last_purchase_id: int | None = None
+    last_purchase_date: date | None = None
+    last_measurement_date: date | None = None
+
+
+class OilNewTenantParticipationRequest(BaseModel):
+    building_id: int
+    apartment_id: int
+    bill_date: date
+    billing_year: int | None = None
+    billing_month: int | None = None
+    remaining_liters: Decimal | None = None
+    price_per_liter: Decimal | None = None
+    amount: Decimal | None = Field(default=None, gt=Decimal("0"))
+    description: str | None = None
+    include_in_monthly_sheet: bool = False
+    notes: str | None = None
+
+
+class OilNewTenantParticipationResponse(BaseModel):
+    bill_id: int
+    building_id: int
+    apartment_id: int
+    shared_supply_id: int | None = None
+    billing_year: int
+    billing_month: int
+    description: str
+    amount: Decimal
+    track_settlement: bool
+    allocation_target: str
+    preview: OilTankSharePreviewResponse

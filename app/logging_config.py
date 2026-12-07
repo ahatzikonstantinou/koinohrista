@@ -1,3 +1,4 @@
+import os
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -5,9 +6,10 @@ from pathlib import Path
 from datetime import datetime, timezone
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-LOGS_DIR = PROJECT_ROOT / "logs"
+DATA_DIR = Path(os.getenv("KOINOHRISTA_DATA_DIR", str(PROJECT_ROOT)))
+LOGS_DIR = DATA_DIR / "logs"
+LOGS_DIR.mkdir(parents=True, exist_ok=True)
 LOG_FILE = LOGS_DIR / "app.log"
-
 
 class StructuredJsonFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:

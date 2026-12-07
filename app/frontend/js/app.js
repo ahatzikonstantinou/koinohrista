@@ -1,6 +1,9 @@
 import { appState } from './state.js';
 import { getGreekMonth } from './utils.js';
 import { initI18n, getLang, setLang, t, translateContainer, observeTranslations } from './i18n.js?v=2';
+import { getDashboardData, invalidateDashboardCache } from './api.js';
+
+const APP_BOOT_V = Date.now();
 
 // Κάνουμε διαθέσιμο το appState σε όλα τα views
 window.appState = appState;
@@ -9,16 +12,19 @@ window.AppState = appState;
 const routes = {
   episkopisi:  ['nav_episkopisi', 'episkopisi.html', './views/dashboard.js'],
   koina:       ['nav_koina', 'koina.html', './views/utilities_table.js'],
-  logariasmoi: ['nav_logariasmoi', 'logariasmoi.html', './views/bills.js'],
+  paroxes:     ['nav_paroxes', null, './views/shared_supplies.js'],
   pliromes:    ['nav_pliromes', 'pliromes.html', './views/payments.js'],
-  petrelaio:   ['nav_petrelaio', 'petrelaio.html', './views/oil.js'],
   enoikiastes: ['nav_enoikiastes', 'enoikiastes.html', './views/tenants.js'],
   koudounia:   ['nav_koudounia', 'koudounia.html', './views/doorbells.js'],
-  paroxes:     ['nav_paroxes', null, './views/shared_supplies.js'],
   schediasths: ['nav_schediasths', 'schediasths.html', './views/templates_editor.js'],
   excel:       ['nav_excel', 'excel.html', './views/import_excel.js'],
   odigos:      ['nav_odigos', 'odigos.html', './views/user_guide.js'],
   akinita:     ['nav_akinita', 'akinita.html', './views/properties.js'],
+};
+
+const routeRedirects = {
+  logariasmoi: '#/paroxes',
+  petrelaio: '#/paroxes',
 };
 
 const monthSelect = document.querySelector('#monthSelect');
@@ -53,16 +59,32 @@ drawerOverlay.addEventListener('click', () => setDrawer(false));
 document.querySelector('#moreButton').addEventListener('click', () => setDrawer(true));
 
 function currentRoute() {
-  const route = location.hash.replace(/^#\/|\/$/g, '').split('/')[0];
+  const hashPath = location.hash.split('?')[0];
+  const route = hashPath.replace(/^#\/|\/$/g, '').split('/')[0];
   return routes[route] ? route : 'episkopisi';
 }
 
 let activeCleanup = null;
+let routeGeneration = 0;
+let routeAbortController = null;
 
 async function loadRoute() {
+  const hashPath = location.hash.split('?')[0];
+  const rawRoute = hashPath.replace(/^#\/|\/$/g, '').split('/')[0];
+  if (routeRedirects[rawRoute]) {
+    location.replace(routeRedirects[rawRoute]);
+    return;
+  }
   const route = currentRoute();
   const [titleKey, fileName, modulePath] = routes[route];
   const title = t(titleKey);
+
+  const myGen = ++routeGeneration;
+  if (routeAbortController) {
+    routeAbortController.abort();
+  }
+  routeAbortController = new AbortController();
+  const { signal } = routeAbortController;
 
   if (typeof activeCleanup === 'function') {
     activeCleanup();
@@ -78,28 +100,38 @@ async function loadRoute() {
 
   try {
     // Φορτώνουμε προαιρετικά το HTML κέλυφος αν υπάρχει
-        if (fileName) {
-      const response = await fetch(`/js/views/${fileName}`, { cache: 'no-store' });
-      mainContent.innerHTML = response.ok ? await response.text() : '';
+    if (fileName) {
+      const response = await fetch(`/js/views/${fileName}`, { cache: 'no-store', signal });
+      if (myGen !== routeGeneration) return;
+      const html = response.ok ? await response.text() : '';
+      if (myGen !== routeGeneration) return;
+      mainContent.innerHTML = html;
     } else {
       mainContent.innerHTML = '';
     }
     translateContainer(mainContent);
 
     if (modulePath) {
-      const module = await import(`${modulePath}?v=${Date.now()}`);
+      const module = await import(`${modulePath}?v=${APP_BOOT_V}`);
+      if (myGen !== routeGeneration) return;
       const initializer = module.default || Object.values(module).find(fn => typeof fn === 'function');
       if (typeof initializer === 'function') {
-        const cleanup = await initializer(mainContent, { year: appState.year, month: appState.month });
+        const cleanup = await initializer(mainContent, { year: appState.year, month: appState.month, signal });
+        if (myGen !== routeGeneration) {
+          if (typeof cleanup === 'function') cleanup();
+          return;
+        }
         if (typeof cleanup === 'function') activeCleanup = cleanup;
       }
     }
 
+    if (myGen !== routeGeneration) return;
     updatePeriodLabels();
-    refreshHeaderKpis();
+    refreshHeaderKpis(false);
     mainContent.querySelectorAll('table').forEach(table => table.classList.add('responsive-table'));
     mainContent.focus({ preventScroll: true });
   } catch (error) {
+    if (error?.name === 'AbortError' || myGen !== routeGeneration) return;
     console.error(error);
     mainContent.innerHTML = `<section class="panel"><h1>${title}</h1><p class="empty">Σφάλμα φόρτωσης: ${error.message}</p></section>`;
   }
@@ -249,18 +281,16 @@ function renderHeaderKpis() {
   }).join('');
 }
 
-async function refreshHeaderKpis() {
+async function refreshHeaderKpis(force = true) {
   ensureHeaderKpiBar();
   try {
-    const r = await fetch(`/api/dashboard?year=${appState.year}&month=${appState.month}`, { cache: 'no-store' });
-    if (r.ok) {
-      latestDashboardData = await r.json();
-      renderHeaderKpis();
-    }
+    latestDashboardData = await getDashboardData(appState.year, appState.month, { force });
+    renderHeaderKpis();
   } catch (_) {}
 }
 
 window.refreshHeaderKpis = refreshHeaderKpis;
+window.getDashboardData = getDashboardData;
 
 function applyShellTranslations() {
   const brand = document.querySelector('.brand');
@@ -290,14 +320,14 @@ await initI18n();
 observeTranslations(document.body);
 syncPeriodControls();
 applyShellTranslations();
-refreshHeaderKpis();
+refreshHeaderKpis(false);
 
-window.addEventListener('hashchange', () => { loadRoute(); refreshHeaderKpis(); });
+window.addEventListener('hashchange', () => { loadRoute(); });
 window.addEventListener('periodChanged', () => {
+  invalidateDashboardCache();
   syncPeriodControls();
   updatePeriodLabels();
   loadRoute();
-  refreshHeaderKpis();
 });
 window.addEventListener('langChanged', () => {
   applyShellTranslations();

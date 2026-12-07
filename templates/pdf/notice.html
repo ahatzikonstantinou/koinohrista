@@ -47,6 +47,15 @@
       {% endfor %}
       </tbody>
     </table>
+  {% elif supply_charges is defined and supply_charges %}
+    <table class="utilities">
+      <thead><tr><th>Παροχή / Δαπάνη</th><th style="text-align:right">Ποσό (€)</th></tr></thead>
+      <tbody>
+      {% for ch in supply_charges %}
+        <tr><td>{{ ch.supply_name or ch.description or ch.name or '' }}</td><td style="text-align:right" class="payable">{{ ch.tenant_charge or ch.amount or '' }}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
   {% endif %}
 
   <div class="total">Σύνολο προς πληρωμή: {{ amount or '' }}</div>

@@ -1,4 +1,4 @@
-async function request(path, options = {}) {
+export async function request(path, options = {}) {
   const response = await fetch(path, options);
   if (!response.ok) {
     let message = `HTTP ${response.status}`;
@@ -11,38 +11,85 @@ async function request(path, options = {}) {
   return response;
 }
 
-export async function getJSON(path) {
-  const response = await request(path, { headers: { Accept: 'application/json' } });
-  return response.json();
+const DASHBOARD_CACHE_TTL_MS = 3000;
+const dashboardCache = new Map();
+const dashboardInFlight = new Map();
+
+function createAbortError() {
+  try {
+    return new DOMException('Aborted', 'AbortError');
+  } catch {
+    const err = new Error('Aborted');
+    err.name = 'AbortError';
+    return err;
+  }
 }
 
-export async function postJSON(path, data) {
-  const response = await request(path, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify(data)
+function withAbortSignal(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(createAbortError());
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(createAbortError());
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
   });
-  if (response.status === 204) return null;
-  return response.json();
 }
 
-export async function openPDF(path) {
-  const response = await request(path);
-  const blob = await response.blob();
-  const url = URL.createObjectURL(blob);
-  window.open(url, '_blank', 'noopener');
-  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+export function invalidateDashboardCache() {
+  dashboardCache.clear();
+  dashboardInFlight.clear();
 }
 
-export async function downloadPDF(path, filename = 'document.pdf') {
-  const response = await request(path);
-  const blob = await response.blob();
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  document.body.append(link);
-  link.click();
-  link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+export async function getDashboardData(year, month, { force = false, signal } = {}) {
+  if (signal?.aborted) throw createAbortError();
+  const key = `${year}-${month}`;
+
+  if (force) {
+    dashboardCache.delete(key);
+    dashboardInFlight.delete(key);
+  } else {
+    const cached = dashboardCache.get(key);
+    if (cached && Date.now() - cached.ts < DASHBOARD_CACHE_TTL_MS) {
+      return cached.data;
+    }
+    const inFlight = dashboardInFlight.get(key);
+    if (inFlight) {
+      return withAbortSignal(inFlight, signal);
+    }
+  }
+
+  const fetchPromise = (async () => {
+    const res = await fetch(`/api/dashboard?year=${encodeURIComponent(year)}&month=${encodeURIComponent(month)}`, {
+      cache: 'no-store',
+    });
+    if (!res.ok) {
+      let message = `HTTP ${res.status}`;
+      try {
+        const body = await res.json();
+        message = body.detail || body.message || message;
+      } catch {}
+      throw new Error(message);
+    }
+    const data = await res.json();
+    dashboardCache.set(key, { data, ts: Date.now() });
+    return data;
+  })();
+
+  dashboardInFlight.set(key, fetchPromise);
+  fetchPromise.finally(() => {
+    if (dashboardInFlight.get(key) === fetchPromise) {
+      dashboardInFlight.delete(key);
+    }
+  });
+
+  return withAbortSignal(fetchPromise, signal);
 }

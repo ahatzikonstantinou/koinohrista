@@ -1,6 +1,6 @@
 # Κεφάλαιο 5: Εισαγωγή Δεδομένων από Excel/Calc (Migration) & Οδηγός Χρήσης Εφαρμογής
 
-[← Προηγούμενο: Κεφάλαιο 4 — Frontend UI/UX & Εκτυπώσεις PDF](04_frontend_ui_and_pdf.md) | [↑ Επιστροφή στον Πίνακα Περιεχομένων](koinohrista.md)
+[← Προηγούμενο: Κεφάλαιο 4 — Frontend UI/UX & Εκτυπώσεις PDF](04_frontend_ui_and_pdf.md) | [↑ Επιστροφή στον Πίνακα Περιεχομένων](koinohrista.md) | [Επόμενο: Open Banking →](06_Open_Banking.md)
 
 ---
 

@@ -1,4 +1,7 @@
-/* Πίνακας κοινοχρήστων Ευδόξου — Vanilla JS ES module (100% ταύτιση με Excel) */
+/* Πίνακας κοινοχρήστων — Vanilla JS ES module (Carryover & Ενιαίες Δαπάνες) */
+import { t } from '../i18n.js?v=2';
+import { escapeHTML } from '../utils.js';
+import { getDashboardData } from '../api.js';
 
 const fmt = new Intl.NumberFormat('el-GR', { style: 'currency', currency: 'EUR' });
 
@@ -8,6 +11,14 @@ function money(value, blankIfZero = false) {
   if (!Number.isFinite(n)) return '—';
   if (blankIfZero && Math.abs(n) < 0.005) return '';
   return fmt.format(n);
+}
+
+function formatSignedBalance(value, blankIfZero = false) {
+  const n = Number(value || 0);
+  if (!Number.isFinite(n)) return { text: '—', cls: '' };
+  if (Math.abs(n) < 0.005) return { text: blankIfZero ? '' : money(0), cls: '' };
+  if (n > 0.005) return { text: `+${money(n)}`, cls: 'bal-debt' };
+  return { text: `−${money(Math.abs(n))}`, cls: 'bal-credit' };
 }
 
 function formatDate(d) {
@@ -40,7 +51,8 @@ function addUtilitiesStyles() {
     .util-table td.num, .util-table th.num { text-align: right; font-variant-numeric: tabular-nums; }
     .util-table td.center { text-align: center; }
     .util-table td.bold { font-weight: 700; }
-    .util-table td.neg { color: #b91c1c; }
+    .util-table td.bal-debt { color: #b91c1c; font-weight: 600; }
+    .util-table td.bal-credit { color: #15803d; font-weight: 600; }
     .util-table td.muted-owner { color: #94a3b8; }
     .util-table td.pay-col { background: #5b7bb2; color: #fff; }
     .util-bills-table { border-collapse: collapse; width: 100%; max-width: 720px; font-size: 0.87rem; }
@@ -58,20 +70,30 @@ export async function renderUtilitiesTable(container = document.querySelector('#
   const p = period(detail);
   container.replaceChildren();
 
+  const [dash, purchasesData] = await Promise.all([
+    getDashboardData(p.year, p.month, { signal: detail?.signal }).catch(() => ({ apartments: [] })),
+    api('/api/oil/purchases').catch(() => []),
+  ]);
+  if (detail?.signal?.aborted) return;
+  const evdoxouApt = (dash.apartments || []).find((a) => a.includes_utilities !== false) || (dash.apartments || [])[0];
+  const buildingId = evdoxouApt?.building_id || 1;
+  const buildingTitle = evdoxouApt?.building_name || '';
+  const dashMap = new Map((dash.apartments || []).map((a) => [Number(a.apartment_id), a]));
+
   const header = document.createElement('div');
   header.className = 'page-header';
-  header.innerHTML = `<div><h1>Πίνακας Κοινοχρήστων — Ευδόξου 26</h1><span class="period-label" data-period-label></span></div>`;
+  header.innerHTML = `<div><h1>${escapeHTML(t('util_page_title'))}${buildingTitle ? ` — ${escapeHTML(buildingTitle)}` : ''}</h1><span class="period-label" data-period-label></span></div>`;
   const pdf = document.createElement('button');
   pdf.type = 'button';
   pdf.className = 'btn';
-  pdf.textContent = 'PDF Πίνακας Κοινοχρήστων';
+  pdf.textContent = t('util_pdf_btn');
   header.append(pdf);
 
   const settings = document.createElement('fieldset');
   settings.className = 'toolbar utilities-oil-setting';
-  settings.innerHTML = `<legend>Αγορά πετρελαίου που ενσωματώνεται στον μήνα (προαιρετικό)</legend>`;
+  settings.innerHTML = `<legend>${escapeHTML(t('util_oil_legend'))}</legend>`;
   const purchaseSelect = document.createElement('select');
-  purchaseSelect.setAttribute('aria-label', 'Αγορά πετρελαίου');
+  purchaseSelect.setAttribute('aria-label', t('util_oil_aria'));
   settings.append(purchaseSelect);
 
   const mainTableWrap = document.createElement('div');
@@ -81,32 +103,21 @@ export async function renderUtilitiesTable(container = document.querySelector('#
   const notesDiv = document.createElement('div');
   notesDiv.className = 'util-notes';
   notesDiv.innerHTML = `
-    <p><strong>Επεξήγηση:</strong><br>Το ποσό που πληρώνει ο κάθε ένοικος είναι σημειωμένο με έντονη εκτύπωση</p>
-    <p id="oil-price-note" hidden><strong>Σημείωση:</strong><br>Ενδέχεται την ημέρα της παραλαβής του πετρελαίου η τιμή του να έχει αλλάξει</p>
+    <p><strong>${escapeHTML(t('util_explain_title'))}:</strong><br>${escapeHTML(t('util_explain_body'))}</p>
+    <p id="oil-price-note" hidden><strong>${escapeHTML(t('util_note_title'))}:</strong><br>${escapeHTML(t('util_oil_price_note'))}</p>
   `;
 
   container.append(header, settings, mainTableWrap, billsTableWrap, notesDiv);
 
-  const [dash, purchasesData] = await Promise.all([
-    api(`/api/dashboard?year=${p.year}&month=${p.month}`).catch(() => ({ apartments: [] })),
-    api('/api/oil/purchases').catch(() => []),
-  ]);
-  const evdoxouApt = (dash.apartments || []).find((a) => a.building_name === 'Ευδόξου 26') || (dash.apartments || [])[0];
-  const buildingId = evdoxouApt?.building_id || 1;
-  const dashMap = new Map((dash.apartments || []).map((a) => [Number(a.apartment_id), a]));
-
   const purchases = Array.isArray(purchasesData) ? purchasesData : (purchasesData.purchases || []);
-  purchaseSelect.innerHTML = '<option value="">— Καμία αγορά πετρελαίου —</option>';
+  purchaseSelect.innerHTML = `<option value="">${escapeHTML(t('util_oil_none'))}</option>`;
   purchases.forEach((item) => {
-    const label = `${formatDate(item.purchase_date)} — Πετρέλαιο ${Number(item.liters || 0)} λίτρα (${Number(item.price_per_liter || 0).toFixed(2)} €/λ)`;
+    const label = `${formatDate(item.purchase_date)} — ${t('util_col_oil')} ${Number(item.liters || 0)} ${t('util_liters_unit')} (${Number(item.price_per_liter || 0).toFixed(2)} ${t('util_eur_per_liter')})`;
     purchaseSelect.add(new Option(label, String(item.id)));
   });
 
-    async function loadBuilding() {
-    const [sheet, bills] = await Promise.all([
-      api(`/api/utilities/sheet?building_id=${buildingId}&year=${p.year}&month=${p.month}`),
-      api(`/api/bills?building_id=${buildingId}&year=${p.year}&month=${p.month}`),
-    ]);
+  async function loadBuilding() {
+    const sheet = await api(`/api/utilities/sheet?building_id=${buildingId}&year=${p.year}&month=${p.month}`);
     const incOil = sheet.included_oil_purchase || null;
     purchaseSelect.value = incOil ? String(incOil.id) : '';
     const hasOilCol = Boolean(incOil);
@@ -118,15 +129,15 @@ export async function renderUtilitiesTable(container = document.querySelector('#
       <table class="responsive-table util-table">
         <thead>
           <tr>
-            <th colspan="2">Διαμέρισμα</th>
-            <th>Από προηγούμενο μήνα</th>
-            ${hasOilCol ? '<th>Πετρέλαιο</th>' : ''}
-            <th>Κοινόχρηστα</th>
-            <th>Σύνολο</th>
-            <th>Πλήρωσε</th>
-            <th>Ημερομηνία πληρωμής ενοικίου</th>
-            <th>Ημερομηνία πληρωμής κοινοχρήστων</th>
-            <th>Υπόλοιπο για επόμενο μήνα</th>
+            <th colspan="2">${escapeHTML(t('ss_mini_apt'))}</th>
+            <th>${escapeHTML(t('util_col_prev_bal'))}</th>
+            ${hasOilCol ? `<th>${escapeHTML(t('util_col_oil'))}</th>` : ''}
+            <th>${escapeHTML(t('util_col_utilities'))}</th>
+            <th>${escapeHTML(t('util_col_payable'))}</th>
+            <th>${escapeHTML(t('util_col_paid'))}</th>
+            <th>${escapeHTML(t('util_col_rent_date'))}</th>
+            <th>${escapeHTML(t('util_col_util_date'))}</th>
+            <th>${escapeHTML(t('util_col_new_bal'))}</th>
           </tr>
         </thead>
         <tbody>
@@ -134,35 +145,50 @@ export async function renderUtilitiesTable(container = document.querySelector('#
             const dInfo = dashMap.get(Number(r.apartment_id)) || {};
             const isClosed = r.status === 'Κ';
             const isMuted = isClosed || Boolean(dInfo.is_owner_occupied);
-            const aptLabel = isClosed ? `${r.apartment_name} (κλειστό)` : r.apartment_name;
+            const aptLabel = isClosed ? `${r.apartment_name} (${t('util_apt_closed')})` : r.apartment_name;
             const prev = Number(r.previous_balance || 0);
+            const prevFmt = formatSignedBalance(prev, true);
             const oilBal = Number(r.oil_purchase_balance || 0);
             const utilOnly = Number(r.general_tenant_charge || 0) + Number(r.heating_tenant_charge || 0) + Number(r.general_owner_charge || 0) + Number(r.heating_owner_charge || 0);
+            const supplyTip = (r.supply_charges || [])
+              .map((sc) => `${sc.supply_name}: ${money(Number(sc.tenant_charge || 0) + Number(sc.owner_charge || 0))}`)
+              .join(' | ');
             const total = prev + utilOnly + (hasOilCol ? oilBal : 0);
+            const totalCls = total < -0.005 ? 'bal-credit' : '';
             const paid = Number(r.paid_amount || 0);
             const nextBal = Number(r.next_month_balance || 0);
+            const nextFmt = formatSignedBalance(nextBal, false);
+            const nextCls = isMuted ? 'muted-owner' : nextFmt.cls;
             const utilDate = (r.payment_dates && r.payment_dates.length) ? formatDate(r.payment_dates[r.payment_dates.length - 1]) : '';
             return `
               <tr>
-                <td>${aptLabel}</td>
-                <td>${r.tenant_name || '—'}</td>
-                <td class="num ${prev < -0.005 ? 'neg' : ''}">${money(prev, true)}</td>
+                <td>${escapeHTML(aptLabel)}</td>
+                <td>${escapeHTML(r.tenant_name || '—')}</td>
+                <td class="num ${prevFmt.cls}">${prevFmt.text}</td>
                 ${hasOilCol ? `<td class="num">${money(oilBal, true)}</td>` : ''}
-                <td class="num">${money(utilOnly)}</td>
-                <td class="num bold ${total < -0.005 ? 'neg' : ''}">${money(total)}</td>
+                <td class="num" title="${escapeHTML(supplyTip)}">${money(utilOnly)}</td>
+                <td class="num bold ${totalCls}">${money(total)}</td>
                 <td class="num pay-col">${isMuted && paid === 0 ? '' : money(paid)}</td>
                 <td class="center pay-col">${dInfo.rent_payment_date || ''}</td>
                 <td class="center pay-col">${utilDate}</td>
-                <td class="num ${isMuted ? 'muted-owner' : (nextBal < -0.005 ? 'neg' : '')}">${money(nextBal)}</td>
+                <td class="num ${nextCls}">${isMuted ? money(nextBal) : nextFmt.text}</td>
               </tr>`;
           }).join('')}
         </tbody>
       </table>`;
 
-    const billRows = (bills || []).map((b) => `<tr><td>${b.description}</td><td>${formatDate(b.bill_date)}</td><td class="amt">${money(b.amount)}</td></tr>`).join('');
-    const oilRow = hasOilCol ? `<tr><td>Πετρέλαιο ${Number(incOil.liters)} λίτρα</td><td>${formatDate(incOil.purchase_date)}</td><td class="amt">${money(incOil.total_cost)}</td></tr>` : '';
-    const grandTotal = (bills || []).reduce((s, b) => s + Number(b.amount || 0), 0) + (hasOilCol ? Number(incOil.total_cost || 0) : 0);
-    billsTableWrap.innerHTML = `<table class="util-bills-table"><tbody>${oilRow}${billRows}<tr class="total-row"><td>Σύνολο</td><td></td><td class="amt">${money(grandTotal)}</td></tr></tbody></table>`;
+    const supplyBreakdown = Array.isArray(sheet.supply_breakdown) ? sheet.supply_breakdown : [];
+    const oilRow = hasOilCol
+      ? `<tr><td>${escapeHTML(t('util_col_oil'))} ${Number(incOil.liters)} ${escapeHTML(t('util_liters_unit'))}</td><td>${formatDate(incOil.purchase_date)}</td><td class="amt">${money(incOil.total_cost)}</td></tr>`
+      : '';
+    let expensesSum = 0;
+    const billRows = supplyBreakdown.map((s) => {
+      const amt = Number(s.total_amount || 0);
+      expensesSum += amt;
+      return `<tr><td>${escapeHTML(s.supply_name)}</td><td>${String(p.month).padStart(2, '0')}/${p.year}</td><td class="amt">${money(amt)}</td></tr>`;
+    }).join('');
+    const grandTotal = expensesSum + (hasOilCol ? Number(incOil.total_cost || 0) : 0);
+    billsTableWrap.innerHTML = `<table class="util-bills-table"><tbody>${oilRow}${billRows}<tr class="total-row"><td>${escapeHTML(t('util_total_label'))}</td><td></td><td class="amt">${money(grandTotal)}</td></tr></tbody></table>`;
   }
 
   purchaseSelect.addEventListener('change', async () => {
@@ -171,6 +197,7 @@ export async function renderUtilitiesTable(container = document.querySelector('#
       body: JSON.stringify({ building_id: buildingId, billing_year: p.year, billing_month: p.month, included_oil_purchase_id: purchaseSelect.value ? Number(purchaseSelect.value) : null }),
     });
     await loadBuilding();
+    window.refreshHeaderKpis?.(true);
   });
 
   pdf.addEventListener('click', () => window.open(`/api/pdf/utilities-table?building_id=${buildingId}&year=${p.year}&month=${p.month}`, '_blank', 'noopener'));

@@ -48,3 +48,52 @@
    - Τα βοηθητικά φύλλα `Sheet1` και `Sheet2`, καθώς και όλες οι στήλες `Helper` του αρχικού υπολογιστικού φύλλου, **δεν** αποθηκεύονται στη βάση δεδομένων και **δεν** εμφανίζονται στο UI. Όλοι οι ενδιάμεσοι υπολογισμοί εκτελούνται δυναμικά στο Python Calculation Engine.
 4. **Προσαρμόσιμα Πρότυπα Εκτύπωσης (Placeholders):**
    - Η **Απόδειξη Είσπραξης** (`receipt`) και η **Ειδοποίηση Κοινοχρήστων** (`notice`) είναι δύο ξεχωριστά παραμετροποιήσιμα πρότυπα που επεξεργάζεται ο χρήστης μέσω placeholders (`{{...}}`) και παράγονται σε PDF ανά ένοικο.
+
+---
+
+## Κανόνες Περιβάλλοντος & Stack (Windows Dev -> Raspberry Pi 4 Prod)
+- **Stack:** Python 3, FastAPI, Uvicorn, SQLite3, Vanilla JS (ES6+), HTML5, CSS3.
+- **Διαδρομές Αρχείων (Paths):** Να χρησιμοποιείται πάντα το `pathlib.Path` (`Path(__file__).resolve().parent`) ώστε τα paths να λειτουργούν πανομοιότυπα στα Windows και μέσω `systemd` στο Raspberry Pi OS (ARM64).
+- **FastAPI + SQLite:** Να χρησιμοποιούνται κανονικά `def` endpoints (όχι `async def`) για σύγχρονες κλήσεις `sqlite3`, ώστε το FastAPI να τις εκτελεί σε threadpool χωρίς να μπλοκάρει το event loop. Να τηρείται το WAL mode και τα busy timeouts.
+- **Βιβλιοθήκες:** Προτίμηση σε pure-Python βιβλιοθήκες· αποφυγή βαριών C-extensions που αργούν να γίνουν compile σε ARM.
+
+---
+
+## Κανόνες Οικονομίας Tokens & Context
+- **Πρώτα το `ARCHITECTURE.md`:** Να διαβάζεται πάντα πρώτα ο χάρτης `ARCHITECTURE.md` πριν από οποιαδήποτε αναζήτηση στον κώδικα.
+- **Στοχευμένη Ανάγνωση:** Να μην διαβάζονται ολόκληρα αρχεία 500+ γραμμών όταν αρκεί η αναζήτηση συμβόλων (symbol search) ή συγκεκριμένο εύρος γραμμών.
+- **Συγχρονισμός Full-Stack:** Όταν τροποποιείται ένα FastAPI endpoint ή ένας πίνακας SQLite, να ενημερώνονται στο ίδιο βήμα και οι αντίστοιχες κλήσεις `fetch()` στη Vanilla JS και οι επιλογείς (selectors) στην HTML.
+- **Εξαιρέσεις:** Να μην σκανάρονται ποτέ οι φάκελοι `.venv/`, `__pycache__/`, `.git/` ή τα binary αρχεία `.sqlite`.
+- **Για επιχειρησιακούς κανόνες και μαθηματικούς τύπους** συμβουλεύσου πρώτα το ARCHITECTURE.md για να δεις σε ποιο κεφάλαιο 01_*.md–06_*.md βρίσκονται"
+- **Υποχρεωτική Ενημέρωση `PROGRESS.md`:** Στο τέλος κάθε ολοκληρωμένου βήματος, να ενημερώνεται υποχρεωτικά το `PROGRESS.md` (τσεκάροντας τα ολοκληρωμένα tasks `[x]`, καταγράφοντας τα τροποποιημένα αρχεία και το ακριβές σημείο εκκίνησης για το επόμενο βήμα), ώστε κάθε νέο chat να συνεχίζει αυτόνομα.
+
+---
+
+## Κανόνες εργασίας
+- **Υποχρεωτική Ενημέρωση `ARCHITECTURE.md`:** Να ενημερώνεται το ARCHITECTURE.md όποτε προστίθενται, διαγράφονται ή μετονομάζονται αρχεία, πίνακες ή API endpoints"
+- **Αρχειοθέτηση Πλάνων:** Κάθε φορά που δημιουργείται ένα νέο πλάνο εργασιών στο `PROGRESS.md`, να αποθηκεύεται αυτόματα και ένα αμετάβλητο αντίγραφο ιστορικού στον φάκελο `docs/plans/` (π.χ. `docs/plans/PROGRESS_YYYYMMDD_<θέμα>.md`), ο οποίος εξαιρείται από το αυτόματο scan.
+
+---
+
+## Κανόνες Μεγέθους & Διάσπασης Αρχείων (Cohesion vs Fragmentation)
+- **Soft Limit (~400–500 γραμμές):** Κάθε ενεργό αρχείο λογικής (`.py` router/service/engine ή `.js` view) πρέπει να στοχεύει κάτω από ~450 γραμμές. Αν ξεπεράσει τις ~500 γραμμές, αξιολογείται διάσπαση με βάση τη λειτουργική συνοχή (cohesion).
+- **Εξαιρέσεις (Μη Διάσπαση για Γραμμές):** Δηλωτικά/συγκεντρωτικά αρχεία χωρίς πολύπλοκη διακλαδωμένη λογική — όπως `models.py`, `schemas.py`, `export.py`, `style.css` και τα λεξικά `locales/*.json` — **δεν** διασπώνται τεχνητά μόνο λόγω μεγέθους.
+- **Μονόδρομο DAG & Facade Re-exports:** Όταν ένα module διασπάται σε πακέτο ή υπο-modules, οι εξαρτήσεις πρέπει να σχηματίζουν μονόδρομο γράφο (χωρίς circular imports) και το κεντρικό entry module να διατηρεί re-exports για συμβατότητα των υπαρχόντων imports.
+- **Αποφυγή Micro-fragmentation:** Προτιμώνται 2–4 συνεκτικά modules ανά domain αντί για πολλά μικρά αρχεία (< 80 γραμμές) που αυξάνουν το κόστος πλοήγησης.
+
+---
+
+## Κανόνες Διεθνοποίησης (i18n — `el.json` & `en.json`)
+- **Απαγόρευση Hardcoded Κειμένων:** Απαγορεύεται οποιοδήποτε ορατό κείμενο διεπαφής (ετικέτες, κουμπιά, τίτλοι, tooltips, μηνύματα σφαλμάτων/επιτυχίας, placeholders) να γράφεται απευθείας μέσα σε `.html` ή `.js` αρχεία. Όλα τα λεκτικά πρέπει να αντλούνται μέσω κλειδιών μετάφρασης (`data-i18n` / `t('...')`).
+- **Υποχρεωτική Ενημέρωση ΚΑΙ των Δύο Λεξικών:** Κάθε προσθήκη, αλλαγή ή διαγραφή κειμένου στο UI πρέπει να ενημερώνει **ταυτόχρονα** ΚΑΙ το `app/frontend/locales/el.json` ΚΑΙ το `app/frontend/locales/en.json` με ακριβώς τα ίδια κλειδιά.
+- **Καθαρισμός Άχρηστων Κλειδιών:** Όταν καταργείται ένα στοιχείο UI κατά το redesign, να διαγράφονται τα αντίστοιχα κλειδιά και από τα δύο αρχεία `.json`.
+
+---
+
+## Testing Rules (Strict)
+- **Python Executable:** ALWAYS run pytest using `python3.10.exe -m pytest -v` (NEVER `python -m pytest` or bare `pytest`).
+- **Per-Step Testing:** At the end of each `/step`, DO NOT run the entire test suite during multi-step refactors. Instead:
+  1. Update existing tests ONLY for the modules modified in the current step.
+  2. Write new unit/integration tests covering any new endpoints, schemas, or business logic created in the current step.
+  3. Run ONLY the targeted test file(s) for the current step (e.g., `python3.10.exe -m pytest tests/test_<module>.py -v`) and ensure they pass before marking the step complete.
+- **Full Suite:** Run the full test suite (`python3.10.exe -m pytest -v`) only at the final step of a plan or when explicitly requested.

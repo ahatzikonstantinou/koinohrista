@@ -28,10 +28,6 @@ function addDoorbellStyles() {
     .db-controls label { display:flex; flex-direction:column; gap:4px; font-size:0.85rem; }
     .db-controls input[type="number"], .db-controls select { width:100%; box-sizing:border-box; }
     .db-chk-wrap { flex-direction:row !important; align-items:center !important; gap:8px !important; padding-bottom:6px; cursor:pointer; }
-    .db-table { border-collapse:collapse; width:100%; font-size:0.85rem; }
-    .db-table th, .db-table td { border:1px solid #cbd5e1; padding:6px 8px; vertical-align:middle; }
-    .db-table thead th { background:#2a6099; color:#fff; font-weight:600; }
-    .db-readonly { background:#e2e8f0; color:#1e293b; }
     .db-style-cell { display:flex; gap:6px; align-items:center; white-space:nowrap; }
     .db-style-cell select { width:125px; padding:4px 6px; font-size:0.82rem; }
     .db-style-cell input[type="number"] { width:62px; padding:4px 6px; font-size:0.82rem; }
@@ -84,7 +80,7 @@ export async function initDoorbells(container = document.querySelector('#mainCon
       </div>
 
       <div style="overflow-x:auto">
-        <table class="responsive-table db-table" id="db-table">
+        <table class="responsive-table data-table" id="db-table">
           <thead><tr>
             <th style="width:74px;text-align:center"><label style="cursor:pointer;display:inline-flex;align-items:center;gap:4px;margin:0"><input type="checkbox" id="db-check-all" checked> Εκτύπωση</label></th>
             <th>Όνομα</th><th>Επιπλέον όνομα</th><th>Συνολικό όνομα</th><th>Όροφος</th>
@@ -162,10 +158,10 @@ export async function initDoorbells(container = document.querySelector('#mainCon
       const checked = isRowSelected(r), st = getRowStyle(r.id);
       return `<tr data-id="${r.id}" style="${checked ? '' : 'opacity:0.55'}">
         <td style="text-align:center"><input type="checkbox" class="db-row-chk" data-id="${r.id}" ${checked ? 'checked' : ''}></td>
-        <td class="db-readonly">${escapeHtml(r.primary_name) || '<span class="muted">(Κλειστό)</span>'}</td>
+        <td>${escapeHtml(r.primary_name) || '<span class="muted">(Κλειστό)</span>'}</td>
         <td><input type="text" class="db-extra-input" data-id="${r.id}" value="${escapeHtml(r.extra_doorbell_name)}" placeholder="π.χ. 2ο όνομα..."></td>
-        <td class="db-readonly">${escapeHtml(r.full_name).replaceAll('\n', '<br>')}</td>
-        <td class="db-readonly">${escapeHtml(r.apartment_name)}</td>
+        <td>${escapeHtml(r.full_name).replaceAll('\n', '<br>')}</td>
+        <td>${escapeHtml(r.apartment_name)}</td>
         <td><div class="db-style-cell">
           <select class="db-row-ff" data-id="${r.id}">${fonts.map((f) => `<option value="${f}" ${f === st.font_family ? 'selected' : ''}>${f}</option>`).join('')}</select>
           <input type="number" class="db-row-pt" data-id="${r.id}" min="5" max="24" step="0.5" value="${st.font_pt}">

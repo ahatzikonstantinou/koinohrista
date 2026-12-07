@@ -1,4 +1,5 @@
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 import os
 from pathlib import Path
 import re
@@ -15,7 +16,20 @@ from pydantic import BaseModel
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app.calculator import (
+    _decimal,
+    _money,
+    calculate_monthly_utilities,
+    recalculate_apartment_allocations,
+)
 from app.database import get_db
+from app.models.models import (
+    PaymentBillAllocation,
+    SharedSupply,
+    SharedSupplyBill,
+    TenantPayment,
+)
+from app.schemas import PaymentPinInput
 
 router = APIRouter(prefix="/api/banking", tags=["open-banking"])
 
@@ -52,41 +66,139 @@ def _normalize_text(val: str | None) -> str:
     return re.sub(r"\s+", " ", no_accents.upper())
 
 
+_UTILITY_KEYWORDS = (
+    "ΚΟΙΝ", "KOIN", "UTILITIES", "ΠΕΤΡΕΛ", "OIL", "ΘΕΡΜΑΝ",
+    "ΑΕΡΙΟ", "ΦΥΣΙΚΟ", "GAS", "ΝΕΡΟ", "WATER", "ΡΕΥΜΑ", "ΔΕΗ", "ΕΥΔΑΠ", "ΠΑΡΟΧ",
+)
+_RENT_KEYWORDS = ("ΕΝΟΙΚ", "ENOIK", "ΜΙΣΘΩ", "RENT")
+
+
+def _name_matches(full_name: str | None, text_norm: str) -> bool:
+    norm = _normalize_text(full_name)
+    if not norm or not text_norm:
+        return False
+    tokens = [tok for tok in re.split(r"[\s\-_/.,]+", norm) if len(tok) > 2]
+    return any(tok in text_norm for tok in tokens)
+
+
+def _apt_matches(apt_name: str | None, rem_norm: str) -> bool:
+    norm = _normalize_text(apt_name)
+    if not norm or not rem_norm:
+        return False
+    pattern = rf"(?<![A-ZΑ-Ω0-9]){re.escape(norm)}(?![A-ZΑ-Ω0-9])"
+    return bool(re.search(pattern, rem_norm))
+
+
 def match_incoming_transaction(db: Session, amount: float, remittance: str, debtor: str, booking_date: str) -> dict[str, Any]:
-    """Αντιστοιχίζει εισερχόμενο έμβασμα με Ενοίκιο ή Κοινόχρηστα."""
+    """Αντιστοιχίζει εισερχόμενο έμβασμα με Ενοίκιο ή Κοινόχρηστα χωρίς κωδικούς RENT-/KOIN-."""
     rem_norm = _normalize_text(remittance)
     deb_norm = _normalize_text(debtor)
+    combined_norm = f"{deb_norm} {rem_norm}".strip()
     dt = datetime.strptime(booking_date[:10], "%Y-%m-%d")
 
-    rent_match = re.search(r"RENT-B\d+-A(\d+)-\d+", rem_norm)
-    if rent_match:
-        return {"type": "rent", "apartment_id": int(rent_match.group(1)), "year": dt.year, "month": dt.month, "score": 100}
+    has_util_kw = any(kw in rem_norm for kw in _UTILITY_KEYWORDS)
+    has_rent_kw = any(kw in rem_norm for kw in _RENT_KEYWORDS)
 
-    koin_match = re.search(r"KOIN-B\d+-A(\d+)-(\d{2})(\d{2})", rem_norm)
-    if koin_match:
-        return {
-            "type": "utilities",
-            "apartment_id": int(koin_match.group(1)),
-            "year": 2000 + int(koin_match.group(2)),
-            "month": int(koin_match.group(3)),
-            "score": 100,
-        }
-
+    apartments = db.execute(text("SELECT id, building_id, name, owner_name FROM apartments")).fetchall()
     leases = db.execute(text(
-        "SELECT apartment_id, tenant_name, monthly_rent FROM leases WHERE end_date IS NULL OR end_date >= :bd"
+        "SELECT apartment_id, tenant_name, monthly_rent FROM leases WHERE end_date IS NULL OR end_date >= :bd ORDER BY start_date DESC"
     ), {"bd": booking_date[:10]}).fetchall()
 
+    lease_by_apt: dict[int, tuple[str, float]] = {}
     for apt_id, tenant_name, m_rent in leases:
-        t_last = _normalize_text(tenant_name).split(" ")[0]
-        name_hit = bool(t_last and len(t_last) > 2 and (t_last in deb_norm or t_last in rem_norm))
-        rent_hit = abs(float(m_rent or 0) - amount) < 0.05
-        if name_hit and rent_hit:
-            return {"type": "rent", "apartment_id": apt_id, "year": dt.year, "month": dt.month, "score": 85}
-        if name_hit:
-            m_type = "utilities" if ("ΚΟΙΝ" in rem_norm or "KOIN" in rem_norm) else "rent"
-            return {"type": m_type, "apartment_id": apt_id, "year": dt.year, "month": dt.month, "score": 65}
+        if int(apt_id) not in lease_by_apt:
+            lease_by_apt[int(apt_id)] = (tenant_name or "", float(m_rent or 0))
 
-    return {"type": None, "apartment_id": None, "year": dt.year, "month": dt.month, "score": 0}
+    # Προϋπολογισμός υπολοίπων κοινοχρήστων ανά κτήριο για τον μήνα της συναλλαγής
+    util_balances_by_apt: dict[int, list[float]] = {}
+    building_ids = {int(row[1]) for row in apartments if row[1] is not None}
+    for bid in building_ids:
+        try:
+            sheet = calculate_monthly_utilities(db, bid, dt.year, dt.month)
+            for r in sheet.get("apartments", []):
+                aid = int(r["apartment_id"])
+                vals: list[float] = []
+                next_bal = float(r.get("next_month_balance", 0) or 0)
+                total_due = (
+                    float(r.get("general_tenant_charge", 0) or 0)
+                    + float(r.get("heating_tenant_charge", 0) or 0)
+                    + float(r.get("previous_balance", 0) or 0)
+                )
+                if next_bal > 0.01:
+                    vals.append(next_bal)
+                if total_due > 0.01:
+                    vals.append(total_due)
+                util_balances_by_apt[aid] = vals
+        except Exception:
+            continue
+
+    # Ανεξόφλητο πετρέλαιο ανά διαμέρισμα
+    oil_alloc_map = {
+        int(r[0]): float(r[1] or 0)
+        for r in db.execute(text("SELECT apartment_id, COALESCE(SUM(amount), 0) FROM oil_purchase_allocations GROUP BY apartment_id")).fetchall()
+    }
+    oil_paid_map = {
+        int(r[0]): float(r[1] or 0)
+        for r in db.execute(text("SELECT apartment_id, COALESCE(SUM(amount), 0) FROM oil_payments GROUP BY apartment_id")).fetchall()
+    }
+
+    # Χρεώσεις κοινών παροχών (snapshots) του τρέχοντος & προηγούμενου μήνα
+    prev_y, prev_m = (dt.year - 1, 12) if dt.month == 1 else (dt.year, dt.month - 1)
+    ss_allocs_by_apt: dict[int, list[float]] = {}
+    try:
+        ss_rows = db.execute(text("""
+            SELECT a.apartment_id, a.amount
+            FROM shared_supply_bill_allocations a
+            JOIN shared_supply_bills b ON b.id = a.bill_id
+            WHERE (b.billing_year = :y1 AND b.billing_month = :m1)
+               OR (b.billing_year = :y2 AND b.billing_month = :m2)
+        """), {"y1": dt.year, "m1": dt.month, "y2": prev_y, "m2": prev_m}).fetchall()
+        for aid, amt_val in ss_rows:
+            v = float(amt_val or 0)
+            if v > 0.01:
+                ss_allocs_by_apt.setdefault(int(aid), []).append(v)
+    except Exception:
+        pass
+
+    best = {"type": None, "apartment_id": None, "year": dt.year, "month": dt.month, "score": 0}
+
+    for apt_id, _bld_id, apt_name, owner_name in apartments:
+        aid = int(apt_id)
+        tenant_name, m_rent = lease_by_apt.get(aid, ("", 0.0))
+
+        name_hit = _name_matches(tenant_name, combined_norm) or _name_matches(owner_name, combined_norm)
+        apt_hit = _apt_matches(apt_name, rem_norm)
+        if not name_hit and not apt_hit:
+            continue
+
+        rent_hit = m_rent > 0.01 and abs(m_rent - amount) < 0.05
+
+        util_candidates = list(util_balances_by_apt.get(aid, []))
+        oil_unpaid = max(0.0, oil_alloc_map.get(aid, 0.0) - oil_paid_map.get(aid, 0.0))
+        if oil_unpaid > 0.01:
+            util_candidates.append(oil_unpaid)
+        ss_list = ss_allocs_by_apt.get(aid, [])
+        if ss_list:
+            util_candidates.extend(ss_list)
+            util_candidates.append(sum(ss_list))
+
+        util_amount_hit = any(abs(val - amount) < 0.05 for val in util_candidates)
+
+        if rent_hit and not has_util_kw:
+            score = 95 if (name_hit and apt_hit) else (90 if has_rent_kw else 85)
+            cand = {"type": "rent", "apartment_id": aid, "year": dt.year, "month": dt.month, "score": score}
+        elif util_amount_hit:
+            score = 95 if (name_hit and apt_hit) else (90 if has_util_kw else 85)
+            cand = {"type": "utilities", "apartment_id": aid, "year": dt.year, "month": dt.month, "score": score}
+        else:
+            m_type = "utilities" if has_util_kw else "rent"
+            score = 75 if (name_hit and apt_hit) else (70 if (has_util_kw or has_rent_kw) else 65)
+            cand = {"type": m_type, "apartment_id": aid, "year": dt.year, "month": dt.month, "score": score}
+
+        if cand["score"] > best["score"]:
+            best = cand
+
+    return best
 
 
 class ConnectRequest(BaseModel):
@@ -204,6 +316,8 @@ class ConfirmTxPayload(BaseModel):
     matched_type: str
     year: int
     month: int
+    reserved_supply_id: int | None = None
+    pins: list[PaymentPinInput] = []
 
 
 @router.post("/transactions/{tx_id}/confirm")
@@ -211,6 +325,23 @@ def confirm_bank_transaction(tx_id: int, body: ConfirmTxPayload, db: Session = D
     tx = db.execute(text("SELECT * FROM bank_transactions WHERE id = :id"), {"id": tx_id}).mappings().first()
     if not tx:
         raise HTTPException(status_code=404, detail="Η συναλλαγή δεν βρέθηκε.")
+
+    tx_amount = _money(tx["amount"])
+    is_utilities = body.matched_type == "utilities"
+
+    if is_utilities:
+        if body.reserved_supply_id is not None and db.get(SharedSupply, body.reserved_supply_id) is None:
+            raise HTTPException(status_code=404, detail="Shared supply not found")
+        if body.pins:
+            pins_total = _money(sum((_decimal(p.amount) for p in body.pins), Decimal("0.00")))
+            if pins_total > tx_amount:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Το άθροισμα των κλειδωμένων ποσών (pins) υπερβαίνει το ποσό του εμβάσματος.",
+                )
+            for pin in body.pins:
+                if db.get(SharedSupplyBill, pin.bill_id) is None:
+                    raise HTTPException(status_code=404, detail=f"Bill #{pin.bill_id} not found")
 
     blank_row = db.execute(text("""
         SELECT id FROM tenant_payments
@@ -221,37 +352,57 @@ def confirm_bank_transaction(tx_id: int, body: ConfirmTxPayload, db: Session = D
     """), {"aid": body.apartment_id, "yr": body.year, "mo": body.month}).first()
 
     clean_note = (tx["remittance_info"] or "").strip()
+    tx_date = date.fromisoformat(str(tx["booking_date"])[:10])
 
     if blank_row:
+        payment = db.get(TenantPayment, int(blank_row[0]))
         if body.matched_type == "rent":
-            db.execute(text("""
-                UPDATE tenant_payments
-                SET rent_amount_paid = :amt, rent_payment_date = :bd, source = 'open_banking',
-                    bank_transaction_id = :tid, notes = COALESCE(NULLIF(:nt, ''), notes)
-                WHERE id = :pid
-            """), {"amt": tx["amount"], "bd": tx["booking_date"], "tid": tx_id, "nt": clean_note, "pid": blank_row[0]})
+            payment.rent_amount_paid = tx_amount
+            payment.rent_payment_date = tx_date
         else:
-            db.execute(text("""
-                UPDATE tenant_payments
-                SET utilities_amount_paid = :amt, utilities_payment_date = :bd, source = 'open_banking',
-                    bank_transaction_id = :tid, notes = COALESCE(NULLIF(:nt, ''), notes)
-                WHERE id = :pid
-            """), {"amt": tx["amount"], "bd": tx["booking_date"], "tid": tx_id, "nt": clean_note, "pid": blank_row[0]})
+            payment.utilities_amount_paid = tx_amount
+            payment.utilities_payment_date = tx_date
+            payment.reserved_supply_id = body.reserved_supply_id
+        payment.source = "open_banking"
+        payment.bank_transaction_id = tx_id
+        if clean_note:
+            payment.notes = clean_note
+        db.flush()
     else:
-        db.execute(text("""
-            INSERT INTO tenant_payments
-            (apartment_id, billing_year, billing_month, rent_payment_date, rent_amount_paid,
-             utilities_payment_date, utilities_amount_paid, receipt_printed, notes, source, bank_transaction_id)
-            VALUES (:aid, :yr, :mo, :rdate, :ramt, :udate, :uamt, 0, :notes, 'open_banking', :tid)
-        """), {
-            "aid": body.apartment_id, "yr": body.year, "mo": body.month,
-            "rdate": tx["booking_date"] if body.matched_type == "rent" else None,
-            "ramt": tx["amount"] if body.matched_type == "rent" else 0,
-            "udate": tx["booking_date"] if body.matched_type == "utilities" else None,
-            "uamt": tx["amount"] if body.matched_type == "utilities" else 0,
-            "notes": clean_note or None,
-            "tid": tx_id,
-        })
+        payment = TenantPayment(
+            apartment_id=body.apartment_id,
+            billing_year=body.year,
+            billing_month=body.month,
+            rent_payment_date=tx_date if body.matched_type == "rent" else None,
+            rent_amount_paid=tx_amount if body.matched_type == "rent" else Decimal("0.00"),
+            utilities_payment_date=tx_date if is_utilities else None,
+            utilities_amount_paid=tx_amount if is_utilities else Decimal("0.00"),
+            reserved_supply_id=body.reserved_supply_id if is_utilities else None,
+            receipt_printed=False,
+            notes=clean_note or None,
+            source="open_banking",
+            bank_transaction_id=tx_id,
+        )
+        db.add(payment)
+        db.flush()
+
+    if is_utilities and body.pins:
+        for pin in body.pins:
+            db.add(
+                PaymentBillAllocation(
+                    tenant_payment_id=payment.id,
+                    bill_id=pin.bill_id,
+                    amount=_money(pin.amount),
+                    allocation_type="pin",
+                    is_locked=False,
+                    notes=pin.notes,
+                )
+            )
+        db.flush()
+
+    if is_utilities:
+        db.expire(payment, ["bill_allocations"])
+        recalculate_apartment_allocations(db, body.apartment_id)
 
     db.execute(text("""
         UPDATE bank_transactions
@@ -259,7 +410,7 @@ def confirm_bank_transaction(tx_id: int, body: ConfirmTxPayload, db: Session = D
         WHERE id = :id
     """), {"id": tx_id, "aid": body.apartment_id, "mt": body.matched_type, "yr": body.year, "mo": body.month})
     db.commit()
-    return {"status": "matched"}
+    return {"status": "matched", "payment_id": payment.id}
 
 
 @router.post("/transactions/{tx_id}/ignore")
@@ -269,32 +420,6 @@ def ignore_bank_transaction(tx_id: int, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Η συναλλαγή δεν βρέθηκε.")
     db.commit()
     return {"status": "ignored"}
-
-
-@router.get("/reference-codes")
-def get_apartment_reference_codes(
-    year: int = Query(...),
-    month: int = Query(...),
-    db: Session = Depends(get_db),
-) -> dict[int, dict[str, str]]:
-    """Επιστρέφει {apartment_id: {rent_code, koin_code}} για προβολή στον πίνακα πληρωμών."""
-    apts = db.execute(text("SELECT id, building_id FROM apartments")).fetchall()
-    leases = db.execute(text(
-        "SELECT apartment_id, rent_reference_code FROM leases WHERE rent_reference_code IS NOT NULL ORDER BY id DESC"
-    )).fetchall()
-    rent_by_apt = {}
-    for aid, rcode in leases:
-        if aid not in rent_by_apt:
-            rent_by_apt[int(aid)] = str(rcode)
-
-    ym = f"{year % 100:02d}{month:02d}"
-    return {
-        int(aid): {
-            "rent_code": rent_by_apt.get(int(aid), ""),
-            "koin_code": f"KOIN-B{bid}-A{aid}-{ym}",
-        }
-        for aid, bid in apts
-    }
 
 
 @router.post("/transactions/{tx_id}/restore")
@@ -326,6 +451,21 @@ def unconfirm_bank_transaction(tx_id: int, db: Session = Depends(get_db)):
             detail="Δεν επιτρέπεται η ανάκληση: έχει ήδη εκδοθεί απόδειξη για αυτή την πληρωμή.",
         )
 
+    if pay:
+        locked_alloc = (
+            db.query(PaymentBillAllocation)
+            .filter(
+                PaymentBillAllocation.tenant_payment_id == pay["id"],
+                PaymentBillAllocation.is_locked.is_(True),
+            )
+            .first()
+        )
+        if locked_alloc is not None:
+            raise HTTPException(
+                status_code=409,
+                detail="Δεν επιτρέπεται η ανάκληση: η πληρωμή έχει κλειδωμένες αντιστοιχίσεις.",
+            )
+
     if not pay:
         amt_col = "utilities_amount_paid" if tx["matched_type"] == "utilities" else "rent_amount_paid"
         dt_col = "utilities_payment_date" if tx["matched_type"] == "utilities" else "rent_payment_date"
@@ -347,9 +487,13 @@ def unconfirm_bank_transaction(tx_id: int, db: Session = Depends(get_db)):
                 UPDATE tenant_payments
                 SET rent_amount_paid = 0, rent_payment_date = NULL,
                     utilities_amount_paid = 0, utilities_payment_date = NULL,
+                    reserved_supply_id = NULL,
                     source = 'manual', bank_transaction_id = NULL
                 WHERE id = :pid
             """), {"pid": pay["id"]})
+        if tx["matched_apartment_id"] is not None:
+            db.flush()
+            recalculate_apartment_allocations(db, int(tx["matched_apartment_id"]))
 
     db.execute(text("UPDATE bank_transactions SET status = 'pending_review' WHERE id = :id"), {"id": tx_id})
     db.commit()

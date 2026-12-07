@@ -35,27 +35,27 @@ def _seed_building_apt_lease(client):
     return b_id, apt_id, lease
 
 
-def test_lease_and_notice_reference_codes(ob_client):
-    b_id, apt_id, lease = _seed_building_apt_lease(ob_client)
+def test_lease_and_notice_have_no_reference_codes(ob_client):
+    _b_id, apt_id, lease = _seed_building_apt_lease(ob_client)
 
-    # 1. Έλεγχος αυτόματου rent_reference_code στο μισθωτήριο
-    expected_rent_code = f"RENT-B{b_id}-A{apt_id}-{100 + lease['id']}"
-    assert lease["rent_reference_code"] == expected_rent_code
+    # 1. Δεν παράγεται πλέον rent_reference_code στο μισθωτήριο
+    assert "rent_reference_code" not in lease
 
     history = ob_client.get("/api/leases/history").json()
-    assert history[0]["rent_reference_code"] == expected_rent_code
+    assert "rent_reference_code" not in history[0]
 
-    # 2. Έλεγχος notice_reference_code & notice_ref_block στην προεπισκόπηση Ειδοποίησης
+    # 2. Δεν παράγεται πλέον KOIN-/RENT- στην προεπισκόπηση Ειδοποίησης
     preview = ob_client.post("/api/templates/notice/preview-html", json={
-        "template_body": "<div>{{notice_reference_code}}</div>{{notice_ref_block}}",
+        "template_body": "<div>{{utilities_section}}</div>{{notice_ref_block}}",
         "context": {"apartment_id": apt_id, "year": 2026, "month": 12},
     })
     assert preview.status_code == 200
-    assert f"KOIN-B{b_id}-A{apt_id}-2612" in preview.text
+    assert "KOIN-" not in preview.text
+    assert "RENT-" not in preview.text
 
 
 def test_mock_connect_simulate_and_confirm_rent_and_utilities(ob_client):
-    b_id, apt_id, lease = _seed_building_apt_lease(ob_client)
+    _b_id, apt_id, _lease = _seed_building_apt_lease(ob_client)
 
     # 1. Έλεγχος config & Mock σύνδεση
     assert ob_client.get("/api/banking/config").json()["mock_enabled"] is True
@@ -65,27 +65,29 @@ def test_mock_connect_simulate_and_confirm_rent_and_utilities(ob_client):
     assert len(conns) == 1
     assert conns[0]["aspsp_name"] == "Mock Bank (Local Dev)"
 
-    # 2. Προσομοίωση εμβάσματος Ενοικίου με κωδικό RENT (100% βεβαιότητα)
+    # 2. Προσομοίωση εμβάσματος Ενοικίου (επώνυμο + διαμέρισμα Β2 + ακριβές ποσό -> 95%)
     sim_rent = ob_client.post("/api/banking/mock/simulate", json={
         "booking_date": "2026-12-05",
         "amount": 480.00,
         "debtor_name": "ΠΑΠΑΔΟΠΟΥΛΟΣ ΓΕΩΡΓΙΟΣ",
-        "remittance_info": f"ΠΛΗΡΩΜΗ {lease['rent_reference_code']}",
+        "remittance_info": "ΕΝΟΙΚΙΟ Β2 ΔΕΚΕΜΒΡΙΟΣ",
     })
     assert sim_rent.status_code == 200
-    assert sim_rent.json()["match"]["score"] == 100
+    assert sim_rent.json()["match"]["score"] == 95
     assert sim_rent.json()["match"]["type"] == "rent"
+    assert sim_rent.json()["match"]["apartment_id"] == apt_id
 
-    # 3. Προσομοίωση εμβάσματος Κοινοχρήστων με κωδικό KOIN (100% βεβαιότητα)
+    # 3. Προσομοίωση εμβάσματος Κοινοχρήστων (επώνυμο + λέξη-κλειδί ΚΟΙΝΟΧΡΗΣΤΑ -> 70%)
     sim_koin = ob_client.post("/api/banking/mock/simulate", json={
         "booking_date": "2026-12-05",
         "amount": 64.50,
         "debtor_name": "ΠΑΠΑΔΟΠΟΥΛΟΣ",
-        "remittance_info": f"ΕΞΟΦΛΗΣΗ KOIN-B{b_id}-A{apt_id}-2612",
+        "remittance_info": "ΕΞΟΦΛΗΣΗ ΚΟΙΝΟΧΡΗΣΤΑ ΔΕΚΕΜΒΡΙΟΥ",
     })
     assert sim_koin.status_code == 200
-    assert sim_koin.json()["match"]["score"] == 100
+    assert sim_koin.json()["match"]["score"] == 70
     assert sim_koin.json()["match"]["type"] == "utilities"
+    assert sim_koin.json()["match"]["apartment_id"] == apt_id
 
     # 4. Έλεγχος εκκρεμών συναλλαγών & Επιβεβαίωση Είσπραξης και για τις 2
     pending = ob_client.get("/api/banking/transactions?status=pending_review").json()
@@ -160,15 +162,14 @@ def test_excel_export_and_import_preserves_open_banking_fields(ob_client, tmp_pa
     from app.main import app
     from sqlalchemy.orm import sessionmaker
 
-    b_id, apt_id, lease = _seed_building_apt_lease(ob_client)
-    rent_code = lease["rent_reference_code"]
+    b_id, apt_id, _lease = _seed_building_apt_lease(ob_client)
 
     # 1. Καταχώρηση είσπραξης via Open Banking Mock
     ob_client.post("/api/banking/mock/simulate", json={
         "booking_date": "2026-12-05",
         "amount": 480.00,
         "debtor_name": "ΠΑΠΑΔΟΠΟΥΛΟΣ ΓΕΩΡΓΙΟΣ",
-        "remittance_info": f"ΠΛΗΡΩΜΗ {rent_code}",
+        "remittance_info": "ΠΛΗΡΩΜΗ ΕΝΟΙΚΙΟΥ Β2",
     })
     tx = ob_client.get("/api/banking/transactions?status=pending_review").json()[0]
     ob_client.post(f"/api/banking/transactions/{tx['id']}/confirm", json={
@@ -178,15 +179,10 @@ def test_excel_export_and_import_preserves_open_banking_fields(ob_client, tmp_pa
         "month": 12,
     })
 
-    # 2. Δημιουργία απόδειξης & trigger notice_reference_code
+    # 2. Δημιουργία απόδειξης
     pay = ob_client.get("/api/payments?year=2026&month=12").json()[0]
     rec_res = ob_client.post(f"/api/payments/{pay['id']}/create-receipt", json={"carryover_balance": 0})
     assert rec_res.status_code in (200, 201)
-    ob_client.post("/api/templates/notice/preview-html", json={
-        "template_body": "{{notice_reference_code}}",
-        "context": {"apartment_id": apt_id, "year": 2026, "month": 12},
-    })
-    expected_koin_code = f"KOIN-B{b_id}-A{apt_id}-2612"
 
     # 3. Εξαγωγή σε .xlsx (μέσω endpoint αν είναι δηλωμένο, αλλιώς απευθείας δημιουργία)
     exp_res = ob_client.get("/api/export/excel")
@@ -199,25 +195,27 @@ def test_excel_export_and_import_preserves_open_banking_fields(ob_client, tmp_pa
         ws_ten.cell(row=2, column=2, value="Ευδόξου 26"); ws_ten.cell(row=2, column=3, value="Ναι")
         ws_ten.cell(row=8, column=3, value="Ευδόξου 26"); ws_ten.cell(row=8, column=4, value="Β2"); ws_ten.cell(row=8, column=9, value="Ιδιοκτήτης")
         ws_ten.cell(row=23, column=1, value="ΙΣΤΟΡΙΚΟ")
-        for c_idx, val in enumerate(["κύριος", "Παπαδόπουλος Γεώργιος", "Ευδόξου 26", "Β2", date(2026, 1, 1), None, 480.0, "", rent_code], start=1):
+        for c_idx, val in enumerate(["κύριος", "Παπαδόπουλος Γεώργιος", "Ευδόξου 26", "Β2", date(2026, 1, 1), None, 480.0, "", ""], start=1):
             ws_ten.cell(row=25, column=c_idx, value=val)
         ws_tp = wb.create_sheet("Πληρωμές Ενοικιαστών")
         for c_idx, val in {1: 2026, 2: 12, 4: "Ευδόξου 26", 5: "Β2", 6: date(2026, 12, 5), 7: 480.0, 10: 0.0, 11: "Όχι", 16: "open_banking"}.items():
             ws_tp.cell(row=3, column=c_idx, value=val)
         ws_rec = wb.create_sheet("Αποδείξεις")
-        for c_idx, val in enumerate([2026, 12, "Ευδόξου 26", "Β2", "Παπαδόπουλος Γεώργιος", date(2026, 12, 5), 0.0, "", expected_koin_code], start=1):
+        for c_idx, val in enumerate([2026, 12, "Ευδόξου 26", "Β2", "Παπαδόπουλος Γεώργιος", date(2026, 12, 5), 0.0, "", ""], start=1):
             ws_rec.cell(row=2, column=c_idx, value=val)
         buf = BytesIO()
         wb.save(buf)
         xlsx_bytes = buf.getvalue()
 
     # 4. Σύνδεση importer με τη test βάση & Εισαγωγή μέσω POST /api/import/excel
+    import app.database as db_mod
+
     db_gen = app.dependency_overrides[get_db]()
     test_db = next(db_gen)
     TestSession = sessionmaker(bind=test_db.get_bind(), autoflush=False, autocommit=False, expire_on_commit=False)
-    monkeypatch.setattr(importer_mod, "SessionLocal", TestSession)
-    monkeypatch.setattr(importer_mod, "DATABASE_PATH", tmp_path / "test_koinohrista.db")
-    monkeypatch.setattr(importer_mod, "init_database", lambda: None)
+    monkeypatch.setattr(db_mod, "SessionLocal", TestSession)
+    monkeypatch.setattr(db_mod, "DATABASE_PATH", tmp_path / "test_koinohrista.db")
+    monkeypatch.setattr(db_mod, "init_database", lambda: None)
 
     imp_res = ob_client.post(
         "/api/import/excel",
@@ -229,21 +227,13 @@ def test_excel_export_and_import_preserves_open_banking_fields(ob_client, tmp_pa
     assert counts["tenant_payments"] == 1
     assert counts["receipts"] == 1
 
-    # 5. Επιβεβαίωση διατήρησης rent_reference_code, source='open_banking' & notice_reference_code
+    # 5. Επιβεβαίωση διατήρησης source='open_banking'
     from sqlalchemy import text
-
-    reimported_lease = ob_client.get("/api/leases/history").json()[0]
-    assert reimported_lease["rent_reference_code"] == rent_code
 
     db_source = test_db.execute(
         text("SELECT source FROM tenant_payments WHERE billing_year = 2026 AND billing_month = 12")
     ).scalar()
     assert db_source == "open_banking"
-
-    db_koin_code = test_db.execute(
-        text("SELECT notice_reference_code FROM receipts WHERE billing_year = 2026 AND billing_month = 12")
-    ).scalar()
-    assert db_koin_code == expected_koin_code
 
 
 def test_empty_remittance_and_unconfirm_matched_transaction(ob_client):
@@ -295,7 +285,7 @@ def test_unconfirm_blocked_when_receipt_issued_and_allowed_after_delete(ob_clien
         "booking_date": "2026-12-12",
         "amount": 480.00,
         "debtor_name": "ΠΑΠΑΔΟΠΟΥΛΟΣ ΓΕΩΡΓΙΟΣ",
-        "remittance_info": f"ΠΛΗΡΩΜΗ {lease['rent_reference_code']}",
+        "remittance_info": "ΠΛΗΡΩΜΗ ΕΝΟΙΚΙΟΥ",
     })
     tx = ob_client.get("/api/banking/transactions?status=pending_review").json()[0]
     ob_client.post(f"/api/banking/transactions/{tx['id']}/confirm", json={
@@ -375,7 +365,7 @@ def test_production_oauth_connect_callback_and_sync(ob_client, monkeypatch):
                             "transaction_id": "NBG-TX-2026-001",
                             "booking_date": "2026-12-15",
                             "transaction_amount": {"amount": "480.00", "currency": "EUR"},
-                            "remittance_information": [f"ΕΝΟΙΚΙΟ {lease['rent_reference_code']}"],
+                            "remittance_information": ["ΕΝΟΙΚΙΟ ΔΕΚΕΜΒΡΙΟΥ"],
                             "debtor": {"name": "ΠΑΠΑΔΟΠΟΥΛΟΣ ΓΕΩΡΓΙΟΣ"},
                         },
                         {
@@ -414,4 +404,117 @@ def test_production_oauth_connect_callback_and_sync(ob_client, monkeypatch):
     pending = ob_client.get("/api/banking/transactions?status=pending_review").json()
     assert len(pending) == 1
     assert pending[0]["transaction_id"] == "NBG-TX-2026-001"
-    assert pending[0]["confidence_score"] == 100
+    assert pending[0]["confidence_score"] == 90
+
+
+def test_smart_matcher_without_reference_codes_apt_and_utilities_amount(ob_client):
+    b_id, apt_id, _lease = _seed_building_apt_lease(ob_client)
+
+    # Δημιουργία λογαριασμού κοινοχρήστων (50€ για το Β2) μέσω ενιαίων δαπανών
+    bill_res = ob_client.post("/api/shared-supply-bills", json={
+        "building_id": b_id,
+        "allocation_target": "apartments",
+        "target_apartment_ids": [apt_id],
+        "apartment_split_mode": "equal",
+        "billing_year": 2026,
+        "billing_month": 12,
+        "description": "ΔΕΗ Κοινοχρήστων",
+        "amount": "50.00",
+        "bill_type": "Γενικό",
+        "bill_date": "2026-12-01",
+        "include_in_monthly_sheet": True,
+    })
+    assert bill_res.status_code == 201
+
+    sheet = ob_client.get(f"/api/utilities/sheet?building_id={b_id}&year=2026&month=12").json()
+    expected_util_amt = float(sheet["apartments"][0]["next_month_balance"])
+    assert expected_util_amt > 0
+
+    # 1. Έμβασμα μόνο με όνομα διαμερίσματος Β2 + ακριβές ποσό κοινοχρήστων -> 85% utilities
+    sim_apt = ob_client.post("/api/banking/mock/simulate", json={
+        "booking_date": "2026-12-15",
+        "amount": expected_util_amt,
+        "debtor_name": "ΤΡΙΤΟΣ ΚΑΤΑΘΕΤΗΣ",
+        "remittance_info": "ΕΞΟΦΛΗΣΗ Β2",
+    })
+    assert sim_apt.status_code == 200
+    assert sim_apt.json()["match"]["apartment_id"] == apt_id
+    assert sim_apt.json()["match"]["type"] == "utilities"
+    assert sim_apt.json()["match"]["score"] == 85
+
+    # 2. Κωδικός RENT- από μόνος του χωρίς όνομα/διαμέρισμα -> δεν αναγνωρίζεται πλέον (score 0)
+    sim_legacy = ob_client.post("/api/banking/mock/simulate", json={
+        "booking_date": "2026-12-15",
+        "amount": 99.00,
+        "debtor_name": "ΑΓΝΩΣΤΟΣ",
+        "remittance_info": f"RENT-B{b_id}-A{apt_id}-101",
+    })
+    assert sim_legacy.status_code == 200
+    assert sim_legacy.json()["match"]["score"] == 0
+    assert sim_legacy.json()["match"]["apartment_id"] is None
+
+
+def test_confirm_bank_transaction_with_pins_and_reserved_supply(ob_client):
+    b_id, apt_id, _lease = _seed_building_apt_lease(ob_client)
+
+    sup_oil = ob_client.post("/api/shared-supplies", json={
+        "building_id": b_id, "name": "Πετρέλαιο", "allocation_mode": "fixed_pct",
+        "is_oil": True, "include_in_monthly_sheet": False,
+        "members": [{"apartment_id": apt_id, "fixed_percentage": "100.00"}],
+    }).json()["id"]
+
+    bill_id = ob_client.post("/api/shared-supply-bills", json={
+        "building_id": b_id, "shared_supply_id": sup_oil,
+        "allocation_target": "apartments", "target_apartment_ids": [apt_id],
+        "apartment_split_mode": "equal",
+        "bill_date": "2026-12-01", "billing_year": 2026, "billing_month": 12,
+        "description": "Πετρέλαιο Δεκεμβρίου", "amount": "100.00",
+        "include_in_monthly_sheet": False, "track_settlement": True,
+    }).json()["id"]
+
+    # 1. Έμβασμα 60€ με pin 40€ στο bill_id
+    ob_client.post("/api/banking/mock/simulate", json={
+        "booking_date": "2026-12-10",
+        "amount": 60.00,
+        "debtor_name": "ΠΑΠΑΔΟΠΟΥΛΟΣ ΓΕΩΡΓΙΟΣ",
+        "remittance_info": "ΚΟΙΝΟΧΡΗΣΤΑ Β2",
+    })
+    tx1 = ob_client.get("/api/banking/transactions?status=pending_review").json()[0]
+    c1 = ob_client.post(f"/api/banking/transactions/{tx1['id']}/confirm", json={
+        "apartment_id": apt_id,
+        "matched_type": "utilities",
+        "year": 2026,
+        "month": 12,
+        "pins": [{"bill_id": bill_id, "amount": "40.00"}],
+    })
+    assert c1.status_code == 200
+    pay1_id = c1.json()["payment_id"]
+    pays = ob_client.get(f"/api/payments?apartment_id={apt_id}&year=2026&month=12").json()
+    p1 = next(p for p in pays if p["id"] == pay1_id)
+    alloc_types = {(a["bill_id"], a["allocation_type"]): float(a["amount"]) for a in p1["bill_allocations"]}
+    assert alloc_types[(bill_id, "pin")] == 40.0
+    assert alloc_types[(bill_id, "fifo")] == 20.0
+
+    # 2. Έμβασμα 30€ ως δεσμευμένη προκαταβολή πετρελαίου (reserved_supply_id)
+    ob_client.post("/api/banking/mock/simulate", json={
+        "booking_date": "2026-12-15",
+        "amount": 30.00,
+        "debtor_name": "ΠΑΠΑΔΟΠΟΥΛΟΣ ΓΕΩΡΓΙΟΣ",
+        "remittance_info": "ΠΡΟΚΑΤΑΒΟΛΗ ΠΕΤΡΕΛΑΙΟΥ Β2",
+    })
+    tx2 = ob_client.get("/api/banking/transactions?status=pending_review").json()[0]
+    c2 = ob_client.post(f"/api/banking/transactions/{tx2['id']}/confirm", json={
+        "apartment_id": apt_id,
+        "matched_type": "utilities",
+        "year": 2026,
+        "month": 12,
+        "reserved_supply_id": sup_oil,
+    })
+    assert c2.status_code == 200
+    pay2_id = c2.json()["payment_id"]
+    pays2 = ob_client.get(f"/api/payments?apartment_id={apt_id}&year=2026&month=12").json()
+    p2 = next(p for p in pays2 if p["id"] == pay2_id)
+    assert p2["reserved_supply_id"] == sup_oil
+    assert [(a["bill_id"], a["allocation_type"], float(a["amount"])) for a in p2["bill_allocations"]] == [
+        (bill_id, "advance", 30.0)
+    ]

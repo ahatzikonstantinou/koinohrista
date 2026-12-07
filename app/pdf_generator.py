@@ -107,6 +107,16 @@ def prepare_context(context: Mapping[str, Any] | None = None, **kwargs: Any) -> 
         data["row"] = None
         data["utility_rows"] = []
         data["utility_bills"] = []
+        data["supply_charges"] = []
+        data["special_tracking"] = {
+            "charged": Decimal("0.00"),
+            "collected": Decimal("0.00"),
+            "balance": Decimal("0.00"),
+            "advances": Decimal("0.00"),
+            "items": [],
+            "advance_items": [],
+        }
+        data["special_tracking_items"] = []
         for zero_key in (
             "utilities_amount", "oil_amount", "carryover_balance",
             "previous_balance", "monthly_charge", "next_month_balance",
@@ -119,6 +129,24 @@ def prepare_context(context: Mapping[str, Any] | None = None, **kwargs: Any) -> 
             rent = data.get("rent_amount") or (lease.get("monthly_rent") if isinstance(lease, Mapping) else getattr(lease, "monthly_rent", None))
             if rent is not None:
                 data["amount"] = rent
+    else:
+        row_obj = data.get("row")
+        if row_obj is not None:
+            row_map = row_obj if isinstance(row_obj, Mapping) else vars(row_obj)
+            if "supply_charges" not in data and "supply_charges" in row_map:
+                data["supply_charges"] = list(row_map.get("supply_charges") or [])
+            if "special_tracking" not in data and "special_tracking" in row_map:
+                data["special_tracking"] = row_map.get("special_tracking")
+            for compat_key in (
+                "general_tenant_charge",
+                "heating_tenant_charge",
+                "previous_balance",
+                "monthly_charge",
+                "paid_amount",
+                "next_month_balance",
+            ):
+                if compat_key not in data and compat_key in row_map:
+                    data[compat_key] = row_map[compat_key]
 
     for key in ("issue_date", "payment_date", "period_from", "period_to"):
         if key in data:
@@ -154,6 +182,44 @@ def prepare_context(context: Mapping[str, Any] | None = None, **kwargs: Any) -> 
                     formatted["amount"] = format_money(formatted["amount"], sym)
                 formatted_items.append(formatted)
             data[list_key] = formatted_items
+
+    if "supply_charges" in data:
+        formatted_charges = []
+        for item in data["supply_charges"]:
+            formatted = dict(item) if isinstance(item, Mapping) else vars(item)
+            for money_key in ("tenant_charge", "owner_charge", "amount"):
+                if money_key in formatted and formatted[money_key] is not None:
+                    formatted[money_key] = format_money(formatted[money_key], sym)
+            if "amount" not in formatted and "tenant_charge" in formatted:
+                formatted["amount"] = formatted["tenant_charge"]
+            formatted_charges.append(formatted)
+        data["supply_charges"] = formatted_charges
+
+    if isinstance(data.get("special_tracking"), Mapping):
+        st_raw = data["special_tracking"]
+        st_items = []
+        for item in st_raw.get("items") or []:
+            f_item = dict(item) if isinstance(item, Mapping) else vars(item)
+            for mk in ("charged", "collected", "balance"):
+                if mk in f_item and f_item[mk] is not None:
+                    f_item[mk] = format_money(f_item[mk], sym)
+            st_items.append(f_item)
+        st_advs = []
+        for adv in st_raw.get("advance_items") or []:
+            f_adv = dict(adv) if isinstance(adv, Mapping) else vars(adv)
+            for mk in ("total_paid", "absorbed", "available"):
+                if mk in f_adv and f_adv[mk] is not None:
+                    f_adv[mk] = format_money(f_adv[mk], sym)
+            st_advs.append(f_adv)
+        data["special_tracking"] = {
+            "charged": format_money(st_raw.get("charged", Decimal("0.00")), sym),
+            "collected": format_money(st_raw.get("collected", Decimal("0.00")), sym),
+            "balance": format_money(st_raw.get("balance", Decimal("0.00")), sym),
+            "advances": format_money(st_raw.get("advances", Decimal("0.00")), sym),
+            "items": st_items,
+            "advance_items": st_advs,
+        }
+        data["special_tracking_items"] = st_items
 
     if "labels" in data:
         normalized_labels = []
@@ -376,7 +442,6 @@ DEFAULT_NOTICE_HTML = """<!doctype html>
   .bills-tbl td.date-col { width: 18%; text-align: center; color: #334155; }
   .bills-tbl td.amt-col { width: 18%; text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
   .oil-note { margin-top: 20px; padding-top: 12px; border-top: 1px dashed #cbd5e1; font-size: 9.5pt; color: #334155; }
-  .payment-ref-note { margin-top: 20px; padding-top: 12px; border-top: 1px dashed #cbd5e1; font-size: 9.5pt; color: #334155; }
   .num { text-align: right; font-variant-numeric: tabular-nums; }
   .ss-block {
     margin-top: 26px;
@@ -402,7 +467,6 @@ DEFAULT_NOTICE_HTML = """<!doctype html>
   {{utilities_bills_table}}
   {{shared_supplies_section}}
   {{oil_notice_block}}
-  {{notice_ref_block}}
 </div></body></html>"""
 
 

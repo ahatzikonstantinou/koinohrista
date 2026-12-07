@@ -7,27 +7,39 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models.models import (
     Apartment,
+    Building,
+    Lease,
     MonthlySetting,
     OilPayment,
     OilPurchase,
     OilPurchaseAllocation,
     OilTankBalance,
+    SharedSupply,
+    SharedSupplyBill,
+    SharedSupplyBillAllocation,
 )
 from app.schemas import (
+    LeaseResponse,
+    OilDepartureRefundRequest,
+    OilNewTenantParticipationRequest,
+    OilNewTenantParticipationResponse,
     OilPaymentCreate,
     OilPaymentResponse,
     OilPaymentUpdate,
     OilPurchaseAllocationResponse,
-    OilPurchaseAllocationCreate,
-    OilPurchaseAllocationUpdate,
     OilPurchaseCreate,
     OilPurchaseResponse,
     OilPurchaseUpdate,
     OilTankBalanceCreate,
     OilTankBalanceResponse,
     OilTankBalanceUpdate,
+    OilTankSharePreviewResponse,
 )
-from app.calculator import calculate_closed_redistribution, get_active_lease
+from app.calculator import (
+    calculate_closed_redistribution,
+    get_active_lease,
+    recalculate_apartment_allocations,
+)
 
 router = APIRouter()
 ZERO = Decimal("0.00")
@@ -88,6 +100,98 @@ def _allocate_oil_purchase(db: Session, purchase: OilPurchase) -> None:
         ))
 
 
+def _get_oil_supply(db: Session, building_id: int) -> SharedSupply | None:
+    """Εντοπίζει την ενιαία παροχή Πετρελαίου (is_oil=True) για το συγκεκριμένο κτήριο."""
+    supply = (
+        db.query(SharedSupply)
+        .filter(SharedSupply.building_id == building_id, SharedSupply.is_oil.is_(True))
+        .order_by(SharedSupply.id)
+        .first()
+    )
+    if supply is None:
+        supply = (
+            db.query(SharedSupply)
+            .filter(SharedSupply.building_id == building_id, SharedSupply.name == "Πετρέλαιο")
+            .order_by(SharedSupply.id)
+            .first()
+        )
+    return supply
+
+
+def _sync_oil_purchase_to_supply_bill(db: Session, purchase: OilPurchase) -> None:
+    """Συγχρονίζει μια αγορά πετρελαίου και τις χρεώσεις της με SharedSupplyBill + snapshots."""
+    supply = _get_oil_supply(db, purchase.building_id)
+    if supply is None:
+        return
+
+    s_bill = (
+        db.query(SharedSupplyBill)
+        .filter(
+            SharedSupplyBill.legacy_source == "oil_purchases",
+            SharedSupplyBill.legacy_id == purchase.id,
+        )
+        .first()
+    )
+    desc = f"Αγορά Πετρελαίου ({purchase.liters} lt)"
+    if s_bill is None:
+        s_bill = SharedSupplyBill(
+            building_id=purchase.building_id,
+            shared_supply_id=supply.id,
+            bill_type="Πετρέλαιο",
+            bill_date=purchase.purchase_date,
+            billing_year=purchase.purchase_date.year,
+            billing_month=purchase.purchase_date.month,
+            description=desc,
+            profile_id_snapshot=supply.allocation_profile_id,
+            amount=purchase.total_cost,
+            liters=purchase.liters,
+            price_per_liter=purchase.price_per_liter,
+            level_before_cm=purchase.level_before_cm,
+            level_after_cm=purchase.level_after_cm,
+            legacy_source="oil_purchases",
+            legacy_id=purchase.id,
+        )
+        db.add(s_bill)
+        db.flush()
+    else:
+        s_bill.shared_supply_id = supply.id
+        s_bill.bill_date = purchase.purchase_date
+        s_bill.billing_year = purchase.purchase_date.year
+        s_bill.billing_month = purchase.purchase_date.month
+        s_bill.description = desc
+        s_bill.profile_id_snapshot = supply.allocation_profile_id
+        s_bill.amount = purchase.total_cost
+        s_bill.liters = purchase.liters
+        s_bill.price_per_liter = purchase.price_per_liter
+        s_bill.level_before_cm = purchase.level_before_cm
+        s_bill.level_after_cm = purchase.level_after_cm
+        db.flush()
+
+    db.query(SharedSupplyBillAllocation).filter(
+        SharedSupplyBillAllocation.bill_id == s_bill.id
+    ).delete(synchronize_session=False)
+    db.flush()
+
+    oil_allocs = (
+        db.query(OilPurchaseAllocation)
+        .filter(OilPurchaseAllocation.oil_purchase_id == purchase.id)
+        .order_by(OilPurchaseAllocation.id)
+        .all()
+    )
+    for oa in oil_allocs:
+        db.add(
+            SharedSupplyBillAllocation(
+                bill_id=s_bill.id,
+                apartment_id=oa.apartment_id,
+                tenant_or_owner_name=oa.tenant_or_owner_name,
+                percentage=oa.percentage,
+                amount=oa.amount,
+                owner_amount=ZERO,
+                notes=oa.notes,
+            )
+        )
+
+
 @router.get("/api/oil/purchases")
 def list_oil_purchases(building_id: int | None = Query(default=None), db: Session = Depends(get_db)):
     q = db.query(OilPurchase)
@@ -113,6 +217,8 @@ def create_oil_purchase(payload: OilPurchaseCreate, db: Session = Depends(get_db
     db.add(purchase)
     db.flush()
     _allocate_oil_purchase(db, purchase)
+    db.flush()
+    _sync_oil_purchase_to_supply_bill(db, purchase)
     db.commit()
     db.refresh(purchase)
     return purchase
@@ -129,19 +235,11 @@ def update_oil_purchase(purchase_id: int, payload: OilPurchaseUpdate, db: Sessio
     if "price_per_liter" not in values and _decimal(purchase.liters) > ZERO:
         purchase.price_per_liter = (_decimal(purchase.total_cost) / _decimal(purchase.liters)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
     # Δεν διαγράφουμε τα αποθηκευμένα στιγμιότυπα χρεώσεων στην απλή επεξεργασία
+    db.flush()
+    _sync_oil_purchase_to_supply_bill(db, purchase)
     db.commit()
     db.refresh(purchase)
     return purchase
-
-
-@router.post("/api/oil/purchases/{purchase_id}/recalculate", response_model=list[OilPurchaseAllocationResponse])
-def recalculate_oil_purchase_allocations(purchase_id: int, db: Session = Depends(get_db)):
-    purchase = db.get(OilPurchase, purchase_id)
-    if not purchase:
-        raise HTTPException(status_code=404, detail="Η αγορά πετρελαίου δεν βρέθηκε.")
-    _allocate_oil_purchase(db, purchase)
-    db.commit()
-    return db.query(OilPurchaseAllocation).filter(OilPurchaseAllocation.oil_purchase_id == purchase_id).order_by(OilPurchaseAllocation.id).all()
 
 
 @router.delete("/api/oil/purchases/{purchase_id}", status_code=204)
@@ -154,6 +252,16 @@ def delete_oil_purchase(purchase_id: int, db: Session = Depends(get_db)):
             status_code=409,
             detail="Απαγορεύεται η διαγραφή: υπάρχουν συνδεδεμένες πληρωμές, προκαταβολές, υπόλοιπο δεξαμενής ή μήνας κοινοχρήστων.",
         )
+    linked = (
+        db.query(SharedSupplyBill)
+        .filter(
+            SharedSupplyBill.legacy_source == "oil_purchases",
+            SharedSupplyBill.legacy_id == purchase_id,
+        )
+        .first()
+    )
+    if linked is not None:
+        db.delete(linked)
     db.delete(purchase)
     db.commit()
 
@@ -163,18 +271,6 @@ def list_oil_purchase_allocations(purchase_id: int, db: Session = Depends(get_db
     if not db.get(OilPurchase, purchase_id):
         raise HTTPException(status_code=404, detail="Η αγορά πετρελαίου δεν βρέθηκε.")
     return db.query(OilPurchaseAllocation).filter(OilPurchaseAllocation.oil_purchase_id == purchase_id).order_by(OilPurchaseAllocation.id).all()
-
-
-@router.put("/api/oil/allocations/{allocation_id}", response_model=OilPurchaseAllocationResponse)
-def update_oil_allocation(allocation_id: int, payload: OilPurchaseAllocationUpdate, db: Session = Depends(get_db)):
-    alloc = db.get(OilPurchaseAllocation, allocation_id)
-    if not alloc:
-        raise HTTPException(status_code=404, detail="Η χρέωση δεν βρέθηκε.")
-    for field, value in payload.model_dump(exclude_unset=True).items():
-        setattr(alloc, field, value)
-    db.commit()
-    db.refresh(alloc)
-    return alloc
 
 
 @router.get("/api/oil/payments", response_model=list[OilPaymentResponse])
@@ -255,33 +351,214 @@ def delete_oil_tank_balance(balance_id: int, db: Session = Depends(get_db)):
     db.commit()
 
 
-@router.post("/api/oil/allocations", response_model=OilPurchaseAllocationResponse, status_code=201)
-def create_oil_allocation(payload: OilPurchaseAllocationCreate, db: Session = Depends(get_db)):
-    if not db.get(OilPurchase, payload.oil_purchase_id):
-        raise HTTPException(status_code=404, detail="Η αγορά πετρελαίου δεν βρέθηκε.")
-    alloc = OilPurchaseAllocation(**payload.model_dump())
-    db.add(alloc)
+def _compute_tank_share_preview(
+    db: Session,
+    building_id: int,
+    apartment_id: int,
+    remaining_liters: Decimal | None = None,
+    price_per_liter: Decimal | None = None,
+    ref_date: date | None = None,
+) -> OilTankSharePreviewResponse:
+    building = db.get(Building, building_id)
+    if building is None:
+        raise HTTPException(status_code=404, detail="Το κτήριο δεν βρέθηκε.")
+    apartment = db.get(Apartment, apartment_id)
+    if apartment is None or apartment.building_id != building_id:
+        raise HTTPException(status_code=404, detail="Το διαμέρισμα δεν βρέθηκε στο επιλεγμένο κτήριο.")
+
+    if remaining_liters is not None and _decimal(remaining_liters) < ZERO:
+        raise HTTPException(status_code=400, detail="Τα εναπομείναντα λίτρα δεν μπορούν να είναι αρνητικά.")
+    if price_per_liter is not None and _decimal(price_per_liter) < ZERO:
+        raise HTTPException(status_code=400, detail="Η τιμή ανά λίτρο δεν μπορεί να είναι αρνητική.")
+
+    last_purchase = (
+        db.query(OilPurchase)
+        .filter(OilPurchase.building_id == building_id)
+        .order_by(OilPurchase.purchase_date.desc(), OilPurchase.id.desc())
+        .first()
+    )
+    latest_balance = (
+        db.query(OilTankBalance)
+        .join(OilPurchase, OilTankBalance.oil_purchase_id == OilPurchase.id)
+        .filter(OilPurchase.building_id == building_id)
+        .order_by(OilTankBalance.measurement_date.desc(), OilTankBalance.id.desc())
+        .first()
+    )
+
+    eff_price = (
+        _decimal(price_per_liter).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+        if price_per_liter is not None
+        else (_decimal(last_purchase.price_per_liter) if last_purchase is not None else Decimal("0.0000"))
+    )
+    eff_liters = (
+        _decimal(remaining_liters).quantize(CENT, rounding=ROUND_HALF_UP)
+        if remaining_liters is not None
+        else (_decimal(latest_balance.remaining_liters) if latest_balance is not None else ZERO)
+    )
+
+    building_apts = (
+        db.query(Apartment)
+        .filter(
+            Apartment.building_id == building_id,
+            Apartment.includes_utilities.is_(True),
+            Apartment.heating_shares > ZERO,
+        )
+        .all()
+    )
+    total_heating_shares = sum((_decimal(a.heating_shares) for a in building_apts), ZERO)
+    apt_heating_shares = _decimal(apartment.heating_shares)
+    share_ratio = (apt_heating_shares / total_heating_shares) if total_heating_shares > ZERO else ZERO
+    percentage = (share_ratio * Decimal("100")).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+    remaining_value = (eff_liters * eff_price).quantize(CENT, rounding=ROUND_HALF_UP)
+    share_amount = (eff_liters * eff_price * share_ratio).quantize(CENT, rounding=ROUND_HALF_UP)
+
+    check_date = ref_date or date.today()
+    _, _, active_lease = get_active_lease(db, apartment.id, check_date.year, check_date.month)
+    tenant_name = active_lease.tenant_name if active_lease is not None else apartment.owner_name
+
+    return OilTankSharePreviewResponse(
+        building_id=building_id,
+        apartment_id=apartment.id,
+        apartment_name=apartment.name,
+        active_lease_id=active_lease.id if active_lease is not None else None,
+        tenant_name=tenant_name,
+        heating_shares=apt_heating_shares,
+        total_heating_shares=total_heating_shares,
+        percentage=percentage,
+        remaining_liters=eff_liters,
+        price_per_liter=eff_price,
+        remaining_value=remaining_value,
+        share_amount=share_amount,
+        last_purchase_id=last_purchase.id if last_purchase is not None else None,
+        last_purchase_date=last_purchase.purchase_date if last_purchase is not None else None,
+        last_measurement_date=latest_balance.measurement_date if latest_balance is not None else None,
+    )
+
+
+@router.get("/api/oil/tank-share-preview", response_model=OilTankSharePreviewResponse)
+def get_oil_tank_share_preview(
+    building_id: int = Query(...),
+    apartment_id: int = Query(...),
+    remaining_liters: Decimal | None = Query(default=None),
+    price_per_liter: Decimal | None = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    return _compute_tank_share_preview(
+        db,
+        building_id=building_id,
+        apartment_id=apartment_id,
+        remaining_liters=remaining_liters,
+        price_per_liter=price_per_liter,
+    )
+
+
+@router.post(
+    "/api/oil/new-tenant-participation",
+    response_model=OilNewTenantParticipationResponse,
+    status_code=201,
+)
+def create_new_tenant_oil_participation(
+    payload: OilNewTenantParticipationRequest,
+    db: Session = Depends(get_db),
+):
+    preview = _compute_tank_share_preview(
+        db,
+        building_id=payload.building_id,
+        apartment_id=payload.apartment_id,
+        remaining_liters=payload.remaining_liters,
+        price_per_liter=payload.price_per_liter,
+        ref_date=payload.bill_date,
+    )
+    charge_amount = (
+        _decimal(payload.amount).quantize(CENT, rounding=ROUND_HALF_UP)
+        if payload.amount is not None
+        else preview.share_amount
+    )
+    if charge_amount <= ZERO:
+        raise HTTPException(
+            status_code=400,
+            detail="Το ποσό συμμετοχής στο υπόλοιπο δεξαμενής πρέπει να είναι μεγαλύτερο από 0.",
+        )
+
+    b_year = payload.billing_year or payload.bill_date.year
+    b_month = payload.billing_month or payload.bill_date.month
+    if not (1 <= b_month <= 12):
+        raise HTTPException(status_code=400, detail="Ο μήνας χρέωσης πρέπει να είναι μεταξύ 1 και 12.")
+
+    oil_supply = _get_oil_supply(db, payload.building_id)
+    description = (payload.description or "").strip() or (
+        f"Συμμετοχή Υπολοίπου Δεξαμενής Πετρελαίου — {preview.apartment_name}"
+    )
+
+    bill = SharedSupplyBill(
+        building_id=payload.building_id,
+        shared_supply_id=oil_supply.id if oil_supply is not None else None,
+        allocation_target="apartments",
+        apartment_split_mode="custom",
+        include_in_monthly_sheet=payload.include_in_monthly_sheet,
+        track_settlement=True,
+        bill_type="Πετρέλαιο",
+        bill_date=payload.bill_date,
+        billing_year=b_year,
+        billing_month=b_month,
+        description=description,
+        amount=charge_amount,
+        liters=preview.remaining_liters if preview.remaining_liters > ZERO else None,
+        price_per_liter=preview.price_per_liter if preview.price_per_liter > ZERO else None,
+    )
+    db.add(bill)
+    db.flush()
+
+    db.add(
+        SharedSupplyBillAllocation(
+            bill_id=bill.id,
+            apartment_id=payload.apartment_id,
+            tenant_or_owner_name=preview.tenant_name,
+            percentage=Decimal("100.0000"),
+            amount=charge_amount,
+            owner_amount=ZERO,
+            notes=payload.notes,
+        )
+    )
+    db.flush()
+    recalculate_apartment_allocations(db, payload.apartment_id)
     db.commit()
-    db.refresh(alloc)
-    return alloc
+    db.refresh(bill)
+
+    return OilNewTenantParticipationResponse(
+        bill_id=bill.id,
+        building_id=bill.building_id,
+        apartment_id=payload.apartment_id,
+        shared_supply_id=bill.shared_supply_id,
+        billing_year=b_year,
+        billing_month=b_month,
+        description=description,
+        amount=charge_amount,
+        track_settlement=True,
+        allocation_target="apartments",
+        preview=preview,
+    )
 
 
-@router.put("/api/oil/allocations/{allocation_id}", response_model=OilPurchaseAllocationResponse)
-def update_oil_allocation(allocation_id: int, payload: OilPurchaseAllocationUpdate, db: Session = Depends(get_db)):
-    alloc = db.get(OilPurchaseAllocation, allocation_id)
-    if not alloc:
-        raise HTTPException(status_code=404, detail="Η χρέωση δεν βρέθηκε.")
-    for field, value in payload.model_dump(exclude_unset=True).items():
-        setattr(alloc, field, value)
+@router.post("/api/oil/departure-refund", response_model=LeaseResponse, status_code=200)
+def record_oil_departure_refund(
+    payload: OilDepartureRefundRequest,
+    db: Session = Depends(get_db),
+):
+    lease = db.get(Lease, payload.lease_id)
+    if lease is None:
+        raise HTTPException(status_code=404, detail="Το μισθωτήριο δεν βρέθηκε.")
+
+    lease.oil_refund_amount = _decimal(payload.refund_amount).quantize(CENT, rounding=ROUND_HALF_UP)
+    lease.oil_refund_date = payload.refund_date
+    if payload.notes and payload.notes.strip():
+        clean_note = payload.notes.strip()
+        if lease.notes and lease.notes.strip():
+            if clean_note not in lease.notes:
+                lease.notes = f"{lease.notes.strip()}\n{clean_note}"
+        else:
+            lease.notes = clean_note
+
     db.commit()
-    db.refresh(alloc)
-    return alloc
-
-
-@router.delete("/api/oil/allocations/{allocation_id}", status_code=204)
-def delete_oil_allocation(allocation_id: int, db: Session = Depends(get_db)):
-    alloc = db.get(OilPurchaseAllocation, allocation_id)
-    if not alloc:
-        raise HTTPException(status_code=404, detail="Η χρέωση δεν βρέθηκε.")
-    db.delete(alloc)
-    db.commit()
+    db.refresh(lease)
+    return lease

@@ -7,7 +7,7 @@ from app.database import get_db
 from app.models.models import (
     Apartment, Building, Lease, MonthlySetting, OilPayment,
     OilPurchase, OilPurchaseAllocation, OilTankBalance,
-    Receipt, TenantPayment, UtilityBill,
+    Receipt, SharedSupply, SharedSupplyBill, TenantPayment,
 )
 from app.schemas import (
     ApartmentCreate, ApartmentResponse, ApartmentUpdate,
@@ -26,7 +26,8 @@ router = APIRouter()
 def _building_has_links(db: Session, building_id: int) -> bool:
     return bool(
         db.query(Apartment.id).filter(Apartment.building_id == building_id).first()
-        or db.query(UtilityBill.id).filter(UtilityBill.building_id == building_id).first()
+        or db.query(SharedSupply.id).filter(SharedSupply.building_id == building_id).first()
+        or db.query(SharedSupplyBill.id).filter(SharedSupplyBill.building_id == building_id).first()
         or db.query(OilPurchase.id).filter(OilPurchase.building_id == building_id).first()
         or db.query(MonthlySetting.id).filter(MonthlySetting.building_id == building_id).first()
     )

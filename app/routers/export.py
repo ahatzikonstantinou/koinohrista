@@ -2,27 +2,48 @@ from __future__ import annotations
 
 from datetime import datetime
 from io import BytesIO
+from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
-from pathlib import Path
 
 from fastapi import APIRouter, Depends
 from fastapi.responses import Response
 from openpyxl import Workbook
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from app.database import DATABASE_PATH, get_db
 from app.models.models import (
-    Apartment, Building, Lease, NaturalGasBill, OilPayment,
-    OilPurchase, OilPurchaseAllocation, OilTankBalance,
-    Receipt, TenantPayment, UtilityBill,
+    AllocationProfile,
+    Apartment,
+    Building,
+    Lease,
+    MaintenanceTask,
+    OilPayment,
+    OilPurchase,
+    OilTankBalance,
+    PaymentBillAllocation,
+    Receipt,
+    RecurringExpenseRule,
+    RecurringOccurrenceLog,
+    SharedSupply,
+    SharedSupplyBill,
+    TenantPayment,
 )
 
 router = APIRouter()
 
 
-def _set_cell(ws, r: int, c: int, val) -> None:
-    ws.cell(row=r + 1, column=c + 1, value=val)
+def _write_row(ws, row_idx: int, values: list) -> None:
+    for col_idx, val in enumerate(values, start=1):
+        ws.cell(row=row_idx, column=col_idx, value=val)
+
+
+def _bool_str(val: bool) -> str:
+    return "Ναι" if val else "Όχι"
+
+
+def _float_or_none(val):
+    return float(val) if val is not None else None
 
 
 @router.get("/api/export/db")
@@ -48,164 +69,719 @@ def export_sqlite_backup():
 @router.get("/api/export/excel")
 def export_excel_workbook(db: Session = Depends(get_db)):
     wb = Workbook()
-    ws_ten = wb.active
-    ws_ten.title = "Ενοικιαστές"
-    ws_s1 = wb.create_sheet("Sheet1")
-    ws_bells = wb.create_sheet("Κουδούνια")
-    ws_bills = wb.create_sheet("Λογαριασμοί κοινοχρήστων")
-    ws_oil_p = wb.create_sheet("Αγορές πετρελαίου")
-    ws_oil_pay = wb.create_sheet("Πληρωμές πετρελαίου")
-    ws_tank = wb.create_sheet("Υπόλοιπο πετρελαίου")
+
+    ws_props = wb.active
+    ws_props.title = "Κτήρια & Διαμερίσματα"
+    ws_leases = wb.create_sheet("Μισθωτήρια")
+    ws_profiles = wb.create_sheet("Προφίλ Κατανομής")
+    ws_supplies = wb.create_sheet("Παροχές")
+    ws_bills = wb.create_sheet("Λογαριασμοί Παροχών")
+    ws_allocs = wb.create_sheet("Χρεώσεις & Ενδείξεις")
+    ws_oil_pay = wb.create_sheet("Πληρωμές Πετρελαίου")
+    ws_tank = wb.create_sheet("Υπόλοιπο Δεξαμενής")
     ws_tp = wb.create_sheet("Πληρωμές Ενοικιαστών")
     ws_rec = wb.create_sheet("Αποδείξεις")
-    ws_gas = wb.create_sheet("Φυσικό αέριο")
+    ws_pba = wb.create_sheet("Αντιστοιχίσεις Πληρωμών")
+    ws_rules = wb.create_sheet("Επαναλαμβανόμενες Δαπάνες")
+    ws_occ = wb.create_sheet("Ημερολόγιο Επαναλαμβανόμενων")
+    ws_tasks = wb.create_sheet("Εργασίες Συντήρησης")
 
     buildings = db.query(Building).order_by(Building.id).all()
     apartments = db.query(Apartment).order_by(Apartment.building_id, Apartment.sort_order, Apartment.id).all()
-    apt_by_id = {a.id: a for a in apartments}
     bld_by_id = {b.id: b for b in buildings}
+    apt_by_id = {a.id: a for a in apartments}
 
-    # 1. Κτήρια & Διαμερίσματα (Ενοικιαστές + Sheet1 χιλιοστά)
-    _set_cell(ws_ten, 0, 1, "Κτήριο"); _set_cell(ws_ten, 0, 2, "Κοινόχρηστα")
-    for idx, b in enumerate(buildings[:2], start=1):
-        _set_cell(ws_ten, idx, 1, b.name)
-        _set_cell(ws_ten, idx, 2, "Ναι" if b.includes_utilities else "Όχι")
-
-    _set_cell(ws_ten, 6, 2, "Οδός"); _set_cell(ws_ten, 6, 3, "Διαμέρισμα"); _set_cell(ws_ten, 6, 8, "Ιδιοκτήτης")
-    s1_row = 4
-    for idx, a in enumerate(apartments, start=7):
-        b_name = bld_by_id[a.building_id].name if a.building_id in bld_by_id else ""
-        _set_cell(ws_ten, idx, 2, b_name)
-        _set_cell(ws_ten, idx, 3, a.name)
-        _set_cell(ws_ten, idx, 8, a.owner_name)
-        if b_name == "Ευδόξου 26" and s1_row <= 14:
-            _set_cell(ws_s1, s1_row, 1, a.name)
-            _set_cell(ws_s1, s1_row, 12, float(a.general_shares))
-            _set_cell(ws_s1, s1_row, 19, float(a.heating_shares))
-            s1_row += 1
-
-    # 2. Ιστορικό Μισθωτηρίων
-    hist_start = max(22, 7 + len(apartments) + 1)
-    _set_cell(ws_ten, hist_start, 0, "ΙΣΤΟΡΙΚΟ")
-    headers_hist = ["Γένος", "Ενοικιαστής", "Οδός", "Διαμέρισμα", "Έναρξη", "Λήξη", "Ενοίκιο", "Σημειώσεις", "Κωδικός Πληρωμής"]
-    for c, h in enumerate(headers_hist):
-        _set_cell(ws_ten, hist_start + 1, c, h)
-    for offset, l in enumerate(db.query(Lease).order_by(Lease.id).all(), start=hist_start + 2):
-        apt = apt_by_id.get(l.apartment_id)
-        if not apt:
-            continue
-        _set_cell(ws_ten, offset, 0, l.salutation_gender or "")
-        _set_cell(ws_ten, offset, 1, l.tenant_name)
-        _set_cell(ws_ten, offset, 2, bld_by_id[apt.building_id].name)
-        _set_cell(ws_ten, offset, 3, apt.name)
-        _set_cell(ws_ten, offset, 4, l.start_date)
-        _set_cell(ws_ten, offset, 5, l.end_date)
-        _set_cell(ws_ten, offset, 6, float(l.monthly_rent))
-        _set_cell(ws_ten, offset, 7, l.notes or "")
-        _set_cell(ws_ten, offset, 8, getattr(l, "rent_reference_code", None) or "")
-
-    # 3. Κουδούνια & 4. Λογαριασμοί κοινοχρήστων
-    _set_cell(ws_bells, 0, 1, "Επιπλέον Κουδούνι"); _set_cell(ws_bells, 0, 3, "Διαμέρισμα")
-    b_row = 1
+    # 1. Κτήρια & Διαμερίσματα
+    _write_row(
+        ws_props,
+        1,
+        [
+            "Κτήριο",
+            "Κοινόχρηστα Κτηρίου",
+            "Διαμέρισμα",
+            "Ιδιοκτήτης",
+            "Επιπλέον Κουδούνι",
+            "Συμμετοχή Κοινοχρήστων",
+            "Χιλιοστά Γενικά",
+            "Χιλιοστά Θέρμανσης",
+            "Σειρά",
+            "Αρχικό Αποθεματικό Κτηρίου",
+        ],
+    )
+    row = 2
+    apts_by_bld: dict[int, list[Apartment]] = {}
     for a in apartments:
-        if a.extra_doorbell_name and b_row < 12:
-            _set_cell(ws_bells, b_row, 1, a.extra_doorbell_name)
-            _set_cell(ws_bells, b_row, 3, a.name)
-            b_row += 1
-
-    for c, h in enumerate(["Έτος", "Μήνας", "Κτήριο", "Περιγραφή", "Τύπος", "Ημερομηνία", "Ποσό"]):
-        _set_cell(ws_bills, 0, c, h)
-    for r, bill in enumerate(db.query(UtilityBill).order_by(UtilityBill.billing_year, UtilityBill.billing_month, UtilityBill.sort_order, UtilityBill.id).all(), start=1):
-        _set_cell(ws_bills, r, 0, bill.billing_year)
-        _set_cell(ws_bills, r, 1, bill.billing_month)
-        _set_cell(ws_bills, r, 2, bld_by_id[bill.building_id].name if bill.building_id in bld_by_id else "")
-        _set_cell(ws_bills, r, 3, bill.description)
-        _set_cell(ws_bills, r, 4, bill.bill_type)
-        _set_cell(ws_bills, r, 5, bill.bill_date)
-        _set_cell(ws_bills, r, 6, float(bill.amount))
-
-    # 5. Αγορές πετρελαίου & Κατανομές
-    purchases = db.query(OilPurchase).order_by(OilPurchase.purchase_date, OilPurchase.id).all()
-    p_by_id = {p.id: p for p in purchases}
-    for r, p in enumerate(purchases, start=2):
-        _set_cell(ws_oil_p, r, 0, p.purchase_date)
-        _set_cell(ws_oil_p, r, 1, float(p.liters))
-        _set_cell(ws_oil_p, r, 2, float(p.level_before_cm) if p.level_before_cm is not None else None)
-        _set_cell(ws_oil_p, r, 3, float(p.level_after_cm) if p.level_after_cm is not None else None)
-        _set_cell(ws_oil_p, r, 4, float(p.price_per_liter))
-        _set_cell(ws_oil_p, r, 5, float(p.total_cost))
-
-    for r, al in enumerate(db.query(OilPurchaseAllocation).order_by(OilPurchaseAllocation.id).all(), start=2):
-        p = p_by_id.get(al.oil_purchase_id); apt = apt_by_id.get(al.apartment_id)
-        if not p or not apt:
+        apts_by_bld.setdefault(a.building_id, []).append(a)
+    for b in buildings:
+        b_apts = apts_by_bld.get(b.id, [])
+        reserve_val = float(b.initial_reserve_fund or 0)
+        if not b_apts:
+            _write_row(ws_props, row, [b.name, _bool_str(b.includes_utilities), "", "", "", "", None, None, 0, reserve_val])
+            row += 1
             continue
-        _set_cell(ws_oil_p, r, 12, p.purchase_date)
-        _set_cell(ws_oil_p, r, 13, bld_by_id[apt.building_id].name)
-        _set_cell(ws_oil_p, r, 14, apt.name)
-        _set_cell(ws_oil_p, r, 15, al.tenant_or_owner_name)
-        _set_cell(ws_oil_p, r, 16, float(al.percentage))
-        _set_cell(ws_oil_p, r, 17, float(al.amount))
-        _set_cell(ws_oil_p, r, 18, al.notes or "")
+        for a in b_apts:
+            _write_row(
+                ws_props,
+                row,
+                [
+                    b.name,
+                    _bool_str(b.includes_utilities),
+                    a.name,
+                    a.owner_name,
+                    a.extra_doorbell_name or "",
+                    _bool_str(a.includes_utilities),
+                    float(a.general_shares),
+                    float(a.heating_shares),
+                    a.sort_order,
+                    reserve_val,
+                ],
+            )
+            row += 1
 
-    # 6. Πληρωμές & 7. Υπόλοιπο πετρελαίου
-    for r, op in enumerate(db.query(OilPayment).order_by(OilPayment.payment_date, OilPayment.id).all(), start=2):
+    # 2. Μισθωτήρια (χωρίς rent_reference_code, με εγγυήσεις & επιστροφές πετρελαίου)
+    _write_row(
+        ws_leases,
+        1,
+        [
+            "Κτήριο",
+            "Διαμέρισμα",
+            "Γένος",
+            "Ενοικιαστής",
+            "Έναρξη",
+            "Λήξη",
+            "Ενοίκιο",
+            "Σημειώσεις",
+            "Ιδιοκατοίκηση",
+            "Αρχικό Υπόλοιπο",
+            "Εγγύηση",
+            "Παρακράτηση Εγγύησης",
+            "Αιτιολογία Παρακράτησης",
+            "Επιστροφή Εγγύησης",
+            "Κατάσταση Εγγύησης",
+            "Επιστροφή Πετρελαίου",
+            "Ημ/νία Επιστροφής Πετρελαίου",
+        ],
+    )
+    row = 2
+    for lease in db.query(Lease).order_by(Lease.id).all():
+        apt = apt_by_id.get(lease.apartment_id)
+        if not apt or apt.building_id not in bld_by_id:
+            continue
+        _write_row(
+            ws_leases,
+            row,
+            [
+                bld_by_id[apt.building_id].name,
+                apt.name,
+                lease.salutation_gender or "",
+                lease.tenant_name,
+                lease.start_date,
+                lease.end_date,
+                float(lease.monthly_rent),
+                lease.notes or "",
+                _bool_str(lease.is_owner_occupied),
+                float(lease.opening_balance or 0),
+                float(lease.deposit_amount or 0),
+                float(lease.deposit_deducted_amount or 0),
+                lease.deposit_deduction_notes or "",
+                float(lease.deposit_returned_amount or 0),
+                lease.deposit_status or "held",
+                float(lease.oil_refund_amount or 0),
+                lease.oil_refund_date,
+            ],
+        )
+        row += 1
+
+    # 3. Προφίλ Κατανομής
+    _write_row(
+        ws_profiles,
+        1,
+        [
+            "Κτήριο",
+            "Προφίλ",
+            "Τρόπος Κατανομής",
+            "Ποσοστό Ιδιοκτήτη Κλειστού (%)",
+            "Σημειώσεις Προφίλ",
+            "Διαμέρισμα",
+            "Ποσοστό",
+            "Σειρά",
+        ],
+    )
+    profiles = (
+        db.query(AllocationProfile)
+        .options(joinedload(AllocationProfile.members))
+        .order_by(AllocationProfile.building_id, AllocationProfile.id)
+        .all()
+    )
+    profile_by_id = {p.id: p for p in profiles}
+    row = 2
+    for prof in profiles:
+        b_name = bld_by_id[prof.building_id].name if prof.building_id in bld_by_id else ""
+        closed_pct = float(prof.closed_owner_pct) if prof.closed_owner_pct is not None else 30.0
+        if not prof.members:
+            _write_row(
+                ws_profiles,
+                row,
+                [b_name, prof.name, prof.allocation_mode, closed_pct, prof.notes or "", "", None, 0],
+            )
+            row += 1
+            continue
+        for m in prof.members:
+            apt = apt_by_id.get(m.apartment_id)
+            _write_row(
+                ws_profiles,
+                row,
+                [
+                    b_name,
+                    prof.name,
+                    prof.allocation_mode,
+                    closed_pct,
+                    prof.notes or "",
+                    apt.name if apt else "",
+                    float(m.share_value),
+                    m.sort_order,
+                ],
+            )
+            row += 1
+
+    # 4. Παροχές
+    _write_row(
+        ws_supplies,
+        1,
+        [
+            "Κτήριο",
+            "Παροχή",
+            "Τύπος Παροχής",
+            "Τύπος Μετρητή",
+            "Μονάδα Μετρητή",
+            "Χρήση Ενδείξεων",
+            "Τρόπος Κατανομής",
+            "Προφίλ Κατανομής",
+            "Στον Μηνιαίο Πίνακα",
+            "Είναι Πετρέλαιο",
+            "Ενεργή",
+            "Σειρά",
+            "Σημειώσεις",
+            "Διαμερίσματα (Όνομα:Ποσοστό)",
+        ],
+    )
+    supplies = (
+        db.query(SharedSupply)
+        .options(
+            joinedload(SharedSupply.supply_type),
+            joinedload(SharedSupply.meter_type),
+            joinedload(SharedSupply.allocation_profile),
+            joinedload(SharedSupply.members),
+        )
+        .order_by(SharedSupply.building_id, SharedSupply.sort_order, SharedSupply.id)
+        .all()
+    )
+    supply_by_id = {s.id: s for s in supplies}
+    row = 2
+    for sup in supplies:
+        b_name = bld_by_id[sup.building_id].name if sup.building_id in bld_by_id else ""
+        members_str = ";".join(
+            f"{apt_by_id[m.apartment_id].name}:{float(m.fixed_percentage):.4f}"
+            for m in sup.members
+            if m.apartment_id in apt_by_id
+        )
+        _write_row(
+            ws_supplies,
+            row,
+            [
+                b_name,
+                sup.name,
+                sup.supply_type.name if sup.supply_type else "",
+                sup.meter_type.name if sup.meter_type else "",
+                sup.meter_type.unit_name if sup.meter_type else "",
+                _bool_str(sup.meter_type.uses_readings if sup.meter_type else False),
+                sup.allocation_mode,
+                sup.allocation_profile.name if sup.allocation_profile else "",
+                _bool_str(sup.include_in_monthly_sheet),
+                _bool_str(sup.is_oil),
+                _bool_str(sup.is_active),
+                sup.sort_order,
+                sup.notes or "",
+                members_str,
+            ],
+        )
+        row += 1
+
+    # 5. Λογαριασμοί Παροχών & 6. Χρεώσεις & Ενδείξεις
+    _write_row(
+        ws_bills,
+        1,
+        [
+            "ID Λογαριασμού",
+            "Κτήριο",
+            "Παροχή",
+            "Τύπος",
+            "Ημερομηνία",
+            "Έτος",
+            "Μήνας",
+            "Περιγραφή",
+            "Από",
+            "Έως",
+            "Έκδοση",
+            "Λήξη",
+            "Ποσό",
+            "Λίτρα",
+            "Στάθμη Πριν (cm)",
+            "Στάθμη Μετά (cm)",
+            "Τιμή/Λίτρο",
+            "Ημ/νία Πληρωμής",
+            "Σειρά",
+            "Τύπος Κατανομής",
+            "Προφίλ Κατανομής",
+            "Τρόπος Επιμερισμού Διαμ.",
+            "Διαμέρισμα Ιδιοκτήτη",
+            "Στον Μηνιαίο Πίνακα",
+            "Παρακολούθηση Εξόφλησης",
+            "ID Επαναλαμβανόμενου Κανόνα",
+        ],
+    )
+    _write_row(
+        ws_allocs,
+        1,
+        [
+            "ID Λογαριασμού",
+            "Κτήριο",
+            "Παροχή",
+            "Ημερομηνία",
+            "Διαμέρισμα",
+            "Ενοικιαστής/Ιδιοκτήτης",
+            "Ποσοστό",
+            "Χρέωση Ενοικιαστή",
+            "Χρέωση Ιδιοκτήτη",
+            "Ένδειξη Μετρητή",
+            "Ημ/νία Εξόφλησης",
+            "Σημειώσεις",
+        ],
+    )
+    bills = (
+        db.query(SharedSupplyBill)
+        .options(
+            joinedload(SharedSupplyBill.allocations),
+            joinedload(SharedSupplyBill.readings),
+        )
+        .order_by(SharedSupplyBill.bill_date, SharedSupplyBill.sort_order, SharedSupplyBill.id)
+        .all()
+    )
+    bill_row = 2
+    alloc_row = 2
+    for bill in bills:
+        sup = supply_by_id.get(bill.shared_supply_id) if bill.shared_supply_id else None
+        b_obj = bld_by_id.get(bill.building_id)
+        if not b_obj:
+            continue
+        b_name = b_obj.name
+        sup_name = sup.name if sup else ""
+        bill_prof = profile_by_id.get(bill.allocation_profile_id) if bill.allocation_profile_id else None
+        owner_apt = apt_by_id.get(bill.owner_apartment_id) if bill.owner_apartment_id else None
+        _write_row(
+            ws_bills,
+            bill_row,
+            [
+                bill.id,
+                b_name,
+                sup_name,
+                bill.bill_type,
+                bill.bill_date,
+                bill.billing_year,
+                bill.billing_month,
+                bill.description or "",
+                bill.period_from,
+                bill.period_to,
+                bill.issue_date,
+                bill.due_date,
+                float(bill.amount),
+                _float_or_none(bill.liters),
+                _float_or_none(bill.level_before_cm),
+                _float_or_none(bill.level_after_cm),
+                _float_or_none(bill.price_per_liter),
+                bill.payment_date,
+                bill.sort_order,
+                bill.allocation_target or "profile",
+                bill_prof.name if bill_prof else "",
+                bill.apartment_split_mode or "",
+                owner_apt.name if owner_apt else "",
+                _bool_str(bill.include_in_monthly_sheet),
+                _bool_str(bill.track_settlement),
+                bill.recurring_rule_id,
+            ],
+        )
+        bill_row += 1
+
+        alloc_by_apt = {al.apartment_id: al for al in bill.allocations}
+        read_by_apt = {rd.apartment_id: rd for rd in bill.readings}
+        apt_ids = sorted(
+            set(alloc_by_apt.keys()) | set(read_by_apt.keys()),
+            key=lambda aid: (apt_by_id[aid].sort_order, aid) if aid in apt_by_id else (9999, aid),
+        )
+        for aid in apt_ids:
+            apt = apt_by_id.get(aid)
+            if not apt:
+                continue
+            al = alloc_by_apt.get(aid)
+            rd = read_by_apt.get(aid)
+            paid_date = (al.paid_date if al and al.paid_date else None) or (rd.paid_date if rd else None)
+            _write_row(
+                ws_allocs,
+                alloc_row,
+                [
+                    bill.id,
+                    b_name,
+                    sup_name,
+                    bill.bill_date,
+                    apt.name,
+                    al.tenant_or_owner_name if al else "",
+                    float(al.percentage) if al else None,
+                    float(al.amount) if al else None,
+                    float(al.owner_amount) if al else None,
+                    float(rd.meter_reading) if rd else None,
+                    paid_date,
+                    (al.notes or "") if al else "",
+                ],
+            )
+            alloc_row += 1
+
+    # 7. Πληρωμές Πετρελαίου
+    _write_row(
+        ws_oil_pay,
+        1,
+        ["Τύπος", "Κτήριο", "Διαμέρισμα", "Πληρωτής", "Ημ/νία Πληρωμής", "Ποσό", "Ημ/νία Αγοράς Αναφοράς", "Σημειώσεις"],
+    )
+    purchases = db.query(OilPurchase).all()
+    p_by_id = {p.id: p for p in purchases}
+    row = 2
+    for op in db.query(OilPayment).order_by(OilPayment.payment_date, OilPayment.id).all():
         apt = apt_by_id.get(op.apartment_id)
-        if not apt:
+        if not apt or apt.building_id not in bld_by_id:
             continue
         ref_p = p_by_id.get(op.oil_purchase_id) if op.oil_purchase_id else None
-        _set_cell(ws_oil_pay, r, 0, op.payment_type)
-        _set_cell(ws_oil_pay, r, 1, bld_by_id[apt.building_id].name)
-        _set_cell(ws_oil_pay, r, 2, apt.name)
-        _set_cell(ws_oil_pay, r, 3, op.payer_name or "")
-        _set_cell(ws_oil_pay, r, 4, op.payment_date)
-        _set_cell(ws_oil_pay, r, 5, float(op.amount))
-        _set_cell(ws_oil_pay, r, 6, ref_p.purchase_date if ref_p else None)
-        _set_cell(ws_oil_pay, r, 8, op.notes or "")
+        _write_row(
+            ws_oil_pay,
+            row,
+            [
+                op.payment_type,
+                bld_by_id[apt.building_id].name,
+                apt.name,
+                op.payer_name or "",
+                op.payment_date,
+                float(op.amount),
+                ref_p.purchase_date if ref_p else None,
+                op.notes or "",
+            ],
+        )
+        row += 1
 
-    for r, tb in enumerate(db.query(OilTankBalance).order_by(OilTankBalance.measurement_date, OilTankBalance.id).all(), start=1):
+    # 8. Υπόλοιπο Δεξαμενής
+    _write_row(
+        ws_tank,
+        1,
+        [
+            "Ημ/νία Μέτρησης",
+            "Υπόλοιπο (cm)",
+            "Υπόλοιπο (Λίτρα)",
+            "Αξία Υπολοίπου",
+            "Κτήριο",
+            "Διαμέρισμα",
+            "Ενοικιαστής",
+            "Ποσοστό",
+            "Ποσό Χρέωσης",
+            "Ημ/νία Πληρωμής",
+        ],
+    )
+    row = 2
+    for tb in db.query(OilTankBalance).order_by(OilTankBalance.measurement_date, OilTankBalance.id).all():
         apt = apt_by_id.get(tb.apartment_id)
-        if not apt:
+        if not apt or apt.building_id not in bld_by_id:
             continue
-        _set_cell(ws_tank, r, 1, tb.measurement_date)
-        _set_cell(ws_tank, r, 2, float(tb.remaining_cm))
-        _set_cell(ws_tank, r, 3, float(tb.remaining_liters))
-        _set_cell(ws_tank, r, 4, float(tb.remaining_value))
-        _set_cell(ws_tank, r, 8, bld_by_id[apt.building_id].name)
-        _set_cell(ws_tank, r, 9, apt.name)
-        _set_cell(ws_tank, r, 10, tb.tenant_name)
-        _set_cell(ws_tank, r, 11, float(tb.percentage))
-        _set_cell(ws_tank, r, 12, float(tb.charge_amount))
-        _set_cell(ws_tank, r, 13, tb.paid_date)
+        _write_row(
+            ws_tank,
+            row,
+            [
+                tb.measurement_date,
+                float(tb.remaining_cm),
+                float(tb.remaining_liters),
+                float(tb.remaining_value),
+                bld_by_id[apt.building_id].name,
+                apt.name,
+                tb.tenant_name,
+                float(tb.percentage),
+                float(tb.charge_amount),
+                tb.paid_date,
+            ],
+        )
+        row += 1
 
-    # 8. Πληρωμές Ενοικιαστών, 9. Αποδείξεις & 10. Κοινές παροχές
-    for r, tp in enumerate(db.query(TenantPayment).order_by(TenantPayment.billing_year, TenantPayment.billing_month, TenantPayment.id).all(), start=2):
+    # 9. Πληρωμές Ενοικιαστών
+    _write_row(
+        ws_tp,
+        1,
+        [
+            "Έτος",
+            "Μήνας",
+            "Κτήριο",
+            "Διαμέρισμα",
+            "Ημ/νία Ενοικίου",
+            "Ποσό Ενοικίου",
+            "Αρχικά Κοινόχρηστα",
+            "Ημ/νία Κοινοχρήστων",
+            "Ποσό Κοινοχρήστων",
+            "Εκτυπώθηκε Απόδειξη",
+            "Πηγή",
+            "Σημειώσεις",
+            "ID Πληρωμής",
+            "Δεσμευμένη Παροχή",
+            "Τύπος Εκκαθάρισης",
+        ],
+    )
+    tp_by_id: dict[int, TenantPayment] = {}
+    row = 2
+    for tp in db.query(TenantPayment).order_by(TenantPayment.billing_year, TenantPayment.billing_month, TenantPayment.id).all():
         apt = apt_by_id.get(tp.apartment_id)
-        if not apt:
+        if not apt or apt.building_id not in bld_by_id:
             continue
-        _set_cell(ws_tp, r, 0, tp.billing_year); _set_cell(ws_tp, r, 1, tp.billing_month)
-        _set_cell(ws_tp, r, 3, bld_by_id[apt.building_id].name); _set_cell(ws_tp, r, 4, apt.name)
-        _set_cell(ws_tp, r, 5, tp.rent_payment_date); _set_cell(ws_tp, r, 6, float(tp.rent_amount_paid))
-        _set_cell(ws_tp, r, 7, float(tp.utilities_initial_amount) if tp.utilities_initial_amount is not None else None)
-        _set_cell(ws_tp, r, 8, tp.utilities_payment_date); _set_cell(ws_tp, r, 9, float(tp.utilities_amount_paid))
-        _set_cell(ws_tp, r, 10, "Ναι" if tp.receipt_printed else "Όχι"); _set_cell(ws_tp, r, 14, tp.notes or "")
-        _set_cell(ws_tp, r, 15, getattr(tp, "source", None) or "manual")
+        tp_by_id[tp.id] = tp
+        res_sup = supply_by_id.get(tp.reserved_supply_id) if tp.reserved_supply_id else None
+        _write_row(
+            ws_tp,
+            row,
+            [
+                tp.billing_year,
+                tp.billing_month,
+                bld_by_id[apt.building_id].name,
+                apt.name,
+                tp.rent_payment_date,
+                float(tp.rent_amount_paid),
+                _float_or_none(tp.utilities_initial_amount),
+                tp.utilities_payment_date,
+                float(tp.utilities_amount_paid),
+                _bool_str(tp.receipt_printed),
+                getattr(tp, "source", None) or "manual",
+                tp.notes or "",
+                tp.id,
+                res_sup.name if res_sup else "",
+                tp.settlement_source or "payment",
+            ],
+        )
+        row += 1
 
-    for r, rec in enumerate(db.query(Receipt).order_by(Receipt.id).all(), start=1):
+    # 10. Αποδείξεις (χωρίς notice_reference_code)
+    _write_row(
+        ws_rec,
+        1,
+        ["Έτος", "Μήνας", "Κτήριο", "Διαμέρισμα", "Ενοικιαστής", "Ημ/νία Έκδοσης", "Μεταφερόμενο Υπόλοιπο", "Σημειώσεις"],
+    )
+    row = 2
+    for rec in db.query(Receipt).order_by(Receipt.id).all():
         apt = apt_by_id.get(rec.apartment_id)
-        if not apt:
+        if not apt or apt.building_id not in bld_by_id:
             continue
-        _set_cell(ws_rec, r, 0, rec.billing_year); _set_cell(ws_rec, r, 1, rec.billing_month)
-        _set_cell(ws_rec, r, 2, bld_by_id[apt.building_id].name); _set_cell(ws_rec, r, 3, apt.name)
-        _set_cell(ws_rec, r, 4, rec.tenant_name); _set_cell(ws_rec, r, 5, rec.issue_date)
-        _set_cell(ws_rec, r, 6, float(rec.carryover_balance)); _set_cell(ws_rec, r, 7, rec.notes or "")
-        _set_cell(ws_rec, r, 8, getattr(rec, "notice_reference_code", None) or "")
+        _write_row(
+            ws_rec,
+            row,
+            [
+                rec.billing_year,
+                rec.billing_month,
+                bld_by_id[apt.building_id].name,
+                apt.name,
+                rec.tenant_name,
+                rec.issue_date,
+                float(rec.carryover_balance),
+                rec.notes or "",
+            ],
+        )
+        row += 1
 
-    for r, gas in enumerate(db.query(NaturalGasBill).order_by(NaturalGasBill.bill_date, NaturalGasBill.id).all(), start=3):
-        _set_cell(ws_gas, r, 0, gas.bill_type); _set_cell(ws_gas, r, 1, gas.bill_date)
-        _set_cell(ws_gas, r, 2, gas.period_from); _set_cell(ws_gas, r, 3, gas.period_to)
-        _set_cell(ws_gas, r, 4, float(gas.meter_5th)); _set_cell(ws_gas, r, 5, float(gas.meter_4th))
-        _set_cell(ws_gas, r, 8, gas.issue_date); _set_cell(ws_gas, r, 9, gas.due_date)
-        _set_cell(ws_gas, r, 10, float(gas.amount)); _set_cell(ws_gas, r, 15, gas.payment_date)
+    # 11. Αντιστοιχίσεις Πληρωμών (payment_bill_allocations)
+    _write_row(
+        ws_pba,
+        1,
+        [
+            "ID Πληρωμής",
+            "ID Λογαριασμού",
+            "Κτήριο",
+            "Διαμέρισμα",
+            "Ποσό",
+            "Τύπος Αντιστοίχισης",
+            "Κλειδωμένη",
+            "Σημειώσεις",
+        ],
+    )
+    row = 2
+    for pba in db.query(PaymentBillAllocation).order_by(PaymentBillAllocation.id).all():
+        tp = tp_by_id.get(pba.tenant_payment_id)
+        apt = apt_by_id.get(tp.apartment_id) if tp else None
+        b_name = bld_by_id[apt.building_id].name if (apt and apt.building_id in bld_by_id) else ""
+        _write_row(
+            ws_pba,
+            row,
+            [
+                pba.tenant_payment_id,
+                pba.bill_id,
+                b_name,
+                apt.name if apt else "",
+                float(pba.amount),
+                pba.allocation_type,
+                _bool_str(pba.is_locked),
+                pba.notes or "",
+            ],
+        )
+        row += 1
 
-    buf = BytesIO(); wb.save(buf); stamp = datetime.now().strftime("%Y-%m-%d")
-    return Response(content=buf.getvalue(), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", headers={"Content-Disposition": f'attachment; filename="koinohrista_backup_{stamp}.xlsx"'})
+    # 12. Επαναλαμβανόμενες Δαπάνες (recurring_expense_rules + recurring_expense_windows)
+    _write_row(
+        ws_rules,
+        1,
+        [
+            "ID Κανόνα",
+            "Κτήριο",
+            "Τίτλος",
+            "Παροχή",
+            "Τύπος Προγράμματος",
+            "Κύκλος (Μήνες)",
+            "Μήνας Αφετηρίας",
+            "Εκτιμώμενο Ποσό Κανόνα",
+            "Τύπος Κατανομής",
+            "Προφίλ Κατανομής",
+            "Παρακολούθηση Εξόφλησης",
+            "Ενεργός",
+            "Σημειώσεις",
+            "ID Παραθύρου",
+            "Ετικέτα Παραθύρου",
+            "Μήνας Έναρξης",
+            "Μήνας Λήξης",
+            "Εκτιμώμενο Ποσό Παραθύρου",
+            "Προπληρωμένο/Δωρεάν",
+            "Σειρά Παραθύρου",
+        ],
+    )
+    rules = (
+        db.query(RecurringExpenseRule)
+        .options(joinedload(RecurringExpenseRule.windows))
+        .order_by(RecurringExpenseRule.building_id, RecurringExpenseRule.id)
+        .all()
+    )
+    row = 2
+    for rule in rules:
+        b_name = bld_by_id[rule.building_id].name if rule.building_id in bld_by_id else ""
+        r_sup = supply_by_id.get(rule.shared_supply_id) if rule.shared_supply_id else None
+        r_prof = profile_by_id.get(rule.allocation_profile_id) if rule.allocation_profile_id else None
+        base_cols = [
+            rule.id,
+            b_name,
+            rule.title,
+            r_sup.name if r_sup else "",
+            rule.schedule_type,
+            rule.interval_months,
+            rule.anchor_month,
+            _float_or_none(rule.estimated_amount),
+            rule.allocation_target,
+            r_prof.name if r_prof else "",
+            _bool_str(rule.track_settlement),
+            _bool_str(rule.is_active),
+            rule.notes or "",
+        ]
+        if not rule.windows:
+            _write_row(ws_rules, row, base_cols + [None, "", None, None, None, "", None])
+            row += 1
+            continue
+        for win in rule.windows:
+            _write_row(
+                ws_rules,
+                row,
+                base_cols
+                + [
+                    win.id,
+                    win.label or "",
+                    win.start_month,
+                    win.end_month,
+                    _float_or_none(win.estimated_amount),
+                    _bool_str(win.is_prepaid_or_free),
+                    win.sort_order,
+                ],
+            )
+            row += 1
+
+    # 13. Ημερολόγιο Επαναλαμβανόμενων (recurring_occurrence_logs)
+    _write_row(
+        ws_occ,
+        1,
+        [
+            "ID Κανόνα",
+            "ID Παραθύρου",
+            "Έτος",
+            "Μήνας",
+            "Κατάσταση",
+            "ID Λογαριασμού",
+            "Ημ/νία Ενέργειας",
+            "Σημειώσεις",
+        ],
+    )
+    row = 2
+    for log in db.query(RecurringOccurrenceLog).order_by(RecurringOccurrenceLog.id).all():
+        _write_row(
+            ws_occ,
+            row,
+            [
+                log.rule_id,
+                log.window_id,
+                log.occurrence_year,
+                log.occurrence_month,
+                log.status,
+                log.linked_bill_id,
+                log.action_date,
+                log.notes or "",
+            ],
+        )
+        row += 1
+
+    # 14. Εργασίες Συντήρησης (maintenance_tasks)
+    _write_row(
+        ws_tasks,
+        1,
+        [
+            "Κτήριο",
+            "Διαμέρισμα",
+            "Τίτλος",
+            "Περιγραφή",
+            "Προτεραιότητα",
+            "Κατάσταση",
+            "Προθεσμία",
+            "Εκτιμώμενο Κόστος",
+            "ID Λογαριασμού",
+            "Ημ/νία Ολοκλήρωσης",
+        ],
+    )
+    row = 2
+    for task in db.query(MaintenanceTask).order_by(MaintenanceTask.id).all():
+        b_name = bld_by_id[task.building_id].name if task.building_id in bld_by_id else ""
+        t_apt = apt_by_id.get(task.apartment_id) if task.apartment_id else None
+        _write_row(
+            ws_tasks,
+            row,
+            [
+                b_name,
+                t_apt.name if t_apt else "",
+                task.title,
+                task.description or "",
+                task.priority,
+                task.status,
+                task.due_date,
+                _float_or_none(task.estimated_cost),
+                task.linked_bill_id,
+                task.completed_at.isoformat() if task.completed_at else None,
+            ],
+        )
+        row += 1
+
+    buf = BytesIO()
+    wb.save(buf)
+    stamp = datetime.now().strftime("%Y-%m-%d")
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="koinohrista_backup_{stamp}.xlsx"'},
+    )

@@ -157,6 +157,7 @@ export async function initImportExcel(container = document.querySelector('#mainC
     try {
       const dryRun = previewRadio.checked;
       const result = await postFile(fileInput.files[0], dryRun);
+      if (!dryRun) window.refreshHeaderKpis?.(true);
       renderResults(results, result, dryRun);
       status.textContent = dryRun ? 'Η προεπισκόπηση ολοκληρώθηκε.' : 'Η εισαγωγή ολοκληρώθηκε.';
     } catch (error) {
