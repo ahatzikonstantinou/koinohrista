@@ -1,0 +1,22 @@
+{
+  "id": "/portal/tenant",
+  "name": "Κοινόχρηστα — Πύλη Ενοίκου",
+  "short_name": "Πύλη Ενοίκου",
+  "description": "Εστιασμένη πύλη ενοίκου για προβολή οφειλών, αποδείξεων και στοιχείων πληρωμής.",
+  "start_url": "/portal/tenant",
+  "scope": "/portal/tenant",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "lang": "el",
+  "dir": "ltr",
+  "background_color": "#F8FAFC",
+  "theme_color": "#0F766E",
+  "icons": [
+    {
+      "src": "/static/icons/tenant-icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

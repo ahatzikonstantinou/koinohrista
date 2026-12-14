@@ -1,0 +1,26 @@
+{
+  "name": "progress-autopilot",
+  "displayName": "PROGRESS.md Autopilot",
+  "description": "Automatic sequential runner for PROGRESS.md steps in Antigravity",
+  "version": "1.0.0",
+  "publisher": "local",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "progressAutopilot.start",
+        "title": "PROGRESS Autopilot: Start / Resume"
+      },
+      {
+        "command": "progressAutopilot.stop",
+        "title": "PROGRESS Autopilot: Stop"
+      }
+    ]
+  }
+}

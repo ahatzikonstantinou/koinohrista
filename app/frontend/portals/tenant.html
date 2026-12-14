@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="el" dir="ltr" data-theme="light" data-accent="calm" data-font-scale="100">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0F766E">
+  <title data-i18n="tenant_portal.title"></title>
+  <link rel="manifest" href="/portal/tenant/manifest.json">
+  <link rel="icon" type="image/svg+xml" href="/static/icons/tenant-icon.svg">
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/base.css">
+  <link rel="stylesheet" href="/static/css/portal.css">
+</head>
+<body data-shell="tenant">
+  <a class="skip-link" href="#portal-root" data-i18n="topbar.skip_to_content"></a>
+
+  <header class="portal-header">
+    <div class="portal-brand">
+      <img src="/static/icons/tenant-icon.svg" alt="" width="28" height="28">
+      <span id="portal-shell-title" data-i18n="tenant_portal.title"></span>
+    </div>
+
+    <div class="portal-controls">
+      <button
+        type="button"
+        id="return-to-management-btn"
+        class="btn btn-secondary portal-return-btn"
+        data-i18n="shells.return_to_management"
+        hidden
+      ></button>
+
+      <div class="period-selector">
+        <label for="period-month-select" class="sr-only" data-i18n="period.month"></label>
+        <select id="period-month-select" data-i18n-aria="period.month"></select>
+        <label for="period-year-select" class="sr-only" data-i18n="period.year"></label>
+        <select id="period-year-select" data-i18n-aria="period.year"></select>
+      </div>
+
+      <button
+        type="button"
+        id="portal-help-btn"
+        class="btn btn-ghost"
+        popovertarget="portal-help-popover"
+        data-i18n="tenant_portal.info_popover_trigger"
+      ></button>
+
+      <button
+        type="button"
+        id="accessibility-toggle-btn"
+        class="btn btn-ghost btn-icon"
+        popovertarget="accessibility-popover"
+        data-i18n-aria="accessibility.button_label"
+        data-i18n-title="accessibility.button_label"
+      >&#9881;</button>
+
+      <button
+        type="button"
+        id="logout-btn"
+        class="btn btn-ghost"
+        data-i18n="actions.logout"
+        hidden
+      ></button>
+    </div>
+  </header>
+
+  <div
+    id="portal-help-popover"
+    popover="auto"
+    role="dialog"
+    aria-labelledby="portal-help-popover-title"
+  >
+    <div class="stack">
+      <h2 id="portal-help-popover-title" data-i18n="tenant_portal.info_popover_trigger"></h2>
+      <p class="text-secondary" data-i18n="tenant_portal.info_popover_text"></p>
+    </div>
+  </div>
+
+  <div
+    id="accessibility-popover"
+    popover="auto"
+    role="dialog"
+    aria-labelledby="accessibility-popover-title"
+  >
+    <div class="stack">
+      <h2 id="accessibility-popover-title" data-i18n="accessibility.popover_title"></h2>
+
+      <div class="field">
+        <label for="pref-theme-mode" data-i18n="accessibility.theme_label"></label>
+        <select id="pref-theme-mode">
+          <option value="light" data-i18n="accessibility.theme_light"></option>
+          <option value="dark" data-i18n="accessibility.theme_dark"></option>
+          <option value="high_contrast" data-i18n="accessibility.theme_high_contrast"></option>
+        </select>
+      </div>
+
+      <div class="field">
+        <label for="pref-accent-preset" data-i18n="accessibility.accent_label"></label>
+        <select id="pref-accent-preset">
+          <option value="warm" data-i18n="accessibility.accent_warm"></option>
+          <option value="calm" data-i18n="accessibility.accent_calm"></option>
+          <option value="custom" data-i18n="accessibility.accent_custom"></option>
+        </select>
+      </div>
+
+      <div id="pref-custom-hex-field" class="field" hidden>
+        <label for="pref-accent-custom-hex" data-i18n="accessibility.accent_custom_hex"></label>
+        <div class="cluster">
+          <input
+            type="color"
+            id="pref-accent-custom-color"
+            value="#0F766E"
+            data-i18n-aria="accessibility.color_picker_aria"
+          >
+          <input
+            type="text"
+            id="pref-accent-custom-hex"
+            maxlength="7"
+            data-i18n-placeholder="accessibility.custom_hex_placeholder"
+          >
+        </div>
+      </div>
+
+      <p
+        id="pref-hc-lock-note"
+        class="field-hint"
+        data-i18n="accessibility.high_contrast_accent_locked"
+        hidden
+      ></p>
+
+      <div class="field">
+        <label for="pref-font-scale" data-i18n="accessibility.font_scale_label"></label>
+        <select id="pref-font-scale">
+          <option value="100" data-i18n="accessibility.font_100"></option>
+          <option value="120" data-i18n="accessibility.font_120"></option>
+          <option value="140" data-i18n="accessibility.font_140"></option>
+        </select>
+      </div>
+
+      <div class="field">
+        <label for="pref-ui-language" data-i18n="accessibility.language_label"></label>
+        <select id="pref-ui-language">
+          <option value="el">EL</option>
+          <option value="en">EN</option>
+        </select>
+      </div>
+    </div>
+  </div>
+
+  <main id="portal-root" class="portal-shell" tabindex="-1"></main>
+
+  <dialog id="login-dialog" aria-labelledby="login-dialog-title">
+    <div class="dialog-header">
+      <h2 id="login-dialog-title" data-i18n="auth.login_title"></h2>
+    </div>
+    <form id="login-form">
+      <div class="dialog-body">
+        <p class="text-secondary" data-i18n="auth.login_subtitle"></p>
+        <div id="login-error-alert" class="alert alert-danger" role="alert" hidden></div>
+
+        <div class="field">
+          <label for="login-email" data-i18n="auth.email_label"></label>
+          <input
+            type="email"
+            id="login-email"
+            name="email"
+            required
+            autocomplete="username"
+            data-i18n-placeholder="auth.email_placeholder"
+          >
+        </div>
+
+        <div class="field">
+          <label for="login-password" data-i18n="auth.password_label"></label>
+          <input
+            type="password"
+            id="login-password"
+            name="password"
+            required
+            autocomplete="current-password"
+            data-i18n-placeholder="auth.password_placeholder"
+          >
+        </div>
+      </div>
+
+      <div class="dialog-footer">
+        <button
+          type="submit"
+          id="login-submit-btn"
+          class="btn btn-primary btn-block"
+          data-i18n="auth.submit_login"
+        ></button>
+      </div>
+    </form>
+  </dialog>
+
+  <script type="module" src="/static/js/portals/tenant_portal.js"></script>
+</body>
+</html>

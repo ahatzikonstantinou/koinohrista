@@ -1,0 +1,688 @@
+"""Pure stateless expense allocation, occupancy resolution, and submeter engine.
+
+Implements:
+- Occupancy resolution (`Α` open / `Κ` closed, `is_first_month`, display name) per §2.1.3.
+- Expense allocation (`per_mill` with 30%/70% closed-unit redistribution, `per_occupant`,
+  `per_sqm`, `per_sqft`, `equal`) with exact cent reconciliation via Hamilton's
+  largest-remainder method and `tenant_charge` vs `owner_charge` separation (§2.3).
+- Natural gas submeter allocation (`Έναντι` vs `Εκκαθαριστικός` hour deltas, §2.7).
+
+Zero framework, database, or repository dependencies.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import date
+from decimal import Decimal
+from typing import Literal
+
+from app.domain.building import AllocationProfileRecord, ApartmentRecord, LeaseRecord
+from app.engines._common import (
+    EngineValidationError,
+    allocate_with_largest_remainder,
+    quantize_money,
+    to_decimal,
+)
+
+OCCUPANCY_OPEN = "Α"
+OCCUPANCY_CLOSED = "Κ"
+DEFAULT_CLOSED_LABEL = "(κλειστό)"
+DEFAULT_CLOSED_UNIT_OWNER_PCT = Decimal("30.00")
+SQM_TO_SQFT = Decimal("10.7639104167")
+
+SUPPORTED_ALLOCATION_METHODS: frozenset[str] = frozenset(
+    {"per_mill", "per_occupant", "per_sqm", "per_sqft", "equal"}
+)
+
+_BILL_TYPE_ALIASES: dict[str, Literal["estimate", "settlement"]] = {
+    "έναντι": "estimate",
+    "εναντι": "estimate",
+    "enanti": "estimate",
+    "estimate": "estimate",
+    "εκκαθαριστικός": "settlement",
+    "εκκαθαριστικος": "settlement",
+    "ekkatharistikos": "settlement",
+    "settlement": "settlement",
+}
+
+_ZERO_MONEY = Decimal("0.00")
+_ZERO_PCT = Decimal("0.0000")
+_HUNDRED = Decimal("100")
+
+
+@dataclass(frozen=True, slots=True)
+class ApartmentOccupancy:
+    """Resolved occupancy state for a single apartment in a billing period."""
+
+    apartment_id: int
+    apartment_name: str
+    display_name: str
+    status: str  # "Α" (open) or "Κ" (closed)
+    reference_date: date
+    active_lease: LeaseRecord | None
+    tenant_name: str | None
+    monthly_rent: Decimal
+    is_owner_occupied: bool
+    is_first_month: bool
+
+    @property
+    def is_open(self) -> bool:
+        return self.status == OCCUPANCY_OPEN
+
+    @property
+    def is_closed(self) -> bool:
+        return self.status == OCCUPANCY_CLOSED
+
+
+@dataclass(frozen=True, slots=True)
+class ApartmentAllocationLine:
+    """Per-apartment result of allocating a single expense."""
+
+    apartment_id: int
+    apartment_name: str
+    display_name: str
+    status: str
+    nominal_weight: Decimal
+    adjusted_weight: Decimal
+    effective_share_pct: Decimal
+    total_charge: Decimal
+    tenant_charge: Decimal
+    owner_charge: Decimal
+
+
+@dataclass(frozen=True, slots=True)
+class ExpenseAllocationResult:
+    """Aggregated result of allocating an expense across building apartments."""
+
+    allocation_method: str
+    total_amount: Decimal
+    total_allocated: Decimal
+    total_tenant_charge: Decimal
+    total_owner_charge: Decimal
+    closed_unit_owner_pct: Decimal
+    closed_unit_rule_applied: bool
+    lines: tuple[ApartmentAllocationLine, ...]
+
+    def by_apartment(self) -> dict[int, ApartmentAllocationLine]:
+        """Return allocation lines indexed by apartment_id."""
+        return {line.apartment_id: line for line in self.lines}
+
+
+@dataclass(frozen=True, slots=True)
+class MeterReplacement:
+    """Metadata for a broken/replaced meter on a unit during a reading interval.
+
+    ``old_final_reading`` is the last reading of the old meter before removal
+    (defaults to the previous recorded reading if ``None``).
+    ``new_initial_reading`` is the starting reading of the replacement meter
+    (defaults to ``0``).
+    """
+
+    old_final_reading: Decimal | None = None
+    new_initial_reading: Decimal = Decimal("0")
+
+
+@dataclass(frozen=True, slots=True)
+class MeteredUtilityReading:
+    """Single chronological metered-utility bill & cumulative submeter reading."""
+
+    bill_date: date
+    bill_type: str  # "Έναντι" / "estimate" or "Εκκαθαριστικός" / "settlement"
+    amount: Decimal
+    readings_by_unit: Mapping[str, Decimal]
+    reading_id: str | int | None = None
+    replacements_by_unit: Mapping[str, MeterReplacement] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class MeteredUtilityAllocationResult:
+    """Computed consumption deltas, percentages, and reconciled charges for one bill."""
+
+    bill_date: date
+    bill_type: str
+    normalized_bill_type: Literal["estimate", "settlement"]
+    reference_bill_date: date | None
+    amount: Decimal
+    deltas_by_unit: Mapping[str, Decimal]
+    total_delta: Decimal
+    shares_pct_by_unit: Mapping[str, Decimal]
+    charges_by_unit: Mapping[str, Decimal]
+    reading_id: str | int | None = None
+    replaced_units: tuple[str, ...] = ()
+
+
+def _validate_period(year: int, month: int) -> date:
+    if isinstance(year, bool) or not isinstance(year, int):
+        raise EngineValidationError(f"year must be an integer, got {year!r}")
+    if isinstance(month, bool) or not isinstance(month, int):
+        raise EngineValidationError(f"month must be an integer, got {month!r}")
+    try:
+        return date(year, month, 1)
+    except ValueError as exc:
+        raise EngineValidationError(f"Invalid billing period: year={year}, month={month}") from exc
+
+
+def resolve_apartment_occupancy(
+    apartments: Sequence[ApartmentRecord],
+    leases: Sequence[LeaseRecord],
+    year: int,
+    month: int,
+    *,
+    closed_label: str = DEFAULT_CLOSED_LABEL,
+) -> dict[int, ApartmentOccupancy]:
+    """Determine open (`Α`) / closed (`Κ`) status and active lease per apartment (§2.1.3).
+
+    Uses reference date ``D_ref = date(year, month, 1)``.
+    For each apartment, picks the active lease matching
+    ``start_date <= D_ref`` and ``(end_date is None or end_date >= D_ref)``.
+    If multiple active leases match, picks the one with the latest ``start_date``
+    (breaking ties by highest lease ``id`` then later input position).
+    """
+    ref_date = _validate_period(year, month)
+
+    leases_by_apt: dict[int, list[tuple[int, LeaseRecord]]] = {}
+    for idx, lease in enumerate(leases):
+        if not lease.is_active:
+            continue
+        if lease.start_date <= ref_date and (lease.end_date is None or lease.end_date >= ref_date):
+            leases_by_apt.setdefault(lease.apartment_id, []).append((idx, lease))
+
+    result: dict[int, ApartmentOccupancy] = {}
+    for apt in apartments:
+        if apt.id is None:
+            raise EngineValidationError(
+                f"Apartment '{apt.name}' must have a non-None id for occupancy resolution"
+            )
+        if apt.id in result:
+            raise EngineValidationError(f"Duplicate apartment id {apt.id} in apartments sequence")
+
+        candidates = leases_by_apt.get(apt.id, [])
+        if candidates:
+            _, active_lease = max(
+                candidates,
+                key=lambda item: (item[1].start_date, item[1].id or 0, item[0]),
+            )
+            is_first_month = (
+                active_lease.start_date.year == year
+                and active_lease.start_date.month == month
+                and active_lease.end_date is None
+                and not active_lease.is_owner_occupied
+            )
+            result[apt.id] = ApartmentOccupancy(
+                apartment_id=apt.id,
+                apartment_name=apt.name,
+                display_name=apt.name,
+                status=OCCUPANCY_OPEN,
+                reference_date=ref_date,
+                active_lease=active_lease,
+                tenant_name=active_lease.tenant_name,
+                monthly_rent=quantize_money(active_lease.monthly_rent),
+                is_owner_occupied=active_lease.is_owner_occupied,
+                is_first_month=is_first_month,
+            )
+        else:
+            display = f"{apt.name} {closed_label}".strip() if closed_label else apt.name
+            result[apt.id] = ApartmentOccupancy(
+                apartment_id=apt.id,
+                apartment_name=apt.name,
+                display_name=display,
+                status=OCCUPANCY_CLOSED,
+                reference_date=ref_date,
+                active_lease=None,
+                tenant_name=None,
+                monthly_rent=_ZERO_MONEY,
+                is_owner_occupied=False,
+                is_first_month=False,
+            )
+
+    return result
+
+
+def _extract_nominal_weights(
+    apartments: Sequence[ApartmentRecord],
+    occupancies: Mapping[int, ApartmentOccupancy],
+    method: str,
+    profile: AllocationProfileRecord | None,
+    custom_weights: Mapping[int, Decimal | int | str | float] | None,
+) -> dict[int, Decimal]:
+    if custom_weights is not None:
+        weights: dict[int, Decimal] = {}
+        for apt in apartments:
+            assert apt.id is not None
+            raw = custom_weights.get(apt.id, Decimal("0"))
+            val = to_decimal(raw, field_name=f"custom_weights[{apt.id}]")
+            if val < 0:
+                raise EngineValidationError(
+                    f"Custom weight for apartment {apt.id} must be non-negative"
+                )
+            weights[apt.id] = val
+        return weights
+
+    if method == "per_mill":
+        if profile is not None and profile.shares:
+            share_map: dict[int, Decimal] = {}
+            for share in profile.shares:
+                if share.apartment_id in share_map:
+                    raise EngineValidationError(
+                        f"Duplicate apartment_id {share.apartment_id} in allocation profile shares"
+                    )
+                val = to_decimal(share.share_value, field_name=f"share[{share.apartment_id}]")
+                if val < 0:
+                    raise EngineValidationError(
+                        f"Profile share for apartment {share.apartment_id} must be non-negative"
+                    )
+                share_map[share.apartment_id] = val
+            return {apt.id: share_map.get(apt.id, Decimal("0")) for apt in apartments if apt.id is not None}
+
+        code = profile.code.lower() if profile is not None else "general"
+        weights = {}
+        for apt in apartments:
+            assert apt.id is not None
+            if code == "general":
+                raw_w = apt.general_mills
+            elif code in ("heating", "oil"):
+                raw_w = apt.heating_mills
+            elif code == "elevator":
+                raw_w = apt.elevator_mills
+            else:
+                raise EngineValidationError(
+                    f"Allocation profile '{profile.name if profile else code}' has no shares "
+                    f"and unrecognized built-in code '{code}'"
+                )
+            val = to_decimal(raw_w, field_name=f"mills[{apt.id}]")
+            if val < 0:
+                raise EngineValidationError(f"Mills for apartment {apt.id} must be non-negative")
+            weights[apt.id] = val
+        return weights
+
+    if method == "per_occupant":
+        weights = {}
+        for apt in apartments:
+            assert apt.id is not None
+            if apt.occupant_count < 0:
+                raise EngineValidationError(
+                    f"occupant_count for apartment {apt.id} must be non-negative"
+                )
+            occ = occupancies[apt.id]
+            weights[apt.id] = Decimal(apt.occupant_count) if occ.is_open else Decimal("0")
+        return weights
+
+    if method == "per_sqm":
+        weights = {}
+        for apt in apartments:
+            assert apt.id is not None
+            val = to_decimal(apt.sqm, field_name=f"sqm[{apt.id}]") if apt.sqm is not None else Decimal("0")
+            if val < 0:
+                raise EngineValidationError(f"sqm for apartment {apt.id} must be non-negative")
+            weights[apt.id] = val
+        return weights
+
+    if method == "per_sqft":
+        weights = {}
+        for apt in apartments:
+            assert apt.id is not None
+            if "sqft" in apt.property_identifiers and apt.property_identifiers["sqft"] is not None:
+                val = to_decimal(apt.property_identifiers["sqft"], field_name=f"sqft[{apt.id}]")
+            elif apt.sqm is not None:
+                val = to_decimal(apt.sqm, field_name=f"sqm[{apt.id}]") * SQM_TO_SQFT
+            else:
+                val = Decimal("0")
+            if val < 0:
+                raise EngineValidationError(f"sqft for apartment {apt.id} must be non-negative")
+            weights[apt.id] = val
+        return weights
+
+    if method == "equal":
+        return {apt.id: Decimal("1") for apt in apartments if apt.id is not None}
+
+    raise EngineValidationError(f"Unsupported allocation_method: {method!r}")
+
+
+def allocate_expense(
+    total_amount: Decimal | int | str | float,
+    apartments: Sequence[ApartmentRecord],
+    occupancies: Mapping[int, ApartmentOccupancy],
+    *,
+    profile: AllocationProfileRecord | None = None,
+    allocation_method: str | None = None,
+    closed_unit_owner_pct: Decimal | int | str | float | None = None,
+    custom_weights: Mapping[int, Decimal | int | str | float] | None = None,
+    apply_closed_unit_rule: bool | None = None,
+) -> ExpenseAllocationResult:
+    """Allocate an expense across apartments with exact cent reconciliation.
+
+    Supports ``per_mill`` (with closed-unit 30%/70% redistribution based on
+    ``closed_unit_owner_pct``), ``per_occupant``, ``per_sqm``, ``per_sqft``, and ``equal``.
+    Splits each apartment's charge into ``tenant_charge`` (when open `Α`) or
+    ``owner_charge`` (when closed `Κ`).
+    """
+    if not apartments:
+        raise EngineValidationError("apartments must not be empty")
+
+    seen_ids: set[int] = set()
+    for apt in apartments:
+        if apt.id is None:
+            raise EngineValidationError(
+                f"Apartment '{apt.name}' must have a non-None id for expense allocation"
+            )
+        if apt.id in seen_ids:
+            raise EngineValidationError(f"Duplicate apartment id {apt.id} in apartments sequence")
+        if apt.id not in occupancies:
+            raise EngineValidationError(f"Missing occupancy entry for apartment id {apt.id}")
+        seen_ids.add(apt.id)
+
+    method = allocation_method or (profile.allocation_method if profile is not None else "per_mill")
+    if method not in SUPPORTED_ALLOCATION_METHODS:
+        raise EngineValidationError(
+            f"Unsupported allocation_method {method!r}; expected one of {sorted(SUPPORTED_ALLOCATION_METHODS)}"
+        )
+
+    if closed_unit_owner_pct is not None:
+        owner_pct = to_decimal(closed_unit_owner_pct, field_name="closed_unit_owner_pct")
+    elif profile is not None:
+        owner_pct = to_decimal(profile.closed_unit_owner_pct, field_name="closed_unit_owner_pct")
+    else:
+        owner_pct = DEFAULT_CLOSED_UNIT_OWNER_PCT
+
+    if owner_pct < 0 or owner_pct > _HUNDRED:
+        raise EngineValidationError(
+            f"closed_unit_owner_pct must be between 0 and 100, got {owner_pct}"
+        )
+
+    use_closed_rule = (method == "per_mill") if apply_closed_unit_rule is None else bool(apply_closed_unit_rule)
+    total_q = quantize_money(total_amount, decimals=2)
+
+    nominal_weights = _extract_nominal_weights(
+        apartments, occupancies, method, profile, custom_weights
+    )
+
+    s_closed = sum(
+        (nominal_weights[apt.id] for apt in apartments if apt.id is not None and occupancies[apt.id].is_closed),
+        Decimal("0"),
+    )
+    s_open = sum(
+        (nominal_weights[apt.id] for apt in apartments if apt.id is not None and occupancies[apt.id].is_open),
+        Decimal("0"),
+    )
+
+    adjusted_weights: dict[int, Decimal] = {}
+    rule_actually_applied = use_closed_rule and s_closed > 0 and s_open > 0
+
+    if rule_actually_applied:
+        owner_ratio = owner_pct / _HUNDRED
+        redistribute_pool = (Decimal("1") - owner_ratio) * s_closed
+        for apt in apartments:
+            assert apt.id is not None
+            w = nominal_weights[apt.id]
+            if occupancies[apt.id].is_closed:
+                adjusted_weights[apt.id] = owner_ratio * w
+            else:
+                adjusted_weights[apt.id] = w + (redistribute_pool * w / s_open)
+    else:
+        for apt in apartments:
+            assert apt.id is not None
+            adjusted_weights[apt.id] = nominal_weights[apt.id]
+
+    charges_by_apt = allocate_with_largest_remainder(total_q, adjusted_weights, decimals=2)
+    total_adjusted = sum(adjusted_weights.values(), Decimal("0"))
+
+    lines: list[ApartmentAllocationLine] = []
+    total_tenant = _ZERO_MONEY
+    total_owner = _ZERO_MONEY
+
+    for apt in apartments:
+        assert apt.id is not None
+        occ = occupancies[apt.id]
+        adj_w = adjusted_weights[apt.id]
+        share_pct = (
+            quantize_money((adj_w / total_adjusted) * _HUNDRED, decimals=4)
+            if total_adjusted > 0
+            else _ZERO_PCT
+        )
+        charge = charges_by_apt[apt.id]
+        if occ.is_open:
+            tenant_charge = charge
+            owner_charge = _ZERO_MONEY
+        else:
+            tenant_charge = _ZERO_MONEY
+            owner_charge = charge
+
+        total_tenant += tenant_charge
+        total_owner += owner_charge
+
+        lines.append(
+            ApartmentAllocationLine(
+                apartment_id=apt.id,
+                apartment_name=apt.name,
+                display_name=occ.display_name,
+                status=occ.status,
+                nominal_weight=quantize_money(nominal_weights[apt.id], decimals=4),
+                adjusted_weight=quantize_money(adj_w, decimals=4),
+                effective_share_pct=share_pct,
+                total_charge=charge,
+                tenant_charge=tenant_charge,
+                owner_charge=owner_charge,
+            )
+        )
+
+    return ExpenseAllocationResult(
+        allocation_method=method,
+        total_amount=total_q,
+        total_allocated=quantize_money(total_tenant + total_owner, decimals=2),
+        total_tenant_charge=quantize_money(total_tenant, decimals=2),
+        total_owner_charge=quantize_money(total_owner, decimals=2),
+        closed_unit_owner_pct=quantize_money(owner_pct, decimals=2),
+        closed_unit_rule_applied=rule_actually_applied,
+        lines=tuple(lines),
+    )
+
+
+def _normalize_meter_bill_type(bill_type: str) -> Literal["estimate", "settlement"]:
+    if not isinstance(bill_type, str) or not bill_type.strip():
+        raise EngineValidationError(f"Invalid metered utility bill_type: {bill_type!r}")
+    normalized = _BILL_TYPE_ALIASES.get(bill_type.strip().lower())
+    if normalized is None:
+        raise EngineValidationError(
+            f"Unsupported metered utility bill_type {bill_type!r}; "
+            "expected 'Έναντι'/'estimate' or 'Εκκαθαριστικός'/'settlement'"
+        )
+    return normalized
+
+
+def allocate_metered_utility(
+    readings: Sequence[MeteredUtilityReading],
+    *,
+    zero_consumption_fallback: Literal["zero", "equal", "error"] = "zero",
+) -> tuple[MeteredUtilityAllocationResult, ...]:
+    """Allocate metered-utility bills (gas, water, electricity, heating) using submeter readings (§2.7).
+
+    Readings are processed chronologically by ``bill_date`` (stable tie-break by input order):
+    - Reading 0 (initial reference reading): deltas, shares, and charges are zero.
+    - ``Έναντι`` (``estimate``): delta relative to immediately preceding reading ``k - 1``.
+    - ``Εκκαθαριστικός`` (``settlement``): delta relative to the most recent prior
+      ``Εκκαθαριστικός`` reading ``j < k`` (or reading 0 if none exists).
+    - Meter replacements (``replacements_by_unit``) seamlessly bridge broken-meter resets
+      (e.g. new meter starting at ``0``) across both ``estimate`` and ``settlement`` bills
+      via monotonic cumulative offsets.
+    - Charges are reconciled to the exact cent via ``allocate_with_largest_remainder``.
+    """
+    if not readings:
+        return ()
+
+    if zero_consumption_fallback not in ("zero", "equal", "error"):
+        raise EngineValidationError(
+            f"Unsupported zero_consumption_fallback: {zero_consumption_fallback!r}"
+        )
+
+    ordered = [r for _, r in sorted(enumerate(readings), key=lambda pair: (pair[1].bill_date, pair[0]))]
+
+    unit_keys = tuple(ordered[0].readings_by_unit.keys())
+    if not unit_keys:
+        raise EngineValidationError("Metered utility readings must include at least one unit")
+    expected_key_set = set(unit_keys)
+
+    parsed_meters: list[dict[str, Decimal]] = []
+    normalized_types: list[Literal["estimate", "settlement"]] = []
+
+    for idx, rec in enumerate(ordered):
+        if set(rec.readings_by_unit.keys()) != expected_key_set:
+            raise EngineValidationError(
+                f"Reading at index {idx} ({rec.bill_date}) has mismatched unit keys"
+            )
+        unknown_repl = set(rec.replacements_by_unit.keys()) - expected_key_set
+        if unknown_repl:
+            raise EngineValidationError(
+                f"Reading at index {idx} ({rec.bill_date}) has replacement entries for unknown units: "
+                f"{sorted(unknown_repl)}"
+            )
+        if idx == 0 and rec.replacements_by_unit:
+            raise EngineValidationError(
+                "Meter replacement cannot be specified on the initial baseline reading"
+            )
+        norm_type = _normalize_meter_bill_type(rec.bill_type)
+        normalized_types.append(norm_type)
+
+        meters: dict[str, Decimal] = {}
+        for unit in unit_keys:
+            val = to_decimal(rec.readings_by_unit[unit], field_name=f"readings[{idx}][{unit}]")
+            if val < 0:
+                raise EngineValidationError(
+                    f"Submeter reading for unit '{unit}' at {rec.bill_date} must be non-negative"
+                )
+            meters[unit] = val
+        parsed_meters.append(meters)
+
+    results: list[MeteredUtilityAllocationResult] = []
+    last_settlement_idx: int | None = None
+    cumulative_offsets: dict[str, Decimal] = {u: Decimal("0") for u in unit_keys}
+    effective_meters: list[dict[str, Decimal]] = []
+
+    for idx, rec in enumerate(ordered):
+        norm_type = normalized_types[idx]
+        amount_q = quantize_money(rec.amount, decimals=2)
+
+        if idx == 0:
+            effective_meters.append(dict(parsed_meters[0]))
+            results.append(
+                MeteredUtilityAllocationResult(
+                    bill_date=rec.bill_date,
+                    bill_type=rec.bill_type,
+                    normalized_bill_type=norm_type,
+                    reference_bill_date=None,
+                    amount=amount_q,
+                    deltas_by_unit={u: Decimal("0") for u in unit_keys},
+                    total_delta=Decimal("0"),
+                    shares_pct_by_unit={u: _ZERO_PCT for u in unit_keys},
+                    charges_by_unit={u: _ZERO_MONEY for u in unit_keys},
+                    reading_id=rec.reading_id,
+                    replaced_units=(),
+                )
+            )
+            if norm_type == "settlement":
+                last_settlement_idx = 0
+            continue
+
+        replaced_units: list[str] = []
+        for unit in unit_keys:
+            if unit not in rec.replacements_by_unit:
+                continue
+            repl = rec.replacements_by_unit[unit]
+            prev_raw = parsed_meters[idx - 1][unit]
+            cur_raw = parsed_meters[idx][unit]
+            new_init = to_decimal(
+                repl.new_initial_reading,
+                field_name=f"replacements[{idx}][{unit}].new_initial_reading",
+            )
+            if new_init < 0:
+                raise EngineValidationError(
+                    f"new_initial_reading for unit '{unit}' on {rec.bill_date} must be non-negative"
+                )
+            if cur_raw < new_init:
+                raise EngineValidationError(
+                    f"New meter reading ({cur_raw}) cannot be less than new_initial_reading "
+                    f"({new_init}) for unit '{unit}' on {rec.bill_date}"
+                )
+            if repl.old_final_reading is not None:
+                old_final = to_decimal(
+                    repl.old_final_reading,
+                    field_name=f"replacements[{idx}][{unit}].old_final_reading",
+                )
+                if old_final < prev_raw:
+                    raise EngineValidationError(
+                        f"old_final_reading ({old_final}) cannot be less than previous reading "
+                        f"({prev_raw}) for unit '{unit}' on {rec.bill_date}"
+                    )
+            else:
+                old_final = prev_raw
+            cumulative_offsets[unit] += old_final - new_init
+            replaced_units.append(unit)
+
+        effective_meters.append(
+            {u: parsed_meters[idx][u] + cumulative_offsets[u] for u in unit_keys}
+        )
+
+        if norm_type == "estimate":
+            ref_idx = idx - 1
+        else:
+            ref_idx = last_settlement_idx if last_settlement_idx is not None else 0
+
+        ref_eff = effective_meters[ref_idx]
+        cur_eff = effective_meters[idx]
+
+        deltas: dict[str, Decimal] = {}
+        for unit in unit_keys:
+            delta = cur_eff[unit] - ref_eff[unit]
+            if delta < 0:
+                raise EngineValidationError(
+                    f"Negative consumption delta for unit '{unit}' on {rec.bill_date}: "
+                    f"{cur_eff[unit]} < {ref_eff[unit]}"
+                )
+            deltas[unit] = delta
+
+        total_delta = sum(deltas.values(), Decimal("0"))
+
+        if total_delta > 0:
+            shares_pct = {
+                u: quantize_money((deltas[u] / total_delta) * _HUNDRED, decimals=4)
+                for u in unit_keys
+            }
+            charges = allocate_with_largest_remainder(amount_q, deltas, decimals=2)
+        else:
+            if zero_consumption_fallback == "error" and amount_q != 0:
+                raise EngineValidationError(
+                    f"Cannot allocate non-zero metered utility bill ({amount_q}) on {rec.bill_date} "
+                    "with zero consumption"
+                )
+            if zero_consumption_fallback == "equal" and amount_q != 0:
+                equal_weights = {u: Decimal("1") for u in unit_keys}
+                shares_pct = {
+                    u: quantize_money(_HUNDRED / Decimal(len(unit_keys)), decimals=4)
+                    for u in unit_keys
+                }
+                charges = allocate_with_largest_remainder(amount_q, equal_weights, decimals=2)
+            else:
+                shares_pct = {u: _ZERO_PCT for u in unit_keys}
+                charges = {u: _ZERO_MONEY for u in unit_keys}
+
+        results.append(
+            MeteredUtilityAllocationResult(
+                bill_date=rec.bill_date,
+                bill_type=rec.bill_type,
+                normalized_bill_type=norm_type,
+                reference_bill_date=ordered[ref_idx].bill_date,
+                amount=amount_q,
+                deltas_by_unit=deltas,
+                total_delta=total_delta,
+                shares_pct_by_unit=shares_pct,
+                charges_by_unit=charges,
+                reading_id=rec.reading_id,
+                replaced_units=tuple(replaced_units),
+            )
+        )
+
+        if norm_type == "settlement":
+            last_settlement_idx = idx
+
+    return tuple(results)

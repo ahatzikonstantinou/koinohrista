@@ -1,1 +1,1 @@
-"""Database migrations package (core & supplies)."""
+"""Database custom types and helpers package."""

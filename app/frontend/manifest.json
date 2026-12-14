@@ -1,0 +1,22 @@
+{
+  "id": "/",
+  "name": "Κοινόχρηστα",
+  "short_name": "Κοινόχρηστα",
+  "description": "Εφαρμογή διαχείρισης ακινήτων, ενοικίων και κοινοχρήστων.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "lang": "el",
+  "dir": "ltr",
+  "background_color": "#F8FAFC",
+  "theme_color": "#C2410C",
+  "icons": [
+    {
+      "src": "/static/icons/app-icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

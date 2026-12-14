@@ -1,60 +1,216 @@
 <!doctype html>
-<html lang="el">
+<html lang="el" dir="ltr" data-theme="light" data-accent="warm" data-font-scale="100">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color"="#174f59">
-  <title>Κοινόχρηστα</title>
-  <link rel="stylesheet" href="/css/style.css">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#C2410C">
+  <title data-i18n="shells.main_workspace"></title>
+  <link rel="manifest" href="/manifest.json">
+  <link rel="icon" type="image/svg+xml" href="/static/icons/app-icon.svg">
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/base.css">
+  <link rel="stylesheet" href="/static/css/workspace.css">
 </head>
-<body>
-  <header class="topbar">
-    <button class="icon-button menu-button" id="menuButton" type="button" aria-label="Άνοιγμα μενού" aria-expanded="false">☰</button>
-    <a class="brand" href="#/episkopisi" aria-label="Αρχική">Κοινόχρηστα</a>
-    <div class="period-controls" aria-label="Επιλογή περιόδου">
-      <button class="icon-button" id="previousPeriod" type="button" aria-label="Προηγούμενη περίοδος">‹</button>
-      <label><span class="sr-only">Τρέχων μήνας</span>
-        <select id="monthSelect" aria-label="Τρέχων μήνας">
-          <option value="1">1</option><option value="2">2</option><option value="3">3</option>
-          <option value="4">4</option><option value="5">5</option><option value="6">6</option>
-          <option value="7">7</option><option value="8">8</option><option value="9">9</option>
-          <option value="10">10</option><option value="11">11</option><option value="12">12</option>
-        </select>
-      </label>
-      <label><span class="sr-only">Τρέχον έτος</span>
-        <select id="yearSelect" aria-label="Τρέχον έτος"></select>
-      </label>
-      <button class="icon-button" id="nextPeriod" type="button" aria-label="Επόμενη περίοδος">›</button>
+<body data-shell="main">
+  <a class="skip-link" href="#view-root" data-i18n="topbar.skip_to_content"></a>
+
+  <header class="topbar" data-guide-id="workspace-topbar">
+    <div class="topbar-brand">
+      <img src="/static/icons/app-icon.svg" alt="" width="28" height="28">
+      <span id="topbar-shell-title" data-i18n="shells.main_workspace"></span>
+    </div>
+
+    <div class="topbar-controls">
+      <div class="cluster" data-guide-id="building-selector">
+        <label for="building-select" class="sr-only" data-i18n="topbar.building_label"></label>
+        <select id="building-select" data-i18n-aria="topbar.building_label"></select>
+      </div>
+
+      <div class="period-selector" data-guide-id="period-selector">
+        <label for="period-month-select" class="sr-only" data-i18n="period.month"></label>
+        <select id="period-month-select" data-i18n-aria="period.month"></select>
+        <label for="period-year-select" class="sr-only" data-i18n="period.year"></label>
+        <select id="period-year-select" data-i18n-aria="period.year"></select>
+      </div>
+
+      <div id="workspace-switcher-wrap" class="cluster" data-guide-id="workspace-switcher" hidden>
+        <label for="workspace-role-select" class="sr-only" data-i18n="workspace_switcher.label"></label>
+        <select id="workspace-role-select" data-i18n-aria="workspace_switcher.label"></select>
+      </div>
+
+      <button
+        type="button"
+        id="guide-toggle-btn"
+        class="btn btn-ghost btn-icon"
+        data-guide-id="guide-toggle-btn"
+        data-i18n-aria="topbar.guide_toggle_aria"
+        data-i18n-title="topbar.guide_toggle_label"
+        aria-pressed="false"
+      >?</button>
+
+      <button
+        type="button"
+        id="accessibility-toggle-btn"
+        class="btn btn-ghost btn-icon"
+        popovertarget="accessibility-popover"
+        data-guide-id="accessibility-btn"
+        data-i18n-aria="accessibility.button_label"
+        data-i18n-title="accessibility.button_label"
+      >&#9881;</button>
+
+      <button
+        type="button"
+        id="logout-btn"
+        class="btn btn-ghost"
+        data-i18n="actions.logout"
+        hidden
+      ></button>
     </div>
   </header>
 
-  <aside class="sidebar" id="sidebar" aria-label="Κύρια πλοήγηση">
-    <nav class="side-nav">
-      <a href="#/episkopisi" data-route="episkopisi"><span>⌂</span>Επισκόπηση</a>
-      <a href="#/koina" data-route="koina"><span>▦</span>Πίνακας Κοινοχρήστων</a>
-      <a href="#/paroxes" data-route="paroxes"><span>▤</span>Δαπάνες &amp; Παροχές</a>
-      <a href="#/pliromes" data-route="pliromes"><span>€</span>Πληρωμές &amp; Αποδείξεις</a>
-      <a href="#/enoikiastes" data-route="enoikiastes"><span>♙</span>Ενοικιαστές</a>
-      <a href="#/koudounia" data-route="koudounia"><span>♬</span>Κουδούνια</a>
-      <a href="#/akinita" data-route="akinita">🏢 Κτήρια & Διαμερίσματα</a>
-      <a href="#/schediasths" data-route="schediasths"><span>▧</span>Σχεδιαστής Εντύπων</a>
-      <a href="#/excel" data-route="excel">⇅ Εισαγωγή / Εξαγωγή</a>
-      <a href="#/odigos" data-route="odigos"><span>?</span>Οδηγός Χρήσης</a>
-    </nav>
-  </aside>
-  <button class="drawer-overlay" id="drawerOverlay" type="button" aria-label="Κλείσιμο μενού" hidden></button>
+  <div
+    id="accessibility-popover"
+    popover="auto"
+    role="dialog"
+    aria-labelledby="accessibility-popover-title"
+  >
+    <div class="stack">
+      <h2 id="accessibility-popover-title" data-i18n="accessibility.popover_title"></h2>
 
-  <main class="main-content" id="mainContent" tabindex="-1">
-    <div class="loading">Φόρτωση…</div>
-  </main>
+      <div class="field">
+        <label for="pref-theme-mode" data-i18n="accessibility.theme_label"></label>
+        <select id="pref-theme-mode">
+          <option value="light" data-i18n="accessibility.theme_light"></option>
+          <option value="dark" data-i18n="accessibility.theme_dark"></option>
+          <option value="high_contrast" data-i18n="accessibility.theme_high_contrast"></option>
+        </select>
+      </div>
 
-  <nav class="bottom-nav" aria-label="Mobile πλοήγηση">
-    <a href="#/episkopisi" data-route="episkopisi"><span>⌂</span><small>Επισκόπηση</small></a>
-    <a href="#/koina" data-route="koina"><span>▦</span><small>Κοινόχρηστα</small></a>
-    <a href="#/pliromes" data-route="pliromes"><span>€</span><small>Πληρωμές</small></a>
-    <button id="moreButton" type="button"><span>•••</span><small>Περισσότερα</small></button>
-  </nav>
+      <div class="field">
+        <label for="pref-accent-preset" data-i18n="accessibility.accent_label"></label>
+        <select id="pref-accent-preset">
+          <option value="warm" data-i18n="accessibility.accent_warm"></option>
+          <option value="calm" data-i18n="accessibility.accent_calm"></option>
+          <option value="custom" data-i18n="accessibility.accent_custom"></option>
+        </select>
+      </div>
 
-  <script type="module" src="/js/app.js"></script>
+      <div id="pref-custom-hex-field" class="field" hidden>
+        <label for="pref-accent-custom-hex" data-i18n="accessibility.accent_custom_hex"></label>
+        <div class="cluster">
+          <input
+            type="color"
+            id="pref-accent-custom-color"
+            value="#C2410C"
+            data-i18n-aria="accessibility.color_picker_aria"
+          >
+          <input
+            type="text"
+            id="pref-accent-custom-hex"
+            maxlength="7"
+            data-i18n-placeholder="accessibility.custom_hex_placeholder"
+          >
+        </div>
+      </div>
+
+      <p
+        id="pref-hc-lock-note"
+        class="field-hint"
+        data-i18n="accessibility.high_contrast_accent_locked"
+        hidden
+      ></p>
+
+      <div class="field">
+        <label for="pref-font-scale" data-i18n="accessibility.font_scale_label"></label>
+        <select id="pref-font-scale">
+          <option value="100" data-i18n="accessibility.font_100"></option>
+          <option value="120" data-i18n="accessibility.font_120"></option>
+          <option value="140" data-i18n="accessibility.font_140"></option>
+        </select>
+      </div>
+
+      <div class="field">
+        <label for="pref-ui-language" data-i18n="accessibility.language_label"></label>
+        <select id="pref-ui-language">
+          <option value="el">EL</option>
+          <option value="en">EN</option>
+        </select>
+      </div>
+    </div>
+  </div>
+
+  <div class="workspace-layout">
+    <aside class="sidebar" data-i18n-aria="nav.sidebar_nav_aria">
+      <nav id="sidebar-nav" class="sidebar-nav" data-guide-id="sidebar-nav"></nav>
+    </aside>
+
+    <main id="view-root" class="workspace-main" tabindex="-1"></main>
+  </div>
+
+  <nav
+    id="mobile-nav"
+    class="mobile-nav"
+    data-guide-id="mobile-nav"
+    data-i18n-aria="nav.mobile_nav_aria"
+  ></nav>
+
+  <button
+    type="button"
+    id="fab-quick-action"
+    class="fab-quick-action"
+    data-guide-id="quick-payment-fab"
+    data-i18n-aria="topbar.open_quick_payment"
+    data-i18n-title="topbar.open_quick_payment"
+    hidden
+  >+</button>
+
+  <dialog id="login-dialog" aria-labelledby="login-dialog-title">
+    <div class="dialog-header">
+      <h2 id="login-dialog-title" data-i18n="auth.login_title"></h2>
+    </div>
+    <form id="login-form">
+      <div class="dialog-body">
+        <p class="text-secondary" data-i18n="auth.login_subtitle"></p>
+        <div id="login-error-alert" class="alert alert-danger" role="alert" hidden></div>
+
+        <div class="field">
+          <label for="login-email" data-i18n="auth.email_label"></label>
+          <input
+            type="email"
+            id="login-email"
+            name="email"
+            required
+            autocomplete="username"
+            data-i18n-placeholder="auth.email_placeholder"
+          >
+        </div>
+
+        <div class="field">
+          <label for="login-password" data-i18n="auth.password_label"></label>
+          <input
+            type="password"
+            id="login-password"
+            name="password"
+            required
+            autocomplete="current-password"
+            data-i18n-placeholder="auth.password_placeholder"
+          >
+        </div>
+      </div>
+
+      <div class="dialog-footer">
+        <button
+          type="submit"
+          id="login-submit-btn"
+          class="btn btn-primary btn-block"
+          data-i18n="auth.submit_login"
+        ></button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="shell-dialog-host"></div>
+
+  <script type="module" src="/static/js/main_shell.js"></script>
 </body>
 </html>

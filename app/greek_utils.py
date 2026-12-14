@@ -159,8 +159,8 @@ def _integer_to_words(number: int, case: str) -> str:
     else:
         scales = (
             (10**12, "τρισεκατομμύριο", "τρισεκατομμύρια"),
-            (10**9, "δισεκατομμύριο", "δισεκατομμυρίων"),
-            (10**6, "εκατομμύριο", "εκατομμυρίες"),
+            (10**9, "δισεκατομμύριο", "δισεκατομμύρια"),
+            (10**6, "εκατομμύριο", "εκατομμύρια"),
             (10**3, "χιλιάδα", "χιλιάδες"),
         )
 
@@ -207,8 +207,6 @@ def amount_to_greek_words(amount: float | Decimal, case: str = "nominative") -> 
     else:
         text = integer_words
 
-    if decimal_amount != abs(Decimal(str(amount))):
-        text = text
     negative = Decimal(str(amount)) < 0
     return ("μείον " if negative else "") + text
 

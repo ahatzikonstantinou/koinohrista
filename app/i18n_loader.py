@@ -5,11 +5,12 @@ import json
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy.orm import Session
-
-from app.models.models import SystemSetting
+from app import greek_utils
 
 LOCALES_DIR = Path(__file__).resolve().parent / "frontend" / "locales"
+
+_MALE_GENDERS = frozenset({"κύριος", "κυριος", "mr", "mr.", "male", "m"})
+_FEMALE_GENDERS = frozenset({"κυρία", "κυρια", "ms", "ms.", "mrs", "mrs.", "female", "f"})
 
 SUPPORTED_CURRENCIES: dict[str, dict[str, str]] = {
     "EUR": {"code": "EUR", "symbol": "€", "name": "Euro (€)"},
@@ -61,25 +62,6 @@ def re_sanitize_code(code: str | None) -> str:
     return clean or "el"
 
 
-def get_system_currency(db: Session) -> dict[str, str]:
-    row = db.query(SystemSetting).filter(SystemSetting.key == "currency").first()
-    code = (row.value if row else "EUR").upper()
-    return SUPPORTED_CURRENCIES.get(code, SUPPORTED_CURRENCIES["EUR"])
-
-
-def set_system_currency(db: Session, code: str) -> dict[str, str]:
-    upper_code = (code or "").strip().upper()
-    if upper_code not in SUPPORTED_CURRENCIES:
-        raise ValueError(f"Unsupported currency: {code}")
-    row = db.query(SystemSetting).filter(SystemSetting.key == "currency").first()
-    if row:
-        row.value = upper_code
-    else:
-        db.add(SystemSetting(key="currency", value=upper_code))
-    db.commit()
-    return SUPPORTED_CURRENCIES[upper_code]
-
-
 def amount_in_words(amount: Decimal, lang: str, currency_code: str, locale_data: dict[str, Any]) -> str:
     """Μετατρέπει ακέραιο ποσό ολογράφως στη γλώσσα του locale και στο επιλεγμένο νόμισμα."""
     val = int(abs(amount).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
@@ -92,3 +74,37 @@ def amount_in_words(amount: Decimal, lang: str, currency_code: str, locale_data:
         return f"{words} {unit_word}"
     except Exception:
         return f"{val} {unit_word}"
+
+
+def format_salutation(full_name: str, gender: str | None = None, lang: str = "el") -> str:
+    """Locale-aware salutation formatter.
+
+    Calls Greek accusative declension only when `lang` resolves to Greek (`el`).
+    For English (`en`) and all other languages, returns nominative form without
+    Greek declension.
+    """
+    name = str(full_name or "").strip()
+    if not name:
+        return ""
+
+    safe_lang = re_sanitize_code(lang)
+    base_lang = safe_lang.split("-")[0].split("_")[0]
+    raw_gender = str(gender).strip().lower() if gender is not None else ""
+
+    if base_lang == "el":
+        if raw_gender in _MALE_GENDERS:
+            mapped_gender: str | None = "κύριος"
+        elif raw_gender in _FEMALE_GENDERS:
+            mapped_gender = "κυρία"
+        else:
+            mapped_gender = None
+        return greek_utils.format_salutation_accusative(name, mapped_gender)
+
+    if base_lang == "en":
+        if raw_gender in _MALE_GENDERS:
+            return f"Mr. {name}"
+        if raw_gender in _FEMALE_GENDERS:
+            return f"Ms. {name}"
+        return name
+
+    return name

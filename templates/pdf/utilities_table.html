@@ -1,67 +1,99 @@
 <!DOCTYPE html>
-<html lang="el">
+<html lang="{{ lang or 'el' }}">
 <head>
   <meta charset="utf-8">
-  <title>Πίνακας Κοινοχρήστων Ευδόξου 26</title>
+  <title>{{ doc_title or title }}</title>
   <style>
     @page { size: A4 landscape; margin: 10mm 9mm; }
-    body { font-family: 'DejaVu Sans', 'Liberation Sans', sans-serif; font-size: 8.5pt; color: #111; }
-    h1 { margin: 0 0 3mm; text-align: center; font-size: 15pt; }
-    .period { margin-bottom: 3mm; text-align: center; font-weight: bold; }
+    body { font-family: 'DejaVu Sans', 'Liberation Sans', sans-serif; font-size: 8.5pt; color: #111; margin: 0; }
+    .header-meta { display: flex; justify-content: space-between; font-size: 8pt; color: #444; margin-bottom: 1.5mm; }
+    h1 { margin: 0 0 2mm; text-align: center; font-size: 14.5pt; letter-spacing: 0.2pt; }
+    .period { margin-bottom: 3mm; text-align: center; font-weight: bold; font-size: 9.5pt; }
     table { width: 100%; border-collapse: collapse; table-layout: fixed; }
-    th, td { border: 0.5pt solid #555; padding: 1.2mm 1mm; vertical-align: middle; }
-    th { background: #ececec; text-align: center; }
+    th, td { border: 0.5pt solid #555; padding: 1.2mm 1mm; vertical-align: middle; word-wrap: break-word; }
+    th { background: #ececec; text-align: center; font-weight: bold; }
     td.numeric, th.numeric { text-align: right; }
+    td.center { text-align: center; }
     td.payable, .payable { font-weight: bold; }
-    .small { font-size: 7.5pt; }
-    .accounts { margin-top: 3mm; border: 0.6pt solid #777; padding: 2mm; }
+    tr.closed { background: #fafafa; color: #444; }
+    tfoot td { background: #f2f4f7; font-weight: bold; border-top: 1pt solid #333; }
+    .small { font-size: 7.5pt; line-height: 1.4; }
+    .accounts { margin-top: 3.5mm; border: 0.6pt solid #777; padding: 2mm 2.5mm; }
+    .accounts-title { display: block; margin-bottom: 1mm; }
+    .cat { color: #555; }
+    {% if custom_css %}{{ custom_css | safe }}{% endif %}
   </style>
 </head>
 <body>
-  <h1>ΠΙΝΑΚΑΣ ΚΟΙΝΟΧΡΗΣΤΩΝ — ΕΥΔΟΞΟΥ 26</h1>
-  <div class="period">{{ period_text or '' }}</div>
+  <div class="header-meta">
+    <span>{{ building_street }}{% if building_city %}, {{ building_city }}{% endif %}</span>
+    <span>{{ labels.issue_date }}: {{ issue_date }}</span>
+  </div>
+  <h1>{{ title }}</h1>
+  <div class="period">{{ period_text }}{% if currency %} ({{ currency }}){% endif %}</div>
 
   <table>
     <thead>
       <tr>
-        <th>Διαμ.</th><th>Ενοικιαστής</th><th>Κατ.</th>
-        <th class="numeric">Γενικό</th><th class="numeric">Πετρέλαιο</th>
-        <th class="numeric">Αγορά πετρελαίου</th><th class="numeric">Προηγ. υπόλοιπο</th>
-        <th class="numeric">Πληρωτέο</th><th class="numeric">Πληρωμές</th><th class="numeric">Νέο υπόλοιπο</th>
+        <th>{{ labels.col_apartment }}</th>
+        <th>{{ labels.col_payer }}</th>
+        <th style="width: 7%;">{{ labels.col_status }}</th>
+        <th class="numeric">{{ labels.col_general }}</th>
+        <th class="numeric">{{ labels.col_heating }}</th>
+        {% if show_oil_purchase %}
+          <th class="numeric">{{ labels.col_oil_purchase }}</th>
+        {% endif %}
+        <th class="numeric">{{ labels.col_prev_balance }}</th>
+        <th class="numeric">{{ labels.col_payable }}</th>
+        <th class="numeric">{{ labels.col_paid }}</th>
+        <th class="numeric">{{ labels.col_next_balance }}</th>
       </tr>
     </thead>
     <tbody>
     {% for row in rows or [] %}
-      <tr>
-        <td>{{ row.apartment_name or '' }}</td>
-        <td>{{ row.tenant_name or '' }}</td>
-        <td style="text-align:center">{{ row.status or '' }}</td>
-        <td class="numeric">{{ row.general_tenant_charge or '0,00' }}</td>
-        <td class="numeric">{{ row.heating_tenant_charge or '0,00' }}</td>
-        <td class="numeric">{{ row.oil_purchase_balance or '0,00' }}</td>
-        <td class="numeric">{{ row.previous_balance or '0,00' }}</td>
-        <td class="numeric payable">{{ row.monthly_charge or '0,00' }}</td>
-        <td class="numeric">{{ row.paid_amount or '0,00' }}</td>
-        <td class="numeric payable">{{ row.next_month_balance or '0,00' }}</td>
+      <tr{% if row.is_closed %} class="closed"{% endif %}>
+        <td>{{ row.apartment_name }}</td>
+        <td>{{ row.tenant_name }}</td>
+        <td class="center">{{ row.status }}</td>
+        <td class="numeric">{{ row.general_charge }}</td>
+        <td class="numeric">{{ row.heating_charge }}</td>
+        {% if show_oil_purchase %}
+          <td class="numeric">{{ row.oil_purchase_balance }}</td>
+        {% endif %}
+        <td class="numeric">{{ row.previous_balance }}</td>
+        <td class="numeric payable">{{ row.monthly_charge }}</td>
+        <td class="numeric">{{ row.paid_amount }}</td>
+        <td class="numeric payable">{{ row.next_month_balance }}</td>
       </tr>
     {% endfor %}
     </tbody>
+    {% if totals %}
+    <tfoot>
+      <tr>
+        <td colspan="3">{{ labels.totals_label }}</td>
+        <td class="numeric">{{ totals.general_charge }}</td>
+        <td class="numeric">{{ totals.heating_charge }}</td>
+        {% if show_oil_purchase %}
+          <td class="numeric">{{ totals.oil_purchase_balance }}</td>
+        {% endif %}
+        <td class="numeric">{{ totals.previous_balance }}</td>
+        <td class="numeric">{{ totals.monthly_charge }}</td>
+        <td class="numeric">{{ totals.paid_amount }}</td>
+        <td class="numeric">{{ totals.next_month_balance }}</td>
+      </tr>
+    </tfoot>
+    {% endif %}
   </table>
 
-  {% if utility_bills is defined and utility_bills %}
-    <div class="accounts">
-      <strong>Λογαριασμοί μήνα:</strong>
+  <div class="accounts">
+    <strong class="accounts-title">{{ labels.monthly_bills_heading }}:</strong>
+    {% if utility_bills %}
       {% for bill in utility_bills %}
-        <div class="small">{{ bill.description or '' }} — {{ bill.amount or '' }}</div>
+        <div class="small">{{ bill.description }} <span class="cat">({{ bill.category }})</span> — <strong>{{ bill.amount }}</strong></div>
       {% endfor %}
-    </div>
-  {% elif accounts is defined and accounts %}
-    <div class="accounts">
-      <strong>Λογαριασμοί μήνα:</strong>
-      {% for bill in accounts %}
-        <div class="small">{{ bill.description or bill.name or '' }} — {{ bill.amount or '' }}</div>
-      {% endfor %}
-    </div>
-  {% endif %}
+    {% else %}
+      <div class="small">{{ labels.no_monthly_bills }}</div>
+    {% endif %}
+  </div>
 </body>
 </html>

@@ -1,0 +1,923 @@
+from __future__ import annotations
+
+import subprocess
+import sys
+from dataclasses import replace
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+
+import pytest
+from sqlalchemy.orm import Session
+
+from app.db.models import IamOrganization
+from app.domain.building import (
+    ApartmentRecord,
+    BuildingRecord,
+    LeasePayerRecord,
+    LeaseRecord,
+    UnitOwnerRecord,
+)
+from app.domain.iam import (
+    IamEmergencyDelegationRecord,
+    IamUserRecord,
+    IamUserRoleRecord,
+)
+from app.iam import (
+    AccessMode,
+    ActorContext,
+    BreakGlassService,
+    DataSilo,
+    InsuranceScopeTarget,
+    LocalBuiltInAuthProvider,
+    PolicyTarget,
+    SiloAccessDeniedError,
+    SiloPolicyEngine,
+    resolve_insurance_silo,
+)
+from app.repositories import SQLAlchemyBuildingRepository, SQLAlchemyIAMRepository
+
+
+def _build_fixture_world(
+    db_session: Session,
+    default_org: IamOrganization,
+    second_org: IamOrganization,
+) -> dict:
+    iam_repo = SQLAlchemyIAMRepository(db_session)
+    bld_repo = SQLAlchemyBuildingRepository(db_session)
+    provider = LocalBuiltInAuthProvider.for_testing(iam_repo)
+    bg_service = BreakGlassService(iam_repo)
+    engine = SiloPolicyEngine(iam_repo, bld_repo)
+
+    bld1 = bld_repo.create_building(
+        BuildingRecord(organization_id=default_org.id, name="Athens Tower", address="Solonos 10")
+    )
+    bld2 = bld_repo.create_building(
+        BuildingRecord(organization_id=default_org.id, name="Patras Villa", address="Korinthou 5")
+    )
+    org2_bld = bld_repo.create_building(
+        BuildingRecord(organization_id=second_org.id, name="Other Org Building", address="Ermou 1")
+    )
+    assert bld1.id is not None and bld2.id is not None and org2_bld.id is not None
+
+    apt1 = bld_repo.create_apartment(
+        ApartmentRecord(organization_id=default_org.id, building_id=bld1.id, name="A1")
+    )
+    apt2 = bld_repo.create_apartment(
+        ApartmentRecord(organization_id=default_org.id, building_id=bld1.id, name="A2")
+    )
+    apt_bld2 = bld_repo.create_apartment(
+        ApartmentRecord(organization_id=default_org.id, building_id=bld2.id, name="B1")
+    )
+    org2_apt = bld_repo.create_apartment(
+        ApartmentRecord(organization_id=second_org.id, building_id=org2_bld.id, name="X1")
+    )
+    assert apt1.id is not None and apt2.id is not None and apt_bld2.id is not None and org2_apt.id is not None
+
+    lease1 = bld_repo.create_lease(
+        LeaseRecord(
+            organization_id=default_org.id,
+            apartment_id=apt1.id,
+            tenant_name="Tenant One",
+            start_date=date(2026, 1, 1),
+            monthly_rent=Decimal("750.0000"),
+        )
+    )
+    lease2 = bld_repo.create_lease(
+        LeaseRecord(
+            organization_id=default_org.id,
+            apartment_id=apt2.id,
+            tenant_name="Tenant Two",
+            start_date=date(2026, 1, 1),
+            monthly_rent=Decimal("650.0000"),
+        )
+    )
+    org2_lease = bld_repo.create_lease(
+        LeaseRecord(
+            organization_id=second_org.id,
+            apartment_id=org2_apt.id,
+            tenant_name="Other Org Tenant",
+            start_date=date(2026, 1, 1),
+            monthly_rent=Decimal("900.0000"),
+        )
+    )
+    assert lease1.id is not None and lease2.id is not None and org2_lease.id is not None
+
+    pw_hash = provider.hash_password("TestSecret#2026")
+    t0 = datetime(2026, 1, 1, 10, 0, tzinfo=timezone.utc)
+
+    admin_user = iam_repo.create_user(IamUserRecord(email="badmin@example.com", password_hash=pw_hash))
+    owner_user = iam_repo.create_user(
+        IamUserRecord(
+            email="owner@example.com",
+            password_hash=pw_hash,
+            emergency_inactivity_days=30,
+            last_active_at=t0,
+        )
+    )
+    bare_user = iam_repo.create_user(IamUserRecord(email="bare@example.com", password_hash=pw_hash))
+    pm_user = iam_repo.create_user(IamUserRecord(email="pm@example.com", password_hash=pw_hash))
+    tenant_user = iam_repo.create_user(IamUserRecord(email="tenant@example.com", password_hash=pw_hash))
+    other_tenant = iam_repo.create_user(IamUserRecord(email="tenant2@example.com", password_hash=pw_hash))
+    staff_user = iam_repo.create_user(IamUserRecord(email="staff@example.com", password_hash=pw_hash))
+    accountant_user = iam_repo.create_user(IamUserRecord(email="acct@example.com", password_hash=pw_hash))
+    agent_user = iam_repo.create_user(IamUserRecord(email="agent@example.com", password_hash=pw_hash))
+    heir_user = iam_repo.create_user(IamUserRecord(email="heir@example.com", password_hash=pw_hash))
+    org2_admin = iam_repo.create_user(IamUserRecord(email="org2admin@example.com", password_hash=pw_hash))
+
+    for u in (
+        admin_user,
+        owner_user,
+        bare_user,
+        pm_user,
+        tenant_user,
+        other_tenant,
+        staff_user,
+        accountant_user,
+        agent_user,
+        heir_user,
+        org2_admin,
+    ):
+        assert u.id is not None
+
+    # Ownership records (apt1: owner_user has usufruct, bare_user has bare_ownership; apt_bld2: full_ownership)
+    bld_repo.create_unit_owner(
+        UnitOwnerRecord(
+            organization_id=default_org.id,
+            apartment_id=apt1.id,
+            user_id=owner_user.id,
+            owner_name="Usufruct Owner",
+            ownership_share_pct=Decimal("100.00"),
+            ownership_type="usufruct",
+            valid_from=date(2025, 1, 1),
+        )
+    )
+    bld_repo.create_unit_owner(
+        UnitOwnerRecord(
+            organization_id=default_org.id,
+            apartment_id=apt1.id,
+            user_id=bare_user.id,
+            owner_name="Bare Owner",
+            ownership_share_pct=Decimal("100.00"),
+            ownership_type="bare_ownership",
+            valid_from=date(2025, 1, 1),
+        )
+    )
+    bld_repo.create_unit_owner(
+        UnitOwnerRecord(
+            organization_id=default_org.id,
+            apartment_id=apt_bld2.id,
+            user_id=owner_user.id,
+            owner_name="Full Owner Bld2",
+            ownership_share_pct=Decimal("100.00"),
+            ownership_type="full_ownership",
+        )
+    )
+
+    # Lease payers
+    bld_repo.create_lease_payer(
+        LeasePayerRecord(
+            organization_id=default_org.id,
+            lease_id=lease1.id,
+            user_id=tenant_user.id,
+            payer_name="Tenant One",
+            payer_role="primary_tenant",
+            charge_category="all",
+            split_type="percentage",
+            split_value=Decimal("100.0000"),
+        )
+    )
+    bld_repo.create_lease_payer(
+        LeasePayerRecord(
+            organization_id=default_org.id,
+            lease_id=lease2.id,
+            user_id=other_tenant.id,
+            payer_name="Tenant Two",
+            payer_role="primary_tenant",
+            charge_category="all",
+            split_type="percentage",
+            split_value=Decimal("100.0000"),
+        )
+    )
+
+    # Scoped roles
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(
+            organization_id=default_org.id,
+            user_id=admin_user.id,
+            scope_type="building",
+            scope_id=bld1.id,
+            role="building_admin",
+        )
+    )
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(
+            organization_id=default_org.id,
+            user_id=owner_user.id,
+            scope_type="organization",
+            role="unit_owner",
+        )
+    )
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(
+            organization_id=default_org.id,
+            user_id=bare_user.id,
+            scope_type="unit",
+            scope_id=apt1.id,
+            role="co_owner",
+        )
+    )
+    pm_role = iam_repo.grant_user_role(
+        IamUserRoleRecord(
+            organization_id=default_org.id,
+            user_id=pm_user.id,
+            scope_type="unit",
+            scope_id=apt1.id,
+            role="property_manager",
+            granted_by_user_id=owner_user.id,
+        )
+    )
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(
+            organization_id=default_org.id,
+            user_id=tenant_user.id,
+            scope_type="lease",
+            scope_id=lease1.id,
+            role="tenant",
+        )
+    )
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(
+            organization_id=default_org.id,
+            user_id=staff_user.id,
+            scope_type="unit",
+            scope_id=apt1.id,
+            role="field_staff",
+        )
+    )
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(
+            organization_id=default_org.id,
+            user_id=accountant_user.id,
+            scope_type="building",
+            scope_id=bld1.id,
+            role="accountant",
+        )
+    )
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(
+            organization_id=default_org.id,
+            user_id=accountant_user.id,
+            scope_type="unit",
+            scope_id=apt1.id,
+            role="accountant",
+            granted_by_user_id=owner_user.id,
+        )
+    )
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(
+            organization_id=default_org.id,
+            user_id=agent_user.id,
+            scope_type="unit",
+            scope_id=apt1.id,
+            role="agent",
+            granted_by_user_id=owner_user.id,
+        )
+    )
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(
+            organization_id=second_org.id,
+            user_id=org2_admin.id,
+            scope_type="organization",
+            role="building_admin",
+        )
+    )
+    db_session.commit()
+
+    return {
+        "iam_repo": iam_repo,
+        "bld_repo": bld_repo,
+        "provider": provider,
+        "bg_service": bg_service,
+        "engine": engine,
+        "t0": t0,
+        "org1": default_org,
+        "org2": second_org,
+        "bld1": bld1,
+        "bld2": bld2,
+        "org2_bld": org2_bld,
+        "apt1": apt1,
+        "apt2": apt2,
+        "apt_bld2": apt_bld2,
+        "org2_apt": org2_apt,
+        "lease1": lease1,
+        "lease2": lease2,
+        "org2_lease": org2_lease,
+        "admin_user": admin_user,
+        "owner_user": owner_user,
+        "bare_user": bare_user,
+        "pm_user": pm_user,
+        "pm_role": pm_role,
+        "tenant_user": tenant_user,
+        "other_tenant": other_tenant,
+        "staff_user": staff_user,
+        "accountant_user": accountant_user,
+        "agent_user": agent_user,
+        "heir_user": heir_user,
+        "org2_admin": org2_admin,
+    }
+
+
+def _actor(org: IamOrganization, user: IamUserRecord, role: str) -> ActorContext:
+    return ActorContext(
+        user_uuid=user.public_uuid,
+        organization_uuid=org.public_uuid,
+        active_role=role,
+    )
+
+
+def test_policy_engine_and_break_glass_have_zero_sqlalchemy_or_fastapi_imports() -> None:
+    code = (
+        "import sys; "
+        "import app.iam, app.iam.policy_engine, app.iam._policy_break_glass, "
+        "app.iam._policy_magic_links, app.iam.break_glass; "
+        "forbidden = [m for m in ('sqlalchemy', 'fastapi') if m in sys.modules]; "
+        "assert not forbidden, f'Forbidden imports loaded: {forbidden}'; "
+        "print('ZERO_FRAMEWORK_IMPORTS_OK')"
+    )
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert "ZERO_FRAMEWORK_IMPORTS_OK" in result.stdout
+
+
+def test_three_silos_rbac_building_admin_owner_usufruct_bare_pm_and_tenant(
+    db_session: Session,
+    default_org: IamOrganization,
+    second_org: IamOrganization,
+) -> None:
+    w = _build_fixture_world(db_session, default_org, second_org)
+    engine: SiloPolicyEngine = w["engine"]
+    org1, org2 = w["org1"], w["org2"]
+    bld1, bld2 = w["bld1"], w["bld2"]
+    apt1, apt2 = w["apt1"], w["apt2"]
+    lease1, lease2 = w["lease1"], w["lease2"]
+
+    # 1. building_admin -> R/W in BUILDING_SILO for bld1; blocked in OWNERSHIP_SILO, TENANCY_SILO, and bld2
+    admin_actor = _actor(org1, w["admin_user"], "building_admin")
+    dec_admin_rw = engine.evaluate(admin_actor, DataSilo.BUILDING_SILO, PolicyTarget(building_uuid=bld1.public_uuid), AccessMode.WRITE)
+    assert dec_admin_rw.is_read_only is False
+    assert dec_admin_rw.effective_role == "building_admin"
+    assert dec_admin_rw.via_break_glass is False
+
+    for bad_silo, bad_target in (
+        (DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=apt1.public_uuid)),
+        (DataSilo.TENANCY_SILO, PolicyTarget(lease_uuid=lease1.public_uuid)),
+        (DataSilo.BUILDING_SILO, PolicyTarget(building_uuid=bld2.public_uuid)),
+    ):
+        with pytest.raises(SiloAccessDeniedError):
+            engine.evaluate(admin_actor, bad_silo, bad_target, AccessMode.READ)
+
+    # Empty target WRITE denied for building-scoped building_admin, READ allowed
+    assert engine.evaluate(admin_actor, DataSilo.BUILDING_SILO, None, AccessMode.READ).is_read_only is False
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(admin_actor, DataSilo.BUILDING_SILO, None, AccessMode.WRITE)
+
+    # 2. unit_owner (usufruct on apt1) -> R/W in OWNERSHIP_SILO, Read-Only in BUILDING_SILO & TENANCY_SILO
+    owner_actor = _actor(org1, w["owner_user"], "unit_owner")
+    assert engine.evaluate(owner_actor, DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=apt1.public_uuid), AccessMode.WRITE).is_read_only is False
+    assert engine.evaluate(owner_actor, DataSilo.BUILDING_SILO, PolicyTarget(building_uuid=bld1.public_uuid), AccessMode.READ).is_read_only is True
+    assert engine.evaluate(owner_actor, DataSilo.TENANCY_SILO, PolicyTarget(lease_uuid=lease1.public_uuid), AccessMode.READ).is_read_only is True
+    assert engine.evaluate(owner_actor, DataSilo.TENANCY_SILO, PolicyTarget(apartment_uuid=apt1.public_uuid), AccessMode.READ).is_read_only is True
+
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(owner_actor, DataSilo.BUILDING_SILO, PolicyTarget(building_uuid=bld1.public_uuid), AccessMode.WRITE)
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(owner_actor, DataSilo.TENANCY_SILO, PolicyTarget(lease_uuid=lease1.public_uuid), AccessMode.WRITE)
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(owner_actor, DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=apt2.public_uuid), AccessMode.READ)
+
+    # 3. bare_ownership (co_owner on apt1) -> strictly Read-Only in OWNERSHIP_SILO (WRITE blocked)
+    bare_actor = _actor(org1, w["bare_user"], "co_owner")
+    assert engine.evaluate(bare_actor, DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=apt1.public_uuid), AccessMode.READ).is_read_only is True
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(bare_actor, DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=apt1.public_uuid), AccessMode.WRITE)
+
+    # Temporal unit_owner boundary check (before valid_from -> denied)
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(
+            bare_actor,
+            DataSilo.OWNERSHIP_SILO,
+            PolicyTarget(apartment_uuid=apt1.public_uuid),
+            AccessMode.READ,
+            as_of=datetime(2024, 12, 31, tzinfo=timezone.utc),
+        )
+
+    # 4. unit-scoped property_manager: active vs wrong unit vs non-delegated vs revoked
+    pm_actor = _actor(org1, w["pm_user"], "property_manager")
+    assert engine.evaluate(pm_actor, DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=apt1.public_uuid), AccessMode.WRITE).is_read_only is False
+    assert engine.evaluate(pm_actor, DataSilo.BUILDING_SILO, PolicyTarget(building_uuid=bld1.public_uuid), AccessMode.READ).is_read_only is True
+    assert engine.evaluate(pm_actor, DataSilo.TENANCY_SILO, PolicyTarget(lease_uuid=lease1.public_uuid), AccessMode.READ).is_read_only is True
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(pm_actor, DataSilo.TENANCY_SILO, PolicyTarget(lease_uuid=lease1.public_uuid), AccessMode.WRITE)
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(pm_actor, DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=apt2.public_uuid), AccessMode.READ)
+
+    # Non-delegated organization-scoped property_manager must be rejected
+    no_grant_pm = w["iam_repo"].create_user(IamUserRecord(email="rogue.pm@example.com"))
+    assert no_grant_pm.id is not None
+    w["iam_repo"].grant_user_role(
+        IamUserRoleRecord(
+            organization_id=org1.id,
+            user_id=no_grant_pm.id,
+            scope_type="unit",
+            scope_id=apt1.id,
+            role="property_manager",
+            granted_by_user_id=None,
+        )
+    )
+    db_session.commit()
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(_actor(org1, no_grant_pm, "property_manager"), DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=apt1.public_uuid), AccessMode.READ)
+
+    # Revoking property_manager immediately blocks access
+    w["iam_repo"].revoke_user_role(w["pm_role"].id, organization_id=org1.id, revocation_reason="ownership_transfer")
+    db_session.commit()
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(pm_actor, DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=apt1.public_uuid), AccessMode.READ)
+
+    # 5. tenant -> TENANCY_SILO on own lease only; blocked on sibling lease, BUILDING_SILO, OWNERSHIP_SILO
+    tenant_actor = _actor(org1, w["tenant_user"], "tenant")
+    assert engine.evaluate(tenant_actor, DataSilo.TENANCY_SILO, PolicyTarget(lease_uuid=lease1.public_uuid), AccessMode.WRITE).is_read_only is False
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(tenant_actor, DataSilo.TENANCY_SILO, PolicyTarget(lease_uuid=lease2.public_uuid), AccessMode.READ)
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(tenant_actor, DataSilo.TENANCY_SILO, PolicyTarget(apartment_uuid=apt1.public_uuid), AccessMode.READ)
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(tenant_actor, DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=apt1.public_uuid), AccessMode.READ)
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(tenant_actor, DataSilo.BUILDING_SILO, PolicyTarget(building_uuid=bld1.public_uuid), AccessMode.READ)
+
+    # 6. field_staff, accountant, agent + cross-org isolation
+    staff_actor = _actor(org1, w["staff_user"], "field_staff")
+    assert engine.evaluate(staff_actor, DataSilo.BUILDING_SILO, PolicyTarget(apartment_uuid=apt1.public_uuid), AccessMode.WRITE).is_read_only is False
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(staff_actor, DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=apt1.public_uuid), AccessMode.READ)
+
+    acct_actor = _actor(org1, w["accountant_user"], "accountant")
+    assert engine.evaluate(acct_actor, DataSilo.BUILDING_SILO, PolicyTarget(building_uuid=bld1.public_uuid), AccessMode.READ).is_read_only is True
+    assert engine.evaluate(acct_actor, DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=apt1.public_uuid), AccessMode.READ).is_read_only is True
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(acct_actor, DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=apt1.public_uuid), AccessMode.WRITE)
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(acct_actor, DataSilo.TENANCY_SILO, PolicyTarget(lease_uuid=lease1.public_uuid), AccessMode.READ)
+
+    agent_actor = _actor(org1, w["agent_user"], "agent")
+    assert engine.evaluate(agent_actor, DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=apt1.public_uuid), AccessMode.READ).is_read_only is True
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(agent_actor, DataSilo.BUILDING_SILO, PolicyTarget(building_uuid=bld1.public_uuid), AccessMode.READ)
+
+    # Cross-org isolation: org1 admin cannot see org2 building; org2 admin cannot see org1 building
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(admin_actor, DataSilo.BUILDING_SILO, PolicyTarget(building_uuid=w["org2_bld"].public_uuid), AccessMode.READ)
+    org2_actor = _actor(org2, w["org2_admin"], "building_admin")
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(org2_actor, DataSilo.BUILDING_SILO, PolicyTarget(building_uuid=bld1.public_uuid), AccessMode.READ)
+
+
+def test_magic_link_policy_bounding_revocation_and_actions(
+    db_session: Session,
+    default_org: IamOrganization,
+    second_org: IamOrganization,
+) -> None:
+    w = _build_fixture_world(db_session, default_org, second_org)
+    engine: SiloPolicyEngine = w["engine"]
+    provider: LocalBuiltInAuthProvider = w["provider"]
+    org1 = w["org1"]
+    t0 = datetime(2026, 6, 1, 9, 0, tzinfo=timezone.utc)
+
+    # 1. Lease magic link -> read-only default + explicit action check + write link
+    ro_lease_ml = provider.issue_magic_link(
+        organization_uuid=org1.public_uuid,
+        scope_type="lease",
+        scope_id=w["lease1"].id,
+        permissions={"role": "tenant", "actions": ["view_balance", "copy_iban"]},
+        as_of=t0,
+    )
+    rw_lease_ml = provider.issue_magic_link(
+        organization_uuid=org1.public_uuid,
+        scope_type="lease",
+        scope_id=w["lease1"].id,
+        permissions={"role": "tenant", "actions": ["submit_payment"]},
+        as_of=t0,
+    )
+    db_session.commit()
+
+    ro_actor = provider.resolve_magic_link(ro_lease_ml.raw_token, as_of=t0 + timedelta(hours=1))
+    assert engine.evaluate(ro_actor, DataSilo.TENANCY_SILO, PolicyTarget(lease_uuid=w["lease1"].public_uuid), AccessMode.READ, as_of=t0 + timedelta(hours=1), required_action="view_balance").is_read_only is True
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(ro_actor, DataSilo.TENANCY_SILO, PolicyTarget(lease_uuid=w["lease1"].public_uuid), AccessMode.READ, as_of=t0 + timedelta(hours=1), required_action="submit_payment")
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(ro_actor, DataSilo.TENANCY_SILO, PolicyTarget(lease_uuid=w["lease1"].public_uuid), AccessMode.WRITE, as_of=t0 + timedelta(hours=1))
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(ro_actor, DataSilo.TENANCY_SILO, PolicyTarget(lease_uuid=w["lease2"].public_uuid), AccessMode.READ, as_of=t0 + timedelta(hours=1))
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(ro_actor, DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=w["apt1"].public_uuid), AccessMode.READ, as_of=t0 + timedelta(hours=1))
+
+    rw_actor = provider.resolve_magic_link(rw_lease_ml.raw_token, as_of=t0 + timedelta(hours=1))
+    assert engine.evaluate(rw_actor, DataSilo.TENANCY_SILO, PolicyTarget(lease_uuid=w["lease1"].public_uuid), AccessMode.WRITE, as_of=t0 + timedelta(hours=1), required_action="submit_payment").is_read_only is False
+
+    # Revoked magic link is immediately blocked even from cached ActorContext
+    assert provider.revoke_magic_link(rw_lease_ml.magic_link_uuid, organization_uuid=org1.public_uuid, as_of=t0 + timedelta(hours=2)) is True
+    db_session.commit()
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(rw_actor, DataSilo.TENANCY_SILO, PolicyTarget(lease_uuid=w["lease1"].public_uuid), AccessMode.READ, as_of=t0 + timedelta(hours=3))
+
+    # 2. Unit-linked magic link for bare_owner vs usufruct owner
+    bare_ml = provider.issue_magic_link(
+        organization_uuid=org1.public_uuid,
+        scope_type="unit",
+        scope_id=w["apt1"].id,
+        user_uuid=w["bare_user"].public_uuid,
+        permissions={"role": "co_owner", "allow_write": True},
+        as_of=t0,
+    )
+    bare_ml_actor = provider.resolve_magic_link(bare_ml.raw_token, as_of=t0)
+    assert engine.evaluate(bare_ml_actor, DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=w["apt1"].public_uuid), AccessMode.READ, as_of=t0).is_read_only is True
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(bare_ml_actor, DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=w["apt1"].public_uuid), AccessMode.WRITE, as_of=t0)
+
+    # 3. Magic link cannot masquerade as emergency_delegate
+    forged_bg_ml = ActorContext(
+        user_uuid=w["heir_user"].public_uuid,
+        organization_uuid=org1.public_uuid,
+        active_role="emergency_delegate",
+        is_magic_link=True,
+        magic_link_scope={"scope_type": "organization", "scope_id": None, "permissions": {}},
+    )
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(forged_bg_ml, DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=w["apt1"].public_uuid), AccessMode.READ, as_of=t0)
+
+
+def test_break_glass_state_transitions_audit_and_policy_enforcement(
+    db_session: Session,
+    default_org: IamOrganization,
+    second_org: IamOrganization,
+) -> None:
+    w = _build_fixture_world(db_session, default_org, second_org)
+    iam_repo: SQLAlchemyIAMRepository = w["iam_repo"]
+    bg_service: BreakGlassService = w["bg_service"]
+    engine: SiloPolicyEngine = w["engine"]
+    t0: datetime = w["t0"]
+    org1, org2 = w["org1"], w["org2"]
+    bld1, bld2 = w["bld1"], w["bld2"]
+    apt1, apt2, apt_bld2 = w["apt1"], w["apt2"], w["apt_bld2"]
+    lease1 = w["lease1"]
+
+    heir_actor = _actor(org1, w["heir_user"], "emergency_delegate")
+
+    # 1. Create delegation (inactive) -> trigger -> activate -> verify audit log trail
+    delegation = bg_service.create_delegation(
+        organization_uuid=org1.public_uuid,
+        grantor_user_uuid=w["owner_user"].public_uuid,
+        delegate_email="heir@example.com",
+        scope_type="organization",
+        inactivity_threshold_days=30,
+    )
+    db_session.commit()
+    assert iam_repo.list_audit_logs(org1.id) == []
+
+    # Inactive delegation must be blocked (and must NOT create break_glass_access audit log)
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(heir_actor, DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=apt1.public_uuid), AccessMode.READ, as_of=t0)
+    assert iam_repo.list_audit_logs(org1.id, action="break_glass_access") == []
+
+    # Failed trigger (before 30d) must NOT create transition audit log
+    with pytest.raises(Exception):
+        bg_service.trigger_delegation(delegation.public_uuid, organization_uuid=org1.public_uuid, as_of=t0 + timedelta(days=10))
+    assert iam_repo.list_audit_logs(org1.id) == []
+
+    # Trigger at day 30 -> pending_grace (+ audit log)
+    t_trig = t0 + timedelta(days=30)
+    bg_service.trigger_delegation(
+        delegation.public_uuid,
+        organization_uuid=org1.public_uuid,
+        grace_period_days=7,
+        as_of=t_trig,
+        actor_user_uuid=w["heir_user"].public_uuid,
+        ip_address="198.51.100.10",
+    )
+    db_session.commit()
+    trig_logs = iam_repo.list_audit_logs(org1.id, action="break_glass_triggered")
+    assert len(trig_logs) == 1
+    assert trig_logs[0].entity_type == "emergency_delegation"
+    assert trig_logs[0].entity_uuid == delegation.public_uuid
+    assert trig_logs[0].actor_user_id == w["heir_user"].id
+    assert trig_logs[0].ip_address == "198.51.100.10"
+    assert trig_logs[0].old_value_json is not None and trig_logs[0].old_value_json["status"] == "inactive"
+    assert trig_logs[0].new_value_json is not None and trig_logs[0].new_value_json["status"] == "pending_grace"
+
+    # pending_grace must still be BLOCKED by SiloPolicyEngine
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(heir_actor, DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=apt1.public_uuid), AccessMode.READ, as_of=t_trig + timedelta(days=3))
+    assert iam_repo.list_audit_logs(org1.id, action="break_glass_access") == []
+
+    # Activate after 7-day grace period -> active (+ audit log)
+    t_act = t_trig + timedelta(days=7)
+    bg_service.activate_delegation(delegation.public_uuid, organization_uuid=org1.public_uuid, as_of=t_act)
+    db_session.commit()
+    act_logs = iam_repo.list_audit_logs(org1.id, action="break_glass_activated")
+    assert len(act_logs) == 1
+    assert act_logs[0].old_value_json is not None and act_logs[0].old_value_json["status"] == "pending_grace"
+    assert act_logs[0].new_value_json is not None and act_logs[0].new_value_json["status"] == "active"
+
+    # Active Break-Glass inherits owner_user's access:
+    # - OWNERSHIP_SILO on apt1 & apt_bld2 -> R/W
+    dec_own = engine.evaluate(
+        heir_actor,
+        DataSilo.OWNERSHIP_SILO,
+        PolicyTarget(apartment_uuid=apt1.public_uuid),
+        AccessMode.WRITE,
+        as_of=t_act + timedelta(hours=1),
+        ip_address="203.0.113.42",
+    )
+    assert dec_own.via_break_glass is True
+    assert dec_own.delegation_uuid == delegation.public_uuid
+    assert dec_own.effective_role == "unit_owner"
+    assert dec_own.is_read_only is False
+
+    # - BUILDING_SILO on bld1 & TENANCY_SILO on lease1 -> Read-Only (WRITE blocked)
+    dec_bld = engine.evaluate(
+        heir_actor,
+        DataSilo.BUILDING_SILO,
+        PolicyTarget(building_uuid=bld1.public_uuid),
+        AccessMode.READ,
+        as_of=t_act + timedelta(hours=2),
+        ip_address="203.0.113.43",
+    )
+    assert dec_bld.via_break_glass is True
+    assert dec_bld.is_read_only is True
+
+    dec_ten = engine.evaluate(
+        heir_actor,
+        DataSilo.TENANCY_SILO,
+        PolicyTarget(lease_uuid=lease1.public_uuid),
+        AccessMode.READ,
+        as_of=t_act + timedelta(hours=3),
+        ip_address="203.0.113.44",
+    )
+    assert dec_ten.via_break_glass is True
+    assert dec_ten.is_read_only is True
+
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(heir_actor, DataSilo.BUILDING_SILO, PolicyTarget(building_uuid=bld1.public_uuid), AccessMode.WRITE, as_of=t_act + timedelta(hours=4))
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(heir_actor, DataSilo.TENANCY_SILO, PolicyTarget(lease_uuid=lease1.public_uuid), AccessMode.WRITE, as_of=t_act + timedelta(hours=4))
+    # Unowned unit apt2 blocked even under Break-Glass
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(heir_actor, DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=apt2.public_uuid), AccessMode.READ, as_of=t_act + timedelta(hours=4))
+    # Cross-org target blocked
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(heir_actor, DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=w["org2_apt"].public_uuid), AccessMode.READ, as_of=t_act + timedelta(hours=4))
+
+    db_session.commit()
+    access_logs = iam_repo.list_audit_logs(org1.id, action="break_glass_access")
+    assert len(access_logs) == 3  # Only the 3 authorized accesses above
+    newest_log = access_logs[0]  # newest-first: lease1 check
+    assert newest_log.actor_user_id == w["heir_user"].id
+    assert newest_log.ip_address == "203.0.113.44"
+    assert newest_log.entity_type == "lease"
+    assert newest_log.entity_uuid == lease1.public_uuid
+    assert newest_log.new_value_json is not None
+    assert newest_log.new_value_json["silo"] == "TENANCY_SILO"
+    assert newest_log.new_value_json["delegation_uuid"] == delegation.public_uuid
+    assert newest_log.new_value_json["grantor_user_uuid"] == w["owner_user"].public_uuid
+    assert newest_log.new_value_json["target"] == {
+        "building_uuid": bld1.public_uuid,
+        "apartment_uuid": apt1.public_uuid,
+        "lease_uuid": lease1.public_uuid,
+    }
+    assert iam_repo.list_audit_logs(org2.id) == []
+
+    # Revoke active delegation -> immediately blocks subsequent evaluations & logs break_glass_revoked
+    bg_service.revoke_delegation(
+        delegation.public_uuid,
+        organization_uuid=org1.public_uuid,
+        reason="owner_recovered",
+        as_of=t_act + timedelta(hours=5),
+        actor_user_uuid=w["owner_user"].public_uuid,
+        ip_address="198.51.100.99",
+    )
+    db_session.commit()
+    rev_logs = iam_repo.list_audit_logs(org1.id, action="break_glass_revoked")
+    assert len(rev_logs) == 1
+    assert rev_logs[0].actor_user_id == w["owner_user"].id
+    assert rev_logs[0].new_value_json is not None and rev_logs[0].new_value_json["revocation_reason"] == "owner_recovered"
+
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(heir_actor, DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=apt1.public_uuid), AccessMode.READ, as_of=t_act + timedelta(hours=6))
+
+    # Expire transition logs break_glass_expired and blocks Break-Glass access
+    d_exp = bg_service.create_delegation(
+        organization_uuid=org1.public_uuid,
+        grantor_user_uuid=w["owner_user"].public_uuid,
+        delegate_email="heir@example.com",
+        scope_type="unit",
+        scope_id=apt_bld2.id,
+        inactivity_threshold_days=30,
+    )
+    bg_service.expire_delegation(d_exp.public_uuid, organization_uuid=org1.public_uuid, as_of=t_act + timedelta(days=1))
+    db_session.commit()
+    exp_logs = iam_repo.list_audit_logs(org1.id, action="break_glass_expired")
+    assert len(exp_logs) == 1
+    assert exp_logs[0].entity_uuid == d_exp.public_uuid
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(heir_actor, DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=apt_bld2.public_uuid), AccessMode.READ)
+
+
+def test_break_glass_scoped_delegations_and_inheritance_boundaries(
+    db_session: Session,
+    default_org: IamOrganization,
+    second_org: IamOrganization,
+) -> None:
+    w = _build_fixture_world(db_session, default_org, second_org)
+    iam_repo: SQLAlchemyIAMRepository = w["iam_repo"]
+    engine: SiloPolicyEngine = w["engine"]
+    org1 = w["org1"]
+    bld1, bld2 = w["bld1"], w["bld2"]
+    apt1, apt_bld2 = w["apt1"], w["apt_bld2"]
+    lease1 = w["lease1"]
+
+    # Case A: building-scoped active delegation for owner_user on bld1
+    # Even though owner_user owns apt_bld2 in bld2, bld1-scoped delegation must block bld2/apt_bld2!
+    delegate_a = iam_repo.create_user(IamUserRecord(email="delegate.a@example.com"))
+    assert delegate_a.id is not None
+    iam_repo.create_emergency_delegation(
+        IamEmergencyDelegationRecord(
+            organization_id=org1.id,
+            grantor_user_id=w["owner_user"].id,
+            delegate_email="delegate.a@example.com",
+            delegate_user_id=delegate_a.id,
+            scope_type="building",
+            scope_id=bld1.id,
+            status="active",
+        )
+    )
+    db_session.commit()
+    actor_a = _actor(org1, delegate_a, "emergency_delegate")
+    assert engine.evaluate(actor_a, DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=apt1.public_uuid), AccessMode.WRITE).is_read_only is False
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(actor_a, DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=apt_bld2.public_uuid), AccessMode.READ)
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(actor_a, DataSilo.BUILDING_SILO, PolicyTarget(building_uuid=bld2.public_uuid), AccessMode.READ)
+
+    # Case B: unit-scoped active delegation (by email with delegate_user_id=None) for building_admin on apt1
+    # building_admin has NO OWNERSHIP_SILO access, and unit-scoped delegation caps BUILDING_SILO to Read-Only!
+    delegate_b = iam_repo.create_user(IamUserRecord(email="delegate.b@example.com"))
+    assert delegate_b.id is not None
+    iam_repo.create_emergency_delegation(
+        IamEmergencyDelegationRecord(
+            organization_id=org1.id,
+            grantor_user_id=w["admin_user"].id,
+            delegate_email="DELEGATE.B@example.com",
+            delegate_user_id=None,
+            scope_type="unit",
+            scope_id=apt1.id,
+            status="active",
+        )
+    )
+    db_session.commit()
+    actor_b = _actor(org1, delegate_b, "emergency_delegate")
+    assert engine.evaluate(actor_b, DataSilo.BUILDING_SILO, PolicyTarget(apartment_uuid=apt1.public_uuid), AccessMode.READ).is_read_only is True
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(actor_b, DataSilo.BUILDING_SILO, PolicyTarget(apartment_uuid=apt1.public_uuid), AccessMode.WRITE)
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(actor_b, DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=apt1.public_uuid), AccessMode.READ)
+
+    # Case C: bare_ownership grantor -> Break-Glass delegate inherits Read-Only only in OWNERSHIP_SILO
+    delegate_c = iam_repo.create_user(IamUserRecord(email="delegate.c@example.com"))
+    assert delegate_c.id is not None
+    iam_repo.create_emergency_delegation(
+        IamEmergencyDelegationRecord(
+            organization_id=org1.id,
+            grantor_user_id=w["bare_user"].id,
+            delegate_email="delegate.c@example.com",
+            delegate_user_id=delegate_c.id,
+            scope_type="unit",
+            scope_id=apt1.id,
+            status="active",
+        )
+    )
+    db_session.commit()
+    actor_c = _actor(org1, delegate_c, "emergency_delegate")
+    assert engine.evaluate(actor_c, DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=apt1.public_uuid), AccessMode.READ).is_read_only is True
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(actor_c, DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=apt1.public_uuid), AccessMode.WRITE)
+
+    # Case D: lease-scoped delegation for tenant -> TENANCY_SILO only (R/W on lease1; blocked on other silos)
+    delegate_d = iam_repo.create_user(IamUserRecord(email="delegate.d@example.com"))
+    assert delegate_d.id is not None
+    iam_repo.create_emergency_delegation(
+        IamEmergencyDelegationRecord(
+            organization_id=org1.id,
+            grantor_user_id=w["tenant_user"].id,
+            delegate_email="delegate.d@example.com",
+            delegate_user_id=delegate_d.id,
+            scope_type="lease",
+            scope_id=lease1.id,
+            status="active",
+        )
+    )
+    db_session.commit()
+    actor_d = _actor(org1, delegate_d, "emergency_delegate")
+    assert engine.evaluate(actor_d, DataSilo.TENANCY_SILO, PolicyTarget(lease_uuid=lease1.public_uuid), AccessMode.WRITE).effective_role == "tenant"
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(actor_d, DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=apt1.public_uuid), AccessMode.READ)
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(actor_d, DataSilo.BUILDING_SILO, PolicyTarget(building_uuid=bld1.public_uuid), AccessMode.READ)
+
+
+def test_three_silo_insurance_policies_xor_and_break_glass_audit(
+    db_session: Session,
+    default_org: IamOrganization,
+    second_org: IamOrganization,
+) -> None:
+    w = _build_fixture_world(db_session, default_org, second_org)
+    iam_repo: SQLAlchemyIAMRepository = w["iam_repo"]
+    engine: SiloPolicyEngine = w["engine"]
+    org1 = w["org1"]
+    bld1, apt1, lease1 = w["bld1"], w["apt1"], w["lease1"]
+
+    # Pure XOR resolution checks
+    assert resolve_insurance_silo(building_id=10) == DataSilo.BUILDING_SILO
+    assert resolve_insurance_silo(apartment_id=20) == DataSilo.OWNERSHIP_SILO
+    assert resolve_insurance_silo(lease_id=30) == DataSilo.TENANCY_SILO
+
+    for bad_kwargs in (
+        {},
+        {"building_id": 1, "apartment_id": 2},
+        {"building_id": 1, "lease_id": 3},
+        {"apartment_id": 2, "lease_id": 3},
+        {"building_id": 1, "apartment_id": 2, "lease_id": 3},
+        {"building_id": 0},
+        {"apartment_id": -5},
+        {"lease_id": True},
+    ):
+        with pytest.raises(SiloAccessDeniedError):
+            resolve_insurance_silo(**bad_kwargs)
+
+    admin_actor = _actor(org1, w["admin_user"], "building_admin")
+    owner_actor = _actor(org1, w["owner_user"], "unit_owner")
+    tenant_actor = _actor(org1, w["tenant_user"], "tenant")
+
+    # building_admin: allowed on building_id, blocked on apartment_id / lease_id / expected_silo mismatch
+    assert engine.evaluate_insurance(admin_actor, InsuranceScopeTarget(building_id=bld1.id), AccessMode.WRITE).silo == DataSilo.BUILDING_SILO
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate_insurance(admin_actor, InsuranceScopeTarget(apartment_id=apt1.id), AccessMode.READ)
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate_insurance(admin_actor, InsuranceScopeTarget(lease_id=lease1.id), AccessMode.READ)
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate_insurance(admin_actor, InsuranceScopeTarget(building_id=bld1.id), AccessMode.READ, expected_silo=DataSilo.OWNERSHIP_SILO)
+
+    # unit_owner: R/W on apartment_id, Read-Only on building_id & lease_id
+    assert engine.evaluate_insurance(owner_actor, InsuranceScopeTarget(apartment_id=apt1.id), AccessMode.WRITE).is_read_only is False
+    assert engine.evaluate_insurance(owner_actor, InsuranceScopeTarget(building_id=bld1.id), AccessMode.READ).is_read_only is True
+    assert engine.evaluate_insurance(owner_actor, InsuranceScopeTarget(lease_id=lease1.id), AccessMode.READ).is_read_only is True
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate_insurance(owner_actor, InsuranceScopeTarget(lease_id=lease1.id), AccessMode.WRITE)
+
+    # tenant: allowed on own lease_id, blocked on building_id / apartment_id
+    assert engine.evaluate_insurance(tenant_actor, InsuranceScopeTarget(lease_id=lease1.id), AccessMode.WRITE).silo == DataSilo.TENANCY_SILO
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate_insurance(tenant_actor, InsuranceScopeTarget(apartment_id=apt1.id), AccessMode.READ)
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate_insurance(tenant_actor, InsuranceScopeTarget(building_id=bld1.id), AccessMode.READ)
+
+    # Cross-org insurance ID rejected
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate_insurance(admin_actor, InsuranceScopeTarget(building_id=w["org2_bld"].id), AccessMode.READ)
+
+    # Break-Glass insurance access logs break_glass_access audit event
+    iam_repo.create_emergency_delegation(
+        IamEmergencyDelegationRecord(
+            organization_id=org1.id,
+            grantor_user_id=w["owner_user"].id,
+            delegate_email="heir@example.com",
+            delegate_user_id=w["heir_user"].id,
+            scope_type="organization",
+            status="active",
+        )
+    )
+    db_session.commit()
+    heir_actor = _actor(org1, w["heir_user"], "emergency_delegate")
+    ins_dec = engine.evaluate_insurance(
+        heir_actor,
+        InsuranceScopeTarget(apartment_id=apt1.id),
+        AccessMode.WRITE,
+        ip_address="192.0.2.77",
+    )
+    db_session.commit()
+    assert ins_dec.via_break_glass is True
+    assert ins_dec.silo == DataSilo.OWNERSHIP_SILO
+    ins_logs = iam_repo.list_audit_logs(org1.id, action="break_glass_access")
+    assert len(ins_logs) == 1
+    assert ins_logs[0].entity_type == "unit"
+    assert ins_logs[0].entity_uuid == apt1.public_uuid
+    assert ins_logs[0].ip_address == "192.0.2.77"

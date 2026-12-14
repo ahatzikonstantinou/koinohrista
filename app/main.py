@@ -1,42 +1,145 @@
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable
 from contextlib import asynccontextmanager
+import os
 from pathlib import Path
-from tempfile import TemporaryDirectory
 import time
 import uuid
 
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from app.database import init_database as init_db
-from app.importer import import_file
+from app.database import SessionLocal, init_database
 from app.logging_config import setup_logging
-from app.seed import seed_database as seed_db
-from app.routers.dashboard_utilities import router as dashboard_utilities_router
-from app.routers.payments_receipts import router as payments_receipts_router
-from app.routers.oil import router as oil_router
-from app.routers.management import router as management_router
-from app.routers.templates_pdf import router as templates_pdf_router
-from app.routers.buildings_apartments import router as buildings_apartments_router
-from app.routers.shared_supplies import router as shared_supplies_router
-from app.routers.shared_supply_bills import router as shared_supply_bills_router
-from app.routers.open_banking import ENABLE_MOCK_BANKING, router as open_banking_router
-from app.routers.export import router as export_router
-from app.routers.planning import router as planning_router
+from app.plugins.ocr import create_ocr_provider
+from app.routers import auth_router, data_io_router, ingestion_router, pages_router, ui_router
+from app.services.supply_account_service import DuePollingRunReport, run_due_connector_polls
 
 logger = setup_logging()
+FRONTEND_DIR = Path(__file__).resolve().parent / "frontend"
+DEFAULT_SCHEDULER_INTERVAL_SECONDS: float = 900.0
+
+
+def _is_bill_connector_scheduler_enabled() -> bool:
+    raw = (os.getenv("ENABLE_BILL_CONNECTOR_SCHEDULER") or "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def _scheduler_interval_seconds() -> float:
+    raw = (os.getenv("BILL_CONNECTOR_SCHEDULER_INTERVAL_SECONDS") or "").strip()
+    if not raw:
+        return DEFAULT_SCHEDULER_INTERVAL_SECONDS
+    try:
+        parsed = float(raw)
+    except ValueError:
+        return DEFAULT_SCHEDULER_INTERVAL_SECONDS
+    return parsed if parsed > 0 else DEFAULT_SCHEDULER_INTERVAL_SECONDS
+
+
+def _run_scheduled_connector_polls() -> DuePollingRunReport:
+    return run_due_connector_polls(
+        SessionLocal,
+        ocr_provider=create_ocr_provider(),
+    )
+
+
+async def _bill_connector_scheduler_loop(
+    *,
+    stop_event: asyncio.Event,
+    semaphore: asyncio.Semaphore,
+    interval_seconds: float,
+    poll_fn: Callable[[], DuePollingRunReport],
+) -> None:
+    """Periodically poll mature supply accounts serially via ``asyncio.to_thread``."""
+    while not stop_event.is_set():
+        async with semaphore:
+            if stop_event.is_set():
+                break
+            try:
+                report = await asyncio.to_thread(poll_fn)
+                logger.info(
+                    "Bill connector polling cycle finished",
+                    extra={
+                        "organizations_scanned": report.organizations_scanned,
+                        "due_accounts_polled": report.due_accounts_polled,
+                        "ingested_jobs_count": report.ingested_jobs_count,
+                        "auto_paused_count": report.auto_paused_count,
+                        "error_count": report.error_count,
+                    },
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Bill connector scheduler poll cycle failed")
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=interval_seconds)
+        except asyncio.TimeoutError:
+            continue
+
+
+class _HardenedStaticFiles(StaticFiles):
+    """StaticFiles mount adding security headers on static assets."""
+
+    async def get_response(self, path: str, scope) -> Response:
+        response = await super().get_response(path, scope)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        return response
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    init_db()
-    seed_db()
-    logger.info("Koinohrista application started")
-    yield
-    logger.info("Koinohrista application shutting down")
+    init_database()
+    scheduler_stop_event: asyncio.Event | None = None
+    scheduler_task: asyncio.Task[None] | None = None
+    if _is_bill_connector_scheduler_enabled():
+        scheduler_stop_event = asyncio.Event()
+        scheduler_semaphore = asyncio.Semaphore(1)
+        interval_seconds = _scheduler_interval_seconds()
+        scheduler_task = asyncio.create_task(
+            _bill_connector_scheduler_loop(
+                stop_event=scheduler_stop_event,
+                semaphore=scheduler_semaphore,
+                interval_seconds=interval_seconds,
+                poll_fn=_run_scheduled_connector_polls,
+            ),
+            name="bill-connector-scheduler",
+        )
+        logger.info(
+            "Bill connector scheduler started",
+            extra={"interval_seconds": interval_seconds},
+        )
+    app.state.bill_connector_scheduler_task = scheduler_task
+    logger.info("Koinohrista v2 application started")
+    try:
+        yield
+    finally:
+        if scheduler_stop_event is not None:
+            scheduler_stop_event.set()
+        if scheduler_task is not None:
+            scheduler_task.cancel()
+            try:
+                await scheduler_task
+            except asyncio.CancelledError:
+                pass
+        app.state.bill_connector_scheduler_task = None
+        logger.info("Koinohrista v2 application shutting down")
 
 
-app = FastAPI(title="Κοινόχρηστα", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="Κοινόχρηστα", version="2.0.0", lifespan=lifespan)
+app.mount(
+    "/static",
+    _HardenedStaticFiles(directory=str(FRONTEND_DIR)),
+    name="static",
+)
+app.include_router(auth_router)
+app.include_router(data_io_router)
+app.include_router(ingestion_router)
+app.include_router(ui_router)
+app.include_router(pages_router)
 
 
 @app.middleware("http")
@@ -62,7 +165,11 @@ async def structured_request_logger(request: Request, call_next):
         raise
 
     duration_ms = round((time.perf_counter() - start) * 1000, 2)
-    log_fn = logger.error if response.status_code >= 500 else (logger.warning if response.status_code >= 400 else logger.info)
+    log_fn = (
+        logger.error
+        if response.status_code >= 500
+        else (logger.warning if response.status_code >= 400 else logger.info)
+    )
     log_fn(
         f"{request.method} {request.url.path} -> {response.status_code}",
         extra={
@@ -87,61 +194,6 @@ async def global_exception_handler(request: Request, exc: Exception):
     return JSONResponse(status_code=500, content={"detail": "Εσωτερικό σφάλμα διακομιστή."})
 
 
-@app.get("/api/health")
+@app.get("/health")
 def health_check() -> dict[str, str]:
     return {"status": "ok"}
-
-
-@app.post("/api/import/excel")
-async def import_excel(
-    file: UploadFile = File(...),
-    dry_run: bool = False,
-) -> dict[str, int]:
-    """Εισαγωγή ή προεπισκόπηση αρχείου `.ods`, `.xlsx` ή `.xls`."""
-    filename = file.filename or ""
-    suffix = Path(filename).suffix.casefold()
-    if suffix not in {".ods", ".xlsx", ".xls"}:
-        raise HTTPException(
-            status_code=400,
-            detail="Μη υποστηριζόμενη μορφή αρχείου. Χρησιμοποιήστε .ods, .xlsx ή .xls",
-        )
-
-    try:
-        content = await file.read()
-        if not content:
-            raise HTTPException(status_code=400, detail="Το αρχείο είναι κενό")
-
-        with TemporaryDirectory(prefix="koinohrista-import-") as temp_dir:
-            temp_path = Path(temp_dir) / f"upload{suffix}"
-            temp_path.write_bytes(content)
-            return import_file(temp_path, dry_run=dry_run)
-    except HTTPException:
-        raise
-    except (ValueError, FileNotFoundError) as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        logger.exception("Excel import failed")
-        raise HTTPException(status_code=500, detail=f"Αποτυχία εισαγωγής: {exc}") from exc
-    finally:
-        await file.close()
-
-app.include_router(export_router)
-app.include_router(buildings_apartments_router)
-app.include_router(dashboard_utilities_router)
-app.include_router(payments_receipts_router)
-app.include_router(oil_router)
-app.include_router(management_router)
-app.include_router(templates_pdf_router)
-app.include_router(shared_supplies_router)
-app.include_router(shared_supply_bills_router)
-app.include_router(planning_router)
-app.include_router(open_banking_router)
-if ENABLE_MOCK_BANKING:
-    from app.routers.open_banking_mock import mock_router as open_banking_mock_router
-    app.include_router(open_banking_mock_router)
-
-app.mount(
-    "/",
-    StaticFiles(directory=str(Path(__file__).resolve().parent / "frontend"), html=True),
-    name="frontend",
-)

@@ -1,63 +1,75 @@
 <!DOCTYPE html>
-<html lang="el">
+<html lang="{{ lang or 'el' }}">
 <head>
   <meta charset="utf-8">
-  <title>{{ title or 'Ειδοποίηση Κοινοχρήστων' }}</title>
+  <title>{{ doc_title or title }}</title>
   <style>
-    @page { size: A4; margin: 18mm 16mm 16mm; }
-    body { font-family: 'DejaVu Sans', 'Liberation Sans', sans-serif; font-size: 11pt; color: #111; }
-    .header { border-bottom: 1.5pt solid #222; padding-bottom: 5mm; margin-bottom: 7mm; }
-    h1 { margin: 0; text-align: center; font-size: 17pt; }
-    .meta { width: 100%; margin-top: 5mm; border-collapse: collapse; }
-    .meta td { padding: 1.8mm 1mm; }
-    .label { width: 35mm; font-weight: bold; }
+    @page { size: A4; margin: 16mm 15mm 15mm; }
+    body { font-family: 'DejaVu Sans', 'Liberation Sans', sans-serif; font-size: 10.5pt; color: #111; margin: 0; }
+    .header { border-bottom: 1.5pt solid #222; padding-bottom: 4.5mm; margin-bottom: 6mm; }
+    .header-top { display: flex; justify-content: space-between; font-size: 9.5pt; color: #333; margin-bottom: 2.5mm; }
+    h1 { margin: 0; text-align: center; font-size: 15.5pt; }
+    .meta { width: 100%; margin-top: 4mm; border-collapse: collapse; }
+    .meta td { padding: 1.5mm 1mm; vertical-align: top; }
+    .meta .label { width: 42mm; font-weight: bold; color: #222; }
     .body { line-height: 1.55; }
     .body p { margin: 0 0 3mm; }
-    table.utilities { width: 100%; border-collapse: collapse; margin: 6mm 0; }
-    table.utilities th, table.utilities td { border: 1px solid #555; padding: 2mm; }
-    table.utilities th { background: #eee; }
+    .payer-share-note { margin: 3mm 0; padding: 2mm 3mm; background: #f4f6f8; border-left: 2.5pt solid #2f4f6f; font-size: 9.5pt; }
+    .block { margin: 4.5mm 0; }
+    .block h3 { margin: 0 0 2mm; font-size: 10.5pt; border-bottom: 0.5pt solid #888; padding-bottom: 1mm; }
+    table.utilities, table.summary-grid { width: 100%; border-collapse: collapse; margin-top: 2mm; font-size: 9.5pt; }
+    table.utilities th, table.utilities td, table.summary-grid td { border: 0.6pt solid #666; padding: 1.5mm 2mm; }
+    table.utilities th { background: #efefef; text-align: left; }
+    table.utilities th.numeric, table.utilities td.numeric, table.summary-grid td.numeric { text-align: right; }
+    table.summary-grid td.label { font-weight: 600; width: 65%; }
     .payable { font-weight: bold; }
-    .total { margin-top: 4mm; text-align: right; font-size: 13pt; font-weight: bold; }
+    .total { margin-top: 5mm; border: 1pt solid #333; padding: 3.5mm 4mm; display: flex; justify-content: space-between; align-items: center; font-size: 12.5pt; font-weight: bold; }
+    .status-line { margin-top: 2.5mm; font-size: 9.5pt; color: #333; text-align: right; }
+    {% if custom_css %}{{ custom_css | safe }}{% endif %}
   </style>
 </head>
 <body>
   <div class="header">
-    <h1>{{ title or 'ΕΙΔΟΠΟΙΗΣΗ ΚΟΙΝΟΧΡΗΣΤΩΝ' }}</h1>
+    <div class="header-top">
+      <span>{{ owner_name }}</span>
+      <span>{{ labels.issue_date }}: {{ issue_date }}</span>
+    </div>
+    <h1>{{ title }}</h1>
     <table class="meta">
-      <tr><td class="label">Περίοδος:</td><td>{{ period_text or '' }}</td></tr>
-      <tr><td class="label">Ενοικιαστής:</td><td>{{ tenant_name or '' }}</td></tr>
-      <tr><td class="label">Διαμέρισμα:</td><td>{{ apartment_name or '' }}</td></tr>
+      <tr><td class="label">{{ labels.building }}:</td><td>{{ building_street }}{% if building_city %}, {{ building_city }}{% endif %}</td></tr>
+      <tr><td class="label">{{ labels.apartment }}:</td><td>{{ apartment_name }}{% if apartment_floor %} ({{ apartment_floor }}){% endif %}</td></tr>
+      <tr><td class="label">{{ labels.recipient }}:</td><td>{{ payer_name }}{% if payer_role %} — {{ payer_role }}{% endif %}</td></tr>
+      <tr><td class="label">{{ labels.period }}:</td><td>{{ utilities_month_genitive }} {{ year }}</td></tr>
+      {% if due_date %}
+        <tr><td class="label">{{ labels.due_date }}:</td><td>{{ due_date }}</td></tr>
+      {% endif %}
     </table>
   </div>
 
   {% if template_body %}
-    <section class="body">{{ template_body | safe }}</section>
+    <section class="body">{{ template_body }}</section>
   {% else %}
     <section class="body">
-      <p>Κύριε/κυρία, σας κοινοποιούμε τα κοινόχρηστα της περιόδου <strong>{{ period_text or '' }}</strong>.</p>
+      <p>
+        {% if lang == 'el' %}
+          Κοινόχρηστα περιόδου <strong>{{ utilities_month_genitive }} {{ year }}</strong> για
+          <strong>{{ salutation_accusative }}</strong>: {{ utilities_summary_line }}.
+        {% else %}
+          Common charges notice for <strong>{{ utilities_month_genitive }} {{ year }}</strong> for
+          <strong>{{ salutation_accusative }}</strong>: {{ utilities_summary_line }}.
+        {% endif %}
+      </p>
+      {{ payer_share_block }}
+      {{ utilities_bills_table }}
+      {{ oil_settlement_table }}
+      {{ oil_tank_balance_table }}
     </section>
   {% endif %}
 
-  {% if utility_rows is defined and utility_rows %}
-    <table class="utilities">
-      <thead><tr><th>Περιγραφή</th><th style="text-align:right">Ποσό (€)</th></tr></thead>
-      <tbody>
-      {% for row in utility_rows %}
-        <tr><td>{{ row.description or row.name or '' }}</td><td style="text-align:right" class="payable">{{ row.amount or '' }}</td></tr>
-      {% endfor %}
-      </tbody>
-    </table>
-  {% elif supply_charges is defined and supply_charges %}
-    <table class="utilities">
-      <thead><tr><th>Παροχή / Δαπάνη</th><th style="text-align:right">Ποσό (€)</th></tr></thead>
-      <tbody>
-      {% for ch in supply_charges %}
-        <tr><td>{{ ch.supply_name or ch.description or ch.name or '' }}</td><td style="text-align:right" class="payable">{{ ch.tenant_charge or ch.amount or '' }}</td></tr>
-      {% endfor %}
-      </tbody>
-    </table>
-  {% endif %}
-
-  <div class="total">Σύνολο προς πληρωμή: {{ amount or '' }}</div>
+  <div class="total">
+    <span>{{ labels.total_due }}:</span>
+    <span>{{ total_payable_amount }}</span>
+  </div>
+  <div class="status-line">{{ utilities_paid_status_text }}</div>
 </body>
 </html>

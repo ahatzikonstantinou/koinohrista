@@ -1,53 +1,100 @@
 <!DOCTYPE html>
-<html lang="el">
+<html lang="{{ lang or 'el' }}">
 <head>
   <meta charset="utf-8">
-  <title>{{ title or 'Απόδειξη Είσπραξης' }}</title>
+  <title>{{ doc_title or title }}</title>
   <style>
-    @page { size: A4; margin: 18mm 16mm 16mm; }
-    @font-face { font-family: 'DejaVu Sans'; src: url('file:///usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'); }
-    @font-face { font-family: 'Liberation Sans'; src: url('file:///usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf'); }
-    body { font-family: 'DejaVu Sans', 'Liberation Sans', sans-serif; font-size: 11pt; color: #111; }
+    @page { size: A4; margin: 16mm 15mm 15mm; }
+    body { font-family: 'DejaVu Sans', 'Liberation Sans', sans-serif; font-size: 10.5pt; color: #111; margin: 0; }
     .document { min-height: 245mm; }
-    .header { border-bottom: 1.5pt solid #222; padding-bottom: 5mm; margin-bottom: 7mm; }
-    h1 { margin: 0; font-size: 18pt; text-align: center; }
-    .meta { width: 100%; margin-top: 5mm; border-collapse: collapse; }
-    .meta td { padding: 2mm 1mm; vertical-align: top; }
-    .meta .label { width: 38mm; font-weight: bold; }
+    .header { border-bottom: 1.5pt solid #222; padding-bottom: 4.5mm; margin-bottom: 6mm; }
+    .header-top { display: flex; justify-content: space-between; font-size: 9.5pt; color: #333; margin-bottom: 2.5mm; }
+    h1 { margin: 0; font-size: 15.5pt; text-align: center; letter-spacing: 0.2pt; }
+    .meta { width: 100%; margin-top: 4mm; border-collapse: collapse; }
+    .meta td { padding: 1.5mm 1mm; vertical-align: top; }
+    .meta .label { width: 42mm; font-weight: bold; color: #222; }
+    .amount-banner { margin: 4mm 0 5mm; padding: 2.5mm 4mm; border-top: 1pt dashed #666; border-bottom: 1pt dashed #666; text-align: center; }
+    .amount-banner .words { font-style: italic; font-size: 10pt; margin-top: 1mm; }
     .body { line-height: 1.55; white-space: normal; }
     .body p { margin: 0 0 3mm; }
-    .amount-box { margin: 8mm 0; border: 1pt solid #333; padding: 4mm; }
-    .amount { font-size: 15pt; font-weight: bold; }
-    .signature { margin-top: 22mm; text-align: right; }
+    .payer-share-note { margin: 3mm 0; padding: 2mm 3mm; background: #f4f6f8; border-left: 2.5pt solid #2f4f6f; font-size: 9.5pt; }
+    .block { margin: 4.5mm 0; }
+    .block h3 { margin: 0 0 2mm; font-size: 10.5pt; border-bottom: 0.5pt solid #888; padding-bottom: 1mm; }
+    table.utilities, table.summary-grid { width: 100%; border-collapse: collapse; margin-top: 2mm; font-size: 9.5pt; }
+    table.utilities th, table.utilities td, table.summary-grid td { border: 0.6pt solid #666; padding: 1.5mm 2mm; }
+    table.utilities th { background: #efefef; text-align: left; }
+    table.utilities th.numeric, table.utilities td.numeric, table.summary-grid td.numeric { text-align: right; }
+    table.summary-grid td.label { font-weight: 600; width: 65%; }
+    .payable { font-weight: bold; }
+    .amount-box { margin: 6mm 0; border: 1pt solid #333; padding: 3.5mm 4mm; display: flex; justify-content: space-between; align-items: center; }
+    .amount { font-size: 13.5pt; font-weight: bold; }
+    .signatures { margin-top: 14mm; display: flex; justify-content: space-between; gap: 12mm; }
+    .sig-box { width: 45%; text-align: center; border-top: 0.6pt solid #444; padding-top: 2mm; }
+    .sig-title { font-weight: bold; font-size: 9.5pt; }
+    .sig-name { margin-top: 10mm; font-size: 9.5pt; }
+    {% if custom_css %}{{ custom_css | safe }}{% endif %}
   </style>
 </head>
 <body>
   <div class="document">
     <header class="header">
-      <h1>{{ title or 'ΑΠΟΔΕΙΞΗ ΕΙΣΠΡΑΞΗΣ ΕΝΟΙΚΙΟΥ &amp; ΚΟΙΝΟΧΡΗΣΤΩΝ' }}</h1>
+      <div class="header-top">
+        <span>{{ owner_name }}</span>
+        <span>{{ labels.issue_date }}: {{ issue_date }}</span>
+      </div>
+      <h1>{{ title }}</h1>
       <table class="meta">
-        <tr><td class="label">Ημερομηνία έκδοσης:</td><td>{{ issue_date or '' }}</td></tr>
-        <tr><td class="label">Ενοικιαστής:</td><td>{{ tenant_name or '' }}</td></tr>
-        <tr><td class="label">Διαμέρισμα:</td><td>{{ apartment_name or '' }}</td></tr>
-        <tr><td class="label">Περίοδος:</td><td>{{ period_text or '' }}</td></tr>
+        <tr><td class="label">{{ labels.building }}:</td><td>{{ building_street }}{% if building_city %}, {{ building_city }}{% endif %}</td></tr>
+        <tr><td class="label">{{ labels.apartment }}:</td><td>{{ apartment_name }}{% if apartment_floor %} ({{ apartment_floor }}){% endif %}</td></tr>
+        <tr><td class="label">{{ labels.recipient }}:</td><td>{{ payer_name }}{% if payer_role %} — {{ payer_role }}{% endif %}</td></tr>
+        <tr><td class="label">{{ labels.period }}:</td><td>{{ period_text }}</td></tr>
       </table>
     </header>
 
+    {% if has_rent %}
+      <div class="amount-banner">
+        <div class="payable">{{ rent_paid_amount }}</div>
+        <div class="words">{{ rent_paid_amount_words_nom }}</div>
+      </div>
+    {% endif %}
+
     {% if template_body %}
-      <section class="body">{{ template_body | safe }}</section>
+      <section class="body">{{ template_body }}</section>
     {% else %}
       <section class="body">
-        <p>Ελήφθη από τον/την <strong>{{ tenant_name or '' }}</strong> το ποσό των
-        <strong>{{ amount_text or '' }}</strong> για {{ period_text or '' }}.</p>
+        {% if has_rent %}
+          <p>
+            {% if lang == 'el' %}
+              Έλαβα από <strong>{{ salutation_accusative }}</strong> το ποσό των
+              <strong>{{ rent_paid_amount_words }}</strong> (<strong>{{ rent_paid_amount }}</strong>)
+              {{ rent_payment_kind_text }} του διαμερίσματος <strong>{{ apartment_name }}</strong>
+              ({{ building_street }}{% if building_city %}, {{ building_city }}{% endif %})
+              για <strong>{{ rent_period_text }}</strong> με την επιφύλαξη κάθε δικαιώματός μου.
+            {% else %}
+              Received from <strong>{{ salutation_accusative }}</strong> the sum of
+              <strong>{{ rent_paid_amount_words }}</strong> (<strong>{{ rent_paid_amount }}</strong>)
+              {{ rent_payment_kind_text }} for unit <strong>{{ apartment_name }}</strong>
+              ({{ building_street }}{% if building_city %}, {{ building_city }}{% endif %})
+              for <strong>{{ rent_period_text }}</strong>, with all rights reserved.
+            {% endif %}
+          </p>
+        {% endif %}
+        {{ payer_share_block }}
+        {{ rent_breakdown_table }}
+        {{ utilities_bills_table }}
+        {{ oil_settlement_table }}
+        {{ oil_tank_balance_table }}
       </section>
     {% endif %}
 
     <div class="amount-box">
-      <span>Πληρωτέο / εισπραχθέν ποσό:</span>
-      <span class="amount">{{ amount or '' }}</span>
+      <span>{{ labels.payable_amount }}:</span>
+      <span class="amount">{{ total_payable_amount }}</span>
     </div>
 
-    <div class="signature">Ο Εκδότης</div>
+    {% if not template_body %}
+      {{ signatures_block }}
+    {% endif %}
   </div>
 </body>
 </html>

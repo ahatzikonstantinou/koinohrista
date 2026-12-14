@@ -1,0 +1,654 @@
+"""Atomic workbook import service with Dry-Run Preview TTL, Silo guardrails, and engine recalculation.
+
+Coordinates `SQLAlchemyBuildingRepository`, `SQLAlchemyLedgerRepository`, `SQLAlchemyIAMRepository`,
+and pure calculation engines (`app/engines/`) inside a single atomic database transaction.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from datetime import datetime, timezone
+from typing import Any
+
+from sqlalchemy import delete, update
+from sqlalchemy.orm import Session
+
+from app.db.models.building import (
+    AllocationProfile,
+    AllocationProfileShare,
+    Apartment,
+    Building,
+    Lease,
+    LeasePayer,
+    OilPurchase,
+    OilTankBalance,
+    UnitOwner,
+)
+from app.db.models.iam import IamUserRole
+from app.db.models.ledger import (
+    CommonChargeAssessment,
+    CommonChargeStatement,
+    ExpenseBill,
+    Payment,
+    PaymentAllocation,
+)
+from app.domain.iam import IamAuditLogRecord
+from app.iam.crypto import FieldCryptoService
+from app.iam.interfaces import ActorContext
+from app.importer._service_building_upserts import (
+    upsert_allocation_profiles,
+    upsert_apartments,
+    upsert_buildings,
+    upsert_leases,
+    upsert_oil_balances,
+    upsert_oil_purchases,
+    upsert_owners,
+)
+from app.importer._service_guards import (
+    PREVIEW_TOKEN_TTL_SECONDS,
+    ZERO_ENUMERATION_ERROR_MSG,
+    AuthorizedImportContext,
+    ImportAuthorizationError,
+    ImportScope,
+    ImportSecurityError,
+    ImportValidationError,
+    PreviewTokenError,
+    PreviewTokenStore,
+    StalePreviewTokenError,
+    authorize_import_actor,
+    compute_scope_state_hash,
+    validate_bundle_silo_and_iban,
+)
+from app.importer._service_ledger_upserts import (
+    recalculate_statements,
+    record_carryovers,
+    upsert_expense_bills,
+    upsert_payments,
+)
+from app.importer.schema import (
+    ImportCommitResult,
+    ImportPreview,
+    ImportWarning,
+    SheetMappingPreview,
+    WorkbookBundle,
+)
+from app.repositories.building_repo import SQLAlchemyBuildingRepository
+from app.repositories.iam_repo import SQLAlchemyIAMRepository
+from app.repositories.ledger_repo import SQLAlchemyLedgerRepository
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _bundle_counts(bundle: WorkbookBundle) -> dict[str, int]:
+    return {
+        "buildings": len(bundle.buildings),
+        "apartments": len(bundle.apartments),
+        "owners": len(bundle.owners),
+        "allocation_shares": len(bundle.allocation_shares),
+        "leases": len(bundle.leases),
+        "expense_bills": len(bundle.expense_bills),
+        "payments": len(bundle.payments),
+        "oil_purchases": len(bundle.oil_purchases),
+        "oil_tank_balances": len(bundle.oil_tank_balances),
+        "carryovers": len(bundle.carryovers),
+    }
+
+
+class WorkbookImportService:
+    """Executes dry-run preview and single-transaction atomic commit for `WorkbookBundle` imports."""
+
+    def __init__(
+        self,
+        session: Session,
+        *,
+        crypto_service: FieldCryptoService | None = None,
+        preview_store: PreviewTokenStore | None = None,
+    ) -> None:
+        self._session = session
+        self._building_repo = SQLAlchemyBuildingRepository(session)
+        self._ledger_repo = SQLAlchemyLedgerRepository(session)
+        self._iam_repo = SQLAlchemyIAMRepository(session)
+        self._crypto_service = crypto_service
+        self._preview_store = preview_store or PreviewTokenStore(PREVIEW_TOKEN_TTL_SECONDS)
+
+    def preview(
+        self,
+        bundle: WorkbookBundle,
+        actor: ActorContext,
+        *,
+        scope: ImportScope | None = None,
+        mode: str = "standard",
+        source_filename: str = "",
+        existing_warnings: tuple[ImportWarning, ...] = (),
+        sheet_previews: tuple[SheetMappingPreview, ...] = (),
+        as_of: datetime | None = None,
+    ) -> ImportPreview:
+        """Validate authorization, Silo bounds, and IBAN rules without mutating the database."""
+        effective_scope = scope or ImportScope()
+        now = as_of or _utcnow()
+
+        auth_ctx = authorize_import_actor(
+            actor,
+            effective_scope,
+            iam_repo=self._iam_repo,
+            building_repo=self._building_repo,
+            now=now,
+        )
+        assert auth_ctx.org.id is not None
+
+        guard_warnings = validate_bundle_silo_and_iban(
+            bundle,
+            auth_ctx,
+            effective_scope,
+            building_repo=self._building_repo,
+            crypto_service=self._crypto_service,
+        )
+        all_warnings = tuple(existing_warnings) + tuple(guard_warnings)
+        can_commit = not any(w.severity == "error" for w in all_warnings)
+
+        state_hash = compute_scope_state_hash(
+            self._building_repo,
+            self._ledger_repo,
+            auth_ctx.org.id,
+            target_building_uuid=effective_scope.target_building_uuid,
+        )
+        token_rec = self._preview_store.issue(
+            state_hash=state_hash,
+            actor=actor,
+            scope=effective_scope,
+            now=now,
+        )
+        return ImportPreview(
+            preview_token=token_rec.token,
+            state_hash=token_rec.state_hash,
+            expires_at=token_rec.expires_at,
+            mode=mode,
+            import_strategy=effective_scope.import_strategy,
+            source_filename=source_filename,
+            source_format=bundle.source_format,
+            sheet_previews=sheet_previews,
+            warnings=all_warnings,
+            counts=_bundle_counts(bundle),
+            can_commit=can_commit,
+            bundle=bundle,
+        )
+
+    def commit(
+        self,
+        bundle: WorkbookBundle,
+        actor: ActorContext,
+        *,
+        scope: ImportScope | None = None,
+        preview_token: str | None = None,
+        mode: str = "standard",
+        skip_preview_token: bool = False,
+        ip_address: str | None = None,
+        as_of: datetime | None = None,
+    ) -> ImportCommitResult:
+        """Persist `bundle` in 1 atomic DB transaction, recalculate statements, and write IamAuditLog."""
+        effective_scope = scope or ImportScope()
+        now = as_of or _utcnow()
+
+        auth_ctx = authorize_import_actor(
+            actor,
+            effective_scope,
+            iam_repo=self._iam_repo,
+            building_repo=self._building_repo,
+            now=now,
+        )
+        assert auth_ctx.org.id is not None
+        org_id = auth_ctx.org.id
+
+        if not skip_preview_token:
+            if not preview_token:
+                raise PreviewTokenError("Απαιτείται έγκυρο preview_token από το dry-run preview.")
+            current_state_hash = compute_scope_state_hash(
+                self._building_repo,
+                self._ledger_repo,
+                org_id,
+                target_building_uuid=effective_scope.target_building_uuid,
+            )
+            self._preview_store.validate(
+                preview_token,
+                current_state_hash=current_state_hash,
+                actor=actor,
+                scope=effective_scope,
+                now=now,
+            )
+
+        guard_warnings = validate_bundle_silo_and_iban(
+            bundle,
+            auth_ctx,
+            effective_scope,
+            building_repo=self._building_repo,
+            crypto_service=self._crypto_service,
+        )
+        error_warnings = [w for w in guard_warnings if w.severity == "error"]
+        if error_warnings:
+            first_err = error_warnings[0]
+            if first_err.code == "iban_step_up_required":
+                raise ImportSecurityError(first_err.message)
+            if first_err.code == "unauthorized_scope":
+                raise ImportAuthorizationError(first_err.message)
+            raise ImportValidationError(first_err.message)
+
+        try:
+            result = self._execute_atomic_write(
+                bundle=bundle,
+                auth_ctx=auth_ctx,
+                scope=effective_scope,
+                mode=mode,
+                ip_address=ip_address,
+            )
+            self._session.flush()
+            self._session.commit()
+        except Exception:
+            self._session.rollback()
+            raise
+
+        if preview_token:
+            self._preview_store.consume(preview_token)
+        return result
+
+    def _execute_atomic_write(
+        self,
+        *,
+        bundle: WorkbookBundle,
+        auth_ctx: AuthorizedImportContext,
+        scope: ImportScope,
+        mode: str,
+        ip_address: str | None,
+    ) -> ImportCommitResult:
+        assert auth_ctx.org.id is not None
+        assert auth_ctx.user.id is not None
+        org_id = auth_ctx.org.id
+
+        preserved_bld_ibans: dict[str, tuple[str | None, str | None]] = {}
+        preserved_owner_ibans: dict[str, tuple[str | None, str | None]] = {}
+        preserved_owner_user_ids: dict[str, int | None] = {}
+        preserved_apt_meta: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+        old_bld_ids: dict[str, int] = {}
+        old_apt_ids: dict[str, int] = {}
+
+        if scope.import_strategy == "replace_scope":
+            self._snapshot_and_clear_scope(
+                org_id=org_id,
+                target_building_uuid=scope.target_building_uuid,
+                preserved_bld_ibans=preserved_bld_ibans,
+                preserved_owner_ibans=preserved_owner_ibans,
+                preserved_owner_user_ids=preserved_owner_user_ids,
+                preserved_apt_meta=preserved_apt_meta,
+                old_bld_ids=old_bld_ids,
+                old_apt_ids=old_apt_ids,
+            )
+
+        counts: dict[str, int] = defaultdict(int)
+        warnings: list[ImportWarning] = []
+
+        # 1. Buildings
+        bld_by_key = upsert_buildings(
+            self._building_repo,
+            bundle,
+            org_id,
+            scope,
+            preserved_bld_ibans,
+            self._crypto_service,
+            counts,
+        )
+        if old_bld_ids:
+            self._rebind_role_scope_ids(
+                org_id=org_id,
+                scope_type="building",
+                old_ids=old_bld_ids,
+                new_items={
+                    **{b.public_uuid: b.id for b in bld_by_key.values() if b.id is not None},
+                    **{f"key:{k}": b.id for k, b in bld_by_key.items() if b.id is not None},
+                },
+            )
+
+        # 2. Apartments
+        apt_by_key = upsert_apartments(
+            self._building_repo, bundle, org_id, bld_by_key, preserved_apt_meta, counts
+        )
+        if old_apt_ids:
+            self._rebind_role_scope_ids(
+                org_id=org_id,
+                scope_type="unit",
+                old_ids=old_apt_ids,
+                new_items={
+                    **{a.public_uuid: a.id for a in apt_by_key.values() if a.id is not None},
+                    **{
+                        f"key:{bk}|{an}": a.id
+                        for (bk, an), a in apt_by_key.items()
+                        if a.id is not None
+                    },
+                },
+            )
+
+        # 3. Owners
+        owners_by_apt = upsert_owners(
+            self._building_repo,
+            bundle,
+            org_id,
+            apt_by_key,
+            scope,
+            preserved_owner_ibans,
+            preserved_owner_user_ids,
+            self._crypto_service,
+            counts,
+        )
+
+        # 4. Allocation Profiles & Shares
+        profiles_by_key = upsert_allocation_profiles(
+            self._building_repo, bundle, org_id, bld_by_key, apt_by_key, counts
+        )
+
+        # 5. Leases (+ default LeasePayer)
+        leases_by_apt = upsert_leases(self._building_repo, bundle, org_id, apt_by_key, counts)
+
+        # 6. Expense Bills
+        affected_periods = upsert_expense_bills(
+            self._ledger_repo, bundle, org_id, bld_by_key, apt_by_key, profiles_by_key, counts
+        )
+
+        # 7. Oil Purchases & Oil Tank Balances
+        oil_purchases_by_key = upsert_oil_purchases(
+            self._building_repo, bundle, org_id, bld_by_key, counts
+        )
+        upsert_oil_balances(
+            self._building_repo,
+            bundle,
+            org_id,
+            bld_by_key,
+            apt_by_key,
+            leases_by_apt,
+            oil_purchases_by_key,
+            counts,
+        )
+
+        # 8. Payments & Allocations
+        upsert_payments(
+            self._building_repo,
+            self._ledger_repo,
+            bundle,
+            org_id,
+            bld_by_key,
+            apt_by_key,
+            leases_by_apt,
+            owners_by_apt,
+            counts,
+        )
+
+        # 9. Recalculate monthly statements & assessments via app/engines/
+        counts["statements_recalculated"] = recalculate_statements(
+            self._session,
+            self._building_repo,
+            self._ledger_repo,
+            org_id,
+            bld_by_key,
+            affected_periods,
+        )
+
+        # 10. Record Carryovers
+        record_carryovers(
+            self._building_repo,
+            self._ledger_repo,
+            bundle,
+            org_id,
+            bld_by_key,
+            apt_by_key,
+            leases_by_apt,
+            counts,
+        )
+
+        # 11. Append-Only IAM Audit Log
+        self._iam_repo.append_audit_log(
+            IamAuditLogRecord(
+                organization_id=org_id,
+                actor_user_id=auth_ctx.user.id,
+                ip_address=ip_address,
+                action="workbook_import_commit",
+                entity_type="building" if scope.target_building_uuid else "organization",
+                entity_uuid=scope.target_building_uuid or auth_ctx.org.public_uuid,
+                new_value_json={
+                    "mode": mode,
+                    "import_strategy": scope.import_strategy,
+                    "counts": dict(counts),
+                },
+            )
+        )
+
+        return ImportCommitResult(
+            import_strategy=scope.import_strategy,
+            mode=mode,
+            buildings_created=counts["buildings_created"],
+            buildings_updated=counts["buildings_updated"],
+            apartments_created=counts["apartments_created"],
+            apartments_updated=counts["apartments_updated"],
+            owners_created=counts["owners_created"],
+            owners_updated=counts["owners_updated"],
+            allocation_shares_written=counts["allocation_shares_written"],
+            leases_created=counts["leases_created"],
+            leases_updated=counts["leases_updated"],
+            expense_bills_created=counts["expense_bills_created"],
+            expense_bills_updated=counts["expense_bills_updated"],
+            payments_created=counts["payments_created"],
+            payments_updated=counts["payments_updated"],
+            oil_purchases_created=counts["oil_purchases_created"],
+            oil_purchases_updated=counts["oil_purchases_updated"],
+            oil_tank_balances_created=counts["oil_tank_balances_created"],
+            oil_tank_balances_updated=counts["oil_tank_balances_updated"],
+            carryovers_recorded=counts["carryovers_recorded"],
+            statements_recalculated=counts["statements_recalculated"],
+            warnings=tuple(warnings),
+        )
+
+    def _rebind_role_scope_ids(
+        self,
+        *,
+        org_id: int,
+        scope_type: str,
+        old_ids: dict[str, int],
+        new_items: dict[str, int],
+    ) -> None:
+        rebound: set[int] = set()
+        for key, old_id in old_ids.items():
+            if old_id in rebound:
+                continue
+            new_id = new_items.get(key)
+            if new_id is not None and new_id != old_id:
+                self._session.execute(
+                    update(IamUserRole)
+                    .where(
+                        IamUserRole.organization_id == org_id,
+                        IamUserRole.scope_type == scope_type,
+                        IamUserRole.scope_id == old_id,
+                    )
+                    .values(scope_id=new_id)
+                )
+                rebound.add(old_id)
+
+    def _snapshot_and_clear_scope(
+        self,
+        *,
+        org_id: int,
+        target_building_uuid: str | None,
+        preserved_bld_ibans: dict[str, tuple[str | None, str | None]],
+        preserved_owner_ibans: dict[str, tuple[str | None, str | None]],
+        preserved_owner_user_ids: dict[str, int | None],
+        preserved_apt_meta: dict[str, tuple[dict[str, Any], dict[str, Any]]],
+        old_bld_ids: dict[str, int],
+        old_apt_ids: dict[str, int],
+    ) -> None:
+        existing_blds = self._building_repo.list_buildings(organization_id=org_id, active_only=False)
+        if target_building_uuid is not None:
+            existing_blds = [b for b in existing_blds if b.public_uuid == target_building_uuid]
+        if not existing_blds:
+            return
+
+        target_bld_ids: list[int] = []
+        target_apt_ids: list[int] = []
+        for bld in existing_blds:
+            assert bld.id is not None
+            target_bld_ids.append(bld.id)
+            b_key = bld.address.strip() or bld.name.strip()
+            preserved_bld_ibans[bld.public_uuid] = (bld.iban_encrypted, bld.iban_hmac)
+            preserved_bld_ibans[f"key:{b_key}"] = (bld.iban_encrypted, bld.iban_hmac)
+            old_bld_ids[bld.public_uuid] = bld.id
+            old_bld_ids[f"key:{b_key}"] = bld.id
+            for apt in self._building_repo.list_apartments_for_building(
+                bld.id, organization_id=org_id, active_only=False
+            ):
+                assert apt.id is not None
+                target_apt_ids.append(apt.id)
+                preserved_apt_meta[apt.public_uuid] = (
+                    dict(apt.property_identifiers),
+                    dict(apt.utility_meters),
+                )
+                preserved_apt_meta[f"key:{b_key}|{apt.name}"] = (
+                    dict(apt.property_identifiers),
+                    dict(apt.utility_meters),
+                )
+                old_apt_ids[apt.public_uuid] = apt.id
+                old_apt_ids[f"key:{b_key}|{apt.name}"] = apt.id
+                for own in self._building_repo.list_unit_owners_for_apartment(
+                    apt.id, organization_id=org_id, active_only=False
+                ):
+                    preserved_owner_ibans[own.public_uuid] = (
+                        own.payout_iban_encrypted,
+                        own.payout_iban_hmac,
+                    )
+                    preserved_owner_ibans[f"key:{b_key}|{apt.name}|{own.owner_name}"] = (
+                        own.payout_iban_encrypted,
+                        own.payout_iban_hmac,
+                    )
+                    preserved_owner_user_ids[own.public_uuid] = own.user_id
+                    preserved_owner_user_ids[f"key:{b_key}|{apt.name}|{own.owner_name}"] = (
+                        own.user_id
+                    )
+
+        # FK-safe reverse-dependency deletion within organization_id and target_bld_ids
+        pmt_ids = [
+            p.id
+            for bid in target_bld_ids
+            for p in self._ledger_repo.list_payments(bid, organization_id=org_id)
+            if p.id is not None
+        ]
+        if pmt_ids:
+            self._session.execute(
+                delete(PaymentAllocation).where(
+                    PaymentAllocation.organization_id == org_id,
+                    PaymentAllocation.payment_id.in_(pmt_ids),
+                )
+            )
+        self._session.execute(
+            delete(Payment).where(
+                Payment.organization_id == org_id, Payment.building_id.in_(target_bld_ids)
+            )
+        )
+        stmt_ids = [
+            s.id
+            for bid in target_bld_ids
+            for s in self._ledger_repo.list_statements_for_building(bid, organization_id=org_id)
+            if s.id is not None
+        ]
+        if stmt_ids:
+            self._session.execute(
+                delete(CommonChargeAssessment).where(
+                    CommonChargeAssessment.organization_id == org_id,
+                    CommonChargeAssessment.statement_id.in_(stmt_ids),
+                )
+            )
+        self._session.execute(
+            delete(ExpenseBill).where(
+                ExpenseBill.organization_id == org_id, ExpenseBill.building_id.in_(target_bld_ids)
+            )
+        )
+        self._session.execute(
+            delete(CommonChargeStatement).where(
+                CommonChargeStatement.organization_id == org_id,
+                CommonChargeStatement.building_id.in_(target_bld_ids),
+            )
+        )
+        self._session.execute(
+            delete(OilTankBalance).where(
+                OilTankBalance.organization_id == org_id,
+                OilTankBalance.building_id.in_(target_bld_ids),
+            )
+        )
+        self._session.execute(
+            delete(OilPurchase).where(
+                OilPurchase.organization_id == org_id, OilPurchase.building_id.in_(target_bld_ids)
+            )
+        )
+        if target_apt_ids:
+            lease_ids = [
+                ls.id
+                for aid in target_apt_ids
+                for ls in self._building_repo.list_leases_for_apartment(aid, organization_id=org_id)
+                if ls.id is not None
+            ]
+            if lease_ids:
+                self._session.execute(
+                    delete(LeasePayer).where(
+                        LeasePayer.organization_id == org_id, LeasePayer.lease_id.in_(lease_ids)
+                    )
+                )
+            self._session.execute(
+                delete(Lease).where(
+                    Lease.organization_id == org_id, Lease.apartment_id.in_(target_apt_ids)
+                )
+            )
+            self._session.execute(
+                delete(UnitOwner).where(
+                    UnitOwner.organization_id == org_id, UnitOwner.apartment_id.in_(target_apt_ids)
+                )
+            )
+        prof_ids = [
+            p.id
+            for bid in target_bld_ids
+            for p in self._building_repo.list_allocation_profiles_for_building(
+                bid, organization_id=org_id
+            )
+            if p.id is not None
+        ]
+        if prof_ids:
+            self._session.execute(
+                delete(AllocationProfileShare).where(
+                    AllocationProfileShare.profile_id.in_(prof_ids)
+                )
+            )
+        self._session.execute(
+            delete(AllocationProfile).where(
+                AllocationProfile.organization_id == org_id,
+                AllocationProfile.building_id.in_(target_bld_ids),
+            )
+        )
+        self._session.execute(
+            delete(Apartment).where(
+                Apartment.organization_id == org_id, Apartment.building_id.in_(target_bld_ids)
+            )
+        )
+        self._session.execute(
+            delete(Building).where(
+                Building.organization_id == org_id, Building.id.in_(target_bld_ids)
+            )
+        )
+        self._session.flush()
+
+
+__all__ = [
+    "PREVIEW_TOKEN_TTL_SECONDS",
+    "ZERO_ENUMERATION_ERROR_MSG",
+    "AuthorizedImportContext",
+    "ImportAuthorizationError",
+    "ImportScope",
+    "ImportSecurityError",
+    "ImportValidationError",
+    "PreviewTokenError",
+    "PreviewTokenStore",
+    "StalePreviewTokenError",
+    "WorkbookImportService",
+]

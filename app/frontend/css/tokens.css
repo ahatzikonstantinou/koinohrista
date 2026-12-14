@@ -1,0 +1,285 @@
+/* Koinohrista v2 Design System Tokens
+ * Pure CSS3 Custom Properties — Zero Frameworks, rem-scaled, RTL-ready (Logical Properties)
+ * Supports:
+ *   - data-theme="light" | "dark" | "high_contrast"
+ *   - data-accent="warm" | "calm" | "custom" (ignored in high_contrast)
+ *   - data-font-scale="100" | "120" | "140"
+ *   - Contextual Guide sticky offset & prefers-reduced-motion
+ */
+
+:root,
+[data-font-scale="100"] {
+  font-size: 100%;
+}
+
+[data-font-scale="120"] {
+  font-size: 120%;
+}
+
+[data-font-scale="140"] {
+  font-size: 140%;
+}
+
+:root {
+  /* Typography & Fluid Scale (strictly rem) */
+  --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --text-xs: 0.75rem;
+  --text-sm: 0.875rem;
+  --text-base: 1rem;
+  --text-lg: 1.125rem;
+  --text-xl: 1.25rem;
+  --text-2xl: 1.5rem;
+  --text-3xl: 1.875rem;
+  --line-height-tight: 1.25;
+  --line-height-base: 1.5;
+
+  /* Spacing Scale (rem) */
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-5: 1.25rem;
+  --space-6: 1.5rem;
+  --space-8: 2rem;
+
+  /* Touch Targets (WCAG / Elderly & One-Hand Mobile Safety) */
+  --touch-target-min: 3rem; /* 48px at 100% */
+  --touch-gap-min: 0.5rem;  /* 8px at 100% */
+
+  /* Radii & Shadows */
+  --radius-sm: 0.375rem;
+  --radius-md: 0.5rem;
+  --radius-lg: 0.75rem;
+  --radius-full: 9999px;
+  --shadow-sm: 0 0.0625rem 0.125rem rgba(15, 23, 42, 0.06);
+  --shadow-md: 0 0.25rem 0.75rem rgba(15, 23, 42, 0.08);
+
+  /* Motion */
+  --transition-fast: 150ms ease;
+  --transition-base: 200ms ease;
+
+  /* Contextual Guide & Sticky Layout Offsets */
+  --topbar-height: 4rem;
+  --guide-bar-height: 3.5rem;
+  --guide-offset-top: calc(var(--topbar-height) + var(--guide-bar-height) + 0.75rem);
+
+  /* Light Mode Palette (Default — Warm & Calm, no #FFFFFF canvas or #000000 text) */
+  --bg-canvas: #F8FAFC;
+  --bg-surface: #FFFFFF;
+  --bg-surface-subtle: #F1F5F9;
+  --bg-surface-hover: #E2E8F0;
+
+  --border-color: #E2E8F0;
+  --border-strong: #CBD5E1;
+  --border-width: 0.0625rem;
+
+  --text-primary: #1E293B;
+  --text-secondary: #475569;
+  --text-muted: #64748B;
+
+  /* Semantic Status Colors */
+  --color-success: #15803D;
+  --color-success-bg: #DCFCE7;
+  --color-warning: #B45309;
+  --color-warning-bg: #FEF3C7;
+  --color-danger: #B91C1C;
+  --color-danger-bg: #FEE2E2;
+  --color-info: #1D4ED8;
+  --color-info-bg: #DBEAFE;
+
+  /* Default Accent: Warm (#C2410C) */
+  --color-primary: #C2410C;
+  --color-primary-hover: #9A3412;
+  --color-primary-subtle: #FFEDD5;
+  --color-primary-text: #FFFFFF;
+}
+
+/* Explicit Light Theme */
+[data-theme="light"] {
+  --bg-canvas: #F8FAFC;
+  --bg-surface: #FFFFFF;
+  --bg-surface-subtle: #F1F5F9;
+  --bg-surface-hover: #E2E8F0;
+  --border-color: #E2E8F0;
+  --border-strong: #CBD5E1;
+  --border-width: 0.0625rem;
+  --text-primary: #1E293B;
+  --text-secondary: #475569;
+  --text-muted: #64748B;
+  --color-success: #15803D;
+  --color-success-bg: #DCFCE7;
+  --color-warning: #B45309;
+  --color-warning-bg: #FEF3C7;
+  --color-danger: #B91C1C;
+  --color-danger-bg: #FEE2E2;
+  --color-info: #1D4ED8;
+  --color-info-bg: #DBEAFE;
+}
+
+/* Dark Mode (Deep Slate) */
+[data-theme="dark"] {
+  --bg-canvas: #0F172A;
+  --bg-surface: #1E293B;
+  --bg-surface-subtle: #334155;
+  --bg-surface-hover: #475569;
+  --border-color: #334155;
+  --border-strong: #475569;
+  --border-width: 0.0625rem;
+  --text-primary: #F1F5F9;
+  --text-secondary: #CBD5E1;
+  --text-muted: #94A3B8;
+  --shadow-sm: 0 0.0625rem 0.125rem rgba(0, 0, 0, 0.35);
+  --shadow-md: 0 0.25rem 0.75rem rgba(0, 0, 0, 0.45);
+  --color-success: #4ADE80;
+  --color-success-bg: #14532D;
+  --color-warning: #FBBF24;
+  --color-warning-bg: #78350F;
+  --color-danger: #F87171;
+  --color-danger-bg: #7F1D1D;
+  --color-info: #60A5FA;
+  --color-info-bg: #1E3A8A;
+}
+
+/* Accent Axis (applied in light & dark; locked/ignored in high_contrast) */
+[data-accent="warm"] {
+  --color-primary: #C2410C;
+  --color-primary-hover: #9A3412;
+  --color-primary-subtle: #FFEDD5;
+  --color-primary-text: #FFFFFF;
+}
+
+[data-accent="calm"] {
+  --color-primary: #0F766E;
+  --color-primary-hover: #115E59;
+  --color-primary-subtle: #CCFBF1;
+  --color-primary-text: #FFFFFF;
+}
+
+[data-accent="custom"] {
+  --color-primary: var(--accent-custom-hex, #C2410C);
+  --color-primary-hover: var(--accent-custom-hover, var(--accent-custom-hex, #9A3412));
+  --color-primary-subtle: var(--accent-custom-subtle, #FFEDD5);
+  --color-primary-text: var(--accent-custom-text, #FFFFFF);
+}
+
+/* High Contrast Mode (WCAG AAA / Low Vision — 2px solid #000000 lock, ignores accent) */
+[data-theme="high_contrast"],
+[data-theme="high_contrast"][data-accent] {
+  --bg-canvas: #FFFFFF;
+  --bg-surface: #FFFFFF;
+  --bg-surface-subtle: #F3F4F6;
+  --bg-surface-hover: #E5E7EB;
+  --border-color: #000000;
+  --border-strong: #000000;
+  --border-width: 0.125rem;
+  --border-high-contrast: 2px solid #000000;
+  --text-primary: #000000;
+  --text-secondary: #000000;
+  --text-muted: #111827;
+  --shadow-sm: none;
+  --shadow-md: none;
+  --color-primary: #000000;
+  --color-primary-hover: #1F2937;
+  --color-primary-subtle: #E5E7EB;
+  --color-primary-text: #FFFFFF;
+  --color-success: #000000;
+  --color-success-bg: #E5E7EB;
+  --color-warning: #000000;
+  --color-warning-bg: #FEF08A;
+  --color-danger: #000000;
+  --color-danger-bg: #FECACA;
+  --color-info: #000000;
+  --color-info-bg: #DBEAFE;
+}
+
+[data-theme="high_contrast"] .card,
+[data-theme="high_contrast"] button,
+[data-theme="high_contrast"] input,
+[data-theme="high_contrast"] select,
+[data-theme="high_contrast"] textarea,
+[data-theme="high_contrast"] dialog {
+  border: 2px solid #000000;
+}
+
+/* Base & Logical-Property Defaults (RTL-ready) */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: var(--font-sans);
+  font-size: var(--text-base);
+  line-height: var(--line-height-base);
+  color: var(--text-primary);
+  background-color: var(--bg-canvas);
+  padding-inline: 0;
+  margin-inline: 0;
+}
+
+/* Interactive Controls — Minimum 48x48px (3rem) Touch Target & 8px (0.5rem) Gap */
+button,
+[role="button"],
+a.btn,
+select,
+input[type="checkbox"],
+input[type="radio"] {
+  min-height: var(--touch-target-min);
+  min-width: var(--touch-target-min);
+}
+
+.touch-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--touch-gap-min);
+  align-items: center;
+}
+
+.flow-inline-start {
+  margin-inline-start: var(--space-2);
+}
+
+.flow-inline-end {
+  margin-inline-end: var(--space-2);
+}
+
+.pad-inline {
+  padding-inline-start: var(--space-4);
+  padding-inline-end: var(--space-4);
+}
+
+.sticky-inset {
+  inset-block-start: 0;
+  inset-inline-start: 0;
+  inset-inline-end: 0;
+}
+
+:focus-visible {
+  outline: 0.1875rem solid var(--color-primary);
+  outline-offset: 0.125rem;
+}
+
+/* Contextual Guide Scroll-Margin Offset */
+[data-guide-id] {
+  scroll-margin-top: var(--guide-offset-top);
+}
+
+/* Reduced Motion Respect */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --transition-fast: 0ms;
+    --transition-base: 0ms;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

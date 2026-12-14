@@ -1,0 +1,485 @@
+"""Declarative Country Pack loader and cascade configuration resolver.
+
+Zero framework or database dependencies (pure stdlib only).
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+from functools import lru_cache
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any
+
+COUNTRIES_DIR = Path(__file__).resolve().parent
+
+_COUNTRY_CODE_RE = re.compile(r"^[A-Za-z]{2,4}$")
+_MODULE_ALIASES: dict[str, str] = {
+    "heating_oil_tank": "has_oil_tank",
+    "has_oil_tank": "has_oil_tank",
+}
+
+
+class CountryPackError(Exception):
+    """Base error for country pack loading, validation, or module guards."""
+
+
+class UnknownCountryPackError(CountryPackError, LookupError):
+    """Raised when a requested country pack code does not exist or is invalid."""
+
+
+class CountryPackValidationError(CountryPackError, ValueError):
+    """Raised when a country pack file or metadata value fails structural validation."""
+
+
+class ModuleDisabledError(CountryPackError):
+    """Raised when an operation targets a module disabled for the resolved property config."""
+
+    http_status: int = 400
+
+    def __init__(
+        self,
+        module_name: str,
+        *,
+        country_code: str | None = None,
+        message: str | None = None,
+    ) -> None:
+        self.module_name = module_name
+        self.country_code = country_code
+        detail = message or (
+            f"Module '{module_name}' is disabled for building/country configuration"
+            + (f" ({country_code})" if country_code else "")
+        )
+        super().__init__(detail)
+
+
+def _freeze_value(value: Any) -> Any:
+    """Recursively convert nested dicts/lists into read-only MappingProxyType/tuples."""
+    if isinstance(value, Mapping):
+        return MappingProxyType({str(k): _freeze_value(v) for k, v in value.items()})
+    if isinstance(value, list):
+        return tuple(_freeze_value(item) for item in value)
+    if isinstance(value, tuple):
+        return tuple(_freeze_value(item) for item in value)
+    return value
+
+
+def _to_decimal(value: Any, *, field_name: str) -> Decimal:
+    try:
+        return Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError) as exc:
+        raise CountryPackValidationError(
+            f"Invalid decimal value for '{field_name}': {value!r}"
+        ) from exc
+
+
+def _normalize_country_code(country_code: str) -> str:
+    if not isinstance(country_code, str) or not _COUNTRY_CODE_RE.match(country_code.strip()):
+        raise UnknownCountryPackError(f"Invalid country code: {country_code!r}")
+    return country_code.strip().upper()
+
+
+def _canonical_module_name(module_name: str) -> str:
+    cleaned = module_name.strip()
+    return _MODULE_ALIASES.get(cleaned, cleaned)
+
+
+def _normalize_modules(raw_modules: Mapping[str, Any]) -> dict[str, bool]:
+    modules: dict[str, bool] = {}
+    for key, val in raw_modules.items():
+        canonical = _canonical_module_name(str(key))
+        modules[canonical] = bool(val)
+    if "has_oil_tank" not in modules:
+        modules["has_oil_tank"] = False
+    return modules
+
+
+@dataclass(frozen=True, slots=True)
+class CountryPack:
+    """Immutable declarative country rules loaded from app/countries/<cc>.json."""
+
+    country_code: str
+    country_name: str
+    base_currency: str
+    currency_symbol: str
+    default_locale: str
+    measurement_system: str
+    billing_model: str
+    supported_billing_models: tuple[str, ...]
+    default_rent_period_type: str
+    supported_rent_period_types: tuple[str, ...]
+    tax_year: Mapping[str, int]
+    modules: Mapping[str, bool]
+    closed_unit_owner_pct: Decimal
+    digital_stamp_duty_pct: Decimal
+    default_allocation_method: str
+    allocation_methods: tuple[str, ...]
+    property_identifiers: Mapping[str, Mapping[str, Any]]
+    utility_meters: Mapping[str, Mapping[str, Any]]
+    insurance_rules: Mapping[str, Any]
+    localization: Mapping[str, Any]
+    raw_defaults: Mapping[str, Any]
+
+    @property
+    def heating_oil_tank(self) -> bool:
+        """Whether heating-oil tank tracking is enabled by default for this country."""
+        return bool(self.modules.get("has_oil_tank", False))
+
+    @property
+    def has_oil_tank(self) -> bool:
+        """Canonical alias for `heating_oil_tank`."""
+        return self.heating_oil_tank
+
+
+@dataclass(frozen=True, slots=True)
+class EffectiveConfig:
+    """Immutable effective property+user configuration resolved via cascade."""
+
+    country_code: str
+    base_currency: str
+    reporting_currency: str
+    ui_language: str
+    tax_residence_country: str
+    measurement_system: str
+    billing_model: str
+    rent_period_type: str
+    modules: Mapping[str, bool]
+    closed_unit_owner_pct: Decimal
+    digital_stamp_duty_pct: Decimal
+    default_allocation_method: str
+    allocation_methods: tuple[str, ...]
+    property_identifiers: Mapping[str, Mapping[str, Any]]
+    utility_meters: Mapping[str, Mapping[str, Any]]
+    insurance_rules: Mapping[str, Any]
+    localization: Mapping[str, Any]
+    unit_mode: str = "long_term"
+    str_night_cap: int | None = None
+
+    @property
+    def has_oil_tank(self) -> bool:
+        """Whether the heating-oil tank module is enabled after building overrides."""
+        return bool(self.modules.get("has_oil_tank", False))
+
+    @property
+    def use_greek_declension(self) -> bool:
+        """Whether Greek accusative declension applies to salutations."""
+        declension_lang = str(self.localization.get("salutation_declension_lang") or "el")
+        return self.ui_language == declension_lang
+
+    def is_module_enabled(self, module_name: str) -> bool:
+        """Check whether a module (supporting aliases like heating_oil_tank) is enabled."""
+        canonical = _canonical_module_name(module_name)
+        return bool(self.modules.get(canonical, False))
+
+
+def require_module_enabled(config: EffectiveConfig, module_name: str) -> None:
+    """Guard that raises ModuleDisabledError (HTTP 400) if a module is disabled."""
+    canonical = _canonical_module_name(module_name)
+    if not config.is_module_enabled(canonical):
+        raise ModuleDisabledError(canonical, country_code=config.country_code)
+
+
+def validate_property_identifiers(
+    pack_or_config: CountryPack | EffectiveConfig,
+    identifiers: Mapping[str, Any] | None,
+    *,
+    reject_unknown_keys: bool = False,
+) -> dict[str, str]:
+    """Validate and normalize unit property_identifiers against country pack metadata."""
+    if not identifiers:
+        return {}
+
+    definitions = pack_or_config.property_identifiers
+    normalized: dict[str, str] = {}
+
+    for raw_key, raw_value in identifiers.items():
+        key = str(raw_key).strip()
+        if not key:
+            raise CountryPackValidationError("Property identifier key must not be empty")
+
+        spec = definitions.get(key)
+        if spec is None:
+            if reject_unknown_keys:
+                raise CountryPackValidationError(
+                    f"Unknown property identifier '{key}' for country {pack_or_config.country_code}"
+                )
+            if raw_value is not None:
+                normalized[key] = str(raw_value).strip()
+            continue
+
+        if raw_value is None or str(raw_value).strip() == "":
+            if spec.get("required"):
+                raise CountryPackValidationError(f"Required property identifier '{key}' is missing")
+            continue
+
+        value_str = str(raw_value).strip()
+        pattern = spec.get("pattern")
+        if pattern and not re.match(str(pattern), value_str):
+            raise CountryPackValidationError(
+                f"Property identifier '{key}' value {value_str!r} does not match pattern {pattern!r}"
+            )
+        normalized[key] = value_str
+
+    return normalized
+
+
+def _validate_pack_payload(data: dict[str, Any], expected_code: str) -> CountryPack:
+    required_top_keys = (
+        "country_code",
+        "country_name",
+        "base_currency",
+        "default_locale",
+        "measurement_system",
+        "billing_model",
+        "modules",
+        "defaults",
+        "property_identifiers",
+        "utility_meters",
+        "insurance_rules",
+    )
+    missing = [key for key in required_top_keys if key not in data]
+    if missing:
+        raise CountryPackValidationError(
+            f"Country pack '{expected_code}' is missing required keys: {', '.join(missing)}"
+        )
+
+    code = _normalize_country_code(str(data["country_code"]))
+    if code != expected_code:
+        raise CountryPackValidationError(
+            f"Country pack code mismatch: expected {expected_code!r}, got {code!r}"
+        )
+
+    defaults = data["defaults"]
+    if not isinstance(defaults, Mapping):
+        raise CountryPackValidationError("'defaults' must be an object")
+
+    closed_pct = _to_decimal(defaults.get("closed_unit_owner_pct"), field_name="closed_unit_owner_pct")
+    if closed_pct < Decimal("0") or closed_pct > Decimal("100"):
+        raise CountryPackValidationError("closed_unit_owner_pct must be between 0 and 100")
+
+    stamp_pct = _to_decimal(defaults.get("digital_stamp_duty_pct", "0"), field_name="digital_stamp_duty_pct")
+    if stamp_pct < Decimal("0"):
+        raise CountryPackValidationError("digital_stamp_duty_pct must be >= 0")
+
+    alloc_methods_raw = defaults.get("allocation_methods")
+    if not isinstance(alloc_methods_raw, list) or not alloc_methods_raw:
+        raise CountryPackValidationError("'defaults.allocation_methods' must be a non-empty list")
+    alloc_methods = tuple(str(m) for m in alloc_methods_raw)
+    default_alloc = str(defaults.get("default_allocation_method") or alloc_methods[0])
+    if default_alloc not in alloc_methods:
+        raise CountryPackValidationError(
+            f"default_allocation_method {default_alloc!r} is not in allocation_methods"
+        )
+
+    raw_modules = data["modules"]
+    if not isinstance(raw_modules, Mapping):
+        raise CountryPackValidationError("'modules' must be an object")
+
+    for section_name in ("property_identifiers", "utility_meters", "insurance_rules"):
+        if not isinstance(data[section_name], Mapping):
+            raise CountryPackValidationError(f"'{section_name}' must be an object")
+
+    insurance_rules = data["insurance_rules"]
+    coverage_types = insurance_rules.get("coverage_types")
+    if not isinstance(coverage_types, list) or not coverage_types:
+        raise CountryPackValidationError("'insurance_rules.coverage_types' must be a non-empty list")
+
+    supported_billing = tuple(str(x) for x in data.get("supported_billing_models", [data["billing_model"]]))
+    if data["billing_model"] not in supported_billing:
+        raise CountryPackValidationError("billing_model must be listed in supported_billing_models")
+
+    supported_rent_periods = tuple(
+        str(x)
+        for x in data.get(
+            "supported_rent_period_types",
+            [data.get("default_rent_period_type", "calendar_month")],
+        )
+    )
+
+    return CountryPack(
+        country_code=code,
+        country_name=str(data["country_name"]),
+        base_currency=str(data["base_currency"]).upper(),
+        currency_symbol=str(data.get("currency_symbol") or data["base_currency"]),
+        default_locale=str(data["default_locale"]).lower(),
+        measurement_system=str(data["measurement_system"]),
+        billing_model=str(data["billing_model"]),
+        supported_billing_models=supported_billing,
+        default_rent_period_type=str(data.get("default_rent_period_type", "calendar_month")),
+        supported_rent_period_types=supported_rent_periods,
+        tax_year=_freeze_value(data.get("tax_year") or {"start_month": 1, "start_day": 1, "end_month": 12, "end_day": 31}),
+        modules=MappingProxyType(_normalize_modules(raw_modules)),
+        closed_unit_owner_pct=closed_pct,
+        digital_stamp_duty_pct=stamp_pct,
+        default_allocation_method=default_alloc,
+        allocation_methods=alloc_methods,
+        property_identifiers=_freeze_value(data["property_identifiers"]),
+        utility_meters=_freeze_value(data["utility_meters"]),
+        insurance_rules=_freeze_value(insurance_rules),
+        localization=_freeze_value(data.get("localization") or {}),
+        raw_defaults=_freeze_value(defaults),
+    )
+
+
+class CountryRegistry:
+    """Loader and cascade configuration merger for declarative Country Packs."""
+
+    @staticmethod
+    @lru_cache(maxsize=32)
+    def load(country_code: str) -> CountryPack:
+        """Load and validate a CountryPack from app/countries/<code.lower()>.json."""
+        normalized_code = _normalize_country_code(country_code)
+        pack_path = COUNTRIES_DIR / f"{normalized_code.lower()}.json"
+        if not pack_path.is_file():
+            raise UnknownCountryPackError(f"Country pack not found for '{normalized_code}'")
+
+        try:
+            payload = json.loads(pack_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise CountryPackValidationError(
+                f"Invalid JSON in country pack '{normalized_code}': {exc}"
+            ) from exc
+
+        if not isinstance(payload, dict):
+            raise CountryPackValidationError(
+                f"Country pack '{normalized_code}' root must be a JSON object"
+            )
+        return _validate_pack_payload(payload, normalized_code)
+
+    @staticmethod
+    def list_available() -> tuple[str, ...]:
+        """Return sorted country codes for all JSON packs in app/countries/."""
+        if not COUNTRIES_DIR.is_dir():
+            return ()
+        codes = [
+            path.stem.upper()
+            for path in sorted(COUNTRIES_DIR.glob("*.json"))
+            if _COUNTRY_CODE_RE.match(path.stem)
+        ]
+        return tuple(codes)
+
+    @classmethod
+    def resolve(
+        cls,
+        country_code: str,
+        building_overrides: Mapping[str, Any] | None = None,
+        unit_overrides: Mapping[str, Any] | None = None,
+        user_locale: Mapping[str, Any] | str | None = None,
+    ) -> EffectiveConfig:
+        """Merge CountryPack -> Building overrides -> Unit overrides -> User locale."""
+        pack = cls.load(country_code)
+
+        base_currency = pack.base_currency
+        measurement_system = pack.measurement_system
+        billing_model = pack.billing_model
+        rent_period_type = pack.default_rent_period_type
+        closed_unit_owner_pct = pack.closed_unit_owner_pct
+        digital_stamp_duty_pct = pack.digital_stamp_duty_pct
+        default_allocation_method = pack.default_allocation_method
+        modules: dict[str, bool] = dict(pack.modules)
+        unit_mode = "long_term"
+        str_night_cap: int | None = None
+
+        def _apply_layer(layer: Mapping[str, Any] | None, *, is_building: bool) -> None:
+            nonlocal base_currency, measurement_system, billing_model, rent_period_type
+            nonlocal closed_unit_owner_pct, digital_stamp_duty_pct, default_allocation_method
+            nonlocal unit_mode, str_night_cap
+
+            if not layer:
+                return
+
+            if layer.get("base_currency"):
+                base_currency = str(layer["base_currency"]).upper()
+            if layer.get("measurement_system"):
+                measurement_system = str(layer["measurement_system"])
+            if layer.get("billing_model"):
+                candidate_model = str(layer["billing_model"])
+                if candidate_model not in ("monthly_actual", "annual_budget_advance"):
+                    raise CountryPackValidationError(f"Unsupported billing_model: {candidate_model!r}")
+                billing_model = candidate_model
+            if layer.get("rent_period_type"):
+                rent_period_type = str(layer["rent_period_type"])
+            if layer.get("closed_unit_owner_pct") is not None:
+                pct = _to_decimal(layer["closed_unit_owner_pct"], field_name="closed_unit_owner_pct")
+                if pct < Decimal("0") or pct > Decimal("100"):
+                    raise CountryPackValidationError("closed_unit_owner_pct must be between 0 and 100")
+                closed_unit_owner_pct = pct
+            if layer.get("digital_stamp_duty_pct") is not None:
+                stamp = _to_decimal(layer["digital_stamp_duty_pct"], field_name="digital_stamp_duty_pct")
+                if stamp < Decimal("0"):
+                    raise CountryPackValidationError("digital_stamp_duty_pct must be >= 0")
+                digital_stamp_duty_pct = stamp
+            if layer.get("default_allocation_method"):
+                default_allocation_method = str(layer["default_allocation_method"])
+            if layer.get("unit_mode"):
+                unit_mode = str(layer["unit_mode"])
+            if "str_night_cap" in layer and layer["str_night_cap"] is not None:
+                cap = int(layer["str_night_cap"])
+                if cap <= 0:
+                    raise CountryPackValidationError("str_night_cap must be > 0")
+                str_night_cap = cap
+
+            nested_modules = layer.get("modules")
+            if isinstance(nested_modules, Mapping):
+                for key, val in nested_modules.items():
+                    modules[_canonical_module_name(str(key))] = bool(val)
+
+            # Building.module_overrides_json stores flags directly at top level (e.g. {"has_oil_tank": false}).
+            for key, val in layer.items():
+                if key in modules or key in _MODULE_ALIASES:
+                    modules[_canonical_module_name(key)] = bool(val)
+
+            if (
+                is_building
+                and "has_oil_tank" not in layer
+                and "heating_oil_tank" not in layer
+                and not (isinstance(nested_modules, Mapping) and ("has_oil_tank" in nested_modules or "heating_oil_tank" in nested_modules))
+                and "includes_utilities" in layer
+                and layer["includes_utilities"] is False
+            ):
+                modules["has_oil_tank"] = False
+
+        _apply_layer(building_overrides, is_building=True)
+        _apply_layer(unit_overrides, is_building=False)
+
+        ui_language = pack.default_locale
+        reporting_currency = base_currency
+        tax_residence_country = pack.country_code
+
+        if isinstance(user_locale, str) and user_locale.strip():
+            ui_language = user_locale.strip().lower()
+        elif isinstance(user_locale, Mapping):
+            if user_locale.get("ui_language"):
+                ui_language = str(user_locale["ui_language"]).strip().lower()
+            elif user_locale.get("language"):
+                ui_language = str(user_locale["language"]).strip().lower()
+            if user_locale.get("reporting_currency"):
+                reporting_currency = str(user_locale["reporting_currency"]).strip().upper()
+            if user_locale.get("tax_residence_country"):
+                tax_residence_country = str(user_locale["tax_residence_country"]).strip().upper()
+
+        return EffectiveConfig(
+            country_code=pack.country_code,
+            base_currency=base_currency,
+            reporting_currency=reporting_currency,
+            ui_language=ui_language,
+            tax_residence_country=tax_residence_country,
+            measurement_system=measurement_system,
+            billing_model=billing_model,
+            rent_period_type=rent_period_type,
+            modules=MappingProxyType(modules),
+            closed_unit_owner_pct=closed_unit_owner_pct,
+            digital_stamp_duty_pct=digital_stamp_duty_pct,
+            default_allocation_method=default_allocation_method,
+            allocation_methods=pack.allocation_methods,
+            property_identifiers=pack.property_identifiers,
+            utility_meters=pack.utility_meters,
+            insurance_rules=pack.insurance_rules,
+            localization=pack.localization,
+            unit_mode=unit_mode,
+            str_night_cap=str_night_cap,
+        )

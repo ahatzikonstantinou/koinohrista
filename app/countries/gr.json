@@ -1,0 +1,149 @@
+{
+  "country_code": "GR",
+  "country_name": "Greece",
+  "country_name_el": "Ελλάδα",
+  "base_currency": "EUR",
+  "currency_symbol": "€",
+  "default_locale": "el",
+  "measurement_system": "metric",
+  "billing_model": "monthly_actual",
+  "supported_billing_models": [
+    "monthly_actual"
+  ],
+  "default_rent_period_type": "calendar_month",
+  "supported_rent_period_types": [
+    "calendar_month",
+    "mid_month_15"
+  ],
+  "tax_year": {
+    "start_month": 1,
+    "start_day": 1,
+    "end_month": 12,
+    "end_day": 31
+  },
+  "modules": {
+    "heating_oil_tank": true,
+    "reserve_fund": true,
+    "common_charges": true,
+    "short_term_rental": true,
+    "management_handover": true
+  },
+  "defaults": {
+    "closed_unit_owner_pct": "30.00",
+    "digital_stamp_duty_pct": "3.60",
+    "digital_stamp_duty_applies_to": [
+      "commercial_lease"
+    ],
+    "default_allocation_method": "per_mill",
+    "allocation_methods": [
+      "per_mill",
+      "per_occupant",
+      "per_sqm",
+      "equal",
+      "submeter"
+    ]
+  },
+  "property_identifiers": {
+    "kaek": {
+      "key": "kaek",
+      "label_el": "ΚΑΕΚ",
+      "label_en": "KAEK (Hellenic Cadastre Code)",
+      "pattern": "^[0-9]{12}$",
+      "required": false,
+      "scope": "apartment"
+    },
+    "atak": {
+      "key": "atak",
+      "label_el": "ΑΤΑΚ",
+      "label_en": "ATAK (Property Tax ID)",
+      "pattern": "^[0-9]{11}$",
+      "required": false,
+      "scope": "apartment"
+    },
+    "property_number": {
+      "key": "property_number",
+      "label_el": "Αρ. Ιδιοκτησίας",
+      "label_en": "Property Registry Number",
+      "pattern": null,
+      "required": false,
+      "scope": "apartment"
+    }
+  },
+  "utility_meters": {
+    "electricity": {
+      "key": "electricity",
+      "label_el": "ΔΕΗ / Παροχή Ρεύματος",
+      "label_en": "Electricity Supply / Meter",
+      "default_provider": "ΔΕΗ",
+      "unit": "kWh",
+      "fields": [
+        "supply_number",
+        "meter_number",
+        "provider"
+      ]
+    },
+    "water": {
+      "key": "water",
+      "label_el": "ΕΥΔΑΠ / Παροχή Νερού",
+      "label_en": "Water Supply / Meter",
+      "default_provider": "ΕΥΔΑΠ",
+      "unit": "m3",
+      "fields": [
+        "supply_number",
+        "meter_number",
+        "provider"
+      ]
+    },
+    "natural_gas": {
+      "key": "natural_gas",
+      "label_el": "Φυσικό Αέριο",
+      "label_en": "Natural Gas Supply / Meter",
+      "default_provider": "Φυσικό Αέριο",
+      "unit": "hours_or_m3",
+      "fields": [
+        "supply_number",
+        "meter_number",
+        "provider"
+      ]
+    },
+    "internet": {
+      "key": "internet",
+      "label_el": "Ίντερνετ / Τηλεφωνία",
+      "label_en": "Internet / Telecom Line",
+      "default_provider": null,
+      "unit": null,
+      "fields": [
+        "line_number",
+        "provider"
+      ]
+    }
+  },
+  "insurance_rules": {
+    "tax_incentive_eligible": true,
+    "tax_incentive_name_el": "Μείωση ΕΝΦΙΑ (Φυσικές Καταστροφές)",
+    "tax_incentive_name_en": "ENFIA Property Tax Reduction (Natural Disasters)",
+    "tax_incentive_required_perils": [
+      "fire",
+      "earthquake",
+      "flood"
+    ],
+    "max_tax_reduction_pct": "20.00",
+    "coverage_types": [
+      "building_fire_quake",
+      "landlord_content",
+      "tenant_liability",
+      "other"
+    ],
+    "silo_mapping": {
+      "building_fire_quake": "BUILDING_SILO",
+      "landlord_content": "OWNERSHIP_SILO",
+      "tenant_liability": "TENANCY_SILO"
+    }
+  },
+  "localization": {
+    "decimal_separator": ",",
+    "thousands_separator": ".",
+    "date_format": "DD/MM/YYYY",
+    "salutation_declension_lang": "el"
+  }
+}

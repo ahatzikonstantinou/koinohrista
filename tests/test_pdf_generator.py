@@ -1,156 +1,799 @@
-"""Targeted tests for Step 7: PDF context preparation and notice/receipt templates."""
+"""Unit tests for the clean-slate v2 PDF generator (receipts & notices)."""
 
+from __future__ import annotations
+
+from datetime import date
 from decimal import Decimal
-from pathlib import Path
+import subprocess
+import sys
+from types import ModuleType
 
+import pytest
+
+from app.domain.building import (
+    AllocationProfileRecord,
+    AllocationProfileShareRecord,
+    ApartmentRecord,
+    BuildingRecord,
+    LeasePayerRecord,
+    LeaseRecord,
+    UnitOwnerRecord,
+)
+from app.domain.ledger import CommonChargeAssessmentRecord, ExpenseBillRecord
+from app.engines.billing_cycle_engine import build_monthly_actual_statement
+from app.engines.split_ledger_engine import build_period_assessments, calculate_period_balance
 from app.pdf_generator import (
-    DEFAULT_NOTICE_HTML,
-    jinja_env,
-    prepare_context,
+    DoorbellsDocumentData,
+    NoticeDocumentData,
+    OilSettlementItem,
+    OilTankChargeItem,
+    PdfRenderError,
+    ReceiptDocumentData,
+    UtilitiesTableDocumentData,
+    build_doorbells_context,
+    build_utilities_table_context,
+    get_default_template_body,
+    get_placeholder_catalog,
+    html_to_pdf_bytes,
+    render_doorbells_html,
+    render_doorbells_pdf,
+    render_notice_html,
+    render_notice_pdf,
+    render_placeholder_template,
+    render_receipt_html,
+    render_receipt_pdf,
+    render_utilities_table_html,
+    render_utilities_table_pdf,
 )
 
-TEMPLATES_DIR = Path(__file__).resolve().parent.parent / "templates" / "pdf"
 
-
-def test_prepare_context_populates_and_formats_supply_charges():
-    ctx = prepare_context(
-        {
-            "currency_symbol": "€",
-            "row": {
-                "general_tenant_charge": Decimal("45.50"),
-                "heating_tenant_charge": Decimal("30.00"),
-                "supply_charges": [
-                    {
-                        "supply_id": 1,
-                        "supply_name": "ΔΕΗ Κοινοχρήστων",
-                        "is_oil": False,
-                        "tenant_charge": Decimal("45.50"),
-                        "owner_charge": Decimal("0.00"),
-                    },
-                    {
-                        "supply_id": 2,
-                        "supply_name": "Πετρέλαιο",
-                        "is_oil": True,
-                        "tenant_charge": Decimal("30.00"),
-                        "owner_charge": Decimal("5.00"),
-                    },
-                ],
-            },
-            "utility_bills": [{"description": "ΔΕΗ", "amount": Decimal("120.00")}],
-        }
+def _sample_building(*, includes_utilities: bool = True, rent_period_type: str = "calendar_month") -> BuildingRecord:
+    return BuildingRecord(
+        id=1,
+        organization_id=1,
+        name="Ευδόξου 26" if includes_utilities else "Ποσειδώνος 65",
+        address="Ευδόξου 26" if includes_utilities else "Ποσειδώνος 65",
+        city="Αθήνα",
+        country_code="GR",
+        base_currency="EUR",
+        billing_model="monthly_actual",
+        rent_period_type=rent_period_type,
+        includes_utilities=includes_utilities,
+        beneficiary_name="Χατζηκωνσταντίνου Αντώνης",
     )
 
-    assert ctx["general_tenant_charge"] == Decimal("45.50")
-    assert ctx["heating_tenant_charge"] == Decimal("30.00")
-    assert ctx["utility_bills"][0]["amount"] == "120,00 €"
-    assert len(ctx["supply_charges"]) == 2
-    assert ctx["supply_charges"][0]["supply_name"] == "ΔΕΗ Κοινοχρήστων"
-    assert ctx["supply_charges"][0]["tenant_charge"] == "45,50 €"
-    assert ctx["supply_charges"][0]["amount"] == "45,50 €"
-    assert ctx["supply_charges"][1]["owner_charge"] == "5,00 €"
+
+def _sample_statement():
+    bldg = _sample_building()
+    apts = [
+        ApartmentRecord(
+            id=10,
+            organization_id=1,
+            building_id=1,
+            name="1ος εξωτερικό",
+            floor="1ος",
+            general_mills=Decimal("50.00"),
+            heating_mills=Decimal("100.00"),
+        ),
+        ApartmentRecord(
+            id=11,
+            organization_id=1,
+            building_id=1,
+            name="Γκαρσονιέρα",
+            floor="Δώμα",
+            general_mills=Decimal("50.00"),
+            heating_mills=Decimal("0.00"),
+        ),
+    ]
+    leases = [
+        LeaseRecord(
+            id=100,
+            organization_id=1,
+            apartment_id=10,
+            tenant_name="Κοσσίδας Γιώργος",
+            start_date=date(2025, 1, 1),
+            monthly_rent=Decimal("450.00"),
+            salutation_gender="κύριος",
+        ),
+        LeaseRecord(
+            id=101,
+            organization_id=1,
+            apartment_id=11,
+            tenant_name="Παπαγεωργίου Σόνια",
+            start_date=date(2025, 3, 1),
+            monthly_rent=Decimal("320.00"),
+            salutation_gender="κυρία",
+        ),
+    ]
+    profiles = [
+        AllocationProfileRecord(
+            id=1,
+            organization_id=1,
+            building_id=1,
+            name="Γενικό",
+            code="general",
+            shares=(
+                AllocationProfileShareRecord(apartment_id=10, share_value=Decimal("50.00")),
+                AllocationProfileShareRecord(apartment_id=11, share_value=Decimal("50.00")),
+            ),
+        ),
+        AllocationProfileRecord(
+            id=2,
+            organization_id=1,
+            building_id=1,
+            name="Πετρελαίου",
+            code="heating",
+            shares=(
+                AllocationProfileShareRecord(apartment_id=10, share_value=Decimal("100.00")),
+                AllocationProfileShareRecord(apartment_id=11, share_value=Decimal("0.00")),
+            ),
+        ),
+    ]
+    # Intentionally pass heating bill BEFORE general bill to verify §2.3.3 ordering
+    bills = [
+        ExpenseBillRecord(
+            id=201,
+            organization_id=1,
+            building_id=1,
+            title="Συντήρηση καυστήρα",
+            billing_year=2026,
+            billing_month=11,
+            amount_base=Decimal("40.00"),
+            allocation_profile_id=2,
+            category="heating",
+        ),
+        ExpenseBillRecord(
+            id=202,
+            organization_id=1,
+            building_id=1,
+            title="Καθαρισμός κτηρίου",
+            billing_year=2026,
+            billing_month=11,
+            amount_base=Decimal("60.00"),
+            allocation_profile_id=1,
+            category="general",
+        ),
+    ]
+    stmt = build_monthly_actual_statement(bldg, apts, leases, bills, 2026, 11, profiles=profiles)
+    return bldg, apts, leases, stmt
 
 
-def test_prepare_context_clears_supply_charges_when_no_utilities():
-    ctx = prepare_context(
-        {
-            "includes_utilities": False,
-            "supply_charges": [{"supply_name": "ΔΕΗ", "tenant_charge": Decimal("10.00")}],
-            "utility_bills": [{"description": "ΔΕΗ", "amount": Decimal("10.00")}],
-            "general_tenant_charge": Decimal("10.00"),
-            "heating_tenant_charge": Decimal("20.00"),
-        }
+def test_pdf_generator_has_zero_db_or_framework_dependencies() -> None:
+    code = (
+        "import sys, app.pdf_generator; "
+        "forbidden = [m for m in sys.modules if m.startswith(('sqlalchemy', 'fastapi', 'app.db', 'app.repositories', 'app.iam'))]; "
+        "assert not forbidden, f'Forbidden imports: {forbidden}'; "
+        "print('CLEAN_PDF_GENERATOR')"
+    )
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert "CLEAN_PDF_GENERATOR" in res.stdout
+
+
+def test_render_greek_receipt_with_engines_and_zero_percent_hiding() -> None:
+    bldg, apts, leases, stmt = _sample_statement()
+    by_apt = stmt.by_apartment()
+
+    # Γκαρσονιέρα (apt_id=11) has 0% heating share -> Συντήρηση καυστήρα must be hidden (§2.3.3)
+    garcon_html = render_receipt_html(
+        ReceiptDocumentData(
+            building=bldg,
+            apartment=apts[1],
+            year=2026,
+            month=11,
+            lease=leases[1],
+            apartment_breakdown=by_apt[11],
+            rent_paid_amount=Decimal("320.00"),
+            issue_date=date(2026, 11, 5),
+            lang="el",
+        )
+    )
+    assert "ΑΠΟΔΕΙΞΗ ΕΙΣΠΡΑΞΗΣ ΕΝΟΙΚΙΟΥ &amp; ΚΟΙΝΟΧΡΗΣΤΩΝ" in garcon_html
+    assert "την κυρία Παπαγεωργίου Σόνια" in garcon_html
+    assert "για εξόφληση ενοικίου" in garcon_html
+    assert "τον μήνα Νοέμβριο 2026" in garcon_html
+    assert "Καθαρισμός κτηρίου" in garcon_html
+    assert "Συντήρηση καυστήρα" not in garcon_html
+
+    # 1ος εξωτερικό (apt_id=10): general appears before heating, installment wording & carryover
+    balance = calculate_period_balance(
+        previous_carryover=Decimal("-5.00"),
+        current_period_charges=by_apt[10].total_tenant_charge,
+        verified_payments=Decimal("20.00"),
+    )
+    first_html = render_receipt_html(
+        ReceiptDocumentData(
+            building=bldg,
+            apartment=apts[0],
+            year=2026,
+            month=11,
+            lease=leases[0],
+            apartment_breakdown=by_apt[10],
+            period_balance=balance,
+            rent_paid_amount=Decimal("200.00"),
+            previous_rent_paid=Decimal("100.00"),
+            issue_date=date(2026, 11, 6),
+            lang="el",
+        )
+    )
+    assert "τον κύριο Κοσσίδα Γιώργο" in first_html
+    assert "ως επιπλέον δόση έναντι ενοικίου" in first_html
+    assert "διακοσίων ευρώ" in first_html
+    assert first_html.index("Καθαρισμός κτηρίου") < first_html.index("Συντήρηση καυστήρα")
+    assert "45,00 €" in first_html  # next_carryover = 70 - 5 - 20
+
+
+def test_render_english_receipt_and_mid_month_15_period() -> None:
+    bldg = _sample_building(includes_utilities=False, rent_period_type="mid_month_15")
+    apt = ApartmentRecord(id=20, organization_id=1, building_id=2, name="2nd Floor", floor="2nd")
+    lease = LeaseRecord(
+        id=200,
+        organization_id=1,
+        apartment_id=20,
+        tenant_name="Nikos Papadopoulos",
+        start_date=date(2025, 1, 1),
+        monthly_rent=Decimal("500.00"),
+        salutation_gender="mr",
     )
 
-    assert ctx["supply_charges"] == []
-    assert ctx["utility_bills"] == []
-    assert ctx["utility_rows"] == []
-    assert ctx["general_tenant_charge"] == Decimal("0.00")
-    assert ctx["heating_tenant_charge"] == Decimal("0.00")
-
-
-def test_notice_and_receipt_templates_have_no_reference_codes():
-    assert "notice_ref_block" not in DEFAULT_NOTICE_HTML
-    assert "notice_reference_code" not in DEFAULT_NOTICE_HTML
-    assert "KOIN-" not in DEFAULT_NOTICE_HTML
-
-    notice_src = (TEMPLATES_DIR / "notice.html").read_text(encoding="utf-8")
-    receipt_src = (TEMPLATES_DIR / "receipt.html").read_text(encoding="utf-8")
-
-    for src in (notice_src, receipt_src):
-        assert "notice_reference_code" not in src
-        assert "rent_reference_code" not in src
-        assert "KOIN-" not in src
-        assert "RENT-" not in src
-
-
-def test_notice_template_renders_supply_charges():
-    data = prepare_context(
-        {
-            "tenant_name": "Γιώργος Παπαδόπουλος",
-            "apartment_name": "Α1",
-            "period_text": "Οκτώβριος 2026",
-            "amount": Decimal("75.50"),
-            "supply_charges": [
-                {"supply_name": "ΔΕΗ Κοινοχρήστων", "tenant_charge": Decimal("45.50")},
-                {"supply_name": "Πετρέλαιο", "tenant_charge": Decimal("30.00")},
-            ],
-        }
+    html = render_receipt_html(
+        ReceiptDocumentData(
+            building=bldg,
+            apartment=apt,
+            year=2026,
+            month=11,
+            lease=lease,
+            rent_paid_amount=Decimal("500.00"),
+            issue_date=date(2026, 11, 15),
+            lang="en",
+        )
     )
-    html = jinja_env.get_template("notice.html").render(**data)
-    assert "ΔΕΗ Κοινοχρήστων" in html
-    assert "45,50 €" in html
-    assert "Πετρέλαιο" in html
-    assert "30,00 €" in html
-    assert "75,50 €" in html
+    assert "RENT &amp; COMMON CHARGES RECEIPT" in html
+    assert "Mr. Nikos Papadopoulos" in html
+    assert "τον κύριο" not in html
+    assert "15 October - 15 November 2026" in html
+    assert "for full rent settlement" in html
+    assert "Period Common Charges Breakdown" not in html
 
 
-def test_prepare_context_propagates_previous_balance_and_special_tracking():
-    ctx = prepare_context(
-        {
-            "currency_symbol": "€",
-            "row": {
-                "previous_balance": Decimal("25.40"),
-                "monthly_charge": Decimal("60.00"),
-                "paid_amount": Decimal("50.00"),
-                "next_month_balance": Decimal("35.40"),
-                "special_tracking": {
-                    "charged": Decimal("120.00"),
-                    "collected": Decimal("80.00"),
-                    "balance": Decimal("40.00"),
-                    "advances": Decimal("15.00"),
-                    "items": [
-                        {
-                            "bill_id": 10,
-                            "title": "Πετρέλαιο Δεκεμβρίου",
-                            "period": "2026-12",
-                            "charged": Decimal("120.00"),
-                            "collected": Decimal("80.00"),
-                            "balance": Decimal("40.00"),
-                        }
-                    ],
-                    "advance_items": [
-                        {
-                            "supply_id": 2,
-                            "supply_name": "Πετρέλαιο",
-                            "total_paid": Decimal("15.00"),
-                            "absorbed": Decimal("0.00"),
-                            "available": Decimal("15.00"),
-                        }
-                    ],
-                },
-            },
-        }
+def test_first_month_new_tenant_hides_utilities_on_receipt_only() -> None:
+    bldg = _sample_building()
+    apt = ApartmentRecord(
+        id=30,
+        organization_id=1,
+        building_id=1,
+        name="3ος",
+        general_mills=Decimal("100.00"),
+    )
+    lease = LeaseRecord(
+        id=300,
+        organization_id=1,
+        apartment_id=30,
+        tenant_name="Μαρία Ιωάννου",
+        start_date=date(2026, 11, 1),
+        monthly_rent=Decimal("600.00"),
+        salutation_gender="κυρία",
+    )
+    bills = [
+        ExpenseBillRecord(
+            id=301,
+            organization_id=1,
+            building_id=1,
+            title="ΔΕΗ Κοινοχρήστων",
+            billing_year=2026,
+            billing_month=11,
+            amount_base=Decimal("50.00"),
+        )
+    ]
+    stmt = build_monthly_actual_statement(bldg, [apt], [lease], bills, 2026, 11)
+    breakdown = stmt.by_apartment()[30]
+    assert breakdown.occupancy.is_first_month is True
+
+    receipt_html = render_receipt_html(
+        ReceiptDocumentData(
+            building=bldg,
+            apartment=apt,
+            year=2026,
+            month=11,
+            lease=lease,
+            apartment_breakdown=breakdown,
+            lang="el",
+        )
+    )
+    assert "ΔΕΗ Κοινοχρήστων" not in receipt_html
+
+    notice_html = render_notice_html(
+        NoticeDocumentData(
+            building=bldg,
+            apartment=apt,
+            year=2026,
+            month=11,
+            lease=lease,
+            apartment_breakdown=breakdown,
+            due_date=date(2026, 11, 20),
+            lang="el",
+        )
+    )
+    assert "ΔΕΗ Κοινοχρήστων" in notice_html
+    assert "20/11/2026" in notice_html
+
+
+def test_cotenant_and_closed_coowner_notices() -> None:
+    bldg, apts, leases, stmt = _sample_statement()
+    by_apt = stmt.by_apartment()
+
+    # Co-tenant 50% share on 1ος εξωτερικό (total tenant charge = 70.00 -> 35.00 share)
+    cotenant = LeasePayerRecord(
+        id=501,
+        organization_id=1,
+        lease_id=100,
+        payer_name="Άννα Δημητρίου",
+        payer_role="co_tenant",
+        split_type="percentage",
+        split_value=Decimal("50.00"),
+    )
+    assessment = CommonChargeAssessmentRecord(
+        id=901,
+        organization_id=1,
+        statement_id=1,
+        apartment_id=10,
+        lease_id=100,
+        lease_payer_id=501,
+        payer_responsibility="tenant",
+        amount_due=Decimal("35.00"),
+        amount_paid=Decimal("10.00"),
+        status="partially_paid",
+    )
+    cotenant_notice = render_notice_html(
+        NoticeDocumentData(
+            building=bldg,
+            apartment=apts[0],
+            year=2026,
+            month=11,
+            lease=leases[0],
+            lease_payer=cotenant,
+            apartment_breakdown=by_apt[10],
+            assessment=assessment,
+            oil_settlements=(
+                OilSettlementItem(
+                    description="Αγορά πετρελαίου 10/11/2026",
+                    charge_amount=Decimal("120.00"),
+                    paid_amount=Decimal("40.00"),
+                    balance_amount=Decimal("80.00"),
+                ),
+            ),
+            oil_tank_charge=OilTankChargeItem(
+                measurement_date=date(2026, 11, 1),
+                level_cm=Decimal("25.00"),
+                liters=Decimal("500.00"),
+                unit_price=Decimal("1.25"),
+                share_pct=Decimal("14.00"),
+                charge_amount=Decimal("87.50"),
+            ),
+            lang="el",
+        )
+    )
+    assert "Άννα Δημητρίου" in cotenant_notice
+    assert "Συγκάτοικος" in cotenant_notice
+    assert "50,00%" in cotenant_notice
+    assert "35,00 €" in cotenant_notice
+    assert "Αγορά πετρελαίου 10/11/2026" in cotenant_notice
+    assert "500,00" in cotenant_notice
+    assert "87,50 €" in cotenant_notice
+
+    # Closed apartment -> co-owner usufruct notice
+    closed_apt = apts[0]
+    closed_stmt = build_monthly_actual_statement(
+        bldg,
+        [closed_apt],
+        [],
+        [
+            ExpenseBillRecord(
+                id=205,
+                organization_id=1,
+                building_id=1,
+                title="Αποχέτευση",
+                billing_year=2026,
+                billing_month=11,
+                amount_base=Decimal("100.00"),
+            )
+        ],
+        2026,
+        11,
+    )
+    owner = UnitOwnerRecord(
+        id=801,
+        organization_id=1,
+        apartment_id=10,
+        owner_name="Αχιλλέας Χατζηκωνσταντίνου",
+        ownership_share_pct=Decimal("50.00"),
+        ownership_type="usufruct",
+    )
+    owner_notice = render_notice_html(
+        NoticeDocumentData(
+            building=bldg,
+            apartment=closed_apt,
+            year=2026,
+            month=11,
+            lease=None,
+            unit_owner=owner,
+            apartment_breakdown=closed_stmt.by_apartment()[10],
+            assessment=CommonChargeAssessmentRecord(
+                id=902,
+                organization_id=1,
+                statement_id=2,
+                apartment_id=10,
+                unit_owner_id=801,
+                payer_responsibility="owner",
+                amount_due=Decimal("15.00"),
+                status="unpaid",
+            ),
+            lang="en",
+        )
+    )
+    assert "1ος εξωτερικό (vacant)" in owner_notice
+    assert "Αχιλλέας Χατζηκωνσταντίνου" in owner_notice
+    assert "Usufruct" in owner_notice
+    assert "50.00%" in owner_notice
+    assert "15.00 €" in owner_notice
+
+
+def test_custom_placeholders_and_ssti_xss_safety() -> None:
+    bldg, apts, leases, stmt = _sample_statement()
+    by_apt = stmt.by_apartment()
+
+    # Verify placeholder catalog & default bodies exist
+    keys = {item["key"] for item in get_placeholder_catalog()}
+    assert {"salutation_accusative", "utilities_bills_table", "rent_paid_amount_words"}.issubset(keys)
+    assert "{{salutation_accusative}}" in get_default_template_body("receipt", lang="el")
+    assert "{{utilities_summary_line}}" in get_default_template_body("notice", lang="en")
+    with pytest.raises(ValueError, match="Unknown template_key"):
+        get_default_template_body("other")
+
+    # Malicious tenant name + malicious custom template body (SSTI & XSS vectors)
+    xss_lease = LeaseRecord(
+        id=199,
+        organization_id=1,
+        apartment_id=10,
+        tenant_name='<script>alert(1)</script>Γιώργος',
+        start_date=date(2025, 1, 1),
+        monthly_rent=Decimal("400.00"),
+    )
+    custom_body = (
+        '<p onclick="evil()">Tenant: {{tenant_name}} | Eval: {{ 7*7 }} | '
+        'Dunder: {{ "".__class__ }} | Unknown: {{does_not_exist}}</p>'
+        '<script>steal()</script>'
+        '{{utilities_bills_table}}'
+    )
+    html = render_receipt_html(
+        ReceiptDocumentData(
+            building=bldg,
+            apartment=apts[0],
+            year=2026,
+            month=11,
+            lease=xss_lease,
+            apartment_breakdown=by_apt[10],
+            custom_title="Custom Receipt Title",
+            custom_body=custom_body,
+            custom_css="body { color: #222; } </style><script>bad()</script>",
+            lang="en",
+        )
+    )
+    assert "Custom Receipt Title" in html
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html
+    assert "<script>steal()</script>" not in html
+    assert "onclick=" not in html
+    assert "Eval: 49" not in html  # {{ 7*7 }} must NOT be evaluated
+    assert "__class__" not in html
+    assert "</style><script>" not in html
+    assert "Καθαρισμός κτηρίου" in html
+
+    # Direct render_placeholder_template check
+    rendered = str(render_placeholder_template("<b>{{a}}</b>{{missing}}", {"a": "x<y>"}))
+    assert rendered == "<b>x&lt;y&gt;</b>"
+
+
+def test_pdf_rendering_with_mocked_weasyprint_and_missing_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+    bldg, apts, leases, stmt = _sample_statement()
+    by_apt = stmt.by_apartment()
+
+    captured: list[tuple[str, str | None]] = []
+
+    class _FakeHTML:
+        def __init__(self, string: str, base_url: str | None = None):
+            captured.append((string, base_url))
+
+        def write_pdf(self) -> bytes:
+            return b"%PDF-1.4\n%fake-pdf\n"
+
+    fake_weasy = ModuleType("weasyprint")
+    fake_weasy.HTML = _FakeHTML
+    monkeypatch.setitem(sys.modules, "weasyprint", fake_weasy)
+
+    receipt_pdf = render_receipt_pdf(
+        ReceiptDocumentData(
+            building=bldg,
+            apartment=apts[0],
+            year=2026,
+            month=11,
+            lease=leases[0],
+            apartment_breakdown=by_apt[10],
+        )
+    )
+    notice_pdf = render_notice_pdf(
+        NoticeDocumentData(
+            building=bldg,
+            apartment=apts[0],
+            year=2026,
+            month=11,
+            lease=leases[0],
+            apartment_breakdown=by_apt[10],
+        )
+    )
+    assert receipt_pdf.startswith(b"%PDF-1.4")
+    assert notice_pdf.startswith(b"%PDF-1.4")
+    assert len(captured) == 2
+    assert "Κοσσίδα Γιώργο" in captured[0][0]
+    assert "ΕΙΔΟΠΟΙΗΣΗ ΚΟΙΝΟΧΡΗΣΤΩΝ" in captured[1][0]
+
+    # When WeasyPrint backend raises OSError (e.g. missing libgobject on Windows), wrap cleanly
+    class _BrokenHTML:
+        def __init__(self, *args, **kwargs):
+            raise OSError("cannot load library 'libgobject-2.0-0'")
+
+    fake_weasy.HTML = _BrokenHTML
+    with pytest.raises(PdfRenderError, match="WeasyPrint"):
+        html_to_pdf_bytes("<html></html>")
+
+
+def test_utilities_table_dynamic_building_assessments_and_zero_percent_rules() -> None:
+    # Dynamic building (NOT Ευδόξου 26) without oil tank
+    bldg = BuildingRecord(
+        id=9,
+        organization_id=1,
+        name="Ακροπόλεως 12",
+        address="Ακροπόλεως 12",
+        city="Θεσσαλονίκη",
+        includes_utilities=True,
+        module_overrides={"has_oil_tank": False},
+        beneficiary_name="Ελένη Μάρκου",
+    )
+    apts = [
+        ApartmentRecord(
+            id=1,
+            organization_id=1,
+            building_id=9,
+            name="1ος",
+            general_mills=Decimal("60.00"),
+            heating_mills=Decimal("100.00"),
+        ),
+        ApartmentRecord(
+            id=2,
+            organization_id=1,
+            building_id=9,
+            name="2ος",
+            general_mills=Decimal("40.00"),
+            heating_mills=Decimal("0.00"),
+        ),
+    ]
+    leases = [
+        LeaseRecord(
+            id=10,
+            organization_id=1,
+            apartment_id=1,
+            tenant_name="Δημήτρης Πέτρου",
+            start_date=date(2025, 1, 1),
+            monthly_rent=Decimal("500.00"),
+        )
+    ]
+    # Apt 2 is closed -> owner resolution excludes bare_ownership
+    owners = [
+        UnitOwnerRecord(
+            id=1,
+            organization_id=1,
+            apartment_id=2,
+            owner_name="Νικόλαος Ψιλός",
+            ownership_type="bare_ownership",
+            ownership_share_pct=Decimal("50.00"),
+        ),
+        UnitOwnerRecord(
+            id=2,
+            organization_id=1,
+            apartment_id=2,
+            owner_name="Σοφία Επικαρπίας",
+            ownership_type="usufruct",
+            ownership_share_pct=Decimal("100.00"),
+        ),
+    ]
+    profiles = [
+        AllocationProfileRecord(
+            id=1,
+            organization_id=1,
+            building_id=9,
+            name="Γενικό",
+            code="general",
+            shares=(
+                AllocationProfileShareRecord(apartment_id=1, share_value=Decimal("60.00")),
+                AllocationProfileShareRecord(apartment_id=2, share_value=Decimal("40.00")),
+            ),
+        ),
+        AllocationProfileRecord(
+            id=2,
+            organization_id=1,
+            building_id=9,
+            name="Θέρμανση",
+            code="heating",
+            shares=(
+                AllocationProfileShareRecord(apartment_id=1, share_value=Decimal("100.00")),
+                AllocationProfileShareRecord(apartment_id=2, share_value=Decimal("0.00")),
+            ),
+        ),
+    ]
+    # Heating bill listed first + zero-amount bill that should be hidden (§2.3.3)
+    bills = [
+        ExpenseBillRecord(
+            id=1,
+            organization_id=1,
+            building_id=9,
+            title="Φυσικό Αέριο Κεντρικό",
+            billing_year=2026,
+            billing_month=11,
+            amount_base=Decimal("50.00"),
+            allocation_profile_id=2,
+            category="heating",
+        ),
+        ExpenseBillRecord(
+            id=2,
+            organization_id=1,
+            building_id=9,
+            title="Καθαρισμός Κτηρίου",
+            billing_year=2026,
+            billing_month=11,
+            amount_base=Decimal("100.00"),
+            allocation_profile_id=1,
+            category="general",
+        ),
+        ExpenseBillRecord(
+            id=3,
+            organization_id=1,
+            building_id=9,
+            title="Μηδενικός Λογαριασμός",
+            billing_year=2026,
+            billing_month=11,
+            amount_base=Decimal("0.00"),
+            allocation_profile_id=1,
+            category="general",
+        ),
+    ]
+    stmt = build_monthly_actual_statement(bldg, apts, leases, bills, 2026, 11, profiles=profiles)
+    period_assessments = build_period_assessments(stmt, owners, [], statement_id=50)
+    by_apt = stmt.by_apartment()
+    pb1 = calculate_period_balance(
+        previous_carryover=Decimal("10.00"),
+        current_period_charges=by_apt[1].total_tenant_charge,
+        verified_payments=Decimal("50.00"),
     )
 
-    assert ctx["previous_balance"] == Decimal("25.40")
-    assert ctx["special_tracking"]["charged"] == "120,00 €"
-    assert ctx["special_tracking"]["balance"] == "40,00 €"
-    assert ctx["special_tracking"]["advances"] == "15,00 €"
-    assert len(ctx["special_tracking_items"]) == 1
-    assert ctx["special_tracking_items"][0]["title"] == "Πετρέλαιο Δεκεμβρίου"
-    assert ctx["special_tracking_items"][0]["balance"] == "40,00 €"
-    assert ctx["special_tracking"]["advance_items"][0]["available"] == "15,00 €"
+    data = UtilitiesTableDocumentData(
+        building=bldg,
+        statement=stmt,
+        assessments=period_assessments,
+        period_balances={1: pb1},
+        unit_owners=owners,
+        issue_date=date(2026, 11, 5),
+        lang="el",
+    )
+    ctx = build_utilities_table_context(data)
+    assert ctx["show_oil_purchase"] is False
+    assert len(ctx["rows"]) == 2
+    assert ctx["rows"][1]["is_closed"] is True
+    assert ctx["rows"][1]["tenant_name"] == "Σοφία Επικαρπίας"
+    assert "Νικόλαος Ψιλός" not in ctx["rows"][1]["tenant_name"]
 
-    ctx_no_util = prepare_context({"includes_utilities": False, "previous_balance": Decimal("25.40")})
-    assert ctx_no_util["previous_balance"] == Decimal("0.00")
-    assert ctx_no_util["special_tracking_items"] == []
+    html = render_utilities_table_html(data)
+    assert "ΠΙΝΑΚΑΣ ΚΟΙΝΟΧΡΗΣΤΩΝ — Ακροπόλεως 12" in html
+    assert "ΕΥΔΟΞΟΥ 26" not in html
+    assert "Δημήτρης Πέτρου" in html
+    assert "2ος (κλειστό)" in html
+    assert "Αγορά πετρελαίου" not in html
+    assert "Μηδενικός Λογαριασμός" not in html
+    assert html.index("Καθαρισμός Κτηρίου") < html.index("Φυσικό Αέριο Κεντρικό")
+    assert "10,00" in html  # previous_carryover on apt 1
+
+    # English rendering + explicit oil purchase balances shows oil column
+    en_html = render_utilities_table_html(
+        UtilitiesTableDocumentData(
+            building=bldg,
+            statement=stmt,
+            assessments=period_assessments,
+            oil_purchase_balances={1: Decimal("25.50")},
+            unit_owners=owners,
+            lang="en",
+        )
+    )
+    assert "COMMON CHARGES TABLE — Ακροπόλεως 12" in en_html
+    assert "Oil Purchase" in en_html
+    assert "25.50" in en_html
+    assert "2ος (vacant)" in en_html
+
+
+def test_doorbells_nameplate_formatting_and_pdf_wrappers(monkeypatch: pytest.MonkeyPatch) -> None:
+    bldg = _sample_building()
+    apts = [
+        ApartmentRecord(id=1, organization_id=1, building_id=1, name="1ος εξωτερικό"),  # len=14 -> "1ος εξ"
+        ApartmentRecord(id=2, organization_id=1, building_id=1, name="Γκαρσονιέρα"),     # len=11 -> "Γκαρσονιέρα"
+        ApartmentRecord(id=3, organization_id=1, building_id=1, name="2ος εσωτερικό"),  # closed
+        ApartmentRecord(id=4, organization_id=1, building_id=1, name="4ος", is_active=False),
+    ]
+    leases = [
+        LeaseRecord(
+            id=11,
+            organization_id=1,
+            apartment_id=1,
+            tenant_name="Κοσσίδας Γιώργος",  # len=16 > 15 -> space separator
+            start_date=date(2025, 1, 1),
+            extra_doorbell_name="Ιατρείο",
+        ),
+        LeaseRecord(
+            id=12,
+            organization_id=1,
+            apartment_id=2,
+            tenant_name="Σόνια Π.",         # len=8 <= 15 -> newline separator
+            start_date=date(2025, 1, 1),
+        ),
+    ]
+    data = DoorbellsDocumentData(
+        building=bldg,
+        apartments=apts,
+        leases=leases,
+        year=2026,
+        month=11,
+        lang="el",
+    )
+    ctx = build_doorbells_context(data)
+    assert len(ctx["doorbells"]) == 3  # inactive apt 4 excluded
+    assert ctx["doorbells"][0]["text"] == "Κοσσίδας Γιώργος\nΙατρείο 1ος εξ"
+    assert ctx["doorbells"][1]["text"] == "Σόνια Π.\nΓκαρσονιέρα"
+    assert ctx["doorbells"][2]["closed"] is True
+
+    html = render_doorbells_html(data)
+    assert "Κοσσίδας Γιώργος\nΙατρείο 1ος εξ" in html
+    assert "Σόνια Π.\nΓκαρσονιέρα" in html
+    assert html.count('<div class="label">') == 2
+
+    # With include_closed=True, closed apartment emits an empty nameplate slot
+    html_with_closed = render_doorbells_html(
+        DoorbellsDocumentData(
+            building=bldg,
+            apartments=apts,
+            leases=leases,
+            year=2026,
+            month=11,
+            include_closed=True,
+        )
+    )
+    assert html_with_closed.count('<div class="label">') == 3
+
+    # Verify PDF wrappers for utilities table and doorbells
+    captured: list[str] = []
+
+    class _FakeHTML:
+        def __init__(self, string: str, base_url: str | None = None):
+            captured.append(string)
+
+        def write_pdf(self) -> bytes:
+            return b"%PDF-1.4\n%fake-pdf\n"
+
+    fake_weasy = ModuleType("weasyprint")
+    fake_weasy.HTML = _FakeHTML
+    monkeypatch.setitem(sys.modules, "weasyprint", fake_weasy)
+
+    bldg2, _, _, stmt2 = _sample_statement()
+    table_pdf = render_utilities_table_pdf(
+        UtilitiesTableDocumentData(building=bldg2, statement=stmt2)
+    )
+    bells_pdf = render_doorbells_pdf(data)
+    assert table_pdf.startswith(b"%PDF-1.4")
+    assert bells_pdf.startswith(b"%PDF-1.4")
+    assert len(captured) == 2
+    assert "ΠΙΝΑΚΑΣ ΚΟΙΝΟΧΡΗΣΤΩΝ — Ευδόξου 26" in captured[0]
+    assert "Σόνια Π." in captured[1]

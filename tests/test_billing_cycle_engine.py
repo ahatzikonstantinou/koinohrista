@@ -1,0 +1,1094 @@
+"""Unit tests for app.engines.billing_cycle_engine."""
+
+from __future__ import annotations
+
+import ast
+from datetime import date
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+
+from app.countries import CountryRegistry
+from app.domain.building import (
+    AllocationProfileRecord,
+    ApartmentRecord,
+    BuildingRecord,
+    LeaseRecord,
+)
+from app.domain.ledger import ExpenseBillRecord
+from app.engines import (
+    BudgetAdvanceEntry,
+    EngineValidationError,
+    RecurringExpenseTemplate,
+    RecurringWindow,
+    build_monthly_actual_statement,
+    generate_recurring_expenses,
+    reconcile_annual_budget_advance,
+    recurring_template_from_bill,
+    validate_expense_bill,
+)
+
+
+def _building(*, billing_model: str = "monthly_actual", base_currency: str = "EUR") -> BuildingRecord:
+    return BuildingRecord(
+        id=1,
+        organization_id=10,
+        name="Ευδόξου 26",
+        city="Αθήνα",
+        country_code="GR",
+        base_currency=base_currency,
+        billing_model=billing_model,
+    )
+
+
+def _evdoxou_apartments() -> list[ApartmentRecord]:
+    specs = [
+        (1, "Ισόγειο", "8.00", "10.00", "55.00"),
+        (2, "Γκαράζ 1", "4.50", "0.00", "25.00"),
+        (3, "Γκαράζ 2", "4.50", "0.00", "25.00"),
+        (4, "1ος εξωτερικό", "9.00", "14.00", "65.00"),
+        (5, "1ος εσωτερικό", "9.00", "14.00", "65.00"),
+        (6, "2ος εξωτερικό", "9.00", "14.00", "65.00"),
+        (7, "2ος εσωτερικό", "9.00", "14.00", "65.00"),
+        (8, "3ος εξωτερικό", "11.00", "17.00", "75.00"),
+        (9, "3ος εσωτερικό", "11.00", "17.00", "75.00"),
+        (10, "4ος", "18.00", "0.00", "120.00"),
+        (11, "Γκαρσονιέρα", "7.00", "0.00", "40.00"),
+    ]
+    return [
+        ApartmentRecord(
+            id=apt_id,
+            organization_id=10,
+            building_id=1,
+            name=name,
+            general_mills=Decimal(gen),
+            heating_mills=Decimal(heat),
+            sqm=Decimal(sqm),
+        )
+        for apt_id, name, gen, heat, sqm in specs
+    ]
+
+
+def _evdoxou_leases(closed_ids: set[int] | None = None) -> list[LeaseRecord]:
+    closed = closed_ids or set()
+    leases: list[LeaseRecord] = []
+    for apt_id in range(1, 12):
+        if apt_id in closed:
+            continue
+        is_owner_occ = apt_id in (2, 3, 10)
+        leases.append(
+            LeaseRecord(
+                id=100 + apt_id,
+                organization_id=10,
+                apartment_id=apt_id,
+                tenant_name=f"Ένοικος {apt_id}",
+                start_date=date(2024, 1, 1),
+                monthly_rent=Decimal("0.00") if is_owner_occ else Decimal("450.00"),
+                is_owner_occupied=is_owner_occ,
+            )
+        )
+    return leases
+
+
+# ---------------------------------------------------------------------------
+# 1. validate_expense_bill: future expenses, bill_date & reminder_start_date
+# ---------------------------------------------------------------------------
+
+
+def test_validate_expense_bill_future_allows_null_bill_date_and_reminder_bounds() -> None:
+    ref = date(2026, 3, 15)
+    future_bill = ExpenseBillRecord(
+        organization_id=10,
+        building_id=1,
+        title="Ετήσια Ασφάλεια Κτηρίου",
+        billing_year=2026,
+        billing_month=6,
+        bill_date=None,
+        due_date=date(2026, 6, 20),
+        reminder_start_date=date(2026, 5, 15),
+        amount_base=Decimal("420.00"),
+    )
+
+    res = validate_expense_bill(future_bill, ref)
+    assert res.is_future_period is True
+    assert res.is_future is True
+    assert res.is_reminder_active is False
+    assert res.period_start == date(2026, 6, 1)
+    assert res.period_end == date(2026, 6, 30)
+    assert res.classification == "monthly_sheet"
+
+    # When reference_date reaches reminder_start_date, reminder becomes active
+    res_active = validate_expense_bill(future_bill, date(2026, 5, 15))
+    assert res_active.is_reminder_active is True
+    assert res_active.is_future_period is True
+
+
+def test_validate_expense_bill_current_and_past_require_bill_date() -> None:
+    ref = date(2026, 3, 15)
+
+    current_missing_date = ExpenseBillRecord(
+        organization_id=10,
+        building_id=1,
+        title="Καθαριότητα Μαρτίου",
+        billing_year=2026,
+        billing_month=3,
+        bill_date=None,
+        amount_base=Decimal("80.00"),
+    )
+    with pytest.raises(EngineValidationError, match="bill_date is required"):
+        validate_expense_bill(current_missing_date, ref)
+
+    past_missing_date = ExpenseBillRecord(
+        organization_id=10,
+        building_id=1,
+        title="ΔΕΗ Φεβρουαρίου",
+        billing_year=2026,
+        billing_month=2,
+        bill_date=None,
+        amount_base=Decimal("120.00"),
+    )
+    with pytest.raises(EngineValidationError, match="bill_date is required"):
+        validate_expense_bill(past_missing_date, ref)
+
+    # Current-period bill with future bill_date (> ref) is valid and marked is_future=True
+    current_future_dated = ExpenseBillRecord(
+        organization_id=10,
+        building_id=1,
+        title="Συντήρηση Καυστήρα",
+        billing_year=2026,
+        billing_month=3,
+        bill_date=date(2026, 3, 28),
+        amount_base=Decimal("150.00"),
+    )
+    res = validate_expense_bill(current_future_dated, ref)
+    assert res.is_future_period is False
+    assert res.is_future is True
+
+
+def test_validate_expense_bill_reminder_and_structural_errors() -> None:
+    ref = date(2026, 3, 15)
+
+    # reminder_start_date after period_end -> error
+    with pytest.raises(EngineValidationError, match="period end"):
+        validate_expense_bill(
+            ExpenseBillRecord(
+                organization_id=10,
+                building_id=1,
+                title="Test",
+                billing_year=2026,
+                billing_month=6,
+                bill_date=None,
+                reminder_start_date=date(2026, 7, 1),
+                amount_base=Decimal("100.00"),
+            ),
+            ref,
+        )
+
+    # reminder_start_date after due_date -> error
+    with pytest.raises(EngineValidationError, match="due_date"):
+        validate_expense_bill(
+            ExpenseBillRecord(
+                organization_id=10,
+                building_id=1,
+                title="Test",
+                billing_year=2026,
+                billing_month=6,
+                bill_date=None,
+                due_date=date(2026, 6, 10),
+                reminder_start_date=date(2026, 6, 15),
+                amount_base=Decimal("100.00"),
+            ),
+            ref,
+        )
+
+    # reminder_start_date before bill_date -> error
+    with pytest.raises(EngineValidationError, match="bill_date"):
+        validate_expense_bill(
+            ExpenseBillRecord(
+                organization_id=10,
+                building_id=1,
+                title="Test",
+                billing_year=2026,
+                billing_month=3,
+                bill_date=date(2026, 3, 10),
+                due_date=date(2026, 3, 25),
+                reminder_start_date=date(2026, 3, 5),
+                amount_base=Decimal("100.00"),
+            ),
+            ref,
+        )
+
+    # due_date before bill_date -> error
+    with pytest.raises(EngineValidationError, match="due_date"):
+        validate_expense_bill(
+            ExpenseBillRecord(
+                organization_id=10,
+                building_id=1,
+                title="Test",
+                billing_year=2026,
+                billing_month=3,
+                bill_date=date(2026, 3, 20),
+                due_date=date(2026, 3, 10),
+                amount_base=Decimal("100.00"),
+            ),
+            ref,
+        )
+
+    # include_in_monthly_sheet + track_settlement simultaneously -> error
+    with pytest.raises(EngineValidationError, match="track_settlement"):
+        validate_expense_bill(
+            ExpenseBillRecord(
+                organization_id=10,
+                building_id=1,
+                title="Invalid mix",
+                billing_year=2026,
+                billing_month=3,
+                bill_date=date(2026, 3, 10),
+                include_in_monthly_sheet=True,
+                track_settlement=True,
+                amount_base=Decimal("50.00"),
+            ),
+            ref,
+        )
+
+    # specific_bill classification & invalid fields
+    spec = validate_expense_bill(
+        ExpenseBillRecord(
+            organization_id=10,
+            building_id=1,
+            title="Επισκευή Ανελκυστήρα",
+            billing_year=2026,
+            billing_month=3,
+            bill_date=date(2026, 3, 10),
+            include_in_monthly_sheet=False,
+            track_settlement=True,
+            payer_responsibility="owner",
+            amount_base=Decimal("300.00"),
+        ),
+        ref,
+    )
+    assert spec.classification == "specific_bill"
+
+
+# ---------------------------------------------------------------------------
+# 2. Simplified recurring expense generation (no separate rule title)
+# ---------------------------------------------------------------------------
+
+
+def test_simplified_recurring_generation_without_rule_title() -> None:
+    ref = date(2026, 3, 15)
+    seed_bill = ExpenseBillRecord(
+        organization_id=10,
+        building_id=1,
+        title="Καθαρισμός Κτηρίου",
+        category="general",
+        payer_responsibility="tenant",
+        billing_year=2026,
+        billing_month=3,
+        bill_date=date(2026, 3, 5),
+        due_date=date(2026, 3, 31),
+        amount_base=Decimal("85.00"),
+        provider_name="CleanTeam",
+    )
+    template = recurring_template_from_bill(
+        seed_bill,
+        interval_months=1,
+        end_year=2026,
+        end_month=6,
+        due_day=31,
+        reminder_days_before_due=5,
+    )
+    assert not hasattr(template, "rule_title")
+    assert template.title == "Καθαρισμός Κτηρίου"
+
+    # Suppose March 2026 bill already exists -> should skip March and generate Apr, May, Jun
+    generated = generate_recurring_expenses(
+        template,
+        from_year=2026,
+        from_month=3,
+        to_year=2026,
+        to_month=7,
+        reference_date=ref,
+        existing_bills=[seed_bill],
+    )
+    assert [(b.billing_year, b.billing_month) for b in generated] == [
+        (2026, 4),
+        (2026, 5),
+        (2026, 6),
+    ]
+    # Future bills omit bill_date; due_day=31 clamps to month end
+    assert generated[0].bill_date is None
+    assert generated[0].due_date == date(2026, 4, 30)
+    assert generated[0].reminder_start_date == date(2026, 4, 25)
+    assert generated[0].title == "Καθαρισμός Κτηρίου"
+    assert generated[1].due_date == date(2026, 5, 31)
+    assert generated[2].due_date == date(2026, 6, 30)
+
+
+def test_recurring_generation_with_windows_interval_and_current_period() -> None:
+    ref = date(2026, 3, 15)
+    template = RecurringExpenseTemplate(
+        organization_id=10,
+        building_id=1,
+        title="Συντήρηση Καυστήρα",
+        category="heating",
+        amount_base=Decimal("120.00"),
+        start_year=2026,
+        start_month=2,
+        interval_months=2,
+        windows=(
+            RecurringWindow(2026, 2, 2026, 4),
+            RecurringWindow(2026, 10, 2026, 12),
+        ),
+        bill_day=10,
+        due_day=28,
+        reminder_day=20,
+    )
+    # 2026-02 (in window, past -> bill_date set), 2026-04 (in window, future -> bill_date None),
+    # 2026-06 & 2026-08 (outside windows -> skipped), 2026-10 & 2026-12 (in window)
+    generated = generate_recurring_expenses(
+        template,
+        from_year=2026,
+        from_month=1,
+        to_year=2026,
+        to_month=12,
+        reference_date=ref,
+    )
+    assert [(b.billing_year, b.billing_month) for b in generated] == [
+        (2026, 2),
+        (2026, 4),
+        (2026, 10),
+        (2026, 12),
+    ]
+    assert generated[0].bill_date == date(2026, 2, 10)
+    assert generated[1].bill_date is None
+    assert generated[1].reminder_start_date == date(2026, 4, 20)
+
+
+def test_recurring_template_validation_errors() -> None:
+    bad_interval = RecurringExpenseTemplate(
+        organization_id=10,
+        building_id=1,
+        title="Test",
+        amount_base=Decimal("50.00"),
+        start_year=2026,
+        start_month=1,
+        interval_months=0,
+    )
+    with pytest.raises(EngineValidationError, match="interval_months"):
+        generate_recurring_expenses(bad_interval, from_year=2026, from_month=1, to_year=2026, to_month=3)
+
+    bad_window = RecurringExpenseTemplate(
+        organization_id=10,
+        building_id=1,
+        title="Test",
+        amount_base=Decimal("50.00"),
+        start_year=2026,
+        start_month=1,
+        windows=(RecurringWindow(2026, 6, 2026, 4),),
+    )
+    with pytest.raises(EngineValidationError, match="window"):
+        generate_recurring_expenses(bad_window, from_year=2026, from_month=1, to_year=2026, to_month=6)
+
+
+# ---------------------------------------------------------------------------
+# 3. build_monthly_actual_statement (GR/ES/IT, §2.3.3 ordering & 0% hiding)
+# ---------------------------------------------------------------------------
+
+
+def test_build_monthly_actual_statement_evdoxou_ordering_and_zero_hiding() -> None:
+    building = _building(billing_model="monthly_actual")
+    apts = _evdoxou_apartments()
+    leases = _evdoxou_leases(closed_ids={6, 8})
+    gr_config = CountryRegistry.resolve("GR")
+
+    profiles = [
+        AllocationProfileRecord(
+            id=1,
+            organization_id=10,
+            building_id=1,
+            name="Γενικά Κοινόχρηστα",
+            code="general",
+            allocation_method="per_mill",
+            closed_unit_owner_pct=Decimal("30.0000"),
+            is_default=True,
+        ),
+        AllocationProfileRecord(
+            id=2,
+            organization_id=10,
+            building_id=1,
+            name="Θέρμανση / Πετρέλαιο",
+            code="heating",
+            allocation_method="per_mill",
+            closed_unit_owner_pct=Decimal("30.0000"),
+        ),
+    ]
+
+    # Intentionally pass heating bill BEFORE general bills, plus specific_bill and other-month bill
+    bills = [
+        ExpenseBillRecord(
+            id=101,
+            organization_id=10,
+            building_id=1,
+            allocation_profile_id=2,
+            title="Συντήρηση Καυστήρα",
+            category="heating",
+            include_in_monthly_sheet=True,
+            billing_year=2025,
+            billing_month=11,
+            bill_date=date(2025, 11, 10),
+            amount_base=Decimal("200.00"),
+        ),
+        ExpenseBillRecord(
+            id=102,
+            organization_id=10,
+            building_id=1,
+            title="Καθαριότητα Σκάλας",
+            category="cleaning",
+            include_in_monthly_sheet=True,
+            billing_year=2025,
+            billing_month=11,
+            bill_date=date(2025, 11, 5),
+            amount_base=Decimal("100.00"),
+        ),
+        ExpenseBillRecord(
+            id=103,
+            organization_id=10,
+            building_id=1,
+            allocation_profile_id=1,
+            title="ΔΕΗ Κοινοχρήστων",
+            category="general",
+            include_in_monthly_sheet=True,
+            billing_year=2025,
+            billing_month=11,
+            bill_date=date(2025, 11, 8),
+            amount_base=Decimal("400.00"),
+        ),
+        ExpenseBillRecord(
+            id=104,
+            organization_id=10,
+            building_id=1,
+            apartment_id=6,
+            title="Ιδιωτική Επισκευή Β2",
+            category="repair",
+            payer_responsibility="owner",
+            include_in_monthly_sheet=False,
+            track_settlement=True,
+            billing_year=2025,
+            billing_month=11,
+            bill_date=date(2025, 11, 12),
+            amount_base=Decimal("250.00"),
+        ),
+        ExpenseBillRecord(
+            id=105,
+            organization_id=10,
+            building_id=1,
+            title="Παλαιό Έξοδο Οκτωβρίου",
+            category="general",
+            include_in_monthly_sheet=True,
+            billing_year=2025,
+            billing_month=10,
+            bill_date=date(2025, 10, 15),
+            amount_base=Decimal("999.00"),
+        ),
+    ]
+
+    result = build_monthly_actual_statement(
+        building,
+        apts,
+        leases,
+        bills,
+        year=2025,
+        month=11,
+        profiles=profiles,
+        country_config=gr_config,
+        due_date=date(2025, 11, 30),
+        reference_date=date(2025, 11, 15),
+    )
+
+    # Single consolidated statement: 400 + 100 + 200 = 700.00
+    assert result.statement.year == 2025
+    assert result.statement.month == 11
+    assert result.statement.total_amount == Decimal("700.00")
+    assert result.total_amount == Decimal("700.00")
+    assert result.total_tenant_charge + result.total_owner_charge == Decimal("700.00")
+    assert [b.id for b in result.excluded_bills] == [104]
+
+    # Display order: general first, then other non-heating (cleaning), then heating/oil (§2.3.3)
+    assert [line.bill.title for line in result.bill_lines] == [
+        "ΔΕΗ Κοινοχρήστων",
+        "Καθαριότητα Σκάλας",
+        "Συντήρηση Καυστήρα",
+    ]
+    assert [line.display_group for line in result.bill_lines] == [
+        "general",
+        "general",
+        "heating",
+    ]
+
+    by_apt = result.by_apartment()
+
+    # Ισόγειο (apt 1, open, 8% gen / 10% heat) sees all 3 lines in §2.3.3 order
+    apt1 = by_apt[1]
+    assert apt1.status == "Α"
+    assert apt1.hidden_zero_share_bill_count == 0
+    assert [item.bill.title for item in apt1.visible_lines] == [
+        "ΔΕΗ Κοινοχρήστων",
+        "Καθαριότητα Σκάλας",
+        "Συντήρηση Καυστήρα",
+    ]
+    # General+Cleaning total 500 -> 9.40% = 47.00; Heating 200 -> 10 * (1 + 0.70*31/69)
+    assert apt1.general_tenant_charge == Decimal("47.00")
+    assert apt1.total_owner_charge == Decimal("0.00")
+
+    # Γκαρσονιέρα (apt 11, open, 7% gen / 0% heat) hides the 0% heating line completely (§2.3.3)
+    apt11 = by_apt[11]
+    assert apt11.hidden_zero_share_bill_count == 1
+    assert [item.bill.title for item in apt11.visible_lines] == [
+        "ΔΕΗ Κοινοχρήστων",
+        "Καθαριότητα Σκάλας",
+    ]
+    assert apt11.heating_tenant_charge == Decimal("0.00")
+    assert apt11.heating_owner_charge == Decimal("0.00")
+
+    # 2ος εξωτερικό (apt 6, closed) receives 30% owner share on both general and heating
+    apt6 = by_apt[6]
+    assert apt6.status == "Κ"
+    assert apt6.display_name == "2ος εξωτερικό (κλειστό)"
+    assert apt6.total_tenant_charge == Decimal("0.00")
+    # General+Cleaning 500 * (0.30 * 9)% = 500 * 2.7% = 13.50; Heating 200 * (0.30 * 14)% = 8.40
+    assert apt6.general_owner_charge == Decimal("13.50")
+    assert apt6.heating_owner_charge == Decimal("8.40")
+    assert apt6.total_owner_charge == Decimal("21.90")
+
+
+def test_build_monthly_actual_statement_owner_bill_and_single_apartment_bill() -> None:
+    building = _building(billing_model="monthly_actual")
+    apts = [
+        ApartmentRecord(id=1, organization_id=10, building_id=1, name="Α1", general_mills=Decimal("60")),
+        ApartmentRecord(id=2, organization_id=10, building_id=1, name="Α2", general_mills=Decimal("40")),
+    ]
+    leases = [
+        LeaseRecord(id=1, organization_id=10, apartment_id=1, tenant_name="T1", start_date=date(2025, 1, 1)),
+        # Α2 closed
+    ]
+    bills = [
+        # Owner-only monthly sheet bill: must NOT shift 70% of Α2 to Α1's tenant; 100% owner_charge
+        ExpenseBillRecord(
+            id=1,
+            organization_id=10,
+            building_id=1,
+            title="Αποθεματικό Ιδιοκτητών",
+            category="general",
+            payer_responsibility="owner",
+            include_in_monthly_sheet=True,
+            billing_year=2025,
+            billing_month=11,
+            bill_date=date(2025, 11, 1),
+            amount_base=Decimal("100.00"),
+        ),
+        # Single-apartment monthly bill for Α1 only
+        ExpenseBillRecord(
+            id=2,
+            organization_id=10,
+            building_id=1,
+            apartment_id=1,
+            title="Αντικατάσταση Κλειδαριάς Α1",
+            category="general",
+            payer_responsibility="tenant",
+            include_in_monthly_sheet=True,
+            billing_year=2025,
+            billing_month=11,
+            bill_date=date(2025, 11, 2),
+            amount_base=Decimal("40.00"),
+        ),
+    ]
+
+    res = build_monthly_actual_statement(building, apts, leases, bills, year=2025, month=11)
+    by_apt = res.by_apartment()
+
+    assert res.total_amount == Decimal("140.00")
+    assert by_apt[1].total_owner_charge == Decimal("60.00")
+    assert by_apt[1].total_tenant_charge == Decimal("40.00")
+    assert len(by_apt[1].visible_lines) == 2
+
+    # Α2 hides the single-apartment bill for Α1 (0% share)
+    assert by_apt[2].total_owner_charge == Decimal("40.00")
+    assert by_apt[2].total_tenant_charge == Decimal("0.00")
+    assert by_apt[2].hidden_zero_share_bill_count == 1
+    assert [line.bill.title for line in by_apt[2].visible_lines] == ["Αποθεματικό Ιδιοκτητών"]
+
+
+def test_build_monthly_actual_statement_rejects_annual_model_and_empty_period() -> None:
+    building_de = _building(billing_model="annual_budget_advance")
+    apts = [ApartmentRecord(id=1, organization_id=10, building_id=1, name="Α1", general_mills=Decimal("100"))]
+
+    with pytest.raises(EngineValidationError, match="monthly_actual"):
+        build_monthly_actual_statement(building_de, apts, [], [], year=2026, month=1)
+
+    building_gr = _building(billing_model="monthly_actual")
+    empty_res = build_monthly_actual_statement(building_gr, apts, [], [], year=2026, month=1)
+    assert empty_res.statement.total_amount == Decimal("0.00")
+    assert empty_res.bill_lines == ()
+
+
+# ---------------------------------------------------------------------------
+# 4. reconcile_annual_budget_advance (DE/FR/US)
+# ---------------------------------------------------------------------------
+
+
+def test_reconcile_annual_budget_advance_with_bills_and_verification_guard() -> None:
+    building = _building(billing_model="annual_budget_advance", base_currency="EUR")
+    de_style_config = CountryRegistry.resolve(
+        "GR",
+        building_overrides={
+            "billing_model": "annual_budget_advance",
+            "default_allocation_method": "per_sqm",
+            "closed_unit_owner_pct": "100.00",
+        },
+    )
+    apts = [
+        ApartmentRecord(id=1, organization_id=10, building_id=1, name="W1", sqm=Decimal("50")),
+        ApartmentRecord(id=2, organization_id=10, building_id=1, name="W2", sqm=Decimal("100")),
+        ApartmentRecord(id=3, organization_id=10, building_id=1, name="W3", sqm=Decimal("50")),
+    ]
+    # W1 & W2 open all year, W3 open Jan-Jun and closed Jul-Dec
+    leases = [
+        LeaseRecord(id=1, organization_id=10, apartment_id=1, tenant_name="T1", start_date=date(2025, 1, 1)),
+        LeaseRecord(id=2, organization_id=10, apartment_id=2, tenant_name="T2", start_date=date(2025, 1, 1)),
+        LeaseRecord(
+            id=3,
+            organization_id=10,
+            apartment_id=3,
+            tenant_name="T3",
+            start_date=date(2025, 1, 1),
+            end_date=date(2026, 6, 15),
+        ),
+    ]
+    # Total sqm = 200 -> W1=25%, W2=50%, W3=25%
+    actual_bills = [
+        ExpenseBillRecord(
+            id=1,
+            organization_id=10,
+            building_id=1,
+            title="H1 Operating Costs",
+            billing_year=2026,
+            billing_month=3,
+            bill_date=date(2026, 3, 20),
+            amount_base=Decimal("2000.00"),  # W1=500, W2=1000, W3(open)=500 tenant
+        ),
+        ExpenseBillRecord(
+            id=2,
+            organization_id=10,
+            building_id=1,
+            title="H2 Operating Costs",
+            billing_year=2026,
+            billing_month=9,
+            bill_date=date(2026, 9, 20),
+            amount_base=Decimal("2000.00"),  # W1=500, W2=1000, W3(closed)=500 owner
+        ),
+        # Specific bill excluded from annual budget reconciliation
+        ExpenseBillRecord(
+            id=3,
+            organization_id=10,
+            building_id=1,
+            apartment_id=1,
+            title="Private Repair",
+            include_in_monthly_sheet=False,
+            track_settlement=True,
+            billing_year=2026,
+            billing_month=5,
+            bill_date=date(2026, 5, 10),
+            amount_base=Decimal("500.00"),
+        ),
+    ]
+    # Actuals: W1=1000, W2=2000, W3=500 tenant + 500 owner
+    advances = [
+        # W1 paid 12 * 75 = 900 -> owes +100.00 (charge_due)
+        *[
+            BudgetAdvanceEntry(apartment_id=1, period_year=2026, period_month=m, amount=Decimal("75.00"))
+            for m in range(1, 13)
+        ],
+        # Plus unverified advance for W1 that MUST NOT be credited
+        BudgetAdvanceEntry(
+            apartment_id=1,
+            period_year=2026,
+            period_month=12,
+            amount=Decimal("250.00"),
+            verification_status="pending_review",
+        ),
+        # W2 paid 12 * 200 = 2400 -> refund -400.00 (refund_credit)
+        *[
+            BudgetAdvanceEntry(apartment_id=2, period_year=2026, period_month=m, amount=Decimal("200.00"))
+            for m in range(1, 13)
+        ],
+        # W3 tenant paid 500.01 (0.01 dust -> settled!), owner paid 400.00 (owes +100.00)
+        BudgetAdvanceEntry(
+            apartment_id=3,
+            period_year=2026,
+            period_month=1,
+            amount=Decimal("500.01"),
+            payer_responsibility="tenant",
+        ),
+        BudgetAdvanceEntry(
+            apartment_id=3,
+            period_year=2026,
+            period_month=7,
+            amount=Decimal("400.00"),
+            payer_responsibility="owner",
+        ),
+        # Out-of-year advance (2025) ignored
+        BudgetAdvanceEntry(
+            apartment_id=1,
+            period_year=2025,
+            period_month=12,
+            amount=Decimal("999.00"),
+        ),
+    ]
+
+    rec = reconcile_annual_budget_advance(
+        building,
+        apts,
+        2026,
+        advances,
+        actual_bills=actual_bills,
+        leases=leases,
+        country_config=de_style_config,
+        advance_installments=12,
+    )
+
+    assert rec.billing_model == "annual_budget_advance"
+    assert rec.total_actual == Decimal("4000.00")
+    assert rec.total_advances == Decimal("4200.01")
+    assert rec.ignored_unverified_advances == Decimal("250.00")
+
+    by_apt = rec.by_apartment()
+
+    # W1: 1000 - 900 = +100.00
+    assert by_apt[1].actual_total == Decimal("1000.00")
+    assert by_apt[1].advances_total == Decimal("900.00")
+    assert by_apt[1].net_settlement == Decimal("100.00")
+    assert by_apt[1].settlement_direction == "charge_due"
+    assert by_apt[1].suggested_periodic_advance == Decimal("83.33")
+
+    # W2: 2000 - 2400 = -400.00
+    assert by_apt[2].net_settlement == Decimal("-400.00")
+    assert by_apt[2].settlement_direction == "refund_credit"
+    assert by_apt[2].suggested_periodic_advance == Decimal("166.67")
+
+    # W3: tenant 500 - 500.01 = 0.00 (dust); owner 500 - 400 = +100.00
+    assert by_apt[3].tenant_net_settlement == Decimal("0.00")
+    assert by_apt[3].owner_net_settlement == Decimal("100.00")
+    assert by_apt[3].net_settlement == Decimal("99.99")
+    assert by_apt[3].settlement_direction == "charge_due"
+
+    assert rec.total_charge_due == Decimal("199.99")
+    assert rec.total_refund_credit == Decimal("400.00")
+
+
+def test_reconcile_annual_budget_advance_direct_mapping_and_validation() -> None:
+    building_us = _building(billing_model="annual_budget_advance", base_currency="USD")
+    apts = [
+        ApartmentRecord(id=1, organization_id=10, building_id=1, name="1A"),
+        ApartmentRecord(id=2, organization_id=10, building_id=1, name="1B"),
+    ]
+
+    rec = reconcile_annual_budget_advance(
+        building_us,
+        apts,
+        2026,
+        advances={1: Decimal("1200.00"), 2: Decimal("1200.01")},
+        actual_charges_by_apartment={1: Decimal("1200.01"), 2: Decimal("1050.00")},
+    )
+    by_apt = rec.by_apartment()
+    # 1200.01 - 1200.00 = 0.01 -> dust zeroed to 0.00 ("settled")
+    assert by_apt[1].net_settlement == Decimal("0.00")
+    assert by_apt[1].settlement_direction == "settled"
+    # 1050.00 - 1200.01 = -150.01 ("refund_credit")
+    assert by_apt[2].net_settlement == Decimal("-150.01")
+    assert by_apt[2].settlement_direction == "refund_credit"
+
+    # Wrong billing_model -> error
+    with pytest.raises(EngineValidationError, match="annual_budget_advance"):
+        reconcile_annual_budget_advance(
+            _building(billing_model="monthly_actual"),
+            apts,
+            2026,
+            advances={1: Decimal("100")},
+        )
+
+    # Supplying both actual_bills and actual_charges_by_apartment -> error
+    with pytest.raises(EngineValidationError, match="not both"):
+        reconcile_annual_budget_advance(
+            building_us,
+            apts,
+            2026,
+            advances={1: Decimal("100")},
+            actual_bills=[
+                ExpenseBillRecord(
+                    organization_id=10,
+                    building_id=1,
+                    title="Bill",
+                    billing_year=2026,
+                    billing_month=1,
+                    bill_date=date(2026, 1, 5),
+                    amount_base=Decimal("100.00"),
+                )
+            ],
+            actual_charges_by_apartment={1: Decimal("100.00")},
+        )
+
+
+# ---------------------------------------------------------------------------
+# 5. Edge cases & purity check (zero framework / DB imports)
+# ---------------------------------------------------------------------------
+
+
+def test_validate_expense_bill_default_ref_and_reminder_boundaries() -> None:
+    next_year = date.today().year + 1
+    future_no_date = ExpenseBillRecord(
+        organization_id=10,
+        building_id=1,
+        title="Αποθεματικό Επόμενου Έτους",
+        billing_year=next_year,
+        billing_month=6,
+        bill_date=None,
+        due_date=date(next_year, 6, 30),
+        reminder_start_date=date(next_year, 5, 31),
+        amount_base=Decimal("100.00"),
+    )
+    res_default = validate_expense_bill(future_no_date)
+    assert res_default.is_future_period is True
+    assert res_default.is_reminder_active is False
+
+    # Future period with bill_date=None and reminder_start_date in preceding month
+    assert validate_expense_bill(future_no_date, date(next_year, 5, 31)).is_reminder_active is True
+    assert validate_expense_bill(future_no_date, date(next_year, 5, 30)).is_reminder_active is False
+
+    # Current period with bill_date set and reminder_start_date == due_date == period_end
+    current_bill = ExpenseBillRecord(
+        organization_id=10,
+        building_id=1,
+        title="Εξόφληση Τρέχοντος Μήνα",
+        billing_year=next_year,
+        billing_month=6,
+        bill_date=date(next_year, 6, 1),
+        due_date=date(next_year, 6, 30),
+        reminder_start_date=date(next_year, 6, 30),
+        amount_base=Decimal("100.00"),
+    )
+    assert validate_expense_bill(current_bill, date(next_year, 6, 30)).is_reminder_active is True
+    assert validate_expense_bill(current_bill, date(next_year, 6, 29)).is_reminder_active is False
+
+    # Passing datetime instead of date raises clean EngineValidationError
+    from datetime import datetime
+
+    with pytest.raises(EngineValidationError, match="reference_date"):
+        validate_expense_bill(future_no_date, datetime(next_year, 1, 1, 12, 0))
+
+
+def test_recurring_phase_alignment_and_org_isolation() -> None:
+    ref = date(2026, 3, 15)
+    template = RecurringExpenseTemplate(
+        organization_id=10,
+        building_id=1,
+        title="Τριμηνιαία Συντήρηση",
+        amount_base=Decimal("90.00"),
+        start_year=2026,
+        start_month=1,
+        interval_months=3,  # Phase grid: Jan, Apr, Jul, Oct
+        end_year=2026,
+        end_month=11,
+        due_day=20,
+    )
+    # Unrelated org's bill in 2026-04 must NOT suppress generation for org 10
+    other_org_bill = ExpenseBillRecord(
+        organization_id=99,
+        building_id=1,
+        title="Τριμηνιαία Συντήρηση",
+        billing_year=2026,
+        billing_month=4,
+        bill_date=None,
+        amount_base=Decimal("90.00"),
+    )
+    generated = generate_recurring_expenses(
+        template,
+        from_year=2026,
+        from_month=3,
+        to_year=2026,
+        to_month=10,
+        reference_date=ref,
+        existing_bills=[other_org_bill],
+    )
+    assert [(b.billing_year, b.billing_month) for b in generated] == [
+        (2026, 4),
+        (2026, 7),
+        (2026, 10),
+    ]
+
+    # Requested range after template.end -> empty
+    assert (
+        generate_recurring_expenses(
+            template,
+            from_year=2026,
+            from_month=12,
+            to_year=2027,
+            to_month=3,
+            reference_date=ref,
+        )
+        == ()
+    )
+
+
+def test_build_monthly_actual_statement_per_sqm_without_profiles() -> None:
+    building = _building(billing_model="monthly_actual")
+    config = CountryRegistry.resolve(
+        "GR",
+        building_overrides={"default_allocation_method": "per_sqm"},
+    )
+    apts = [
+        ApartmentRecord(id=1, organization_id=10, building_id=1, name="Α1", sqm=Decimal("50")),
+        ApartmentRecord(id=2, organization_id=10, building_id=1, name="Α2", sqm=Decimal("100")),
+    ]
+    leases = [
+        LeaseRecord(id=1, organization_id=10, apartment_id=1, tenant_name="T1", start_date=date(2025, 1, 1)),
+        LeaseRecord(id=2, organization_id=10, apartment_id=2, tenant_name="T2", start_date=date(2025, 1, 1)),
+    ]
+    bills = [
+        ExpenseBillRecord(
+            id=1,
+            organization_id=10,
+            building_id=1,
+            title="Κοινόχρηστα per sqm",
+            category="general",
+            include_in_monthly_sheet=True,
+            billing_year=2026,
+            billing_month=2,
+            bill_date=date(2026, 2, 10),
+            amount_base=Decimal("300.00"),
+        )
+    ]
+    res = build_monthly_actual_statement(
+        building,
+        apts,
+        leases,
+        bills,
+        year=2026,
+        month=2,
+        profiles=None,
+        country_config=config,
+    )
+    by_apt = res.by_apartment()
+    assert by_apt[1].total_tenant_charge == Decimal("100.00")
+    assert by_apt[2].total_tenant_charge == Decimal("200.00")
+    assert by_apt[1].visible_lines[0].allocation_method == "per_sqm"
+
+
+def test_reconcile_annual_budget_custom_fiscal_year_and_payment_dates() -> None:
+    building = _building(billing_model="annual_budget_advance", base_currency="GBP")
+    apts = [
+        ApartmentRecord(id=1, organization_id=10, building_id=1, name="Flat 1", sqm=Decimal("60")),
+        ApartmentRecord(id=2, organization_id=10, building_id=1, name="Flat 2", sqm=Decimal("40")),
+    ]
+    leases = [
+        LeaseRecord(id=1, organization_id=10, apartment_id=1, tenant_name="A", start_date=date(2025, 1, 1)),
+        LeaseRecord(id=2, organization_id=10, apartment_id=2, tenant_name="B", start_date=date(2025, 1, 1)),
+    ]
+    fiscal_start = date(2026, 4, 6)
+    fiscal_end = date(2027, 4, 5)
+    bills = [
+        # Inside 2026-04..2027-04 fiscal window
+        ExpenseBillRecord(
+            id=1,
+            organization_id=10,
+            building_id=1,
+            title="Summer Maintenance",
+            billing_year=2026,
+            billing_month=8,
+            bill_date=date(2026, 8, 5),
+            amount_base=Decimal("500.00"),
+        ),
+        ExpenseBillRecord(
+            id=2,
+            organization_id=10,
+            building_id=1,
+            title="Winter Heating",
+            billing_year=2027,
+            billing_month=2,
+            bill_date=date(2027, 2, 5),
+            amount_base=Decimal("500.00"),
+        ),
+        # Outside window (2026-03 and 2027-05)
+        ExpenseBillRecord(
+            id=3,
+            organization_id=10,
+            building_id=1,
+            title="Prior Year",
+            billing_year=2026,
+            billing_month=3,
+            bill_date=date(2026, 3, 20),
+            amount_base=Decimal("999.00"),
+        ),
+        ExpenseBillRecord(
+            id=4,
+            organization_id=10,
+            building_id=1,
+            title="Next Year",
+            billing_year=2027,
+            billing_month=5,
+            bill_date=date(2027, 5, 1),
+            amount_base=Decimal("888.00"),
+        ),
+    ]
+    # Advances identified strictly via payment_date (period_year/month=None)
+    advances = [
+        BudgetAdvanceEntry(apartment_id=1, amount=Decimal("650.00"), payment_date=date(2026, 10, 1)),
+        BudgetAdvanceEntry(apartment_id=2, amount=Decimal("300.00"), payment_date=date(2027, 3, 1)),
+        # Prior payment outside custom fiscal dates ignored
+        BudgetAdvanceEntry(apartment_id=2, amount=Decimal("500.00"), payment_date=date(2026, 4, 5)),
+    ]
+    config = CountryRegistry.resolve(
+        "GR",
+        building_overrides={
+            "billing_model": "annual_budget_advance",
+            "default_allocation_method": "per_sqm",
+            "base_currency": "GBP",
+        },
+    )
+    rec = reconcile_annual_budget_advance(
+        building,
+        apts,
+        2026,
+        advances,
+        actual_bills=bills,
+        leases=leases,
+        country_config=config,
+        period_start=fiscal_start,
+        period_end=fiscal_end,
+    )
+    by_apt = rec.by_apartment()
+    assert rec.total_actual == Decimal("1000.00")
+    assert rec.total_advances == Decimal("950.00")
+    assert by_apt[1].net_settlement == Decimal("-50.00")  # 600 - 650
+    assert by_apt[2].net_settlement == Decimal("100.00")  # 400 - 300
+
+
+def test_billing_cycle_engine_has_zero_framework_imports() -> None:
+    forbidden = ("sqlalchemy", "fastapi", "app.repositories", "app.iam", "app.db")
+    modules = (
+        "app/engines/_billing_rules.py",
+        "app/engines/_billing_recurring.py",
+        "app/engines/_billing_annual.py",
+        "app/engines/billing_cycle_engine.py",
+        "app/engines/__init__.py",
+    )
+    for rel_path in modules:
+        src = Path(rel_path).read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not alias.name.startswith(forbidden), f"{rel_path}: {alias.name}"
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                assert not node.module.startswith(forbidden), f"{rel_path}: {node.module}"

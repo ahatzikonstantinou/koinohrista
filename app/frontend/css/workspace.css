@@ -1,0 +1,584 @@
+/* Koinohrista v2 Design System — Main Workspace Shell Stylesheet
+ * Pure CSS3 (Zero Frameworks, rem-scaled, CSS Logical Properties / RTL-ready)
+ * Depends on: tokens.css, base.css
+ */
+
+/* --------------------------------------------------------------------------
+   1. Sticky Top Bar & Global Period Selector
+   -------------------------------------------------------------------------- */
+.topbar {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 30;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  min-block-size: var(--topbar-height);
+  padding-block: var(--space-2);
+  padding-inline: var(--space-4);
+  background-color: var(--bg-surface);
+  border-block-end: var(--border-width) solid var(--border-color);
+  box-shadow: var(--shadow-sm);
+}
+
+.topbar-brand {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  font-weight: 700;
+  font-size: var(--text-lg);
+}
+
+.topbar-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--touch-gap-min);
+}
+
+.period-selector {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.period-selector select {
+  inline-size: auto;
+  min-inline-size: 7.5rem;
+}
+
+/* --------------------------------------------------------------------------
+   2. Responsive Shell Grid (Desktop Sidebar vs Mobile Bottom Nav + FAB)
+   -------------------------------------------------------------------------- */
+.workspace-layout {
+  display: grid;
+  grid-template-columns: 1fr;
+  min-block-size: calc(100dvh - var(--topbar-height));
+}
+
+.sidebar {
+  display: none;
+  background-color: var(--bg-surface);
+  border-inline-end: var(--border-width) solid var(--border-color);
+  padding-block: var(--space-4);
+  padding-inline: var(--space-3);
+}
+
+.sidebar-nav {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.nav-item {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-block-size: var(--touch-target-min);
+  padding-block: var(--space-2);
+  padding-inline: var(--space-3);
+  border-radius: var(--radius-md);
+  color: var(--text-secondary);
+  font-weight: 600;
+  text-decoration: none;
+  border: var(--border-width) solid transparent;
+  background: transparent;
+  cursor: pointer;
+  inline-size: 100%;
+  text-align: start;
+}
+
+.nav-item:hover {
+  background-color: var(--bg-surface-subtle);
+  color: var(--text-primary);
+}
+
+.nav-item[aria-current="page"] {
+  background-color: var(--color-primary-subtle);
+  color: var(--color-primary);
+  border-color: var(--color-primary);
+}
+
+.workspace-main {
+  padding-block-start: var(--space-5);
+  padding-block-end: calc(var(--touch-target-min) + var(--space-8));
+  padding-inline: var(--space-4);
+  max-inline-size: 80rem;
+  inline-size: 100%;
+  margin-inline: auto;
+}
+
+.mobile-nav {
+  position: fixed;
+  inset-block-end: 0;
+  inset-inline: 0;
+  z-index: 25;
+  display: flex;
+  align-items: center;
+  justify-content: space-around;
+  gap: var(--space-1);
+  padding-block: var(--space-2);
+  padding-inline: var(--space-2);
+  background-color: var(--bg-surface);
+  border-block-start: var(--border-width) solid var(--border-color);
+  box-shadow: var(--shadow-md);
+}
+
+.mobile-nav-item {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-block-size: var(--touch-target-min);
+  min-inline-size: var(--touch-target-min);
+  padding-inline: var(--space-2);
+  border-radius: var(--radius-md);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: transparent;
+  border: none;
+  cursor: pointer;
+}
+
+.mobile-nav-item[aria-current="page"] {
+  color: var(--color-primary);
+  background-color: var(--color-primary-subtle);
+}
+
+.fab-quick-action {
+  position: fixed;
+  inset-block-end: calc(var(--touch-target-min) + var(--space-6));
+  inset-inline-end: var(--space-4);
+  z-index: 26;
+  min-block-size: 3.5rem;
+  min-inline-size: 3.5rem;
+  border-radius: var(--radius-full);
+  background-color: var(--color-primary);
+  color: var(--color-primary-text);
+  border: none;
+  box-shadow: var(--shadow-md);
+  font-size: var(--text-xl);
+  font-weight: 700;
+  cursor: pointer;
+}
+
+@media (min-width: 64rem) {
+  .workspace-layout {
+    grid-template-columns: 16rem 1fr;
+  }
+
+  .sidebar {
+    display: block;
+  }
+
+  .workspace-main {
+    padding-block-end: var(--space-8);
+    padding-inline: var(--space-6);
+  }
+
+  .mobile-nav,
+  .fab-quick-action {
+    display: none;
+  }
+}
+
+/* --------------------------------------------------------------------------
+   3. Adaptive Density Toggle, Bento Grid & Unit Cards (1-4)
+   -------------------------------------------------------------------------- */
+.view-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-block-end: var(--space-5);
+}
+
+.toolbar-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--touch-gap-min);
+}
+
+.toolbar-filters select,
+.toolbar-filters input[type="search"] {
+  inline-size: auto;
+  min-inline-size: 11rem;
+}
+
+.checkbox-field {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-block-size: var(--touch-target-min);
+  padding-inline: var(--space-3);
+  border: var(--border-width) solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background-color: var(--bg-surface);
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.checkbox-field input[type="checkbox"] {
+  inline-size: 1.25rem;
+  block-size: 1.25rem;
+  min-inline-size: 1.25rem;
+  min-block-size: 1.25rem;
+  margin: 0;
+  accent-color: var(--color-primary);
+}
+
+.summary-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
+  gap: var(--space-3);
+}
+
+.summary-metric {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  background-color: var(--bg-surface-subtle);
+}
+
+.empty-state-card {
+  text-align: center;
+  padding-block: var(--space-8);
+}
+
+.density-toggle {
+  display: inline-flex;
+  border: var(--border-width) solid var(--border-strong);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  background-color: var(--bg-surface);
+}
+
+.density-toggle button {
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  padding-inline: var(--space-4);
+  min-block-size: var(--touch-target-min);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.density-toggle button[aria-pressed="true"] {
+  background-color: var(--color-primary);
+  color: var(--color-primary-text);
+}
+
+.bento-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(17.5rem, 1fr));
+  gap: var(--space-4);
+}
+
+.kpi-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.kpi-value {
+  font-size: var(--text-2xl);
+  font-weight: 700;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.unit-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.unit-card-section {
+  border-block-start: var(--border-width) solid var(--border-color);
+  padding-block-start: var(--space-3);
+}
+
+.bill-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding-block: var(--space-2);
+  border-block-end: var(--border-width) solid var(--border-color);
+}
+
+.bill-row:last-child {
+  border-block-end: none;
+}
+
+/* --------------------------------------------------------------------------
+   4. Compact Data Grid & Table-to-Card Mobile Pattern (< 768px)
+   -------------------------------------------------------------------------- */
+.data-table-wrap {
+  background-color: var(--bg-surface);
+  border: var(--border-width) solid var(--border-color);
+  border-radius: var(--radius-lg);
+  overflow-x: auto;
+}
+
+.data-table {
+  inline-size: 100%;
+  border-collapse: collapse;
+  text-align: start;
+}
+
+.data-table th,
+.data-table td {
+  padding-block: var(--space-3);
+  padding-inline: var(--space-4);
+  border-block-end: var(--border-width) solid var(--border-color);
+  vertical-align: middle;
+}
+
+.data-table th {
+  background-color: var(--bg-surface-subtle);
+  font-size: var(--text-sm);
+  font-weight: 700;
+  color: var(--text-secondary);
+}
+
+.data-table tbody tr:hover {
+  background-color: var(--bg-surface-subtle);
+}
+
+@media (max-width: 47.9375rem) {
+  .data-table-wrap {
+    border: none;
+    background-color: transparent;
+  }
+
+  .data-table thead {
+    display: none;
+  }
+
+  .data-table,
+  .data-table tbody,
+  .data-table tr,
+  .data-table td {
+    display: block;
+    inline-size: 100%;
+  }
+
+  .data-table tr {
+    background-color: var(--bg-surface);
+    border: var(--border-width) solid var(--border-color);
+    border-radius: var(--radius-lg);
+    padding: var(--space-3);
+    margin-block-end: var(--space-3);
+  }
+
+  .data-table td {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--space-3);
+    padding-block: var(--space-2);
+    padding-inline: 0;
+  }
+
+  .data-table td[data-label]::before {
+    content: attr(data-label);
+    flex-shrink: 0;
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+
+  .data-table td > .stack,
+  .data-table td > .cluster {
+    min-inline-size: 0;
+    align-items: flex-end;
+    justify-content: flex-end;
+    text-align: end;
+  }
+
+  .data-table td:last-child {
+    border-block-end: none;
+  }
+}
+
+/* --------------------------------------------------------------------------
+   5. Heating Oil Bidirectional What-If Calculator
+   -------------------------------------------------------------------------- */
+.oil-calculator-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+  gap: var(--space-4);
+  align-items: end;
+}
+
+.oil-output {
+  display: inline-flex;
+  align-items: center;
+  min-block-size: var(--touch-target-min);
+  padding-inline: var(--space-3);
+  border-radius: var(--radius-md);
+  background-color: var(--bg-surface-subtle);
+  font-family: var(--font-mono);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+/* --------------------------------------------------------------------------
+   6. 8s Delayed-Commit Undo Toast Bar
+   -------------------------------------------------------------------------- */
+.toast-stack {
+  position: fixed;
+  inset-block-end: calc(var(--touch-target-min) + var(--space-5));
+  inset-inline: var(--space-4);
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  pointer-events: none;
+}
+
+@media (min-width: 64rem) {
+  .toast-stack {
+    inset-block-end: var(--space-5);
+    inset-inline-start: auto;
+    inset-inline-end: var(--space-5);
+    max-inline-size: 28rem;
+  }
+}
+
+.undo-toast {
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding-block: var(--space-3);
+  padding-inline: var(--space-4);
+  border-radius: var(--radius-lg);
+  background-color: var(--text-primary);
+  color: var(--bg-surface);
+  box-shadow: var(--shadow-md);
+}
+
+.undo-toast-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.undo-toast-progress {
+  block-size: 0.25rem;
+  border-radius: var(--radius-full);
+  background-color: var(--color-primary);
+  transform-origin: inline-start;
+}
+
+/* --------------------------------------------------------------------------
+   7. Bill Ingestion Dropzone & 1-to-N Split Review Drawer
+   -------------------------------------------------------------------------- */
+.ingestion-dropzone {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-3);
+  padding-block: var(--space-6);
+  padding-inline: var(--space-4);
+  border: 0.125rem dashed var(--border-strong);
+  border-radius: var(--radius-lg);
+  background-color: var(--bg-surface-subtle);
+  text-align: center;
+  transition: border-color var(--transition-fast), background-color var(--transition-fast);
+}
+
+.ingestion-dropzone[data-drag-active="true"] {
+  border-color: var(--color-primary);
+  background-color: var(--color-primary-subtle);
+}
+
+dialog.dialog-drawer.ingestion-drawer {
+  inline-size: min(40rem, 100vw);
+}
+
+.ingestion-warnings-list:empty {
+  display: none;
+}
+
+.ingestion-warnings-list .alert {
+  margin-block-end: 0;
+}
+
+.ingestion-split-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.ingestion-split-header h3 {
+  margin-block-end: 0;
+}
+
+.ingestion-sum-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding-block: var(--space-2);
+  padding-inline: var(--space-3);
+  border: var(--border-width) solid var(--border-color);
+  border-radius: var(--radius-md);
+  background-color: var(--bg-surface-subtle);
+}
+
+.ingestion-split-line {
+  padding: var(--space-4);
+  border: var(--border-width) solid var(--border-color);
+  border-radius: var(--radius-md);
+  background-color: var(--bg-surface-subtle);
+}
+
+.ingestion-split-line-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.ingestion-split-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+  gap: var(--space-3);
+}
+
+.ingestion-split-grid .field {
+  margin-block-end: 0;
+}
+
+.supply-masked-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.supply-modal-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
+  gap: var(--space-3);
+}
+
+.supply-modal-grid .field {
+  margin-block-end: 0;
+}

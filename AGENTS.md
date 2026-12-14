@@ -14,7 +14,7 @@
 ## 2. Τεχνολογική Στοίβα & Απαγορεύσεις Εξαρτήσεων
 
 ### 2.1 Frontend (Αυστηρά Vanilla Web Standards)
-* **Επιτρέπονται ΜΟΝΟ:** Καθαρή **HTML5**, **CSS3** και **Vanilla JavaScript (ES6+ Modules)**.
+* **Επιτρέπονται ΜΟΝΟ:** Καθαρή **HTML5** (αξιοποίηση native `<dialog>`, `<details>`, `popover`), **CSS3** (`tokens.css`, `rem` scaling, CSS Logical Properties) και **Vanilla JavaScript (ES6+ Modules)**.
 * **ΑΠΑΓΟΡΕΥΟΝΤΑΙ ΑΥΣΤΗΡΑ:**
   - Οποιοδήποτε JavaScript SPA/UI framework ή βιβλιοθήκη: **React, Angular, Vue, Svelte, Solid, Preact, Alpine.js, HTMX, jQuery**.
   - Οποιοδήποτε CSS framework: **Bootstrap, Tailwind CSS, Bulma, Material UI, Foundation**.
@@ -31,9 +31,14 @@
   - `weasyprint` (BSD) — Παραγωγή PDF από HTML/CSS.
   - `openpyxl` (MIT), `odfpy` (Apache 2.0), `xlrd` (BSD) — Ανάγνωση αρχείων `.xlsx`, `.ods`, `.xls` για το migration tool.
   - `python-multipart` (Apache 2.0) — Υποστήριξη upload αρχείων στο FastAPI.
+  - `alembic` (MIT) — DB-agnostic migrations (`render_as_batch=True`).
+  - `argon2-cffi` (MIT), `cryptography` (BSD/Apache 2.0), `pyotp` (MIT) — Ασφάλεια IAM, κρυπτογράφηση IBAN/ΑΦΜ & 2FA.
+  - `httpx` (BSD), `PyJWT` (MIT) — Υποστήριξη Open Banking PSD2 & OIDC.
+  - `pypdf` (BSD) — Pure-Python ανάγνωση text-based PDFs (Tier 1 Bill Ingestion).
 
 ### 2.3 Βάση Δεδομένων
-* **SQLite 3** (ενσωματωμένη στην Python standard library `sqlite3`), σε λειτουργία `WAL` (`PRAGMA journal_mode=WAL;`) και με ενεργοποιημένα ξένα κλειδιά (`PRAGMA foreign_keys=ON;`).
+* **DB-Agnostic SQLAlchemy 2.0 + Alembic** (`render_as_batch=True`) μέσω `DATABASE_URL`.
+* Σε Dev/RPi4 χρησιμοποιείται **SQLite 3** (`PRAGMA journal_mode=WAL;`, `PRAGMA foreign_keys=ON;` μόνο όταν `dialect.name == "sqlite"`). Απαγορεύονται raw SQLite-specific queries στην επιχειρησιακή λογική.
 
 ---
 
@@ -63,13 +68,14 @@
 - **Πρώτα το `ARCHITECTURE.md`:** Να διαβάζεται πάντα πρώτα ο χάρτης `ARCHITECTURE.md` πριν από οποιαδήποτε αναζήτηση στον κώδικα.
 - **Στοχευμένη Ανάγνωση:** Να μην διαβάζονται ολόκληρα αρχεία 500+ γραμμών όταν αρκεί η αναζήτηση συμβόλων (symbol search) ή συγκεκριμένο εύρος γραμμών.
 - **Συγχρονισμός Full-Stack:** Όταν τροποποιείται ένα FastAPI endpoint ή ένας πίνακας SQLite, να ενημερώνονται στο ίδιο βήμα και οι αντίστοιχες κλήσεις `fetch()` στη Vanilla JS και οι επιλογείς (selectors) στην HTML.
-- **Εξαιρέσεις:** Να μην σκανάρονται ποτέ οι φάκελοι `.venv/`, `__pycache__/`, `.git/` ή τα binary αρχεία `.sqlite`.
+- **Εξαιρέσεις:** Να μην σκανάρονται ποτέ οι φάκελοι `.venv/`, `__pycache__/`, `.git/`, `docs/legacy/` ή τα binary αρχεία `.sqlite`.
 - **Για επιχειρησιακούς κανόνες και μαθηματικούς τύπους** συμβουλεύσου πρώτα το ARCHITECTURE.md για να δεις σε ποιο κεφάλαιο 01_*.md–06_*.md βρίσκονται"
 - **Υποχρεωτική Ενημέρωση `PROGRESS.md`:** Στο τέλος κάθε ολοκληρωμένου βήματος, να ενημερώνεται υποχρεωτικά το `PROGRESS.md` (τσεκάροντας τα ολοκληρωμένα tasks `[x]`, καταγράφοντας τα τροποποιημένα αρχεία και το ακριβές σημείο εκκίνησης για το επόμενο βήμα), ώστε κάθε νέο chat να συνεχίζει αυτόνομα.
 
 ---
 
 ## Κανόνες εργασίας
+- **Μηδενικό Technical Debt & Clean-Slate Σχεδίαση (Zero Backward Compatibility):** Απαγορεύεται ρητά η διατήρηση backward compatibility με κώδικα, βάση δεδομένων, tests ή σχεδίαση της προηγούμενης εφαρμογής (v1). Κάθε απόφαση σχεδίασης και υλοποίησης πρέπει να στοχεύει σε **απολύτως καθαρή αρχιτεκτονική χωρίς technical debt**, ακόμα κι αν απαιτείται ολική αντικατάσταση ή διαγραφή υπαρχόντων αρχείων, πινάκων, tests ή προηγούμενων συμβάσεων.
 - **Υποχρεωτική Ενημέρωση `ARCHITECTURE.md`:** Να ενημερώνεται το ARCHITECTURE.md όποτε προστίθενται, διαγράφονται ή μετονομάζονται αρχεία, πίνακες ή API endpoints"
 - **Αρχειοθέτηση Πλάνων:** Κάθε φορά που δημιουργείται ένα νέο πλάνο εργασιών στο `PROGRESS.md`, να αποθηκεύεται αυτόματα και ένα αμετάβλητο αντίγραφο ιστορικού στον φάκελο `docs/plans/` (π.χ. `docs/plans/PROGRESS_YYYYMMDD_<θέμα>.md`), ο οποίος εξαιρείται από το αυτόματο scan.
 
@@ -78,7 +84,7 @@
 ## Κανόνες Μεγέθους & Διάσπασης Αρχείων (Cohesion vs Fragmentation)
 - **Soft Limit (~400–500 γραμμές):** Κάθε ενεργό αρχείο λογικής (`.py` router/service/engine ή `.js` view) πρέπει να στοχεύει κάτω από ~450 γραμμές. Αν ξεπεράσει τις ~500 γραμμές, αξιολογείται διάσπαση με βάση τη λειτουργική συνοχή (cohesion).
 - **Εξαιρέσεις (Μη Διάσπαση για Γραμμές):** Δηλωτικά/συγκεντρωτικά αρχεία χωρίς πολύπλοκη διακλαδωμένη λογική — όπως `models.py`, `schemas.py`, `export.py`, `style.css` και τα λεξικά `locales/*.json` — **δεν** διασπώνται τεχνητά μόνο λόγω μεγέθους.
-- **Μονόδρομο DAG & Facade Re-exports:** Όταν ένα module διασπάται σε πακέτο ή υπο-modules, οι εξαρτήσεις πρέπει να σχηματίζουν μονόδρομο γράφο (χωρίς circular imports) και το κεντρικό entry module να διατηρεί re-exports για συμβατότητα των υπαρχόντων imports.
+- **Μονόδρομο DAG & Καθαρό Δημόσιο API (`__init__.py`):** Όταν ένα module διασπάται σε πακέτο ή υπο-modules, οι εξαρτήσεις πρέπει να σχηματίζουν μονόδρομο γράφο (χωρίς circular imports) και το `__init__.py` να εκθέτει ένα καθαρό δημόσιο API του πακέτου (χωρίς legacy compatibility shims).
 - **Αποφυγή Micro-fragmentation:** Προτιμώνται 2–4 συνεκτικά modules ανά domain αντί για πολλά μικρά αρχεία (< 80 γραμμές) που αυξάνουν το κόστος πλοήγησης.
 
 ---
@@ -93,7 +99,7 @@
 ## Testing Rules (Strict)
 - **Python Executable:** ALWAYS run pytest using `python3.10.exe -m pytest -v` (NEVER `python -m pytest` or bare `pytest`).
 - **Per-Step Testing:** At the end of each `/step`, DO NOT run the entire test suite during multi-step refactors. Instead:
-  1. Update existing tests ONLY for the modules modified in the current step.
+  1. Update or cleanly replace tests ONLY for the modules modified in the current step (never keep legacy tests or compatibility hacks).
   2. Write new unit/integration tests covering any new endpoints, schemas, or business logic created in the current step.
   3. Run ONLY the targeted test file(s) for the current step (e.g., `python3.10.exe -m pytest tests/test_<module>.py -v`) and ensure they pass before marking the step complete.
 - **Full Suite:** Run the full test suite (`python3.10.exe -m pytest -v`) only at the final step of a plan or when explicitly requested.

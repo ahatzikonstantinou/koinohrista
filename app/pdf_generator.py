@@ -1,513 +1,415 @@
-"""Jinja2/WeasyPrint PDF generation for the application's four print layouts."""
+"""Clean-slate v2 PDF & HTML document generator for receipts, notices, tables, and doorbells.
+
+Built directly on pure v2 domain records, ``app/engines/`` results,
+``app/greek_utils.py``, and ``app/i18n_loader.py`` (zero v1, SQLAlchemy, or
+FastAPI dependencies).
+"""
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
-import re
-from typing import Any, Mapping
+from typing import Any
 
-from jinja2 import Environment, FileSystemLoader, select_autoescape
+from jinja2 import FileSystemLoader, select_autoescape
+from jinja2.sandbox import SandboxedEnvironment
 
-
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-TEMPLATES_DIR = PROJECT_ROOT / "templates" / "pdf"
-
-jinja_env = Environment(
-    loader=FileSystemLoader(str(TEMPLATES_DIR)),
-    autoescape=select_autoescape(["html", "xml"]),
+from app import greek_utils
+from app._pdf_blocks import OilSettlementItem, OilTankChargeItem, build_common_context
+from app._pdf_building_docs import build_doorbell_labels, build_utilities_table_data
+from app._pdf_i18n import (
+    EN_MONTHS,
+    PDF_LABELS,
+    PLACEHOLDER_CATALOG,
+    base_lang,
+    currency_symbol,
+    format_date,
+    get_default_template_body,
+    get_placeholder_catalog,
+    render_placeholder_template,
+    sanitize_css,
+)
+from app.domain.building import (
+    ApartmentRecord,
+    BuildingRecord,
+    LeasePayerRecord,
+    LeaseRecord,
+    UnitOwnerRecord,
+)
+from app.domain.ledger import CommonChargeAssessmentRecord
+from app.engines._common import quantize_money
+from app.engines._split_ledger_payers import PayerLiabilityShare
+from app.engines.billing_cycle_engine import (
+    ApartmentMonthlyBreakdown,
+    MonthlyActualStatementResult,
+)
+from app.engines.split_ledger_engine import (
+    AssessmentReconciliationResult,
+    PeriodAssessmentsResult,
+    PeriodBalanceResult,
+    RentInstallmentResult,
+    resolve_rent_installment_label,
 )
 
-_PLACEHOLDER_RE = re.compile(r"{{\s*([A-Za-z_][A-Za-z0-9_.]*)\s*}}")
+TEMPLATES_DIR = Path(__file__).resolve().parent.parent / "templates" / "pdf"
+
+_ZERO = Decimal("0.00")
 
 
-def _decimal(value: Any) -> Decimal:
-    if value is None:
-        return Decimal("0.00")
-    if isinstance(value, Decimal):
-        return value
+class PdfRenderError(RuntimeError):
+    """Raised when PDF generation fails (e.g., missing system WeasyPrint libs)."""
+
+
+@dataclass(frozen=True, slots=True)
+class ReceiptDocumentData:
+    """Pure domain inputs required to render a v2 Receipt HTML/PDF document."""
+
+    building: BuildingRecord
+    apartment: ApartmentRecord
+    year: int
+    month: int
+    lease: LeaseRecord | None = None
+    lease_payer: LeasePayerRecord | None = None
+    unit_owner: UnitOwnerRecord | None = None
+    payer_share: PayerLiabilityShare | None = None
+    apartment_breakdown: ApartmentMonthlyBreakdown | None = None
+    assessment: CommonChargeAssessmentRecord | None = None
+    period_balance: PeriodBalanceResult | None = None
+    rent_paid_amount: Decimal | None = None
+    previous_rent_paid: Decimal = _ZERO
+    rent_installment: RentInstallmentResult | None = None
+    issue_date: date | None = None
+    lang: str = "el"
+    currency: str | None = None
+    custom_title: str | None = None
+    custom_body: str | None = None
+    custom_css: str | None = None
+    include_utilities_on_first_month: bool = False
+    oil_settlements: Sequence[OilSettlementItem] = ()
+    oil_tank_charge: OilTankChargeItem | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class NoticeDocumentData:
+    """Pure domain inputs required to render a v2 Common-Charge Notice HTML/PDF."""
+
+    building: BuildingRecord
+    apartment: ApartmentRecord
+    year: int
+    month: int
+    lease: LeaseRecord | None = None
+    lease_payer: LeasePayerRecord | None = None
+    unit_owner: UnitOwnerRecord | None = None
+    payer_share: PayerLiabilityShare | None = None
+    apartment_breakdown: ApartmentMonthlyBreakdown | None = None
+    assessment: CommonChargeAssessmentRecord | None = None
+    period_balance: PeriodBalanceResult | None = None
+    issue_date: date | None = None
+    due_date: date | None = None
+    lang: str = "el"
+    currency: str | None = None
+    custom_title: str | None = None
+    custom_body: str | None = None
+    custom_css: str | None = None
+    oil_settlements: Sequence[OilSettlementItem] = ()
+    oil_tank_charge: OilTankChargeItem | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class UtilitiesTableDocumentData:
+    """Pure domain inputs required to render a building-wide v2 Utilities Table."""
+
+    building: BuildingRecord
+    statement: MonthlyActualStatementResult
+    assessments: Sequence[CommonChargeAssessmentRecord] | PeriodAssessmentsResult = ()
+    reconciliation: AssessmentReconciliationResult | None = None
+    period_balances: Mapping[int, PeriodBalanceResult] | None = None
+    oil_purchase_balances: Mapping[int, Decimal] | None = None
+    unit_owners: Sequence[UnitOwnerRecord] = ()
+    issue_date: date | None = None
+    lang: str = "el"
+    currency: str | None = None
+    custom_title: str | None = None
+    custom_css: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DoorbellsDocumentData:
+    """Pure domain inputs required to render building doorbell nameplates."""
+
+    building: BuildingRecord
+    apartments: Sequence[ApartmentRecord]
+    leases: Sequence[LeaseRecord]
+    year: int
+    month: int
+    lang: str = "el"
+    include_inactive_apartments: bool = False
+    include_closed: bool = False
+    custom_title: str | None = None
+    custom_css: str | None = None
+
+
+def _jinja_env() -> SandboxedEnvironment:
+    return SandboxedEnvironment(
+        loader=FileSystemLoader(str(TEMPLATES_DIR)),
+        autoescape=select_autoescape(enabled_extensions=("html", "xml"), default_for_string=True),
+    )
+
+
+def _resolved_currency_symbol(
+    currency_override: str | None,
+    assessment: CommonChargeAssessmentRecord | None,
+    lease: LeaseRecord | None,
+    building: BuildingRecord,
+) -> str:
+    code = (
+        currency_override
+        or (assessment.currency if assessment is not None else None)
+        or (lease.currency if lease is not None else None)
+        or building.base_currency
+    ).upper()
+    return currency_symbol(code)
+
+
+def build_receipt_context(data: ReceiptDocumentData) -> dict[str, Any]:
+    """Build complete template context for a v2 payment receipt."""
+    base = base_lang(data.lang)
+    rent_inst = data.rent_installment
+    if rent_inst is None:
+        monthly_rent = quantize_money(data.lease.monthly_rent, decimals=2) if data.lease is not None else _ZERO
+        paid_rent = (
+            quantize_money(data.rent_paid_amount, decimals=2)
+            if data.rent_paid_amount is not None
+            else monthly_rent
+        )
+        if paid_rent > _ZERO:
+            rent_inst = resolve_rent_installment_label(
+                monthly_rent,
+                data.previous_rent_paid,
+                paid_rent,
+                lang=base,
+            )
+
+    is_first_month = (
+        data.apartment_breakdown is not None
+        and data.apartment_breakdown.occupancy.is_first_month
+    )
+    hide_utilities = (
+        not data.building.includes_utilities
+        or (is_first_month and not data.include_utilities_on_first_month and data.assessment is None)
+    )
+    ctx = build_common_context(
+        building=data.building,
+        apartment=data.apartment,
+        year=data.year,
+        month=data.month,
+        lease=data.lease,
+        lease_payer=data.lease_payer,
+        unit_owner=data.unit_owner,
+        payer_share=data.payer_share,
+        apartment_breakdown=data.apartment_breakdown,
+        assessment=data.assessment,
+        period_balance=data.period_balance,
+        issue_date=data.issue_date,
+        due_date=data.assessment.due_date if data.assessment is not None else None,
+        base=base,
+        labels=PDF_LABELS[base],
+        currency_sym=_resolved_currency_symbol(data.currency, data.assessment, data.lease, data.building),
+        currency_override=data.currency,
+        rent_installment=rent_inst,
+        hide_utilities=hide_utilities,
+        oil_settlements=data.oil_settlements,
+        oil_tank_charge=data.oil_tank_charge,
+    )
+    ctx["title"] = data.custom_title or ctx["labels"]["receipt_heading"]
+    ctx["doc_title"] = data.custom_title or ctx["labels"]["receipt_doc_title"]
+    ctx["custom_css"] = sanitize_css(data.custom_css)
+    ctx["template_body"] = render_placeholder_template(data.custom_body, ctx) if data.custom_body else None
+    return ctx
+
+
+def build_notice_context(data: NoticeDocumentData) -> dict[str, Any]:
+    """Build complete template context for a v2 common-charges notice."""
+    base = base_lang(data.lang)
+    ctx = build_common_context(
+        building=data.building,
+        apartment=data.apartment,
+        year=data.year,
+        month=data.month,
+        lease=data.lease,
+        lease_payer=data.lease_payer,
+        unit_owner=data.unit_owner,
+        payer_share=data.payer_share,
+        apartment_breakdown=data.apartment_breakdown,
+        assessment=data.assessment,
+        period_balance=data.period_balance,
+        issue_date=data.issue_date,
+        due_date=data.due_date,
+        base=base,
+        labels=PDF_LABELS[base],
+        currency_sym=_resolved_currency_symbol(data.currency, data.assessment, data.lease, data.building),
+        currency_override=data.currency,
+        rent_installment=None,
+        hide_utilities=not data.building.includes_utilities,
+        oil_settlements=data.oil_settlements,
+        oil_tank_charge=data.oil_tank_charge,
+    )
+    ctx["title"] = data.custom_title or ctx["labels"]["notice_heading"]
+    ctx["doc_title"] = data.custom_title or ctx["labels"]["notice_doc_title"]
+    ctx["custom_css"] = sanitize_css(data.custom_css)
+    ctx["template_body"] = render_placeholder_template(data.custom_body, ctx) if data.custom_body else None
+    return ctx
+
+
+def build_utilities_table_context(data: UtilitiesTableDocumentData) -> dict[str, Any]:
+    """Build complete template context for a building-wide v2 Utilities Table."""
+    base = base_lang(data.lang)
+    labels = PDF_LABELS[base]
+    year = data.statement.statement.year
+    month = data.statement.statement.month
+    currency = (
+        data.currency or data.statement.statement.currency or data.building.base_currency
+    ).upper()
+    building_display = data.building.address or data.building.name
+    month_label = greek_utils.month_name_nominative(month) if base == "el" else EN_MONTHS[month]
+    table_data = build_utilities_table_data(
+        building=data.building,
+        statement=data.statement,
+        assessments=data.assessments,
+        reconciliation=data.reconciliation,
+        period_balances=data.period_balances,
+        oil_purchase_balances=data.oil_purchase_balances,
+        unit_owners=data.unit_owners,
+        currency=currency,
+        lang=base,
+        labels=labels,
+    )
+    return {
+        "lang": base,
+        "labels": labels,
+        "currency": currency,
+        "currency_symbol": currency_symbol(currency),
+        "building_name": data.building.name,
+        "building_street": building_display,
+        "building_city": data.building.city,
+        "period_text": f"{month_label} {year}",
+        "issue_date": format_date(data.issue_date or date.today(), base),
+        "title": data.custom_title or f"{labels['utilities_table_heading']} — {building_display}",
+        "doc_title": data.custom_title or f"{labels['utilities_table_doc_title']} — {building_display}",
+        "custom_css": sanitize_css(data.custom_css),
+        **table_data,
+    }
+
+
+def build_doorbells_context(data: DoorbellsDocumentData) -> dict[str, Any]:
+    """Build complete template context for building doorbell nameplates (§2.6)."""
+    base = base_lang(data.lang)
+    labels = PDF_LABELS[base]
+    building_display = data.building.address or data.building.name
+    month_label = greek_utils.month_name_nominative(data.month) if base == "el" else EN_MONTHS[data.month]
+    entries = build_doorbell_labels(
+        apartments=data.apartments,
+        leases=data.leases,
+        year=data.year,
+        month=data.month,
+        include_inactive_apartments=data.include_inactive_apartments,
+    )
+    title = data.custom_title or f"{labels['doorbells_doc_title']} — {building_display}"
+    return {
+        "lang": base,
+        "labels": labels,
+        "doc_title": title,
+        "title": title,
+        "building_name": data.building.name,
+        "building_street": building_display,
+        "period_text": f"{month_label} {data.year}",
+        "doorbells": entries,
+        "include_closed": data.include_closed,
+        "custom_css": sanitize_css(data.custom_css),
+    }
+
+
+def render_receipt_html(data: ReceiptDocumentData) -> str:
+    """Render a v2 payment receipt to HTML using ``templates/pdf/receipt.html``."""
+    return _jinja_env().get_template("receipt.html").render(**build_receipt_context(data))
+
+
+def render_notice_html(data: NoticeDocumentData) -> str:
+    """Render a v2 common-charges notice to HTML using ``templates/pdf/notice.html``."""
+    return _jinja_env().get_template("notice.html").render(**build_notice_context(data))
+
+
+def render_utilities_table_html(data: UtilitiesTableDocumentData) -> str:
+    """Render a building-wide v2 utilities summary table using ``templates/pdf/utilities_table.html``."""
+    return _jinja_env().get_template("utilities_table.html").render(**build_utilities_table_context(data))
+
+
+def render_doorbells_html(data: DoorbellsDocumentData) -> str:
+    """Render building doorbell nameplates using ``templates/pdf/doorbells.html``."""
+    return _jinja_env().get_template("doorbells.html").render(**build_doorbells_context(data))
+
+
+def html_to_pdf_bytes(html: str, *, base_url: str | Path | None = None) -> bytes:
+    """Convert rendered HTML into PDF bytes using WeasyPrint."""
     try:
-        return Decimal(str(value).replace(" ", "").replace(".", "").replace(",", "."))
-    except Exception:
-        return Decimal("0.00")
+        import weasyprint
+    except (ImportError, OSError) as exc:
+        raise PdfRenderError(f"WeasyPrint PDF backend is unavailable: {exc}") from exc
+
+    resolved_base = str(base_url or TEMPLATES_DIR)
+    try:
+        return weasyprint.HTML(string=html, base_url=resolved_base).write_pdf()
+    except OSError as exc:
+        raise PdfRenderError(f"WeasyPrint PDF rendering failed: {exc}") from exc
 
 
-def format_money(value: Any, symbol: str = "€") -> str:
-    """Format a numeric value with the configured currency symbol (1.234,56 €)."""
-    amount = _decimal(value).quantize(Decimal("0.01"))
-    sign = "-" if amount < 0 else ""
-    amount = abs(amount)
-    whole, cents = f"{amount:.2f}".split(".")
-    whole_with_separators = ""
-    for index, digit in enumerate(reversed(whole)):
-        if index and index % 3 == 0:
-            whole_with_separators = "." + whole_with_separators
-        whole_with_separators = digit + whole_with_separators
-    return f"{sign}{whole_with_separators},{cents} {symbol}"
+def render_receipt_pdf(data: ReceiptDocumentData) -> bytes:
+    """Render a v2 payment receipt directly to PDF bytes."""
+    return html_to_pdf_bytes(render_receipt_html(data))
 
 
-def format_date(value: Any) -> str:
-    if isinstance(value, (date, datetime)):
-        return value.strftime("%d/%m/%Y")
-    return "" if value is None else str(value)
+def render_notice_pdf(data: NoticeDocumentData) -> bytes:
+    """Render a v2 common-charges notice directly to PDF bytes."""
+    return html_to_pdf_bytes(render_notice_html(data))
 
 
-def _lookup(context: Mapping[str, Any], dotted_name: str) -> Any:
-    current: Any = context
-    for part in dotted_name.split("."):
-        if isinstance(current, Mapping):
-            current = current.get(part)
-        else:
-            current = getattr(current, part, None)
-        if current is None:
-            return None
-    return current
+def render_utilities_table_pdf(data: UtilitiesTableDocumentData) -> bytes:
+    """Render a building-wide v2 utilities summary table directly to PDF bytes."""
+    return html_to_pdf_bytes(render_utilities_table_html(data))
 
 
-def replace_custom_placeholders(html: str, context: Mapping[str, Any]) -> str:
-    """Replace {{placeholder}} tokens, while retaining unknown placeholders for a template preview."""
-    sym = str(context.get("currency_symbol") or "€")
-
-    def replace(match: re.Match[str]) -> str:
-        name = match.group(1)
-        value = _lookup(context, name)
-        if value is None:
-            return match.group(0)
-        if isinstance(value, (Decimal, int, float)):
-            return format_money(value, sym) if isinstance(value, (Decimal, float)) else str(value)
-        if isinstance(value, (date, datetime)):
-            return format_date(value)
-        return str(value)
-
-    return _PLACEHOLDER_RE.sub(replace, html)
-
-
-def _has_utilities(data: Mapping[str, Any]) -> bool:
-    if "includes_utilities" in data and data["includes_utilities"] is not None:
-        return bool(data["includes_utilities"])
-    apt = data.get("apartment")
-    if apt is not None:
-        apt_flag = apt.get("includes_utilities") if isinstance(apt, Mapping) else getattr(apt, "includes_utilities", True)
-        bld = apt.get("building") if isinstance(apt, Mapping) else getattr(apt, "building", None)
-        bld_flag = (bld.get("includes_utilities") if isinstance(bld, Mapping) else getattr(bld, "includes_utilities", True)) if bld is not None else True
-        return bool(apt_flag and bld_flag)
-    return True
-
-
-def prepare_context(context: Mapping[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
-    data = dict(context or {})
-    data.update(kwargs)
-
-    includes_utils = _has_utilities(data)
-    data["includes_utilities"] = includes_utils
-    sym = data.get("currency_symbol", "€")
-
-    if not includes_utils:
-        data["row"] = None
-        data["utility_rows"] = []
-        data["utility_bills"] = []
-        data["supply_charges"] = []
-        data["special_tracking"] = {
-            "charged": Decimal("0.00"),
-            "collected": Decimal("0.00"),
-            "balance": Decimal("0.00"),
-            "advances": Decimal("0.00"),
-            "items": [],
-            "advance_items": [],
-        }
-        data["special_tracking_items"] = []
-        for zero_key in (
-            "utilities_amount", "oil_amount", "carryover_balance",
-            "previous_balance", "monthly_charge", "next_month_balance",
-            "general_tenant_charge", "heating_tenant_charge", "oil_purchase_charge",
-        ):
-            if zero_key in data:
-                data[zero_key] = Decimal("0.00")
-        if "amount" not in data:
-            lease = data.get("lease")
-            rent = data.get("rent_amount") or (lease.get("monthly_rent") if isinstance(lease, Mapping) else getattr(lease, "monthly_rent", None))
-            if rent is not None:
-                data["amount"] = rent
-    else:
-        row_obj = data.get("row")
-        if row_obj is not None:
-            row_map = row_obj if isinstance(row_obj, Mapping) else vars(row_obj)
-            if "supply_charges" not in data and "supply_charges" in row_map:
-                data["supply_charges"] = list(row_map.get("supply_charges") or [])
-            if "special_tracking" not in data and "special_tracking" in row_map:
-                data["special_tracking"] = row_map.get("special_tracking")
-            for compat_key in (
-                "general_tenant_charge",
-                "heating_tenant_charge",
-                "previous_balance",
-                "monthly_charge",
-                "paid_amount",
-                "next_month_balance",
-            ):
-                if compat_key not in data and compat_key in row_map:
-                    data[compat_key] = row_map[compat_key]
-
-    for key in ("issue_date", "payment_date", "period_from", "period_to"):
-        if key in data:
-            data[key] = format_date(data[key])
-
-    if "amount" in data:
-        data["amount"] = format_money(data["amount"], sym)
-    if "amount_text" not in data and "amount" in data:
-        data["amount_text"] = data["amount"]
-
-
-    if "rows" in data:
-        formatted_rows = []
-        for row in data["rows"]:
-            formatted = dict(row) if isinstance(row, Mapping) else vars(row)
-            for money_key in (
-                "general_tenant_charge", "general_owner_charge",
-                "heating_tenant_charge", "heating_owner_charge",
-                "oil_purchase_charge", "oil_purchase_payments", "oil_purchase_balance",
-                "previous_balance", "monthly_charge", "paid_amount", "next_month_balance",
-            ):
-                if money_key in formatted:
-                    formatted[money_key] = format_money(formatted[money_key], sym)
-            formatted_rows.append(formatted)
-        data["rows"] = formatted_rows
-
-    for list_key in ("utility_rows", "utility_bills", "accounts"):
-        if list_key in data:
-            formatted_items = []
-            for item in data[list_key]:
-                formatted = dict(item) if isinstance(item, Mapping) else vars(item)
-                if "amount" in formatted:
-                    formatted["amount"] = format_money(formatted["amount"], sym)
-                formatted_items.append(formatted)
-            data[list_key] = formatted_items
-
-    if "supply_charges" in data:
-        formatted_charges = []
-        for item in data["supply_charges"]:
-            formatted = dict(item) if isinstance(item, Mapping) else vars(item)
-            for money_key in ("tenant_charge", "owner_charge", "amount"):
-                if money_key in formatted and formatted[money_key] is not None:
-                    formatted[money_key] = format_money(formatted[money_key], sym)
-            if "amount" not in formatted and "tenant_charge" in formatted:
-                formatted["amount"] = formatted["tenant_charge"]
-            formatted_charges.append(formatted)
-        data["supply_charges"] = formatted_charges
-
-    if isinstance(data.get("special_tracking"), Mapping):
-        st_raw = data["special_tracking"]
-        st_items = []
-        for item in st_raw.get("items") or []:
-            f_item = dict(item) if isinstance(item, Mapping) else vars(item)
-            for mk in ("charged", "collected", "balance"):
-                if mk in f_item and f_item[mk] is not None:
-                    f_item[mk] = format_money(f_item[mk], sym)
-            st_items.append(f_item)
-        st_advs = []
-        for adv in st_raw.get("advance_items") or []:
-            f_adv = dict(adv) if isinstance(adv, Mapping) else vars(adv)
-            for mk in ("total_paid", "absorbed", "available"):
-                if mk in f_adv and f_adv[mk] is not None:
-                    f_adv[mk] = format_money(f_adv[mk], sym)
-            st_advs.append(f_adv)
-        data["special_tracking"] = {
-            "charged": format_money(st_raw.get("charged", Decimal("0.00")), sym),
-            "collected": format_money(st_raw.get("collected", Decimal("0.00")), sym),
-            "balance": format_money(st_raw.get("balance", Decimal("0.00")), sym),
-            "advances": format_money(st_raw.get("advances", Decimal("0.00")), sym),
-            "items": st_items,
-            "advance_items": st_advs,
-        }
-        data["special_tracking_items"] = st_items
-
-    if "labels" in data:
-        normalized_labels = []
-        for label in data["labels"]:
-            if isinstance(label, Mapping):
-                normalized_labels.append(dict(label))
-            else:
-                normalized_labels.append({"text": str(label), "closed": False})
-        data["labels"] = normalized_labels
-
-    return data
-
-
-def render_pdf(template_name: str, context: Mapping[str, Any] | None = None, **kwargs: Any) -> bytes:
-    """Render a named Jinja2 template and return PDF bytes."""
-    from weasyprint import HTML
-
-    data = prepare_context(context, **kwargs)
-    template = jinja_env.get_template(template_name)
-    html = template.render(**data)
-    html = replace_custom_placeholders(html, data)
-    return HTML(string=html, base_url=str(PROJECT_ROOT)).write_pdf()
-
-
-def generate_pdf(template_name: str, context: Mapping[str, Any] | None = None, **kwargs: Any) -> bytes:
-    if not template_name.endswith(".html"):
-        template_name += ".html"
-    return render_pdf(template_name, context, **kwargs)
-
-
-def generate_receipt_pdf(context: Mapping[str, Any] | None = None, template_body: str | None = None, **kwargs: Any) -> bytes:
-    data = dict(context or {})
-    data.update(kwargs)
-    if template_body is not None:
-        data["template_body"] = template_body
-    return render_pdf("receipt.html", data)
-
-
-def generate_notice_pdf(context: Mapping[str, Any] | None = None, template_body: str | None = None, **kwargs: Any) -> bytes:
-    data = dict(context or {})
-    data.update(kwargs)
-    if template_body is not None:
-        data["template_body"] = template_body
-    return render_pdf("notice.html", data)
-
-
-def generate_utilities_table_pdf(context: Mapping[str, Any] | None = None, **kwargs: Any) -> bytes:
-    data = dict(context or {})
-    data.update(kwargs)
-    if "apartments" in data and "rows" not in data:
-        data["rows"] = data["apartments"]
-    return render_pdf("utilities_table.html", data)
-
-
-def generate_doorbells_pdf(
-    items: list[dict] | None = None,
-    width_mm: float = 58.0,
-    height_mm: float = 22.0,
-    labels: list[str] | None = None,
-) -> bytes:
-    from html import escape
-    from weasyprint import HTML
-
-    if items is None:
-        items = [{"label_text": lbl, "font_family": "DejaVu Sans", "font_pt": 9.0, "font_bold": False} for lbl in (labels or [])]
-
-    cells = []
-    for it in items:
-        ff = escape(str(it.get("font_family") or "DejaVu Sans"))
-        pt = float(it.get("font_pt") or 9.0)
-        wt = "700" if it.get("font_bold") else "400"
-        txt = escape(str(it.get("label_text") or "")).replace("\n", "<br>")
-        cells.append(f'<div class="bell-cell" style="font-family:\'{ff}\',\'DejaVu Sans\',sans-serif;font-size:{pt}pt;font-weight:{wt};">{txt}</div>')
-
-    html = f"""<!doctype html>
-<html lang="el"><head><meta charset="utf-8"><style>
-  @page {{ size: A4 portrait; margin: 12mm; }}
-  body {{ margin: 0; }}
-  .sheet {{ display: flex; flex-wrap: wrap; gap: 0; }}
-  .bell-cell {{
-    box-sizing: border-box; width: {width_mm}mm; height: {height_mm}mm;
-    border: 0.35mm solid #111; display: flex; align-items: center; justify-content: center;
-    text-align: center; line-height: 1.22; padding: 1mm 1.5mm; overflow: hidden; page-break-inside: avoid;
-  }}
-</style></head><body><div class="sheet">{"".join(cells)}</div></body></html>"""
-    return HTML(string=html).write_pdf()
-
-
-class PDFGenerator:
-    """Convenience class exposing all four print operations."""
-
-    def receipt(self, context: Mapping[str, Any] | None = None, template_body: str | None = None, **kwargs: Any) -> bytes:
-        return generate_receipt_pdf(context, template_body, **kwargs)
-
-    def notice(self, context: Mapping[str, Any] | None = None, template_body: str | None = None, **kwargs: Any) -> bytes:
-        return generate_notice_pdf(context, template_body, **kwargs)
-
-    def utilities_table(self, context: Mapping[str, Any] | None = None, **kwargs: Any) -> bytes:
-        return generate_utilities_table_pdf(context, **kwargs)
-
-    def doorbells(self, context: Mapping[str, Any] | None = None, **kwargs: Any) -> bytes:
-        return generate_doorbells_pdf(context, **kwargs)
+def render_doorbells_pdf(data: DoorbellsDocumentData) -> bytes:
+    """Render building doorbell nameplates directly to PDF bytes."""
+    return html_to_pdf_bytes(render_doorbells_html(data))
 
 
 __all__ = [
-    "PDFGenerator",
-    "format_money",
-    "generate_pdf",
-    "generate_receipt_pdf",
-    "generate_notice_pdf",
-    "generate_utilities_table_pdf",
-    "generate_doorbells_pdf",
-    "render_pdf",
+    "DoorbellsDocumentData",
+    "NoticeDocumentData",
+    "OilSettlementItem",
+    "OilTankChargeItem",
+    "PLACEHOLDER_CATALOG",
+    "PdfRenderError",
+    "ReceiptDocumentData",
+    "TEMPLATES_DIR",
+    "UtilitiesTableDocumentData",
+    "build_doorbells_context",
+    "build_notice_context",
+    "build_receipt_context",
+    "build_utilities_table_context",
+    "get_default_template_body",
+    "get_placeholder_catalog",
+    "html_to_pdf_bytes",
+    "render_doorbells_html",
+    "render_doorbells_pdf",
+    "render_notice_html",
+    "render_notice_pdf",
+    "render_placeholder_template",
+    "render_receipt_html",
+    "render_receipt_pdf",
+    "render_utilities_table_html",
+    "render_utilities_table_pdf",
 ]
-
-
-DEFAULT_RECEIPT_HTML = """<!doctype html>
-<html lang="el"><head><meta charset="utf-8"><style>
-  @page { size: A4 portrait; margin: 14mm 16mm; }
-  body { font-family: "Calibri", "Segoe UI", "DejaVu Sans", sans-serif; font-size: 10pt; color: #1e293b; margin: 0; }
-  .outer-box { border: 1.2pt solid #334155; padding: 14px 16px; min-height: 245mm; box-sizing: border-box; }
-  .top-grid { display: flex; justify-content: space-between; align-items: stretch; gap: 14px; margin-bottom: 18px; }
-  .owner-box { width: 39%; border: 1.4pt solid #64748b; border-radius: 12px; display: flex; align-items: center; justify-content: center; text-align: center; padding: 12px; color: #1d4ed8; font-family: "Georgia", "DejaVu Serif", serif; font-style: italic; font-size: 13.5pt; }
-  .meta-col { width: 59%; display: flex; flex-direction: column; gap: 9px; }
-  .pill-row { border: 1.4pt solid #64748b; border-radius: 10px; padding: 7px 14px; display: flex; justify-content: space-between; align-items: center; }
-  .red-title { color: #b91c1c; font-weight: 700; font-size: 11.2pt; }
-  .received-line { text-align: right; padding: 5px 6px 0 0; font-size: 10pt; }
-  .dashed-name { display: inline-block; min-width: 220px; border-bottom: 1px dashed #64748b; text-align: center; font-style: italic; font-weight: 600; margin-left: 8px; padding-bottom: 2px; }
-  .amount-section { width: 340px; margin: 16px auto 14px; }
-  .line-wrap { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
-  .line-wrap .seg { flex: 1; height: 1px; background: #334155; }
-  .amount-val { font-size: 10.5pt; font-weight: 700; white-space: nowrap; }
-  .words-val { font-size: 9.6pt; color: #334155; white-space: nowrap; }
-  .purpose-text { line-height: 1.55; margin: 14px 0 18px; text-align: justify; }
-  .two-boxes { display: flex; justify-content: space-between; align-items: stretch; gap: 14px; margin-bottom: 18px; }
-  .rent-box { width: 42%; border: 1.4pt solid #64748b; border-radius: 12px; padding: 11px 14px; display: flex; flex-direction: column; justify-content: center; gap: 7px; }
-  .rent-line { display: flex; justify-content: space-between; font-size: 9.6pt; }
-  .sig-box { width: 55%; border: 1.4pt solid #64748b; border-radius: 12px; padding: 11px 16px; display: flex; justify-content: space-between; font-size: 9pt; color: #475569; }
-  .sig-left { text-align: left; }
-  .sig-right { text-align: right; }
-  .sig-img { max-height: 54px; max-width: 145px; margin-top: 6px; display: block; }
-  .util-box { border-top: 1.2pt solid #334155; padding-top: 14px; margin-top: 6px; }
-  .util-summary { font-size: 11pt; font-weight: 600; margin-bottom: 8px; color: #0f172a; }
-  .util-status { font-size: 9.5pt; font-style: italic; margin-bottom: 10px; color: #334155; }
-  .util-line { font-size: 9.6pt; margin-bottom: 10px; }
-  .bills-tbl { width: 100%; border-collapse: collapse; margin: 16px 0 22px; }
-  .bills-tbl th { text-decoration: underline; font-weight: 600; padding-bottom: 8px; font-size: 10.5pt; text-align: center; color: #0f172a; }
-  .bills-tbl td { padding: 4.5px 4px; font-size: 9pt; }
-  .num { text-align: right; font-variant-numeric: tabular-nums; }
-  .bottom-flex { display: flex; justify-content: space-between; align-items: flex-start; gap: 18px; margin-top: 18px; }
-  .oil-pay-tbl { width: 35%; border-collapse: collapse; }
-  .oil-pay-tbl th { text-decoration: underline; font-weight: 600; padding-bottom: 6px; text-align: center; font-size: 9.8pt; }
-  .oil-pay-tbl td { padding: 3.5px 4px; font-size: 9pt; }
-  .oil-settle-tbl { width: 42%; margin-left: auto; border-collapse: collapse; }
-  .oil-settle-tbl th { text-decoration: underline; font-weight: 600; padding-bottom: 6px; font-size: 9.4pt; }
-  .oil-settle-tbl td { padding: 4.5px 4px; font-size: 8.8pt; vertical-align: middle; }
-  .oil-settle-tbl small { font-size: 7.8pt; color: #475569; }
-  .num { text-align: right; font-variant-numeric: tabular-nums; }
-  .ss-block {
-    margin-top: 26px;
-    padding-top: 14px;
-    border-top: 1px dashed #cbd5e1;
-    page-break-inside: avoid;
-  }
-  .ss-title { font-size: 9.6pt; font-weight: 700; color: #0f172a; margin-bottom: 8px; }
-  .ss-meta { font-weight: 400; font-size: 8.5pt; color: #475569; }
-  .ss-tbl { width: 100%; border-collapse: collapse; font-size: 8.3pt; }
-  .ss-tbl th {
-    font-weight: 700;
-    color: #0f172a;
-    padding: 4px 4px 7px;
-    border-bottom: 1.5pt solid #cbd5e1;
-    text-decoration: none;
-  }
-  .ss-tbl td { padding: 6px 4px; border-bottom: 1px solid #e2e8f0; color: #1e293b; }
-  .ss-tbl tr.ss-me td { font-weight: 700; color: #0f172a; }
-</style></head><body><div class="outer-box">
-  <div class="top-grid">
-    <div class="owner-box">{{owner_name}}</div>
-    <div class="meta-col">
-      <div class="pill-row"><span>Ημερομηνία</span><span>{{issue_date}}</span></div>
-      <div class="pill-row"><span class="red-title">Απόδειξη Είσπραξης Ενοικίου €υρώ</span><strong>{{rent_paid_amount}}</strong></div>
-      <div class="received-line">Έλαβα από <span class="dashed-name">{{salutation_accusative}}</span></div>
-    </div>
-  </div>
-  <div class="amount-section">
-    <div class="line-wrap"><span class="seg"></span><span class="amount-val">{{rent_paid_amount_clean}} {{currency_name}}</span><span class="seg"></span></div>
-    <div class="line-wrap"><span class="seg"></span><span class="words-val">{{rent_paid_amount_words}}</span><span class="seg"></span></div>
-  </div>
-  <div class="purpose-text">{{rent_payment_purpose}} του διαμερίσματος {{apartment_name}} που βρίσκεται στην οδό {{building_name}}, {{building_city}} για {{rent_period_text}} με την επιφύλαξη κάθε δικαιώματός μου.</div>
-  <div class="two-boxes">
-    <div class="rent-box">
-      <div class="rent-line"><span>Ενοίκιο</span><span>{{monthly_rent}}</span></div>
-      {{rent_prev_line}}
-      <div class="rent-line"><span>{{rent_current_label}}</span><span>{{rent_paid_amount}}</span></div>
-      {{rent_balance_line}}
-    </div>
-    <div class="sig-box">
-      <div class="sig-left">ΕΛΑΒΕ Ο<br>{{signature_html}}</div>
-      <div class="sig-right">ΠΛΗΡΩΣΕ Ο</div>
-    </div>
-  </div>
-  {{utilities_section}}
-</div></body></html>"""
-
-
-DEFAULT_NOTICE_HTML = """<!doctype html>
-<html lang="el"><head><meta charset="utf-8"><style>
-  @page { size: A4 portrait; margin: 16mm 18mm; }
-  body { font-family: "Calibri", "Segoe UI", "DejaVu Sans", sans-serif; font-size: 10pt; color: #1e293b; margin: 0; }
-  .notice-box { border: 1.2pt solid #334155; border-radius: 10px; padding: 18px 22px 28px; }
-  .notice-head { display: flex; justify-content: space-between; align-items: baseline; border-bottom: 1px solid #cbd5e1; padding-bottom: 10px; margin-bottom: 18px; }
-  .red-title { color: #b91c1c; font-weight: 700; font-size: 12.5pt; }
-  .tenant-for { font-size: 10.5pt; color: #0f172a; }
-  .summary-line { font-size: 11pt; font-weight: 600; color: #0f172a; margin-bottom: 22px; }
-  .bills-tbl { width: 100%; border-collapse: collapse; table-layout: fixed; margin-top: 8px; }
-  .bills-tbl th { text-decoration: underline; font-weight: 600; padding: 0 8px 10px; font-size: 10.5pt; text-align: center; color: #0f172a; }
-  .bills-tbl td { padding: 5.5px 8px; font-size: 9.5pt; vertical-align: middle; }
-  .bills-tbl td.desc-col { width: 64%; text-align: left; }
-  .bills-tbl td.date-col { width: 18%; text-align: center; color: #334155; }
-  .bills-tbl td.amt-col { width: 18%; text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
-  .oil-note { margin-top: 20px; padding-top: 12px; border-top: 1px dashed #cbd5e1; font-size: 9.5pt; color: #334155; }
-  .num { text-align: right; font-variant-numeric: tabular-nums; }
-  .ss-block {
-    margin-top: 26px;
-    padding-top: 14px;
-    border-top: 1px dashed #cbd5e1;
-    page-break-inside: avoid;
-  }
-  .ss-title { font-size: 9.6pt; font-weight: 700; color: #0f172a; margin-bottom: 8px; }
-  .ss-meta { font-weight: 400; font-size: 8.5pt; color: #475569; }
-  .ss-tbl { width: 100%; border-collapse: collapse; font-size: 8.3pt; }
-  .ss-tbl th {
-    font-weight: 700;
-    color: #0f172a;
-    padding: 4px 4px 7px;
-    border-bottom: 1.5pt solid #cbd5e1;
-    text-decoration: none;
-  }
-  .ss-tbl td { padding: 6px 4px; border-bottom: 1px solid #e2e8f0; color: #1e293b; }
-  .ss-tbl tr.ss-me td { font-weight: 700; color: #0f172a; }
-</style></head><body><div class="notice-box">
-  <div class="notice-head"><span class="red-title">Ειδοποίηση κοινοχρήστων</span><span class="tenant-for">για <strong>{{salutation_accusative}}</strong></span></div>
-  <div class="summary-line">{{utilities_summary}}</div>
-  {{utilities_bills_table}}
-  {{shared_supplies_section}}
-  {{oil_notice_block}}
-</div></body></html>"""
-
-
-def greek_euros_words(amount: Decimal) -> str:
-    val = int(abs(amount).quantize(Decimal("1"), rounding="ROUND_HALF_UP"))
-    if val == 0:
-        return "μηδέν ευρώ"
-    ones = ["", "ένα", "δύο", "τρία", "τέσσερα", "πέντε", "έξι", "επτά", "οκτώ", "εννέα"]
-    teens = ["δέκα", "έντεκα", "δώδεκα", "δεκατρία", "δεκατέσσερα", "δεκαπέντε", "δεκαέξι", "δεκαεπτά", "δεκαοκτώ", "δεκαεννέα"]
-    tens = ["", "", "είκοσι", "τριάντα", "σαράντα", "πενήντα", "εξήντα", "εβδομήντα", "ογδόντα", "ενενήντα"]
-    hundreds = ["", "εκατό", "διακόσια", "τριακόσια", "τετρακόσια", "πεντακόσια", "εξακόσια", "επτακόσια", "οκτακόσια", "εννιακόσια"]
-
-    def under_1000(n: int) -> str:
-        parts = []
-        h, rem = divmod(n, 100)
-        if h:
-            parts.append("εκατόν" if (h == 1 and rem > 0) else hundreds[h])
-        if 10 <= rem <= 19:
-            parts.append(teens[rem - 10])
-        else:
-            t, u = divmod(rem, 10)
-            if t:
-                parts.append(tens[t])
-            if u:
-                parts.append(ones[u])
-        return " ".join(parts)
-
-    k, rem = divmod(val, 1000)
-    words = []
-    if k == 1:
-        words.append("χίλια")
-    elif k > 1:
-        words.append(f"{under_1000(k)} χιλιάδες")
-    if rem:
-        words.append(under_1000(rem))
-    return f"{' '.join(words)} ευρώ"
-
-
-
-def render_custom_html_pdf(template_body: str, context: Mapping[str, Any]) -> bytes:
-    from weasyprint import HTML
-
-    html = replace_custom_placeholders(template_body, context)
-    return HTML(string=html, base_url=str(PROJECT_ROOT)).write_pdf()
