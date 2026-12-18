@@ -41,6 +41,7 @@ from app.domain.iam import IamUserRecord, IamUserRoleRecord
 from app.exporter import ExcelExporter
 from app.iam.interfaces import ActorContext
 from app.importer import (
+    AllocationShareRow,
     ApartmentRow,
     BuildingRow,
     CanonicalExcelAdapter,
@@ -173,6 +174,29 @@ def _norm(value: Any) -> str:
     return " ".join(stripped.split())
 
 
+def _clean_apt_name(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    cleaned = raw.strip()
+    normed = _norm(cleaned)
+    for suffix in (" (κλειστο)", "(κλειστο)"):
+        if normed.endswith(suffix):
+            idx = cleaned.lower().rfind("(")
+            cleaned = cleaned[:idx].strip() if idx > 0 else cleaned
+            break
+    return cleaned or None
+
+
+def _extract_leading_date(raw: str | None) -> date | None:
+    if not raw:
+        return None
+    first_token = raw.strip().split()[0]
+    try:
+        return parse_date_cell(first_token, default=None)
+    except ValueError:
+        return None
+
+
 def _text(row: tuple[Any, ...], idx: int | None) -> str | None:
     if idx is None or idx < 0 or idx >= len(row):
         return None
@@ -224,6 +248,33 @@ def _parse_month(row: tuple[Any, ...], idx: int | None) -> int | None:
         return num
     t = _norm(_text(row, idx))
     return _GREEK_MONTHS.get(t)
+
+
+def _normalize_mill_units(values: list[Decimal]) -> list[Decimal]:
+    """Normalize legacy mill ratios to an exact 1000.0000‰ total."""
+    units = [int(value * Decimal("10000")) for value in values]
+    total = sum(units)
+    if total <= 0:
+        if not values:
+            return []
+        base_units = 10_000_000 // len(values)
+        remainder_units = 10_000_000 % len(values)
+        normalized_units = [base_units for _ in values]
+        for index in range(remainder_units):
+            normalized_units[index] += 1
+        return [Decimal(unit) / Decimal("10000") for unit in normalized_units]
+
+    base: list[int] = []
+    remainders: list[int] = []
+    for value_units in units:
+        numerator = value_units * 10_000_000
+        base.append(numerator // total)
+        remainders.append(numerator % total)
+
+    missing = 10_000_000 - sum(base)
+    for index in sorted(range(len(base)), key=lambda i: (-remainders[i], i))[:missing]:
+        base[index] += 1
+    return [Decimal(unit) / Decimal("10000") for unit in base]
 
 
 def _is_helper_header(header_norm: str) -> bool:
@@ -309,7 +360,7 @@ def _parse_doorbells(sheet: RawSheet | None) -> dict[str, str]:
         extra = _text(row, c_extra)
         if not extra:
             continue
-        apt = _text(row, c_floor)
+        apt = _clean_apt_name(_text(row, c_floor))
         name = _text(row, c_name)
         if apt:
             extras[_norm(apt)] = extra
@@ -321,15 +372,16 @@ def _parse_doorbells(sheet: RawSheet | None) -> dict[str, str]:
 def _parse_tenants_sheet(
     sheet: RawSheet | None,
     doorbell_extras: dict[str, str],
-) -> tuple[list[BuildingRow], list[ApartmentRow], list[OwnerRow], list[LeaseRow]]:
+) -> tuple[list[BuildingRow], list[ApartmentRow], list[OwnerRow], list[LeaseRow], list[AllocationShareRow]]:
     """Parse `Ενοικιαστές`: building settings, current unit/owner table, and lease history."""
     buildings_by_addr: dict[str, BuildingRow] = {}
     apartments_by_key: dict[tuple[str, str], ApartmentRow] = {}
     owners_by_key: dict[tuple[str, str], OwnerRow] = {}
     leases: list[LeaseRow] = []
+    legacy_weights: dict[tuple[str, str], tuple[Decimal, Decimal, Decimal]] = {}
 
     if sheet is None:
-        return [], [], [], []
+        return [], [], [], [], []
 
     rows = sheet.rows
 
@@ -387,7 +439,7 @@ def _parse_tenants_sheet(
             if not row or _is_summary_row(row):
                 continue
             addr = _text(row, c_addr)
-            apt = _text(row, c_apt)
+            apt = _clean_apt_name(_text(row, c_apt))
             if not addr or not apt:
                 continue
             if _norm(addr) in ("ιστορικο μισθωτηριων", "οδος"):
@@ -404,10 +456,8 @@ def _parse_tenants_sheet(
                 building_address=addr,
                 name=apt,
                 floor=_text(row, c_floor),
-                general_mills=gen_mills,
-                heating_mills=heat_mills,
-                elevator_mills=gen_mills,
             )
+            legacy_weights[(addr, apt)] = (gen_mills, heat_mills, gen_mills)
             owner_name = _text(row, c_owner) or (nominal[2] if nominal else None)
             if owner_name:
                 owners_by_key[(addr, apt)] = OwnerRow(
@@ -434,7 +484,7 @@ def _parse_tenants_sheet(
             if not row or _is_summary_row(row):
                 continue
             addr = _text(row, c_addr)
-            apt = _text(row, c_apt)
+            apt = _clean_apt_name(_text(row, c_apt))
             tenant = _text(row, c_tenant)
             start_d = _dt(row, c_start)
             if not addr or not apt or not tenant or start_d is None:
@@ -445,13 +495,20 @@ def _parse_tenants_sheet(
                 apartments_by_key[(addr, apt)] = ApartmentRow(
                     building_address=addr,
                     name=apt,
-                    general_mills=nominal[0] if nominal else _ZERO,
-                    heating_mills=nominal[1] if nominal else _ZERO,
-                    elevator_mills=nominal[0] if nominal else _ZERO,
+                )
+                legacy_weights[(addr, apt)] = (
+                    nominal[0] if nominal else _ZERO,
+                    nominal[1] if nominal else _ZERO,
+                    nominal[0] if nominal else _ZERO,
                 )
             end_d = _dt(row, c_end)
             is_active = end_d is None
             extra_bell = None
+            notes_val = _text(row, c_notes)
+            notes_norm = _norm(notes_val)
+            owner_occ = _flag(row, c_owner_occ, default=False) or (
+                "ιδιοκατοικ" in notes_norm or "ιδιοχρησ" in notes_norm
+            )
             if is_active:
                 extra_bell = doorbell_extras.get(_norm(apt)) or doorbell_extras.get(_norm(tenant))
             leases.append(
@@ -465,17 +522,53 @@ def _parse_tenants_sheet(
                     currency="EUR",
                     salutation_gender=_normalize_gender(_text(row, c_gender)),
                     extra_doorbell_name=extra_bell,
-                    is_owner_occupied=_flag(row, c_owner_occ, default=False),
+                    is_owner_occupied=owner_occ,
                     is_active=is_active,
-                    notes=_text(row, c_notes),
+                    notes=notes_val,
                 )
             )
+
+    allocation_shares: list[AllocationShareRow] = []
+    apartments_by_building: dict[str, list[str]] = {}
+    for building_address, apartment_name in sorted(apartments_by_key):
+        apartments_by_building.setdefault(building_address, []).append(apartment_name)
+        if (building_address, apartment_name) not in legacy_weights:
+            nominal = _EUDOXOU_NOMINAL_MILLS.get(_norm(apartment_name)) if "ευδοξου" in _norm(building_address) else None
+            legacy_weights[(building_address, apartment_name)] = (
+                nominal[0] if nominal else _ZERO,
+                nominal[1] if nominal else _ZERO,
+                nominal[0] if nominal else _ZERO,
+            )
+
+    for building_address, apartment_names in apartments_by_building.items():
+        profile_specs = (
+            ("general", "General", 0),
+            ("heating", "Heating", 1),
+            ("elevator", "Elevator", 2),
+        )
+        for profile_code, profile_name, weight_index in profile_specs:
+            values = [legacy_weights[(building_address, apartment_name)][weight_index] for apartment_name in apartment_names]
+            normalized = _normalize_mill_units(values)
+            for apartment_name, share_value in zip(apartment_names, normalized):
+                allocation_shares.append(
+                    AllocationShareRow(
+                        building_address=building_address,
+                        profile_name=profile_name,
+                        apartment_name=apartment_name,
+                        share_value=share_value,
+                        profile_code=profile_code,
+                        allocation_method="per_mill",
+                        closed_unit_owner_pct=Decimal("100.0000"),
+                        is_default=False,
+                    )
+                )
 
     return (
         list(buildings_by_addr.values()),
         list(apartments_by_key.values()),
         list(owners_by_key.values()),
         leases,
+        allocation_shares,
     )
 
 
@@ -562,7 +655,7 @@ def _parse_tenant_payments(sheet: RawSheet | None) -> list[PaymentRow]:
     )
     data_start = h_idx + 2 if has_sub_header else h_idx + 1
 
-    c_year = c_month = c_addr = c_apt = c_printed = None
+    c_year = c_month = c_addr = c_apt = c_printed = c_notes = None
     c_rent_date = c_rent_amt = c_util_date = c_util_amt = None
 
     active_group = ""
@@ -571,7 +664,7 @@ def _parse_tenant_payments(sheet: RawSheet | None) -> list[PaymentRow]:
         t_norm = _norm(top_row[idx]) if idx < len(top_row) else ""
         s_norm = _norm(sub_row[idx]) if (has_sub_header and idx < len(sub_row)) else ""
         if t_norm:
-            if "ενοικ" in t_norm and "ποσο" not in t_norm and "ημ" not in t_norm:
+            if "ενοικ" in t_norm and "ποσο" not in t_norm and "ημ" not in t_norm and "διαμερ" not in t_norm:
                 active_group = "rent"
             elif "κοινοχρ" in t_norm and "ποσο" not in t_norm and "ημ" not in t_norm:
                 active_group = "util"
@@ -592,15 +685,19 @@ def _parse_tenant_payments(sheet: RawSheet | None) -> list[PaymentRow]:
             c_apt = idx
         elif c_printed is None and ("αποδειξη" in t_norm or "εκτυπωθ" in t_norm):
             c_printed = idx
-        elif active_group == "rent" or ("ενοικ" in t_norm and ("ημ" in combined or "ποσο" in combined)):
-            if "ημ" in combined and c_rent_date is None:
+        elif c_notes is None and "παρατηρησ" in t_norm:
+            c_notes = idx
+        elif active_group == "rent":
+            if "ημ" in s_norm and c_rent_date is None:
                 c_rent_date = idx
-            elif "ποσο" in combined and c_rent_amt is None:
+            elif ("πληρωμη" in s_norm or "ποσο" in s_norm) and c_rent_amt is None:
                 c_rent_amt = idx
-        elif active_group == "util" or ("κοινοχρ" in t_norm and ("ημ" in combined or "ποσο" in combined)):
-            if "ημ" in combined and c_util_date is None:
+        elif active_group == "util":
+            if "ημ" in s_norm and c_util_date is None:
                 c_util_date = idx
-            elif "ποσο" in combined and c_util_amt is None:
+            elif "πληρωμη" in s_norm:
+                c_util_amt = idx
+            elif "ποσο" in s_norm and c_util_amt is None:
                 c_util_amt = idx
 
     payments: list[PaymentRow] = []
@@ -610,11 +707,11 @@ def _parse_tenant_payments(sheet: RawSheet | None) -> list[PaymentRow]:
         year = _parse_int(row, c_year)
         month = _parse_month(row, c_month)
         addr = _text(row, c_addr)
-        apt = _text(row, c_apt)
+        apt = _clean_apt_name(_text(row, c_apt))
         if not addr or not apt:
             continue
         printed = _flag(row, c_printed, default=False)
-
+        notes=_text(row, c_notes)
         rent_amt = _dec(row, c_rent_amt)
         rent_dt = _dt(row, c_rent_date)
         if rent_amt is not None and rent_amt > _ZERO and rent_dt is not None:
@@ -634,6 +731,7 @@ def _parse_tenant_payments(sheet: RawSheet | None) -> list[PaymentRow]:
                     exchange_rate_to_base=_ONE_FX,
                     base_currency="EUR",
                     receipt_printed=printed,
+                    notes=notes,
                 )
             )
 
@@ -656,6 +754,7 @@ def _parse_tenant_payments(sheet: RawSheet | None) -> list[PaymentRow]:
                     exchange_rate_to_base=_ONE_FX,
                     base_currency="EUR",
                     receipt_printed=printed,
+                    notes=notes,
                 )
             )
     return payments
@@ -684,7 +783,7 @@ def _parse_receipts_carryovers(sheet: RawSheet | None) -> list[CarryoverRow]:
         year = _parse_int(row, c_year)
         month = _parse_month(row, c_month)
         addr = _text(row, c_addr)
-        apt = _text(row, c_apt)
+        apt = _clean_apt_name(_text(row, c_apt))
         tenant = _text(row, c_tenant)
         if year is None or month is None or not addr or not apt or not tenant:
             continue
@@ -719,7 +818,7 @@ def _parse_oil_purchases(sheet: RawSheet | None, default_building: str) -> list[
     c_addr = _find_col(cmap, "οδος")
     c_liters = _find_col(cmap, "λιτρα")
     c_price = _find_col(cmap, "τιμη")
-    c_total = _find_col(cmap, "συνολικο", "κοστος", "ποσο")
+    c_total = _find_col(cmap, "συνολο", "συνολικο", "κοστος", "ποσο")
     c_supplier = _find_col(cmap, "προμηθευτης")
     c_invoice = _find_col(cmap, "τιμολογιο", "αρ.")
     c_paid = _find_col(cmap, "εξοφληση", "πληρωμη παροχου")
@@ -773,7 +872,7 @@ def _parse_oil_payments(sheet: RawSheet | None, default_building: str) -> list[P
     for row in sheet.rows[h_idx + 1 :]:
         if not row or _is_summary_row(row):
             continue
-        apt = _text(row, c_apt)
+        apt = _clean_apt_name(_text(row, c_apt))
         p_date = _dt(row, c_date)
         amt = _dec(row, c_amt)
         if not apt or p_date is None or amt is None or amt <= _ZERO:
@@ -793,7 +892,7 @@ def _parse_oil_payments(sheet: RawSheet | None, default_building: str) -> list[P
                 target_type="oil",
                 billing_year=p_date.year,
                 billing_month=p_date.month,
-                reference_purchase_date=_dt(row, c_ref),
+                reference_purchase_date=_dt(row, c_ref) or _extract_leading_date(_text(row, c_ref)),
                 currency_original="EUR",
                 exchange_rate_to_base=_ONE_FX,
                 base_currency="EUR",
@@ -845,7 +944,7 @@ def _parse_oil_tank_balances(sheet: RawSheet | None, default_building: str) -> l
         if liters is None:
             liters = _ZERO
         est_val = _dec(row, c_val, default=_ZERO) or _ZERO
-        apt = _text(row, c_apt)
+        apt = _clean_apt_name(_text(row, c_apt))
         tenant = _text(row, c_tenant)
         unit_price = (est_val / liters).quantize(Decimal("0.0001")) if liters > _ZERO and est_val > _ZERO else None
         balances.append(
@@ -869,51 +968,97 @@ def _parse_oil_tank_balances(sheet: RawSheet | None, default_building: str) -> l
 def _parse_natural_gas(
     sheet: RawSheet | None,
     default_building: str,
-) -> tuple[list[ExpenseBillRow], dict[str, Any] | None]:
-    """Parse `Φυσικό αέριο` (4th & 5th floor hour-meter bills per §2.7)."""
+) -> tuple[list[ExpenseBillRow], dict[str, dict[str, Any]]]:
+    """Parse `Φυσικό αέριο` (multi-row grouped headers: Γκαρσονιέρα & 4ος hour-meters)."""
     if sheet is None:
-        return [], None
+        return [], {}
     h_idx = _find_header_row(sheet.rows, ("τυπος", "ημερομηνια"))
     if h_idx is None:
         h_idx = _find_header_row(sheet.rows, ("τυπος", "ημ/νια"))
     if h_idx is None:
-        return [], None
+        return [], {}
 
-    cmap = _col_map(sheet.rows[h_idx])
-    c_type = _find_col(cmap, "τυπος")
-    c_date = _find_col(cmap, "ημερομηνια", "ημ/νια")
-    c_period = _find_col(cmap, "περιοδος")
-    c_w5 = _find_col(cmap, "ωρομετρητης 5", "ωρωμετρητης 5", "5ος")
-    c_w4 = _find_col(cmap, "ωρομετρητης 4", "ωρωμετρητης 4", "4ος")
-    c_amt = _find_col(cmap, "ποσο")
+    top_row = sheet.rows[h_idx]
+    sub_row = sheet.rows[h_idx + 1] if (h_idx + 1) < len(sheet.rows) else ()
+    has_sub_header = any(
+        _norm(c) in ("απο", "εως", "γκαρσονιερα", "4ος", "5ος") for c in sub_row
+    )
+    data_start = h_idx + 2 if has_sub_header else h_idx + 1
+
+    c_type = c_date = c_from = c_to = c_period = None
+    c_meter_studio = c_meter_4th = c_meter_5th = c_paid = c_amt = None
+
+    active_group = ""
+    max_cols = max(len(top_row), len(sub_row))
+    for idx in range(max_cols):
+        t_norm = _norm(top_row[idx]) if idx < len(top_row) else ""
+        s_norm = _norm(sub_row[idx]) if (has_sub_header and idx < len(sub_row)) else ""
+        if t_norm and not _is_helper_header(t_norm):
+            if "περιοδ" in t_norm:
+                active_group = "period"
+            elif "ωρομετρ" in t_norm or "ωρωμετρ" in t_norm:
+                active_group = "meter"
+            elif "απο προηγ" in t_norm or "%" in t_norm or "€" in t_norm or "πληρωμη" == t_norm:
+                active_group = "derived"
+            else:
+                active_group = ""
+
+        if c_type is None and t_norm == "τυπος":
+            c_type = idx
+        elif c_date is None and ("ημερομηνια" in t_norm or "ημ/νια" in t_norm):
+            c_date = idx
+        elif active_group == "period":
+            if s_norm == "απο" and c_from is None:
+                c_from = idx
+            elif s_norm == "εως" and c_to is None:
+                c_to = idx
+            elif not has_sub_header and c_period is None:
+                c_period = idx
+        elif active_group == "meter":
+            meter_label = s_norm if has_sub_header else t_norm
+            if "γκαρσονιερ" in meter_label and c_meter_studio is None:
+                c_meter_studio = idx
+            elif "4ος" in meter_label and c_meter_4th is None:
+                c_meter_4th = idx
+            elif "5ος" in meter_label and c_meter_5th is None:
+                c_meter_5th = idx
+        elif t_norm == "πληρωμη" and c_paid is None:
+            c_paid = idx
+        elif t_norm == "ποσο" and c_amt is None:
+            c_amt = idx
 
     bills: list[ExpenseBillRow] = []
-    latest_meter: dict[str, Any] | None = None
-
-    for row in sheet.rows[h_idx + 1 :]:
+    for row in sheet.rows[data_start:]:
         if not row or _is_summary_row(row):
             continue
         b_type = _text(row, c_type)
         b_date = _dt(row, c_date)
         if not b_type or b_date is None:
             continue
-        w5 = _dec(row, c_w5)
-        w4 = _dec(row, c_w4)
-        if w4 is not None or w5 is not None:
-            latest_meter = {
-                "last_reading_date": b_date.isoformat(),
-                "floor_4_hours": str(w4) if w4 is not None else None,
-                "floor_5_hours": str(w5) if w5 is not None else None,
-            }
+
+        m_studio = _dec(row, c_meter_studio)
+        m_4th = _dec(row, c_meter_4th)
+        m_5th = _dec(row, c_meter_5th)
+
         amt = _dec(row, c_amt)
         if amt is None or amt <= _ZERO:
             continue
-        period = _text(row, c_period) or f"{b_date.month:02d}/{b_date.year}"
+
+        d_from = _dt(row, c_from)
+        d_to = _dt(row, c_to)
+        if d_from and d_to:
+            period = f"{d_from.strftime('%d/%m/%Y')} - {d_to.strftime('%d/%m/%Y')}"
+        else:
+            period = _text(row, c_period) or f"{b_date.month:02d}/{b_date.year}"
+
         notes_parts = []
-        if w5 is not None:
-            notes_parts.append(f"5ος={w5}h")
-        if w4 is not None:
-            notes_parts.append(f"4ος={w4}h")
+        if m_studio is not None:
+            notes_parts.append(f"Γκαρσονιέρα={m_studio}h")
+        if m_4th is not None:
+            notes_parts.append(f"4ος={m_4th}h")
+        if m_5th is not None:
+            notes_parts.append(f"5ος={m_5th}h")
+
         bills.append(
             ExpenseBillRow(
                 building_address=default_building,
@@ -926,13 +1071,14 @@ def _parse_natural_gas(
                 payer_responsibility="owner",
                 include_in_monthly_sheet=False,
                 bill_date=b_date,
+                provider_paid_date=_dt(row, c_paid),
                 currency_original="EUR",
                 exchange_rate_to_base=_ONE_FX,
                 base_currency="EUR",
                 notes=" | ".join(notes_parts) if notes_parts else None,
             )
         )
-    return bills, latest_meter
+    return bills
 
 
 def parse_personal_ods(
@@ -972,7 +1118,10 @@ def parse_personal_ods(
     gas_sheet = _pick("φυσικο αεριο")
 
     doorbell_extras = _parse_doorbells(doorbells_sheet)
-    buildings, apartments, owners, leases = _parse_tenants_sheet(tenants_sheet, doorbell_extras)
+    buildings, apartments, owners, leases, allocation_shares = _parse_tenants_sheet(
+        tenants_sheet,
+        doorbell_extras,
+    )
 
     primary_building = (
         next((b.address for b in buildings if b.includes_utilities), None)
@@ -980,19 +1129,8 @@ def parse_personal_ods(
     )
 
     expense_bills = _parse_expense_bills(bills_sheet, primary_building)
-    gas_bills, latest_gas_meter = _parse_natural_gas(gas_sheet, primary_building)
+    gas_bills = _parse_natural_gas(gas_sheet, primary_building)
     expense_bills.extend(gas_bills)
-
-    if latest_gas_meter is not None:
-        updated_apts: list[ApartmentRow] = []
-        for apt in apartments:
-            if _norm(apt.name) == "4ος" and apt.building_address == primary_building:
-                meters = dict(apt.utility_meters)
-                meters["natural_gas"] = latest_gas_meter
-                updated_apts.append(replace(apt, utility_meters=meters))
-            else:
-                updated_apts.append(apt)
-        apartments = updated_apts
 
     payments = _parse_tenant_payments(payments_sheet)
     payments.extend(_parse_oil_payments(oil_payments_sheet, primary_building))
@@ -1018,6 +1156,7 @@ def parse_personal_ods(
         buildings=tuple(buildings),
         apartments=tuple(apartments),
         owners=tuple(owners),
+        allocation_shares=tuple(allocation_shares),
         leases=tuple(leases),
         expense_bills=tuple(expense_bills),
         payments=tuple(payments),
@@ -1090,6 +1229,7 @@ def _snapshot_database_state(session: Session, organization_id: int) -> dict[str
         "buildings": [],
         "apartments": [],
         "owners": [],
+        "allocation_shares": [],
         "leases": [],
         "expense_bills": [],
         "payments": [],
@@ -1129,10 +1269,6 @@ def _snapshot_database_state(session: Session, organization_id: int) -> dict[str
                     "building": b_key,
                     "name": a.name,
                     "floor": a.floor,
-                    "general_mills": str(a.general_mills),
-                    "heating_mills": str(a.heating_mills),
-                    "elevator_mills": str(a.elevator_mills),
-                    "utility_meters": a.utility_meters,
                 }
             )
             for o in sorted(
@@ -1164,6 +1300,24 @@ def _snapshot_database_state(session: Session, organization_id: int) -> dict[str
                         "extra_doorbell_name": lease.extra_doorbell_name,
                         "is_owner_occupied": lease.is_owner_occupied,
                         "is_active": lease.is_active,
+                    }
+                )
+
+        for profile in sorted(
+            b_repo.list_allocation_profiles_for_building(b.id, organization_id=organization_id),
+            key=lambda p: (p.code, p.name),
+        ):
+            for share in sorted(profile.shares, key=lambda s: apts_by_id.get(s.apartment_id, "")):
+                snap["allocation_shares"].append(
+                    {
+                        "building": b_key,
+                        "profile_name": profile.name,
+                        "profile_code": profile.code,
+                        "apartment": apts_by_id.get(share.apartment_id),
+                        "share_value": str(Decimal(str(share.share_value)).normalize()),
+                        "allocation_method": profile.allocation_method,
+                        "closed_unit_owner_pct": str(Decimal(str(profile.closed_unit_owner_pct)).normalize()),
+                        "is_default": profile.is_default,
                     }
                 )
 

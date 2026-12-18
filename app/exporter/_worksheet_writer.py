@@ -76,16 +76,12 @@ SHEET_COLUMNS: dict[str, tuple[ColSpec, ...]] = {
         ColSpec("Διαμέρισμα"),
         ColSpec("Όροφος"),
         ColSpec("Τ.Μ.", fmt="money"),
-        ColSpec("Χιλιοστά Γενικά", fmt="decimal4"),
-        ColSpec("Χιλιοστά Θέρμανσης", fmt="decimal4"),
-        ColSpec("Χιλιοστά Ανελκυστήρα", fmt="decimal4"),
         ColSpec("Τύπος Μονάδας", dropdown="long_term,short_term,hybrid"),
         ColSpec("Ένοικοι (Άτομα)", fmt="int"),
         ColSpec("Όριο Διανυκτερεύσεων STR", fmt="int"),
         ColSpec("Αριθμός Μητρώου ΑΜΑ/STR"),
         ColSpec("iCal URL"),
         ColSpec("Κωδικοί Ακινήτου (JSON)", fmt="json"),
-        ColSpec("Μετρητές Παροχών (JSON)", fmt="json"),
         ColSpec("Ενεργό Διαμέρισμα", fmt="bool", dropdown=_BOOL_DROPDOWN),
         ColSpec("UUID Διαμερίσματος"),
         ColSpec("Ιδιοκτήτης"),
@@ -261,10 +257,9 @@ def build_sheet_rows(bundle: WorkbookBundle) -> dict[str, list[list[Any]]]:
     for apt in bundle.apartments:
         apt_prefix = [
             apt.building_address, apt.name, apt.floor, apt.sqm,
-            apt.general_mills, apt.heating_mills, apt.elevator_mills,
             apt.unit_mode, apt.occupant_count, apt.str_night_cap,
             apt.str_license_number, apt.ical_import_url,
-            apt.property_identifiers, apt.utility_meters,
+            apt.property_identifiers,
             apt.is_active, apt.public_uuid,
         ]
         apt_owners = owners_by_apt.get((apt.building_address, apt.name), [])

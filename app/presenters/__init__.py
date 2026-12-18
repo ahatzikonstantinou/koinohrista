@@ -5,6 +5,24 @@ Zero SQLAlchemy, zero FastAPI, and zero Starlette dependencies.
 
 from __future__ import annotations
 
+from app.presenters.building_presenter import (
+    BuildingAllocationProfileItem,
+    BuildingApartmentOption,
+    BuildingDetailViewModel,
+    BuildingOilBalanceItem,
+    BuildingOilDataViewModel,
+    BuildingOilPurchaseItem,
+    BuildingPresenter,
+    BuildingShareItem,
+)
+from app.presenters.common_charges_presenter import (
+    AdjustmentPreviewItem,
+    CommonChargeApartmentRow,
+    CommonChargeAssessmentItem,
+    CommonChargeBillLine,
+    CommonChargesPresenter,
+    CommonChargesViewModel,
+)
 from app.presenters.context import (
     AccessibilityPreferencesViewModel,
     NavItemViewModel,
@@ -19,6 +37,13 @@ from app.presenters.dashboard_presenter import (
     DashboardViewModel,
     OilSummaryCard,
     PendingActionItem,
+)
+from app.presenters.expenses_presenter import (
+    ExpenseAllocationProfileOption,
+    ExpenseApartmentOption,
+    ExpenseBillItemViewModel,
+    ExpensesPresenter,
+    ExpensesViewModel,
 )
 from app.presenters.heating_oil_whatif import (
     ComputedOilField,
@@ -39,11 +64,42 @@ from app.presenters.ingestion import (
     OcrQuotaState,
     resolve_ocr_quota_state,
 )
+from app.presenters.leases_presenter import (
+    LeaseApartmentOption,
+    LeaseItemViewModel,
+    LeasePayerItem,
+    LeasesPresenter,
+    LeaseStatus,
+    LeasesViewModel,
+)
+from app.presenters.payments_presenter import (
+    PaymentAllocationItemViewModel,
+    PaymentApartmentOption,
+    PaymentItemViewModel,
+    PaymentPayerOption,
+    PaymentsPresenter,
+    PaymentsViewModel,
+)
 from app.presenters.portal_tenant import (
     CopyHelpersViewModel,
     TenantPortalPresenter,
     TenantPortalViewModel,
     TrustBannerViewModel,
+)
+from app.presenters.reports_presenter import (
+    ReportApartmentSummaryItem,
+    ReportCategoryBreakdownItem,
+    ReportMonthlyTrendItem,
+    ReportsPresenter,
+    ReportsViewModel,
+)
+from app.presenters.settings_presenter import (
+    SettingsCapabilitiesViewModel,
+    SettingsContextViewModel,
+    SettingsIbanSummaryItem,
+    SettingsPlaceholderItem,
+    SettingsPresenter,
+    SettingsProfileViewModel,
 )
 from app.presenters.units_presenter import (
     OccupancyStatus,
@@ -66,11 +122,30 @@ from app.presenters.units_presenter import (
 
 __all__ = [
     "AccessibilityPreferencesViewModel",
+    "AdjustmentPreviewItem",
+    "BuildingAllocationProfileItem",
+    "BuildingApartmentOption",
+    "BuildingDetailViewModel",
+    "BuildingOilBalanceItem",
+    "BuildingOilDataViewModel",
+    "BuildingOilPurchaseItem",
+    "BuildingPresenter",
+    "BuildingShareItem",
+    "CommonChargeApartmentRow",
+    "CommonChargeAssessmentItem",
+    "CommonChargeBillLine",
+    "CommonChargesPresenter",
+    "CommonChargesViewModel",
     "ComputedOilField",
     "CopyHelpersViewModel",
     "DashboardKpiCard",
     "DashboardPresenter",
     "DashboardViewModel",
+    "ExpenseAllocationProfileOption",
+    "ExpenseApartmentOption",
+    "ExpenseBillItemViewModel",
+    "ExpensesPresenter",
+    "ExpensesViewModel",
     "HeatingOilWhatIfPresenter",
     "IngestionAllocationProfileOption",
     "IngestionApartmentOption",
@@ -78,6 +153,12 @@ __all__ = [
     "IngestionPresenter",
     "IngestionScopeTargetOption",
     "IngestionScopeType",
+    "LeaseApartmentOption",
+    "LeaseItemViewModel",
+    "LeasePayerItem",
+    "LeaseStatus",
+    "LeasesPresenter",
+    "LeasesViewModel",
     "NavItemViewModel",
     "OCR_QUOTA_WARNING_THRESHOLD",
     "OccupancyStatus",
@@ -87,9 +168,26 @@ __all__ = [
     "OilWhatIfApartmentShare",
     "OilWhatIfRequest",
     "OilWhatIfViewModel",
+    "PaymentAllocationItemViewModel",
+    "PaymentApartmentOption",
+    "PaymentItemViewModel",
+    "PaymentPayerOption",
+    "PaymentsPresenter",
+    "PaymentsViewModel",
     "PendingActionItem",
     "QuickActionTargetType",
     "RentStatus",
+    "ReportApartmentSummaryItem",
+    "ReportCategoryBreakdownItem",
+    "ReportMonthlyTrendItem",
+    "ReportsPresenter",
+    "ReportsViewModel",
+    "SettingsCapabilitiesViewModel",
+    "SettingsContextViewModel",
+    "SettingsIbanSummaryItem",
+    "SettingsPlaceholderItem",
+    "SettingsPresenter",
+    "SettingsProfileViewModel",
     "SettlementStatus",
     "SpecificBillDueItem",
     "SpecificBillPayerSettlementItem",

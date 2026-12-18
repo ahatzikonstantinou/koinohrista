@@ -193,7 +193,7 @@ export function buildUnitsCompactGrid(items, data, lang, { onOpenDrawer, onQuick
           type: "button",
           className: "btn btn-primary",
           "data-guide-id": idx === 0 ? "unit-quick-action" : null,
-          text: t(item.quick_action.label_key || "actions.record_payment"),
+          text: t("actions.record_payment_short"),
           onClick: (ev) => openPrefillFromItem(item, onQuickPayment, ev.currentTarget),
         }),
       );
@@ -203,11 +203,15 @@ export function buildUnitsCompactGrid(items, data, lang, { onOpenDrawer, onQuick
         type: "button",
         className: "btn btn-secondary",
         "data-guide-id": idx === 0 ? "unit-open-card-btn" : null,
-        text: t("actions.view_unit"),
+        text: t("actions.view_unit_short"),
         onClick: (ev) => onOpenDrawer(item.apartment_uuid, ev.currentTarget),
       }),
     );
-    cells.push(createEl("td", { "data-label": t("units.col_actions") }, [createEl("div", { className: "cluster" }, rowActions)]));
+    cells.push(
+      createEl("td", { "data-label": t("units.col_actions") }, [
+        createEl("div", { className: "cluster", style: { flexWrap: "nowrap" } }, rowActions),
+      ]),
+    );
 
     return createEl("tr", { "data-apartment-uuid": item.apartment_uuid }, cells);
   });

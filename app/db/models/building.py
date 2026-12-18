@@ -131,10 +131,14 @@ class Building(Base):
         back_populates="building",
         cascade="all, delete-orphan",
     )
+    tasks: Mapped[list[BuildingTask]] = relationship(
+        back_populates="building",
+        cascade="all, delete-orphan",
+    )
 
 
 class Apartment(Base):
-    """Apartment/unit inside a building with mill shares and tenancy/STR settings."""
+    """Apartment/unit inside a building with tenancy/STR settings."""
 
     __tablename__ = "apartments"
     __table_args__ = (
@@ -142,10 +146,6 @@ class Apartment(Base):
         CheckConstraint(
             "unit_mode IN ('long_term', 'short_term', 'hybrid')",
             name="unit_mode",
-        ),
-        CheckConstraint(
-            "general_mills >= 0 AND heating_mills >= 0 AND elevator_mills >= 0",
-            name="non_negative_mills",
         ),
         CheckConstraint("occupant_count >= 0", name="non_negative_occupant_count"),
         CheckConstraint("sqm IS NULL OR sqm >= 0", name="non_negative_sqm"),
@@ -174,9 +174,6 @@ class Apartment(Base):
     name: Mapped[str] = mapped_column(String(120), nullable=False)
     floor: Mapped[str | None] = mapped_column(String(40), nullable=True)
     sqm: Mapped[Decimal | None] = mapped_column(MoneyDecimal(10, 4), nullable=True)
-    general_mills: Mapped[Decimal] = mapped_column(MoneyDecimal(10, 4), nullable=False, default=_ZERO)
-    heating_mills: Mapped[Decimal] = mapped_column(MoneyDecimal(10, 4), nullable=False, default=_ZERO)
-    elevator_mills: Mapped[Decimal] = mapped_column(MoneyDecimal(10, 4), nullable=False, default=_ZERO)
     unit_mode: Mapped[str] = mapped_column(String(20), nullable=False, default="long_term")
     occupant_count: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     str_night_cap: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -188,12 +185,7 @@ class Apartment(Base):
         nullable=False,
         default=dict,
     )
-    utility_meters: Mapped[dict[str, Any]] = mapped_column(
-        "utility_meters_json",
-        JSON,
-        nullable=False,
-        default=dict,
-    )
+
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(
@@ -375,7 +367,9 @@ class AllocationProfileShare(Base):
         nullable=False,
     )
     share_value: Mapped[Decimal] = mapped_column(MoneyDecimal(14, 4), nullable=False, default=_ZERO)
-
+    previous_reading: Mapped[Decimal | None] = mapped_column(MoneyDecimal(14, 4), nullable=True)
+    current_reading: Mapped[Decimal | None] = mapped_column(MoneyDecimal(14, 4), nullable=True)
+    rollover_max: Mapped[Decimal | None] = mapped_column(MoneyDecimal(14, 4), nullable=True)
     profile: Mapped[AllocationProfile] = relationship(back_populates="shares")
     apartment: Mapped[Apartment] = relationship(back_populates="profile_shares")
 
@@ -611,3 +605,73 @@ class OilTankBalance(Base):
     apartment: Mapped[Apartment | None] = relationship()
     lease: Mapped[Lease | None] = relationship()
     reference_purchase: Mapped[OilPurchase | None] = relationship()
+
+
+class BuildingTask(Base):
+    """Building-level maintenance, repair, inspection, or administrative task."""
+
+    __tablename__ = "building_tasks"
+    __table_args__ = (
+        CheckConstraint(
+            "category IN ('maintenance', 'repair', 'inspection', 'cleaning', 'legal', 'other')",
+            name="category",
+        ),
+        CheckConstraint(
+            "priority IN ('low', 'normal', 'high', 'urgent')",
+            name="priority",
+        ),
+        CheckConstraint(
+            "status IN ('open', 'in_progress', 'completed', 'cancelled')",
+            name="status",
+        ),
+        CheckConstraint(
+            "estimated_cost IS NULL OR estimated_cost >= 0",
+            name="non_negative_estimated_cost",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    public_uuid: Mapped[str] = mapped_column(
+        UUIDString(),
+        unique=True,
+        index=True,
+        nullable=False,
+        default=new_uuid,
+    )
+    organization_id: Mapped[int] = mapped_column(
+        ForeignKey("iam_organizations.id", ondelete="RESTRICT"),
+        index=True,
+        nullable=False,
+    )
+    building_id: Mapped[int] = mapped_column(
+        ForeignKey("buildings.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    created_by_user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("iam_users.id", ondelete="SET NULL"),
+        index=True,
+        nullable=True,
+    )
+
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    category: Mapped[str] = mapped_column(String(32), nullable=False, default="maintenance")
+    priority: Mapped[str] = mapped_column(String(20), nullable=False, default="normal")
+    status: Mapped[str] = mapped_column(String(20), index=True, nullable=False, default="open")
+    due_date: Mapped[date | None] = mapped_column(Date, index=True, nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    assignee_name: Mapped[str | None] = mapped_column(String(150), nullable=True)
+    estimated_cost: Mapped[Decimal | None] = mapped_column(MoneyDecimal(14, 4), nullable=True)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        nullable=False,
+        default=utcnow,
+        onupdate=utcnow,
+    )
+
+    building: Mapped[Building] = relationship(back_populates="tasks")
+
+

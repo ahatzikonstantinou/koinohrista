@@ -222,6 +222,9 @@ a.btn {
 input[type="text"],
 input[type="password"],
 input[type="email"],
+input[type="tel"],
+input[type="number"],
+input[type="url"],
 input[type="date"],
 input[type="search"],
 input[type="color"],
@@ -263,6 +266,28 @@ textarea:disabled {
   font-size: var(--text-sm);
   font-weight: 600;
   color: var(--color-danger);
+}
+
+/* Currency Input Suffix */
+.currency-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  inline-size: 100%;
+}
+
+.currency-input-wrap input {
+  padding-inline-end: 2.25rem;
+  inline-size: 100%;
+}
+
+.currency-input-suffix {
+  position: absolute;
+  inset-inline-end: var(--space-3);
+  color: var(--text-secondary);
+  font-weight: 700;
+  pointer-events: none;
+  user-select: none;
 }
 
 /* --------------------------------------------------------------------------
@@ -492,3 +517,195 @@ details.disclosure[open] summary {
 [hidden] {
   display: none !important;
 }
+
+/* --------------------------------------------------------------------------
+   9. Unified Form Grids, Alignment Helpers & Safe Dialog Padding
+   -------------------------------------------------------------------------- */
+.form-grid,
+.form-grid-2,
+.modal-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3) var(--space-4);
+  align-items: end;
+}
+
+.form-grid-3,
+.oil-form-grid,
+.grid-auto {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(10.5rem, 1fr));
+  gap: var(--space-3) var(--space-4);
+  align-items: end;
+}
+
+@media (max-width: 36rem) {
+  .form-grid,
+  .form-grid-2,
+  .modal-form-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.form-grid .field,
+.form-grid-2 .field,
+.form-grid-3 .field,
+.oil-form-grid .field,
+.modal-form-grid .field,
+.grid-auto .field {
+  margin-block-end: 0;
+}
+
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.row-between,
+.cluster-between {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.row-end {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--touch-gap-min);
+}
+
+.stack-sm {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.stack-md,
+.view-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+dialog > form {
+  padding: var(--space-5);
+}
+
+dialog > .dialog-header + form {
+  padding-block-start: var(--space-4);
+}
+
+dialog > form .dialog-footer {
+  margin-inline: calc(-1 * var(--space-5));
+  margin-block-end: calc(-1 * var(--space-5));
+  margin-block-start: var(--space-4);
+}
+
+fieldset {
+  margin: 0;
+  padding: var(--space-4);
+  border: var(--border-width) solid var(--border-color);
+  border-radius: var(--radius-md);
+  background-color: var(--bg-surface-subtle);
+}
+
+legend {
+  padding-inline: var(--space-2);
+  font-size: var(--text-sm);
+  font-weight: 700;
+  color: var(--text-secondary);
+}
+
+input[type="file"] {
+  inline-size: 100%;
+  min-block-size: var(--touch-target-min);
+  padding: var(--space-2);
+  border: var(--border-width) dashed var(--border-strong);
+  border-radius: var(--radius-md);
+  background-color: var(--bg-surface-subtle);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: var(--text-sm);
+  cursor: pointer;
+}
+
+/* --------------------------------------------------------------------------
+   10. Global Label Typography & Checkbox Group Spacing
+   -------------------------------------------------------------------------- */
+form label,
+fieldset label,
+dialog label,
+.card label,
+section label,
+.field > label,
+.field-label {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--text-secondary);
+  line-height: 1.35;
+  text-align: start;
+}
+
+fieldset.stack-sm {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-5);
+}
+
+label:has(> input[type="checkbox"]),
+label:has(> input[type="radio"]) {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-block-size: var(--touch-target-min);
+  padding-inline-end: var(--space-2);
+  cursor: pointer;
+}
+
+/* Make multi-field grids inside <dialog> always fit 2 columns comfortably */
+dialog {
+  inline-size: min(38rem, calc(100vw - 2rem));
+}
+
+dialog .grid-auto {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+@media (max-width: 36rem) {
+  dialog .grid-auto {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Auto 2-column layout for flat <dialog> forms (Manual Adjustment, Record Payment, etc.) */
+dialog form:has(> .field ~ .field ~ .field):not(:has(> .grid-auto)):not(:has(> .form-grid)):not(:has(> .form-grid-2)):not(:has(> .modal-form-grid)) {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3) var(--space-4);
+  align-items: end;
+}
+
+dialog form:has(> .field ~ .field ~ .field):not(:has(> .grid-auto)):not(:has(> .form-grid)):not(:has(> .form-grid-2)):not(:has(> .modal-form-grid)) > .field {
+  margin-block-end: 0;
+}
+
+dialog form:has(> .field ~ .field ~ .field):not(:has(> .grid-auto)):not(:has(> .form-grid)):not(:has(> .form-grid-2)):not(:has(> .modal-form-grid)) > :not(.field) {
+  grid-column: 1 / -1;
+}
+
+@media (max-width: 36rem) {
+  dialog form:has(> .field ~ .field ~ .field) {
+    grid-template-columns: 1fr;
+  }
+}
+
+
+

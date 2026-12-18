@@ -7,6 +7,7 @@ from app.domain.building import (
     AllocationProfileShareRecord,
     ApartmentRecord,
     BuildingRecord,
+    BuildingTaskRecord,
     LeasePayerRecord,
     LeaseRecord,
     OilPurchaseRecord,
@@ -14,6 +15,7 @@ from app.domain.building import (
     UnitOwnerRecord,
 )
 from app.domain.iam import (
+    DocumentTemplateRecord,
     IamAuditLogRecord,
     IamEmergencyDelegationRecord,
     IamMagicLinkRecord,
@@ -68,6 +70,7 @@ __all__ = [
     "ExpenseBillRecord",
     "PaymentRecord",
     "PaymentAllocationRecord",
+    "DocumentTemplateRecord",
     "IamOrganizationRecord",
     "IamUserRecord",
     "IamUserRoleRecord",
@@ -96,4 +99,5 @@ __all__ = [
     "EXPENSE_BILL_VERIFICATION_STATUSES",
     "SUPPLY_ACCOUNT_AUDIT_EVENTS",
     "default_ocr_monthly_limit",
+    "BuildingTaskRecord",
 ]

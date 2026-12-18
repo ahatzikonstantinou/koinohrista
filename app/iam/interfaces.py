@@ -138,6 +138,15 @@ class BaseAuthProvider(Protocol):
         as_of: datetime | None = None,
     ) -> bool: ...
 
+    def switch_session_organization(
+        self,
+        session_uuid: str,
+        target_organization_uuid: str,
+        *,
+        organization_uuid: str | None = None,
+        as_of: datetime | None = None,
+    ) -> ActorContext: ...
+
     def issue_magic_link(
         self,
         *,

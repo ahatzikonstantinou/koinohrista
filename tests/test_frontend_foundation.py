@@ -59,6 +59,49 @@ def test_locales_exist_and_have_exact_key_parity() -> None:
     assert en_data["meta"]["dir"] == "ltr"
     assert set(el_data["currencies"].keys()) == set(en_data["currencies"].keys())
 
+    organization_and_invite_keys = {
+        "settings.platform_status_trialing",
+        "settings.platform_status_grace",
+        "settings.platform_action_reactivate",
+        "settings.platform_reactivated",
+        "settings.platform_active_organization_readonly",
+        "settings.iam_invite_link_copy",
+        "settings.iam_invite_status_pending",
+        "settings.iam_invite_status_expired",
+        "settings.iam_invite_status_revoked",
+        "settings.iam_invite_status_none",
+        "settings.scope_organization",
+        "settings.scope_building",
+        "settings.scope_unit",
+        "settings.scope_lease",
+        "settings.scope_select_building",
+        "settings.scope_select_unit",
+        "settings.scope_select_lease",
+        "settings.scope_resource_required",
+    }
+    assert organization_and_invite_keys.issubset(el_flat.keys())
+    assert "settings.platform_status_trial" not in el_flat
+
+    legacy_unit_mill_keys = {
+        "unit_crud.general_mills",
+        "unit_crud.heating_mills",
+        "unit_crud.common_mills",
+        "unit_crud.elevator_mills",
+    }
+    assert not (legacy_unit_mill_keys & el_flat.keys())
+    assert not (legacy_unit_mill_keys & en_flat.keys())
+    assert el_flat["unit_crud.allocation_profiles_notice"]
+    assert en_flat["unit_crud.allocation_profiles_notice"]
+
+    oil_calculator_keys = {
+        "heating_oil_whatif.allocation_profile_label",
+        "heating_oil_whatif.allocation_profile_required",
+        "heating_oil_whatif.currency_label",
+        "heating_oil_whatif.calculation_currency",
+        "heating_oil_whatif.invalid_decimal",
+    }
+    assert oil_calculator_keys.issubset(el_flat.keys())
+
 
 def test_locales_cover_presenter_shells_roles_and_navigation() -> None:
     el_data = json.loads((LOCALES_DIR / "el.json").read_text(encoding="utf-8"))
@@ -250,7 +293,10 @@ def test_design_system_stylesheets_logical_properties_and_no_frameworks() -> Non
         ".topbar",
         ".sidebar",
         ".mobile-nav",
+        ".mobile-more-popover",
+        ".mobile-more-nav-item",
         ".fab-quick-action",
+        ".fab-action-popover",
         ".bento-grid",
         ".data-table",
         "td[data-label]::before",
@@ -378,7 +424,10 @@ def test_core_js_exports_i18n_keys_and_runtime_contracts() -> None:
         assert token in i18n_js, f"Missing {token!r} in i18n.js"
 
     api_js = (core_dir / "api.js").read_text(encoding="utf-8")
-    assert "export class ApiError" in api_js
+    api_http_js = (core_dir / "_api_http.js").read_text(encoding="utf-8")
+    api_onboarding_settings_js = (core_dir / "_api_onboarding_settings.js").read_text(encoding="utf-8")
+    assert "export class ApiError" in api_http_js
+    assert "ApiError" in api_js
     for fn_name in (
         "generateIdempotencyKey",
         "mapHttpErrorToMessage",
@@ -388,6 +437,12 @@ def test_core_js_exports_i18n_keys_and_runtime_contracts() -> None:
         "apiGet",
         "apiPost",
         "apiPatch",
+    ):
+        assert re.search(rf"\bexport\s+(?:async\s+)?function\s+{fn_name}\s*\(", api_http_js), (
+            f"Missing export {fn_name} in _api_http.js"
+        )
+        assert fn_name in api_js, f"Missing re-export {fn_name} in api.js"
+    for fn_name in (
         "login",
         "logout",
         "fetchUiContext",
@@ -403,6 +458,19 @@ def test_core_js_exports_i18n_keys_and_runtime_contracts() -> None:
         assert re.search(rf"\bexport\s+(?:async\s+)?function\s+{fn_name}\s*\(", api_js), (
             f"Missing export {fn_name} in api.js"
         )
+    for fn_name in (
+        "fetchPlatformOrganizations",
+        "createPlatformOrganization",
+        "updatePlatformOrganization",
+        "deletePlatformOrganization",
+        "grantPlatformOrgSelfAdmin",
+        "switchOrganization",
+    ):
+        assert re.search(
+            rf"\bexport\s+(?:async\s+)?function\s+{fn_name}\s*\(",
+            api_onboarding_settings_js,
+        ), f"Missing platform organization wrapper {fn_name}"
+    assert 'export * from "./_api_onboarding_settings.js"' in api_js
     for token in (
         'credentials: "same-origin"',
         "Idempotency-Key",
@@ -421,8 +489,12 @@ def test_core_js_exports_i18n_keys_and_runtime_contracts() -> None:
         "/api/v2/ui/preferences",
         "/api/v2/ui/heating-oil/what-if",
         "/api/v2/ui/payments/quick",
+        "/api/v2/iam/organizations",
+        "/api/v2/auth/switch-organization",
     ):
-        assert token in api_js, f"Missing contract token {token!r} in api.js"
+        assert token in api_http_js or token in api_js or token in api_onboarding_settings_js, (
+            f"Missing contract token {token!r} in api.js/_api_http.js/_api_onboarding_settings.js"
+        )
 
     store_js = (core_dir / "store.js").read_text(encoding="utf-8")
     assert "export const PREFS_STORAGE_KEY" in store_js
@@ -509,7 +581,12 @@ def test_lazy_views_dashboard_and_units_contracts() -> None:
     required_modules = (
         "dashboard.js",
         "units.js",
-        "heating_oil.js",
+        "building.js",
+        "_building_profiles_tab.js",
+        "_building_oil_tab.js",
+        "leases.js",
+        "_lease_modals.js",
+        "_unit_crud_modals.js",
         "_heating_oil_renderers.js",
         "_units_renderers.js",
         "_unit_drawer.js",
@@ -589,19 +666,15 @@ def test_lazy_views_dashboard_and_units_contracts() -> None:
             f"Missing {token!r} in _quick_payment_dialog.js"
         )
 
-    # Heating Oil Bidirectional & What-If contracts
+    # Building & Heating Oil Bidirectional & What-If contracts
+    assert "export async function mount" in texts["building.js"]
+    assert "has_oil_tank" in texts["building.js"]
     for token in (
-        "export async function mount",
         "previewHeatingOilWhatIf",
         "parseDecimalInput",
         'inputmode: "decimal"',
-        "periodChanged",
-        "hasOilTank",
-        "heating-oil-header",
-        "heating-oil-calculator",
-        "heating-oil-whatif-preview",
     ):
-        assert token in texts["heating_oil.js"], f"Missing {token!r} in heating_oil.js"
+        assert token in texts["_building_oil_tab.js"], f"Missing {token!r} in _building_oil_tab.js"
 
     for token in ('"output"', "data-label", "heating-oil-disabled", "renderOilOutputs"):
         assert token in texts["_heating_oil_renderers.js"], (

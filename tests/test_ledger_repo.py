@@ -118,7 +118,7 @@ def test_ledger_repository_method_signatures_match_port() -> None:
         for name, value in LedgerRepositoryPort.__dict__.items()
         if not name.startswith("_") and callable(value)
     }
-    assert len(protocol_methods) == 27
+    assert len(protocol_methods) == 28
     for method_name in sorted(protocol_methods):
         port_sig = inspect.signature(getattr(LedgerRepositoryPort, method_name))
         impl_sig = inspect.signature(getattr(SQLAlchemyLedgerRepository, method_name))
@@ -833,3 +833,64 @@ def test_payments_allocations_multicurrency_and_specific_bill_outstanding(
     assert payment_allocs[0].allocated_amount == Decimal("117.5325")
     with pytest.raises(FrozenInstanceError):
         payment_allocs[0].allocated_amount = Decimal("0.0000")  # type: ignore[misc]
+
+
+def test_delete_assessments_for_statement_and_ledger_schemas(
+    db_session: Session,
+    default_org: IamOrganization,
+) -> None:
+    from pydantic import ValidationError
+
+    from app.schemas import ExpenseBillCreate, PaymentCreate
+
+    ctx = _seed_building_context(db_session, org_id=default_org.id)
+    repo = SQLAlchemyLedgerRepository(db_session)
+
+    stmt = repo.get_or_create_statement(
+        ctx["building_id"], 2026, 5, organization_id=default_org.id
+    )
+    assert stmt.id is not None
+
+    repo.create_assessment(
+        CommonChargeAssessmentRecord(
+            organization_id=default_org.id,
+            statement_id=stmt.id,
+            apartment_id=ctx["apt1_id"],
+            lease_payer_id=ctx["payer1_id"],
+            amount_due=Decimal("50.0000"),
+        )
+    )
+    repo.create_assessment(
+        CommonChargeAssessmentRecord(
+            organization_id=default_org.id,
+            statement_id=stmt.id,
+            apartment_id=ctx["apt2_id"],
+            unit_owner_id=ctx["owner1_id"],
+            payer_responsibility="owner",
+            amount_due=Decimal("30.0000"),
+        )
+    )
+
+    assert len(repo.list_assessments_for_statement(stmt.id, organization_id=default_org.id)) == 2
+    deleted = repo.delete_assessments_for_statement(stmt.id, organization_id=default_org.id)
+    assert deleted == 2
+    assert repo.list_assessments_for_statement(stmt.id, organization_id=default_org.id) == []
+    # Idempotent when already empty
+    assert repo.delete_assessments_for_statement(stmt.id, organization_id=default_org.id) == 0
+
+    # Verify UUID-only Pydantic v2 schemas reject extra fields & non-positive amounts
+    with pytest.raises(ValidationError):
+        ExpenseBillCreate(
+            building_uuid="b-1",
+            title="ΔΕΗ",
+            billing_year=2026,
+            billing_month=5,
+            amount_base=Decimal("0"),
+        )
+    with pytest.raises(ValidationError):
+        PaymentCreate(
+            building_uuid="b-1",
+            amount_base=Decimal("10.00"),
+            payment_date=date(2026, 5, 1),
+            unknown_field="x",  # type: ignore[call-arg]
+        )

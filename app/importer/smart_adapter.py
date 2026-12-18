@@ -59,7 +59,7 @@ _IGNORE_TOKENS: frozenset[str] = frozenset({"", "ignore", "__ignore__", "none", 
 
 _DISTINCTIVE_FIELDS: dict[str, frozenset[str]] = {
     "buildings": frozenset({"has_oil_tank", "billing_model", "rent_period_type", "includes_utilities", "city", "initial_reserve_fund"}),
-    "apartments_owners": frozenset({"general_mills", "heating_mills", "elevator_mills", "owner_name", "ownership_share_pct", "sqm"}),
+    "apartments_owners": frozenset({"owner_name", "ownership_share_pct", "sqm"}),
     "allocation_shares": frozenset({"profile_name", "share_value", "allocation_method", "closed_unit_owner_pct"}),
     "leases": frozenset({"tenant_name", "start_date", "end_date", "monthly_rent", "deposit_amount", "salutation_gender"}),
     "expense_bills": frozenset({"title", "category", "bill_date", "due_date", "provider_name", "payer_responsibility"}),
@@ -70,7 +70,7 @@ _DISTINCTIVE_FIELDS: dict[str, frozenset[str]] = {
 
 _CORE_FIELDS: dict[str, frozenset[str]] = {
     "buildings": frozenset({"name", "address", "city"}),
-    "apartments_owners": frozenset({"building_address", "name", "general_mills", "heating_mills", "owner_name"}),
+    "apartments_owners": frozenset({"building_address", "name", "owner_name"}),
     "allocation_shares": frozenset({"building_address", "profile_name", "apartment_name", "share_value"}),
     "leases": frozenset({"building_address", "apartment_name", "tenant_name", "start_date", "monthly_rent"}),
     "expense_bills": frozenset({"building_address", "title", "category", "billing_year", "billing_month", "amount_base", "bill_date"}),

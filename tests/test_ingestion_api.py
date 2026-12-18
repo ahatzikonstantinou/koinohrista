@@ -176,7 +176,6 @@ def _seed_ingestion_world(db_session: Session, default_org, second_org) -> dict:
             building_id=b1.id,
             name="Α1",
             floor="1ος",
-            general_mills=Decimal("500.00"),
         )
     )
     apt2 = b_repo.create_apartment(
@@ -185,7 +184,6 @@ def _seed_ingestion_world(db_session: Session, default_org, second_org) -> dict:
             building_id=b1.id,
             name="Α2",
             floor="2ος",
-            general_mills=Decimal("500.00"),
         )
     )
     apt_b2 = b_repo.create_apartment(
@@ -194,7 +192,6 @@ def _seed_ingestion_world(db_session: Session, default_org, second_org) -> dict:
             building_id=b2.id,
             name="Β1",
             floor="1ος",
-            general_mills=Decimal("1000.00"),
         )
     )
     apt_other = b_repo.create_apartment(
@@ -203,7 +200,6 @@ def _seed_ingestion_world(db_session: Session, default_org, second_org) -> dict:
             building_id=b_other.id,
             name="Ξ1",
             floor="1ος",
-            general_mills=Decimal("1000.00"),
         )
     )
     assert apt1.id is not None and apt2.id is not None and apt_b2.id is not None and apt_other.id is not None

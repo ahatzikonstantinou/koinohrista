@@ -204,21 +204,22 @@ def resolve_building_silo_scope(
     ]
     normalized_role = actor.active_role.strip().lower()
 
-    if not actor.is_magic_link and normalized_role == "org_admin":
+    if not actor.is_magic_link and normalized_role in {"org_admin", "building_admin"}:
         if user is None or user.id is None:
             raise SiloAccessDeniedError("Target not found.")
         org_roles = [
             r
             for r in iam_repo.list_active_user_roles(user.id, organization_id=org_id, as_of=as_of)
-            if r.role == "org_admin" and r.scope_type == "organization"
+            if r.role in {"org_admin", "building_admin"} and r.scope_type == "organization"
         ]
-        if not org_roles:
+        if org_roles:
+            return _build_building_only_scope(
+                effective_role="org_admin",
+                apartments=all_apts,
+                is_read_only=all(r.is_read_only for r in org_roles),
+            )
+        if normalized_role == "org_admin":
             raise SiloAccessDeniedError("Target not found.")
-        return _build_building_only_scope(
-            effective_role="org_admin",
-            apartments=all_apts,
-            is_read_only=all(r.is_read_only for r in org_roles),
-        )
 
     if normalized_role == "emergency_delegate":
         return _resolve_emergency_delegate_scope(

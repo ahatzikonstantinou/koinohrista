@@ -7,6 +7,7 @@ from app.db.models.building import (
     AllocationProfileShare,
     Apartment,
     Building,
+    BuildingTask,
     Lease,
     LeasePayer,
     OilPurchase,
@@ -35,6 +36,7 @@ from app.db.models.ledger import (
     Payment,
     PaymentAllocation,
 )
+from app.db.models.templates import DocumentTemplate
 
 __all__ = [
     "Building",
@@ -62,4 +64,6 @@ __all__ = [
     "IamSession",
     "IamAuditLog",
     "AuditLogImmutableError",
+    "DocumentTemplate",
+    "BuildingTask",
 ]

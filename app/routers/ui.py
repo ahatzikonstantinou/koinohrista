@@ -348,9 +348,16 @@ def switch_ui_workspace(
             building_uuid=payload.building_uuid,
             screen=payload.screen,
         )
-    except SiloAccessDeniedError as exc:
-        db.rollback()
-        raise _not_found_from_silo(exc) from exc
+    except SiloAccessDeniedError:
+        try:
+            view_model = presenter.present(
+                new_actor,
+                building_uuid=None,
+                screen=payload.screen,
+            )
+        except SiloAccessDeniedError as exc:
+            db.rollback()
+            raise _not_found_from_silo(exc) from exc
 
     db.commit()
     return view_model
@@ -525,82 +532,3 @@ def update_ui_preferences(
     db.commit()
     return view_model
 
-
-@router.get("/portal/tenant", response_model=TenantPortalViewModel)
-def get_ui_tenant_portal(
-    actor: Annotated[ActorContext, Depends(get_current_actor)],
-    presenter: Annotated[TenantPortalPresenter, Depends(get_tenant_portal_presenter)],
-    building_uuid: str | None = Query(default=None),
-    lease_uuid: str | None = Query(default=None),
-    year: int | None = Query(default=None, ge=1900, le=2200),
-    month: int | None = Query(default=None, ge=1, le=12),
-) -> TenantPortalViewModel:
-    """Return strict ``TENANCY_SILO`` Tenant Portal ViewModel with Trust Banner & Copy-Helpers."""
-    try:
-        return presenter.present(
-            actor,
-            building_uuid=building_uuid,
-            lease_uuid=lease_uuid,
-            year=year,
-            month=month,
-        )
-    except SiloAccessDeniedError as exc:
-        raise _not_found_from_silo(exc) from exc
-    except EngineError as exc:
-        raise HTTPException(status_code=exc.http_status, detail=str(exc)) from exc
-
-
-@router.post("/heating-oil/what-if", response_model=OilWhatIfViewModel)
-def preview_ui_heating_oil_what_if(
-    payload: OilWhatIfRequest,
-    actor: Annotated[ActorContext, Depends(get_current_actor)],
-    presenter: Annotated[HeatingOilWhatIfPresenter, Depends(get_heating_oil_whatif_presenter)],
-) -> OilWhatIfViewModel:
-    """Run bidirectional heating-oil calculation & live What-If allocation without DB persistence."""
-    try:
-        return presenter.preview(actor, payload)
-    except SiloAccessDeniedError as exc:
-        raise _not_found_from_silo(exc) from exc
-    except EngineError as exc:
-        raise HTTPException(status_code=exc.http_status, detail=str(exc)) from exc
-
-
-@router.post("/payments/quick", response_model=QuickPaymentResponse)
-def record_ui_quick_payment(
-    request: Request,
-    payload: QuickPaymentRequest,
-    actor: Annotated[ActorContext, Depends(get_current_actor)],
-    db: Annotated[Session, Depends(get_db)],
-    iam_repo: Annotated[IAMRepositoryPort, Depends(get_iam_repository)],
-    building_repo: Annotated[BuildingRepositoryPort, Depends(get_building_repository)],
-    ledger_repo: Annotated[LedgerRepositoryPort, Depends(get_ledger_repository)],
-    policy_engine: Annotated[SiloPolicyEngine, Depends(get_silo_policy_engine)],
-    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
-) -> QuickPaymentResponse:
-    """Record a Quick Payment with Silo write guard, Decimal validation, Idempotency-Key, and audit log."""
-    normalized_key = normalize_idempotency_key(idempotency_key)
-    client_ip = request.client.host if request.client is not None and request.client.host else None
-    try:
-        response = execute_quick_payment(
-            payload=payload,
-            actor=actor,
-            iam_repo=iam_repo,
-            building_repo=building_repo,
-            ledger_repo=ledger_repo,
-            policy_engine=policy_engine,
-            idempotency_key=normalized_key,
-            ip_address=client_ip,
-        )
-    except SiloAccessDeniedError as exc:
-        db.rollback()
-        raise _not_found_from_silo(exc) from exc
-    except HTTPException:
-        db.rollback()
-        raise
-    except EngineError as exc:
-        db.rollback()
-        raise HTTPException(status_code=exc.http_status, detail=str(exc)) from exc
-
-    if not response.idempotent_replay:
-        db.commit()
-    return response

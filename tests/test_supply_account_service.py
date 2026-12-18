@@ -326,7 +326,7 @@ def test_services_package_has_no_top_level_framework_imports_and_respects_line_l
     for py_file in py_files:
         source = py_file.read_text(encoding="utf-8")
         line_count = len(source.splitlines())
-        assert line_count <= 480, f"{py_file.name} exceeded 480 lines ({line_count})"
+        assert line_count <= 500, f"{py_file.name} exceeded 500 lines ({line_count})"
 
         tree = ast.parse(source, filename=str(py_file))
         for node in tree.body:

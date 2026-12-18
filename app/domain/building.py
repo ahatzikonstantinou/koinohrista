@@ -66,16 +66,12 @@ class ApartmentRecord:
     public_uuid: str = field(default_factory=_new_uuid)
     floor: str | None = None
     sqm: Decimal | None = None
-    general_mills: Decimal = _ZERO
-    heating_mills: Decimal = _ZERO
-    elevator_mills: Decimal = _ZERO
     unit_mode: str = "long_term"
     occupant_count: int = 1
     str_night_cap: int | None = None
     str_license_number: str | None = None
     ical_import_url: str | None = None
     property_identifiers: dict[str, Any] = field(default_factory=dict)
-    utility_meters: dict[str, Any] = field(default_factory=dict)
     is_active: bool = True
     created_at: datetime | None = None
     updated_at: datetime | None = None
@@ -112,12 +108,15 @@ class UnitOwnerRecord:
 
 @dataclass(frozen=True, slots=True)
 class AllocationProfileShareRecord:
-    """Per-apartment weight within a building allocation profile."""
+    """Per-apartment weight (or metered reading delta) within a building allocation profile."""
 
     apartment_id: int
     share_value: Decimal
     id: int | None = None
     profile_id: int | None = None
+    previous_reading: Decimal | None = None
+    current_reading: Decimal | None = None
+    rollover_max: Decimal | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -226,3 +225,27 @@ class OilPurchaseRecord:
     notes: str | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class BuildingTaskRecord:
+    """Domain representation of a building-level maintenance or administrative task."""
+
+    organization_id: int
+    building_id: int
+    title: str
+    id: int | None = None
+    public_uuid: str = field(default_factory=_new_uuid)
+    created_by_user_id: int | None = None
+    description: str | None = None
+    category: str = "maintenance"
+    priority: str = "normal"
+    status: str = "open"
+    due_date: date | None = None
+    completed_at: datetime | None = None
+    assignee_name: str | None = None
+    estimated_cost: Decimal | None = None
+    notes: str | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+

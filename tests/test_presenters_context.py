@@ -106,9 +106,6 @@ def _create_building_with_apartments(
                 organization_id=org_id,
                 building_id=building.id,
                 name=f"A{idx}",
-                general_mills=Decimal("100.0000"),
-                heating_mills=Decimal("100.0000"),
-                elevator_mills=Decimal("100.0000"),
             )
         )
         apartments.append(apt)
@@ -374,7 +371,8 @@ def test_zero_dead_ui_hides_heating_oil_and_cross_silo_items(
     ctx_with_oil = presenter.present(admin_actor, building_uuid=b_oil.public_uuid)
     assert ctx_with_oil.has_oil_tank is True
     assert "heating_oil" in ctx_with_oil.enabled_modules
-    assert any(item.id == "heating_oil" for item in ctx_with_oil.navigation_items)
+    assert any(item.id == "building" for item in ctx_with_oil.navigation_items)
+    assert not any(item.id == "heating_oil" for item in ctx_with_oil.navigation_items)
     assert any(item.id == "ingestion" for item in ctx_with_oil.navigation_items)
     # Building admin never sees OWNERSHIP/TENANCY leases tab
     assert not any(item.id == "leases" for item in ctx_with_oil.navigation_items)
@@ -383,6 +381,7 @@ def test_zero_dead_ui_hides_heating_oil_and_cross_silo_items(
     ctx_no_oil = presenter.present(admin_actor, building_uuid=b_no_oil.public_uuid)
     assert ctx_no_oil.has_oil_tank is False
     assert "heating_oil" not in ctx_no_oil.enabled_modules
+    assert any(item.id == "building" for item in ctx_no_oil.navigation_items)
     assert not any(item.id == "heating_oil" for item in ctx_no_oil.navigation_items)
 
     # Agent on oil-enabled building gets Zero Dead UI minimal showcase only
@@ -568,9 +567,100 @@ def test_cross_tenant_and_unauthorized_building_raise_silo_denied_and_models_fro
     # Baseline context without building_uuid succeeds and returns immutable ViewModel
     ctx = presenter.present(actor1)
     assert isinstance(ctx, UIContextViewModel)
-    assert ctx.building_uuid is None
+    assert ctx.building_uuid == b_org1.public_uuid
+    assert [b.public_uuid for b in ctx.buildings] == [b_org1.public_uuid]
     assert ctx.density == "bento_cards"
     with pytest.raises(ValidationError):
         ctx.density = "compact_grid"  # type: ignore[misc]
     with pytest.raises(ValidationError):
         AccessibilityPreferencesViewModel(accent_custom_hex="bad")
+
+
+@pytest.mark.parametrize("role", ["org_admin", "building_admin", "unit_owner"])
+def test_org_scoped_roles_get_buildings_list_and_first_building_autoselected(
+    db_session: Session, default_org, role: str
+) -> None:
+    iam_repo, building_repo, presenter, _ = _setup_presenter(db_session)
+    assert default_org.id is not None
+    b1, _ = _create_building_with_apartments(
+        building_repo, org_id=default_org.id, name="Alpha", apartment_count=2
+    )
+    b2, _ = _create_building_with_apartments(
+        building_repo, org_id=default_org.id, name="Beta", apartment_count=2
+    )
+    user = iam_repo.create_user(IamUserRecord(email=f"{role}@example.com"))
+    assert user.id is not None
+    for r in ("org_admin", "building_admin", "unit_owner"):
+        iam_repo.grant_user_role(
+            IamUserRoleRecord(
+                organization_id=default_org.id,
+                user_id=user.id,
+                scope_type="organization",
+                scope_id=None,
+                role=r,
+            )
+        )
+    actor = ActorContext(
+        user_uuid=user.public_uuid,
+        organization_uuid=default_org.public_uuid,
+        active_role=role,
+    )
+    ctx = presenter.present(actor)
+    uuids = {b1.public_uuid, b2.public_uuid}
+    assert {b.public_uuid for b in ctx.buildings} == uuids
+    assert ctx.building_uuid in uuids
+    assert ctx.building_uuid == ctx.buildings[0].public_uuid
+
+
+def test_reports_nav_item_is_read_only_for_admins_and_owners(
+    db_session: Session, default_org
+) -> None:
+    iam_repo, building_repo, presenter, _ = _setup_presenter(db_session)
+    assert default_org.id is not None
+
+    building, apartments = _create_building_with_apartments(
+        building_repo, org_id=default_org.id, name="Reports Bldg", apartment_count=2
+    )
+    assert building.id is not None
+    apt = apartments[0]
+    assert apt.id is not None
+
+    for active_role, db_role, scope_type, scope_id, expected_silo in (
+        ("org_admin", "building_admin", "organization", default_org.id, "BUILDING_SILO"),
+        ("building_admin", "building_admin", "building", building.id, "BUILDING_SILO"),
+        ("unit_owner", "unit_owner", "unit", apt.id, "OWNERSHIP_SILO"),
+        ("co_owner", "co_owner", "unit", apt.id, "OWNERSHIP_SILO"),
+    ):
+        user = iam_repo.create_user(IamUserRecord(email=f"rep-{active_role}@example.com"))
+        assert user.id is not None
+        iam_repo.grant_user_role(
+            IamUserRoleRecord(
+                organization_id=default_org.id,
+                user_id=user.id,
+                scope_type=scope_type,
+                scope_id=scope_id,
+                role=db_role,
+            )
+        )
+        if active_role in {"unit_owner", "co_owner"}:
+            building_repo.create_unit_owner(
+                UnitOwnerRecord(
+                    organization_id=default_org.id,
+                    apartment_id=apt.id,
+                    owner_name=active_role,
+                    user_id=user.id,
+                )
+            )
+        ctx = presenter.present(
+            ActorContext(
+                user_uuid=user.public_uuid,
+                organization_uuid=default_org.public_uuid,
+                active_role=active_role,
+            ),
+            building_uuid=building.public_uuid,
+        )
+        reports_items = [item for item in ctx.navigation_items if item.id == "reports"]
+        assert len(reports_items) == 1, f"Expected #reports nav item for {active_role}"
+        assert reports_items[0].route == "#reports"
+        assert reports_items[0].silo == expected_silo
+        assert reports_items[0].is_read_only is True

@@ -58,37 +58,7 @@ class OcrQuotaOut(BaseModel):
     ai_ocr_enabled: bool | None = None
 
 
-class IngestionWarningOut(BaseModel):
-    """Structured machine- and UI-friendly warning attached to an ingestion job."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    code: str
-    severity: str = "warning"
-    message_key: str | None = None
-    message: str
-    field: str | None = None
-    details: dict[str, Any] = Field(default_factory=dict)
-
-
-class IngestionJobOut(BaseModel):
-    """Public representation of a staged bill ingestion job (UUID-only, zero DB IDs)."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    job_id: str
-    scope_type: Literal["building", "apartment"]
-    scope_uuid: str | None = None
-    scope_label: str | None = None
-    source_type: str
-    parser_tier: str
-    status: str
-    file_sha256: str
-    has_staged_file: bool
-    extracted_payload: dict[str, Any] = Field(default_factory=dict)
-    validation_warnings: list[IngestionWarningOut] = Field(default_factory=list)
-    created_at: datetime | None = None
-    expires_at: datetime | None = None
+from app.schemas.ingestion import IngestionJobOut, IngestionWarningOut
 
 
 class IngestionUploadResponse(BaseModel):

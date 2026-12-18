@@ -202,7 +202,7 @@ SHEET_SYNONYMS: dict[str, tuple[str, ...]] = {
     ),
     "apartments_owners": (
         "διαμερίσματα & ιδιοκτήτες", "διαμερίσματα", "ιδιοκτήτες", "οριζόντιες ιδιοκτησίες",
-        "ιδιοκτησίες", "μονάδες", "χιλιοστά", "apartments", "apartments owners",
+        "ιδιοκτησίες", "μονάδες", "apartments", "apartments owners",
         "units", "units owners", "owners", "flats",
     ),
     "allocation_shares": (
@@ -260,16 +260,12 @@ FIELD_SYNONYMS: dict[str, dict[str, tuple[str, ...]]] = {
         "name": ("διαμέρισμα", "ιδιοκτησία", "μονάδα", "apartment", "unit", "flat", "apartment name"),
         "floor": ("όροφος", "floor", "level"),
         "sqm": ("τ.μ.", "τετραγωνικά", "εμβαδόν", "sqm", "area", "sq m", "size"),
-        "general_mills": ("χιλιοστά γενικά", "γενικά χιλιοστά", "χιλιοστά", "ποσοστό γενικών", "general mills", "general share"),
-        "heating_mills": ("χιλιοστά θέρμανσης", "χιλιοστά πετρελαίου", "θέρμανση χιλιοστά", "heating mills", "oil mills"),
-        "elevator_mills": ("χιλιοστά ανελκυστήρα", "ανελκυστήρας χιλιοστά", "ασανσέρ", "elevator mills", "lift mills"),
         "unit_mode": ("τύπος μονάδας", "χρήση", "unit mode", "usage mode"),
         "occupant_count": ("ένοικοι", "άτομα", "ένοικοι άτομα", "occupants", "occupant count", "residents"),
         "str_night_cap": ("όριο διανυκτερεύσεων", "όριο str", "str night cap", "night cap"),
         "str_license_number": ("αριθμός μητρώου αμα", "αμα", "str license", "license number"),
         "ical_import_url": ("ical url", "ical", "calendar url"),
         "property_identifiers": ("κωδικοί ακινήτου", "καεκ", "ατακ", "property identifiers"),
-        "utility_meters": ("μετρητές παροχών", "μετρητές", "utility meters", "meters"),
         "is_active": ("ενεργό διαμέρισμα", "διαμέρισμα ενεργό", "apartment active", "unit active"),
         "public_uuid": ("uuid διαμερίσματος", "unit uuid", "apartment uuid"),
         "owner_name": ("ιδιοκτήτης", "όνομα ιδιοκτήτη", "owner", "owner name", "landlord"),
@@ -672,7 +668,7 @@ def score_profile_compatibility(target_field: str, prof: ColumnProfile) -> float
         return 0.05 if (prof.date_ratio > 0.4 or prof.free_text_ratio > 0.7) else 0.2
 
     if target_field in (
-        "sqm", "general_mills", "heating_mills", "elevator_mills", "share_value",
+        "sqm", "share_value",
         "ownership_share_pct", "closed_unit_owner_pct", "liters", "price_per_liter",
         "level_cm", "remaining_liters", "oil_tank_length_cm", "oil_tank_width_cm",
         "oil_tank_height_cm", "oil_cm_to_liters", "exchange_rate_to_base",

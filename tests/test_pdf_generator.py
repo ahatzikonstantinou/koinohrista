@@ -72,8 +72,6 @@ def _sample_statement():
             building_id=1,
             name="1ος εξωτερικό",
             floor="1ος",
-            general_mills=Decimal("50.00"),
-            heating_mills=Decimal("100.00"),
         ),
         ApartmentRecord(
             id=11,
@@ -81,8 +79,6 @@ def _sample_statement():
             building_id=1,
             name="Γκαρσονιέρα",
             floor="Δώμα",
-            general_mills=Decimal("50.00"),
-            heating_mills=Decimal("0.00"),
         ),
     ]
     leases = [
@@ -262,7 +258,6 @@ def test_first_month_new_tenant_hides_utilities_on_receipt_only() -> None:
         organization_id=1,
         building_id=1,
         name="3ος",
-        general_mills=Decimal("100.00"),
     )
     lease = LeaseRecord(
         id=300,
@@ -284,7 +279,24 @@ def test_first_month_new_tenant_hides_utilities_on_receipt_only() -> None:
             amount_base=Decimal("50.00"),
         )
     ]
-    stmt = build_monthly_actual_statement(bldg, [apt], [lease], bills, 2026, 11)
+    profile = AllocationProfileRecord(
+        organization_id=1,
+        building_id=1,
+        name="general",
+        code="general",
+        allocation_method="per_mill",
+        is_default=True,
+        shares=(AllocationProfileShareRecord(apartment_id=30, share_value=Decimal("1000.0000")),),
+    )
+    stmt = build_monthly_actual_statement(
+        bldg,
+        [apt],
+        [lease],
+        bills,
+        2026,
+        11,
+        profiles=[profile],
+    )
     breakdown = stmt.by_apartment()[30]
     assert breakdown.occupancy.is_first_month is True
 
@@ -399,6 +411,17 @@ def test_cotenant_and_closed_coowner_notices() -> None:
         ],
         2026,
         11,
+        profiles=[
+            AllocationProfileRecord(
+                organization_id=1,
+                building_id=1,
+                name="general",
+                code="general",
+                allocation_method="per_mill",
+                is_default=True,
+                shares=(AllocationProfileShareRecord(apartment_id=10, share_value=Decimal("1000.0000")),),
+            )
+        ],
     )
     owner = UnitOwnerRecord(
         id=801,
@@ -563,16 +586,12 @@ def test_utilities_table_dynamic_building_assessments_and_zero_percent_rules() -
             organization_id=1,
             building_id=9,
             name="1ος",
-            general_mills=Decimal("60.00"),
-            heating_mills=Decimal("100.00"),
         ),
         ApartmentRecord(
             id=2,
             organization_id=1,
             building_id=9,
             name="2ος",
-            general_mills=Decimal("40.00"),
-            heating_mills=Decimal("0.00"),
         ),
     ]
     leases = [

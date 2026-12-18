@@ -296,24 +296,18 @@ def preview_oil_purchase_allocation(
             is_what_if=True,
         )
 
-    effective_closed_pct = closed_unit_owner_pct
-    if effective_closed_pct is None and config is not None and profile is None:
-        effective_closed_pct = config.closed_unit_owner_pct
-
-    heating_weights: dict[int, Decimal] | None = None
     if profile is None:
-        heating_weights = {
-            apt.id: apt.heating_mills for apt in apartments if apt.id is not None
-        }
+        raise EngineValidationError(
+            "Oil purchase What-If requires an allocation profile or explicit manual share overrides."
+        )
 
     allocation = allocate_expense(
         total_amount=calc.total_cost,
         apartments=apartments,
         occupancies=occupancies,
         profile=profile,
-        allocation_method=profile.allocation_method if profile is not None else "per_mill",
-        closed_unit_owner_pct=effective_closed_pct,
-        custom_weights=heating_weights,
+        allocation_method=profile.allocation_method,
+        closed_unit_owner_pct=closed_unit_owner_pct,
     )
     return OilPurchasePreviewResult(
         calculation=calc,

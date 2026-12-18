@@ -339,7 +339,7 @@ def test_policy_engine_and_break_glass_have_zero_sqlalchemy_or_fastapi_imports()
     code = (
         "import sys; "
         "import app.iam, app.iam.policy_engine, app.iam._policy_break_glass, "
-        "app.iam._policy_magic_links, app.iam.break_glass; "
+        "app.iam._policy_magic_links, app.iam.break_glass, app.iam.subscription_guard; "
         "forbidden = [m for m in ('sqlalchemy', 'fastapi') if m in sys.modules]; "
         "assert not forbidden, f'Forbidden imports loaded: {forbidden}'; "
         "print('ZERO_FRAMEWORK_IMPORTS_OK')"
@@ -921,3 +921,151 @@ def test_three_silo_insurance_policies_xor_and_break_glass_audit(
     assert ins_logs[0].entity_type == "unit"
     assert ins_logs[0].entity_uuid == apt1.public_uuid
     assert ins_logs[0].ip_address == "192.0.2.77"
+
+
+def test_org_admin_three_silos_read_only_scope_and_cross_org_zero_enumeration(
+    db_session: Session,
+    default_org: IamOrganization,
+    second_org: IamOrganization,
+) -> None:
+    w = _build_fixture_world(db_session, default_org, second_org)
+    iam_repo: SQLAlchemyIAMRepository = w["iam_repo"]
+    engine: SiloPolicyEngine = w["engine"]
+    provider: LocalBuiltInAuthProvider = w["provider"]
+    pw_hash = provider.hash_password("OrgAdminSecret#2026")
+    org1, org2 = w["org1"], w["org2"]
+    bld1, apt1, lease1 = w["bld1"], w["apt1"], w["lease1"]
+
+    org_admin_rw = iam_repo.create_user(IamUserRecord(email="orgadmin.rw@example.com", password_hash=pw_hash))
+    org_admin_ro = iam_repo.create_user(IamUserRecord(email="orgadmin.ro@example.com", password_hash=pw_hash))
+    bad_scope_admin = iam_repo.create_user(IamUserRecord(email="orgadmin.bad@example.com", password_hash=pw_hash))
+    org2_org_admin = iam_repo.create_user(IamUserRecord(email="org2.orgadmin@example.com", password_hash=pw_hash))
+    for u in (org_admin_rw, org_admin_ro, bad_scope_admin, org2_org_admin):
+        assert u.id is not None
+
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(
+            organization_id=org1.id,
+            user_id=org_admin_rw.id,
+            scope_type="organization",
+            role="org_admin",
+            is_read_only=False,
+        )
+    )
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(
+            organization_id=org1.id,
+            user_id=org_admin_ro.id,
+            scope_type="organization",
+            role="org_admin",
+            is_read_only=True,
+        )
+    )
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(
+            organization_id=org1.id,
+            user_id=bad_scope_admin.id,
+            scope_type="building",
+            scope_id=bld1.id,
+            role="org_admin",
+            is_read_only=False,
+        )
+    )
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(
+            organization_id=org2.id,
+            user_id=org2_org_admin.id,
+            scope_type="organization",
+            role="org_admin",
+            is_read_only=False,
+        )
+    )
+    db_session.commit()
+
+    rw_actor = _actor(org1, org_admin_rw, "org_admin")
+    ro_actor = _actor(org1, org_admin_ro, "org_admin")
+    bad_actor = _actor(org1, bad_scope_admin, "org_admin")
+    org2_actor = _actor(org2, org2_org_admin, "org_admin")
+
+    # 1. R/W org_admin has READ & WRITE across all 3 silos (with concrete targets & empty target)
+    for silo, target in (
+        (DataSilo.BUILDING_SILO, PolicyTarget(building_uuid=bld1.public_uuid)),
+        (DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=apt1.public_uuid)),
+        (DataSilo.TENANCY_SILO, PolicyTarget(lease_uuid=lease1.public_uuid)),
+        (DataSilo.BUILDING_SILO, None),
+        (DataSilo.OWNERSHIP_SILO, None),
+        (DataSilo.TENANCY_SILO, None),
+    ):
+        dec_r = engine.evaluate(rw_actor, silo, target, AccessMode.READ)
+        assert dec_r.effective_role == "org_admin"
+        assert dec_r.is_read_only is False
+        dec_w = engine.evaluate(rw_actor, silo, target, AccessMode.WRITE)
+        assert dec_w.effective_role == "org_admin"
+        assert dec_w.is_read_only is False
+
+    # Insurance XOR across all 3 silos in org1
+    assert engine.evaluate_insurance(rw_actor, InsuranceScopeTarget(building_id=bld1.id), AccessMode.WRITE).silo == DataSilo.BUILDING_SILO
+    assert engine.evaluate_insurance(rw_actor, InsuranceScopeTarget(apartment_id=apt1.id), AccessMode.WRITE).silo == DataSilo.OWNERSHIP_SILO
+    assert engine.evaluate_insurance(rw_actor, InsuranceScopeTarget(lease_id=lease1.id), AccessMode.WRITE).silo == DataSilo.TENANCY_SILO
+
+    # 2. Read-Only org_admin can READ all 3 silos, but WRITE is denied everywhere
+    for silo, target in (
+        (DataSilo.BUILDING_SILO, PolicyTarget(building_uuid=bld1.public_uuid)),
+        (DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=apt1.public_uuid)),
+        (DataSilo.TENANCY_SILO, PolicyTarget(lease_uuid=lease1.public_uuid)),
+        (DataSilo.OWNERSHIP_SILO, None),
+    ):
+        assert engine.evaluate(ro_actor, silo, target, AccessMode.READ).is_read_only is True
+        with pytest.raises(SiloAccessDeniedError):
+            engine.evaluate(ro_actor, silo, target, AccessMode.WRITE)
+
+    # 3. org_admin with non-organization scope_type is denied
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(bad_actor, DataSilo.BUILDING_SILO, PolicyTarget(building_uuid=bld1.public_uuid), AccessMode.READ)
+
+    # 4. Cross-org Zero Enumeration (404 SiloAccessDeniedError)
+    for silo, target in (
+        (DataSilo.BUILDING_SILO, PolicyTarget(building_uuid=w["org2_bld"].public_uuid)),
+        (DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=w["org2_apt"].public_uuid)),
+        (DataSilo.TENANCY_SILO, PolicyTarget(lease_uuid=w["org2_lease"].public_uuid)),
+    ):
+        with pytest.raises(SiloAccessDeniedError):
+            engine.evaluate(rw_actor, silo, target, AccessMode.READ)
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate_insurance(rw_actor, InsuranceScopeTarget(building_id=w["org2_bld"].id), AccessMode.READ)
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(org2_actor, DataSilo.BUILDING_SILO, PolicyTarget(building_uuid=bld1.public_uuid), AccessMode.READ)
+
+    # 5. Linked organization-scoped magic link for org_admin & Break-Glass inheritance
+    t0 = datetime(2026, 7, 1, 10, 0, tzinfo=timezone.utc)
+    org_ml = provider.issue_magic_link(
+        organization_uuid=org1.public_uuid,
+        scope_type="organization",
+        scope_id=None,
+        user_uuid=org_admin_rw.public_uuid,
+        permissions={"role": "org_admin", "mode": "read"},
+        as_of=t0,
+    )
+    ml_actor = provider.resolve_magic_link(org_ml.raw_token, as_of=t0)
+    assert engine.evaluate(ml_actor, DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=apt1.public_uuid), AccessMode.READ, as_of=t0).is_read_only is True
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(ml_actor, DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=apt1.public_uuid), AccessMode.WRITE, as_of=t0)
+
+    delegate = iam_repo.create_user(IamUserRecord(email="orgadmin.heir@example.com"))
+    assert delegate.id is not None
+    iam_repo.create_emergency_delegation(
+        IamEmergencyDelegationRecord(
+            organization_id=org1.id,
+            grantor_user_id=org_admin_rw.id,
+            delegate_email="orgadmin.heir@example.com",
+            delegate_user_id=delegate.id,
+            scope_type="organization",
+            status="active",
+        )
+    )
+    db_session.commit()
+    bg_actor = _actor(org1, delegate, "emergency_delegate")
+    bg_dec = engine.evaluate(bg_actor, DataSilo.TENANCY_SILO, PolicyTarget(lease_uuid=lease1.public_uuid), AccessMode.WRITE, as_of=t0)
+    assert bg_dec.via_break_glass is True
+    assert bg_dec.effective_role == "org_admin"
+    assert bg_dec.is_read_only is False

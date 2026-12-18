@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from app.db.models import AuditLogImmutableError, IamAuditLog, IamOrganization
 from app.domain.iam import (
+    DocumentTemplateRecord,
     IamAuditLogRecord,
     IamEmergencyDelegationRecord,
     IamMagicLinkRecord,
@@ -60,7 +61,8 @@ def test_iam_repository_conforms_to_port_and_method_signatures(db_session: Sessi
         for name, value in IAMRepositoryPort.__dict__.items()
         if not name.startswith("_") and callable(value)
     }
-    assert len(protocol_methods) == 36
+    assert len(protocol_methods) == 47
+    assert "update_session_organization_and_role" in protocol_methods
     assert {"append_audit_log", "list_audit_logs"}.issubset(protocol_methods)
     assert not any(
         "audit" in name and ("update" in name or "delete" in name or "remove" in name)
@@ -419,9 +421,65 @@ def test_magic_links_and_sessions_lifecycle_revocation_and_isolation(
     with pytest.raises(ValueError):
         repo.update_session_active_role(s1.public_uuid, "   ", organization_id=default_org.id)
 
-    revoked_s1 = repo.revoke_session(s1.public_uuid, organization_id=default_org.id, revoked_at=seen_at)
+    switched_org_at = now + timedelta(minutes=25)
+    switched_org_s1 = repo.update_session_organization_and_role(
+        s1.public_uuid,
+        second_org.id,
+        "unit_owner",
+        organization_id=default_org.id,
+        at=switched_org_at,
+    )
+    assert switched_org_s1 is not None
+    assert switched_org_s1.organization_id == second_org.id
+    assert switched_org_s1.active_role == "unit_owner"
+    assert switched_org_s1.last_seen_at == switched_org_at
+    assert (
+        repo.update_session_organization_and_role(
+            s1.public_uuid,
+            default_org.id,
+            "building_admin",
+            organization_id=default_org.id,
+            at=switched_org_at,
+        )
+        is None
+    )
+    assert repo.get_session_by_uuid(s1.public_uuid, organization_id=second_org.id) == switched_org_s1
+    assert repo.get_session_by_uuid(s1.public_uuid, organization_id=default_org.id) is None
+
+    expired_session = repo.create_session(
+        IamSessionRecord(
+            token_hash="f" * 64,
+            organization_id=second_org.id,
+            user_id=user.id,
+            active_role="tenant",
+            expires_at=now,
+        )
+    )
+    db_session.commit()
+    assert (
+        repo.update_session_organization_and_role(
+            expired_session.public_uuid,
+            default_org.id,
+            "unit_owner",
+            organization_id=second_org.id,
+            at=now,
+        )
+        is None
+    )
+
+    revoked_s1 = repo.revoke_session(s1.public_uuid, organization_id=second_org.id, revoked_at=seen_at)
     assert revoked_s1 is not None
     assert revoked_s1.revoked_at == seen_at
+    assert (
+        repo.update_session_organization_and_role(
+            s1.public_uuid,
+            default_org.id,
+            "building_admin",
+            organization_id=second_org.id,
+            at=switched_org_at,
+        )
+        is None
+    )
 
     revoked_count = repo.revoke_all_sessions_for_user(
         user.id,
@@ -661,3 +719,189 @@ def test_audit_logs_append_only_filters_isolation_and_immutability(
         )
     with pytest.raises(AuditLogImmutableError):
         db_session.execute(delete(IamAuditLog).where(IamAuditLog.id == entry_old.id))
+
+
+def test_v2_0005_org_user_extensions_bulk_revokes_and_templates(
+    db_session: Session,
+    default_org: IamOrganization,
+    second_org: IamOrganization,
+) -> None:
+    repo = SQLAlchemyIAMRepository(db_session)
+    assert repo.count_users() == 0
+
+    now = datetime(2026, 12, 14, 10, 0, tzinfo=timezone.utc)
+    saas_org = repo.create_organization(
+        IamOrganizationRecord(
+            name="SaaS Org",
+            subscription_tier="pro",
+            subscription_status="trialing",
+            trial_ends_at=now + timedelta(days=14),
+            max_buildings=5,
+            max_units=50,
+            billing_customer_id="cus_123",
+        )
+    )
+    assert saas_org.subscription_status == "trialing"
+    assert saas_org.max_buildings == 5
+    assert saas_org.max_units == 50
+    assert saas_org.billing_customer_id == "cus_123"
+
+    admin = repo.create_user(IamUserRecord(email="plat@example.com", is_platform_admin=True))
+    inactive_user = repo.create_user(IamUserRecord(email="inactive@example.com", is_active=False))
+    other_user = repo.create_user(IamUserRecord(email="other@example.com"))
+    db_session.flush()
+    assert repo.count_users() == 3
+    assert admin.id is not None and inactive_user.id is not None and other_user.id is not None
+    assert admin.is_platform_admin is True
+
+    repo.grant_user_role(
+        IamUserRoleRecord(
+            organization_id=default_org.id,
+            user_id=admin.id,
+            scope_type="organization",
+            role="org_admin",
+        )
+    )
+    repo.grant_user_role(
+        IamUserRoleRecord(
+            organization_id=default_org.id,
+            user_id=admin.id,
+            scope_type="building",
+            scope_id=1,
+            role="building_admin",
+        )
+    )
+    repo.grant_user_role(
+        IamUserRoleRecord(
+            organization_id=default_org.id,
+            user_id=inactive_user.id,
+            scope_type="organization",
+            role="accountant",
+        )
+    )
+    repo.grant_user_role(
+        IamUserRoleRecord(
+            organization_id=second_org.id,
+            user_id=other_user.id,
+            scope_type="organization",
+            role="org_admin",
+        )
+    )
+    db_session.flush()
+
+    assert [u.email for u in repo.list_users_for_organization(default_org.id, include_inactive=False)] == [
+        "plat@example.com"
+    ]
+    assert [u.email for u in repo.list_users_for_organization(default_org.id, include_inactive=True)] == [
+        "plat@example.com",
+        "inactive@example.com",
+    ]
+
+    # Magic links for user & scope revocation
+    ml_lease_1 = repo.create_magic_link(
+        IamMagicLinkRecord(
+            token_hash="m" * 64,
+            organization_id=default_org.id,
+            user_id=admin.id,
+            scope_type="lease",
+            scope_id=10,
+            expires_at=now + timedelta(days=7),
+        )
+    )
+    ml_lease_2 = repo.create_magic_link(
+        IamMagicLinkRecord(
+            token_hash="n" * 64,
+            organization_id=default_org.id,
+            user_id=admin.id,
+            scope_type="lease",
+            scope_id=20,
+            expires_at=now + timedelta(days=7),
+        )
+    )
+    ml_org_scope = repo.create_magic_link(
+        IamMagicLinkRecord(
+            token_hash="o" * 64,
+            organization_id=second_org.id,
+            user_id=admin.id,
+            scope_type="organization",
+            scope_id=None,
+            expires_at=now + timedelta(days=7),
+        )
+    )
+    db_session.flush()
+
+    assert len(repo.list_magic_links_for_user(admin.id, organization_id=default_org.id, as_of=now)) == 2
+    assert len(repo.list_magic_links_for_user(admin.id, as_of=now)) == 3
+
+    revoked_links = repo.revoke_magic_links_by_scope(
+        default_org.id, "lease", 10, revoked_at=now
+    )
+    assert revoked_links == 1
+    assert [
+        m.public_uuid
+        for m in repo.list_magic_links_for_user(admin.id, organization_id=default_org.id, as_of=now)
+    ] == [ml_lease_2.public_uuid]
+    assert repo.revoke_magic_links_by_scope(second_org.id, "organization", None, revoked_at=now) == 1
+    assert repo.list_magic_links_for_user(admin.id, organization_id=second_org.id, as_of=now) == []
+
+    # Revoke all user roles in default_org
+    assert (
+        repo.revoke_all_user_roles(
+            admin.id,
+            organization_id=default_org.id,
+            revocation_reason="gdpr_anonymize",
+            revoked_at=now,
+        )
+        == 2
+    )
+    assert repo.list_active_user_roles(admin.id, organization_id=default_org.id, as_of=now) == []
+
+    # Document templates CRUD & tenant isolation
+    created_tmpl = repo.upsert_document_template(
+        DocumentTemplateRecord(
+            organization_id=default_org.id,
+            template_key="receipt",
+            scope_type="organization",
+            lang="el",
+            custom_title="Απόδειξη {{month}}",
+            custom_body="<p>Ποσό: {{amount}}</p>",
+            custom_css="body { font-size: 12px; }",
+            updated_by_user_id=admin.id,
+        )
+    )
+    assert created_tmpl.id is not None
+    assert created_tmpl.custom_title == "Απόδειξη {{month}}"
+
+    updated_tmpl = repo.upsert_document_template(
+        DocumentTemplateRecord(
+            organization_id=default_org.id,
+            template_key="receipt",
+            scope_type="organization",
+            lang="el",
+            custom_title="Νέα Απόδειξη",
+            custom_body="<p>Updated</p>",
+            updated_by_user_id=admin.id,
+        )
+    )
+    assert updated_tmpl.id == created_tmpl.id
+    assert updated_tmpl.custom_title == "Νέα Απόδειξη"
+
+    bldg_tmpl = repo.upsert_document_template(
+        DocumentTemplateRecord(
+            organization_id=default_org.id,
+            template_key="notice",
+            scope_type="building",
+            scope_id=1,
+            lang="el",
+            custom_title="Ειδοποίηση Κτηρίου",
+        )
+    )
+    assert repo.get_document_template(default_org.id, "notice", scope_type="building", scope_id=1) == bldg_tmpl
+    assert repo.get_document_template(second_org.id, "notice", scope_type="building", scope_id=1) is None
+    assert len(repo.list_document_templates(default_org.id)) == 2
+    assert len(repo.list_document_templates(default_org.id, scope_type="building", scope_id=1)) == 1
+
+    assert repo.delete_document_template(default_org.id, "notice", scope_type="building", scope_id=1) is True
+    assert repo.delete_document_template(default_org.id, "notice", scope_type="building", scope_id=1) is False
+    assert len(repo.list_document_templates(default_org.id)) == 1
+    assert ml_lease_1.public_uuid != ml_org_scope.public_uuid

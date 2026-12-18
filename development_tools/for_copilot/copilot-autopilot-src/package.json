@@ -1,0 +1,26 @@
+{
+  "name": "copilot-progress-autopilot",
+  "displayName": "Copilot PROGRESS.md Autopilot",
+  "description": "Automatic sequential runner for PROGRESS.md steps in GitHub Copilot Chat",
+  "version": "1.0.0",
+  "publisher": "local",
+  "engines": {
+    "vscode": "^1.93.0"
+  },
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "copilotAutopilot.start",
+        "title": "Copilot Autopilot: Start / Resume"
+      },
+      {
+        "command": "copilotAutopilot.stop",
+        "title": "Copilot Autopilot: Stop"
+      }
+    ]
+  }
+}

@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import secrets
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from typing import Any
 
@@ -55,6 +56,19 @@ def resolve_optional_org_id(
     if org is None or org.id is None:
         return False, None
     return True, org.id
+
+
+def select_organization_switch_role(
+    role_names: Iterable[str],
+    current_role: str,
+) -> str | None:
+    """Prefer org_admin, otherwise preserve a current role granted in the target organization."""
+    available_roles = set(role_names)
+    if "org_admin" in available_roles:
+        return "org_admin"
+    if current_role in available_roles:
+        return current_role
+    return None
 
 
 def default_locale_pack() -> dict[str, Any]:

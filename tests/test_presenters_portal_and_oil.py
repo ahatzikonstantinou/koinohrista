@@ -147,8 +147,6 @@ def _build_portal_and_oil_world(db_session: Session, org_id: int, org_uuid: str)
             building_id=bld.id,
             name="Α1",
             floor="1ος",
-            general_mills=Decimal("400.0000"),
-            heating_mills=Decimal("400.0000"),
         )
     )
     apt2 = b_repo.create_apartment(
@@ -157,8 +155,6 @@ def _build_portal_and_oil_world(db_session: Session, org_id: int, org_uuid: str)
             building_id=bld.id,
             name="Β1",
             floor="2ος",
-            general_mills=Decimal("400.0000"),
-            heating_mills=Decimal("400.0000"),
         )
     )
     apt3 = b_repo.create_apartment(
@@ -167,8 +163,6 @@ def _build_portal_and_oil_world(db_session: Session, org_id: int, org_uuid: str)
             building_id=bld.id,
             name="Γ1",
             floor="3ος",
-            general_mills=Decimal("200.0000"),
-            heating_mills=Decimal("200.0000"),
         )
     )
     apt_no_tank = b_repo.create_apartment(
@@ -177,7 +171,6 @@ def _build_portal_and_oil_world(db_session: Session, org_id: int, org_uuid: str)
             building_id=bld_no_tank.id,
             name="Δ1",
             floor="1ος",
-            general_mills=Decimal("500.0000"),
         )
     )
     apt_dual = b_repo.create_apartment(
@@ -186,7 +179,6 @@ def _build_portal_and_oil_world(db_session: Session, org_id: int, org_uuid: str)
             building_id=bld_no_tank.id,
             name="Δ2",
             floor="2ος",
-            general_mills=Decimal("500.0000"),
         )
     )
     assert (
@@ -195,6 +187,21 @@ def _build_portal_and_oil_world(db_session: Session, org_id: int, org_uuid: str)
         and apt3.id is not None
         and apt_no_tank.id is not None
         and apt_dual.id is not None
+    )
+    b_repo.create_allocation_profile(
+        AllocationProfileRecord(
+            organization_id=org_id,
+            building_id=bld.id,
+            name="Θέρμανση",
+            code="heating",
+            allocation_method="per_mill",
+            is_default=True,
+            shares=(
+                AllocationProfileShareRecord(apartment_id=apt1.id, share_value=Decimal("400.0000")),
+                AllocationProfileShareRecord(apartment_id=apt2.id, share_value=Decimal("400.0000")),
+                AllocationProfileShareRecord(apartment_id=apt3.id, share_value=Decimal("200.0000")),
+            ),
+        )
     )
 
     # Users
@@ -913,7 +920,7 @@ def test_heating_oil_whatif_bidirectional_and_closed_unit_allocation_without_db_
 
     # 5. Saved heating AllocationProfile overrides apartment default mills
     assert bld.id is not None and apts["apt1"].id and apts["apt2"].id and apts["apt3"].id
-    b_repo.create_allocation_profile(
+    equal_profile = b_repo.create_allocation_profile(
         AllocationProfileRecord(
             organization_id=default_org.id,
             building_id=bld.id,
@@ -932,6 +939,7 @@ def test_heating_oil_whatif_bidirectional_and_closed_unit_allocation_without_db_
         admin,
         OilWhatIfRequest(
             building_uuid=bld.public_uuid,
+            allocation_profile_uuid=equal_profile.public_uuid,
             year=2026,
             month=3,
             liters=Decimal("300.00"),

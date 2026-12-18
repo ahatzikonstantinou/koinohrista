@@ -82,16 +82,12 @@ class ApartmentRow:
     name: str
     floor: str | None = None
     sqm: Decimal | None = None
-    general_mills: Decimal = _ZERO
-    heating_mills: Decimal = _ZERO
-    elevator_mills: Decimal = _ZERO
     unit_mode: str = "long_term"
     occupant_count: int = 1
     str_night_cap: int | None = None
     str_license_number: str | None = None
     ical_import_url: str | None = None
     property_identifiers: dict[str, Any] = field(default_factory=dict)
-    utility_meters: dict[str, Any] = field(default_factory=dict)
     is_active: bool = True
     public_uuid: str | None = None
 

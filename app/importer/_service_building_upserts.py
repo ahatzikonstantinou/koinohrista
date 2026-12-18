@@ -146,7 +146,7 @@ def upsert_apartments(
     bundle: WorkbookBundle,
     org_id: int,
     bld_by_key: dict[str, BuildingRecord],
-    preserved_apt_meta: dict[str, tuple[dict[str, Any], dict[str, Any]]],
+    preserved_apt_meta: dict[str, dict[str, Any]],
     counts: dict[str, int],
 ) -> dict[tuple[str, str], ApartmentRecord]:
     """Upsert apartments by `public_uuid` or `(building_address, apartment_name)`."""
@@ -168,20 +168,15 @@ def upsert_apartments(
             apt_by_uuid.get(row.public_uuid) if row.public_uuid else None
         ) or apt_by_key.get((row.building_address, row.name))
 
-        prev_meta = (
-            (existing.property_identifiers, existing.utility_meters)
+        prev_ids = (
+            existing.property_identifiers
             if existing is not None
             else (
                 preserved_apt_meta.get(row.public_uuid or "")
                 or preserved_apt_meta.get(f"key:{row.building_address}|{row.name}")
             )
         )
-        merged_prop_ids = merge_masked_identifiers(
-            row.property_identifiers, prev_meta[0] if prev_meta else None
-        )
-        merged_meters = merge_masked_identifiers(
-            row.utility_meters, prev_meta[1] if prev_meta else None
-        )
+        merged_prop_ids = merge_masked_identifiers(row.property_identifiers, prev_ids)
 
         if existing is not None:
             updated = building_repo.update_apartment(
@@ -190,16 +185,12 @@ def upsert_apartments(
                     name=row.name,
                     floor=row.floor,
                     sqm=row.sqm,
-                    general_mills=row.general_mills,
-                    heating_mills=row.heating_mills,
-                    elevator_mills=row.elevator_mills,
                     unit_mode=row.unit_mode,
                     occupant_count=row.occupant_count,
                     str_night_cap=row.str_night_cap,
                     str_license_number=row.str_license_number,
                     ical_import_url=row.ical_import_url,
                     property_identifiers=merged_prop_ids,
-                    utility_meters=merged_meters,
                     is_active=row.is_active,
                 ),
                 organization_id=org_id,
@@ -217,16 +208,12 @@ def upsert_apartments(
                     name=row.name,
                     floor=row.floor,
                     sqm=row.sqm,
-                    general_mills=row.general_mills,
-                    heating_mills=row.heating_mills,
-                    elevator_mills=row.elevator_mills,
                     unit_mode=row.unit_mode,
                     occupant_count=row.occupant_count,
                     str_night_cap=row.str_night_cap,
                     str_license_number=row.str_license_number,
                     ical_import_url=row.ical_import_url,
                     property_identifiers=merged_prop_ids,
-                    utility_meters=merged_meters,
                     is_active=row.is_active,
                     **kwargs,
                 )
@@ -374,13 +361,33 @@ def upsert_allocation_profiles(
             raise ImportValidationError(ZERO_ENUMERATION_ERROR_MSG)
         first = share_rows[0]
         share_records: list[AllocationProfileShareRecord] = []
+        shared_apartment_ids: list[int] = []
         for sh in share_rows:
             apt = apt_by_key.get((b_addr, sh.apartment_name))
             if apt is None or apt.id is None:
                 raise ImportValidationError(ZERO_ENUMERATION_ERROR_MSG)
+            shared_apartment_ids.append(apt.id)
             share_records.append(
                 AllocationProfileShareRecord(apartment_id=apt.id, share_value=sh.share_value)
             )
+
+        if first.allocation_method == "per_mill":
+            active_apartments = building_repo.list_apartments_for_building(
+                bld.id, organization_id=org_id, active_only=True
+            )
+            active_apartment_ids = {apt.id for apt in active_apartments if apt.id is not None}
+            supplied_apartment_ids = set(shared_apartment_ids)
+            if (
+                len(shared_apartment_ids) != len(supplied_apartment_ids)
+                or supplied_apartment_ids != active_apartment_ids
+            ):
+                raise ImportValidationError(
+                    f"Allocation profile '{prof_name}' must include each active apartment exactly once."
+                )
+            if sum((sh.share_value for sh in share_rows), Decimal("0")) != Decimal("1000"):
+                raise ImportValidationError(
+                    f"Allocation profile '{prof_name}' per-mill shares must total 1000."
+                )
 
         existing = (
             existing_by_uuid.get(first.profile_public_uuid)

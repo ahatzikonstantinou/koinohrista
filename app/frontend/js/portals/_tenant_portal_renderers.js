@@ -344,6 +344,7 @@ export function renderChargesBreakdown(vm, lang) {
   return createEl(
     "details",
     {
+      id: "tenant-charges-breakdown",
       className: "disclosure",
       "data-portal-section": "charges-breakdown",
       open: Number(vm.total_balance_due || 0) > 0,
@@ -361,75 +362,72 @@ export function renderChargesBreakdown(vm, lang) {
   );
 }
 
+export function renderOilAnchorCard(vm) {
+  if (!vm?.has_oil_tank) return null;
+  return createEl("section", { id: "tenant-oil-anchor", className: "card stack", "data-portal-section": "oil-anchor" }, [
+    createEl("div", { className: "card-header", style: { marginBlockEnd: "0" } }, [
+      createEl("h2", { style: { marginBlockEnd: "0" }, text: t("tenant_portal.oil_anchor_title") }),
+      createEl("span", { className: "badge badge-info", text: t("tenant_portal.oil_anchor_badge") }),
+    ]),
+    createEl("p", { className: "text-sm text-secondary", style: { marginBlockEnd: "0" }, text: t("tenant_portal.oil_anchor_desc") }),
+    createEl("div", { className: "cluster" }, [
+      createEl("a", {
+        href: "#tenant-charges-breakdown",
+        className: "btn btn-secondary",
+        text: t("tenant_portal.oil_anchor_cta"),
+        onClick: () => {
+          const el = globalThis.document?.getElementById("tenant-charges-breakdown");
+          if (el && "open" in el) el.open = true;
+        },
+      }),
+    ]),
+  ]);
+}
+
 export function renderDocumentsCard(vm) {
   const links = [];
   if (vm.receipt_pdf_url) {
-    links.push(
-      createEl("a", {
-        href: vm.receipt_pdf_url,
-        className: "btn btn-secondary",
-        target: "_blank",
-        rel: "noopener noreferrer",
-        "data-pdf-kind": "receipt",
-        text: t("tenant_portal.receipt_pdf"),
-      }),
-    );
+    links.push(createEl("a", { href: vm.receipt_pdf_url, className: "btn btn-secondary", target: "_blank", rel: "noopener noreferrer", "data-pdf-kind": "receipt", text: t("tenant_portal.receipt_pdf") }));
   }
   if (vm.notice_pdf_url) {
-    links.push(
-      createEl("a", {
-        href: vm.notice_pdf_url,
-        className: "btn btn-secondary",
-        target: "_blank",
-        rel: "noopener noreferrer",
-        "data-pdf-kind": "notice",
-        text: t("tenant_portal.notice_pdf"),
-      }),
-    );
+    links.push(createEl("a", { href: vm.notice_pdf_url, className: "btn btn-secondary", target: "_blank", rel: "noopener noreferrer", "data-pdf-kind": "notice", text: t("tenant_portal.notice_pdf") }));
   }
-  if (links.length === 0) {
-    return null;
-  }
+  if (links.length === 0) return null;
   return createEl("section", { className: "card stack", "data-portal-section": "documents" }, [
     createEl("h2", { style: { marginBlockEnd: "0" }, text: t("tenant_portal.documents_title") }),
     createEl("div", { className: "portal-pdf-actions" }, links),
   ]);
 }
 
+export function renderUpgradeCard(vm, { onOpenUpgrade = null } = {}) {
+  if (!vm?.is_magic_link) return null;
+  return createEl("section", { className: "card stack", "data-portal-section": "upgrade" }, [
+    createEl("h2", { style: { marginBlockEnd: "0" }, text: t("tenant_portal.upgrade_title") }),
+    createEl("p", { className: "text-sm text-secondary", style: { marginBlockEnd: "0" }, text: t("tenant_portal.upgrade_desc") }),
+    createEl("div", { className: "cluster" }, [
+      createEl("button", {
+        type: "button",
+        className: "btn btn-primary",
+        "data-upgrade-cta": "true",
+        text: t("tenant_portal.upgrade_cta"),
+        onClick: onOpenUpgrade,
+      }),
+    ]),
+  ]);
+}
+
 export function renderPwaInstallCard({ isStandalone = false, canPromptInstall = false, onPromptInstall = null } = {}) {
-  if (isStandalone) {
-    return null;
-  }
+  if (isStandalone) return null;
   const children = [
     createEl("h2", { style: { marginBlockEnd: "0" }, text: t("tenant_portal.pwa_install_title") }),
-    createEl("p", {
-      className: "text-sm text-secondary",
-      style: { marginBlockEnd: "0" },
-      text: t("tenant_portal.pwa_install_desc"),
-    }),
+    createEl("p", { className: "text-sm text-secondary", style: { marginBlockEnd: "0" }, text: t("tenant_portal.pwa_install_desc") }),
   ];
-
   if (canPromptInstall && typeof onPromptInstall === "function") {
-    children.push(
-      createEl("div", { className: "cluster" }, [
-        createEl("button", {
-          type: "button",
-          className: "btn btn-primary",
-          "data-pwa-install-btn": "true",
-          text: t("tenant_portal.pwa_install_button"),
-          onClick: onPromptInstall,
-        }),
-      ]),
-    );
+    children.push(createEl("div", { className: "cluster" }, [
+      createEl("button", { type: "button", className: "btn btn-primary", "data-pwa-install-btn": "true", text: t("tenant_portal.pwa_install_button"), onClick: onPromptInstall }),
+    ]));
   } else {
-    children.push(
-      createEl("p", {
-        className: "text-xs text-muted",
-        style: { marginBlockEnd: "0" },
-        text: t("tenant_portal.pwa_install_hint"),
-      }),
-    );
+    children.push(createEl("p", { className: "text-xs text-muted", style: { marginBlockEnd: "0" }, text: t("tenant_portal.pwa_install_hint") }));
   }
-
   return createEl("aside", { className: "pwa-install-card stack", "data-portal-section": "pwa-install" }, children);
 }

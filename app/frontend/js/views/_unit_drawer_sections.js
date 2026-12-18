@@ -43,11 +43,13 @@ export function buildMetricCell(label, valueText) {
   ]);
 }
 
-export function buildOwnersSection(card, lang) {
-  if (!card.owners || card.owners.length === 0) {
+export function buildOwnersSection(card, lang, ownerActions = null) {
+  const canEdit = Boolean(ownerActions?.canEdit);
+  const owners = card.owners || [];
+  if (owners.length === 0 && !canEdit) {
     return null;
   }
-  const rows = card.owners.map((own) => {
+  const rows = owners.map((own) => {
     const badges = [
       createEl("span", { className: own.is_operational ? "badge badge-info" : "badge badge-neutral", text: ownershipLabel(own.ownership_type) }),
       createEl("span", { className: "badge badge-neutral num", text: `${formatDecimalDisplay(own.ownership_share_pct, lang, { decimals: 2 })}%` }),
@@ -55,15 +57,41 @@ export function buildOwnersSection(card, lang) {
     if (!own.is_operational) {
       badges.push(createEl("span", { className: "badge badge-warning", text: t("status.bare_ownership_exempt") }));
     }
+    if (canEdit && ownerActions?.onEditOwner) {
+      badges.push(
+        createEl("button", {
+          type: "button",
+          className: "btn btn-ghost",
+          text: t("actions.edit"),
+          onClick: (ev) => ownerActions.onEditOwner(own, ev.currentTarget),
+        }),
+      );
+    }
     return createEl("div", { className: "bill-row" }, [
       createEl("strong", { text: own.owner_name }),
       createEl("div", { className: "cluster" }, badges),
     ]);
   });
 
+  const hasAnyOwner = owners.length > 0;
+  const sectionTitle = hasAnyOwner ? t("unit_card.owners_title") : t("unit_card.owner_single_title");
+  const addBtnLabel = hasAnyOwner ? t("owners_crud.add_btn") : t("owners_crud.add_owner_btn");
+
+  const headerNode = canEdit && ownerActions?.onAddOwner
+    ? createEl("div", { className: "card-header" }, [
+        createEl("h3", { text: sectionTitle }),
+        createEl("button", {
+          type: "button",
+          className: "btn btn-secondary",
+          text: addBtnLabel,
+          onClick: (ev) => ownerActions.onAddOwner(ev.currentTarget),
+        }),
+      ])
+    : createEl("h3", { text: sectionTitle });
+
   return createEl("section", { className: "unit-card-section stack" }, [
-    createEl("h3", { text: t("unit_card.owners_title") }),
-    createEl("div", {}, rows),
+    headerNode,
+    rows.length > 0 ? createEl("div", {}, rows) : createEl("p", { className: "text-sm text-secondary", text: t("owners_crud.empty") }),
   ]);
 }
 

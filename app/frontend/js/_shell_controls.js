@@ -2,7 +2,6 @@
  * Koinohrista v2 — Main Workspace Shell Controls & UI Bindings.
  * Cohesive internal module imported by `./main_shell.js` (unidirectional DAG).
  */
-
 import {
   ApiError,
   patchUiPreferences,
@@ -21,11 +20,17 @@ import {
   setChildren,
   showToast,
 } from "./core/ui_primitives.js";
-
+import { 
+  ensureMobileHamburgerDrawer, 
+  ensurePeriodStepButtons, 
+  populatePeriodControls,
+  syncMobileTopbarSummary 
+} from "./_shell_mobile_nav.js";
+export { populatePeriodControls };
 export const BUILDING_STORAGE_KEY = "koinohrista.v2.building_uuid";
 export const PENDING_QUICK_PAYMENT_KEY = "koinohrista.v2.pending_quick_payment";
+export const PENDING_EXPENSE_CREATE_KEY = "koinohrista.v2.pending_expense_create";
 const HEX_COLOR_RE = /^#[0-9A-Fa-f]{6}$/;
-
 export function getShellDomRefs(doc = globalThis.document) {
   return {
     buildingSelect: /** @type {HTMLSelectElement | null} */ (doc.getElementById("building-select")),
@@ -33,11 +38,19 @@ export function getShellDomRefs(doc = globalThis.document) {
     yearSelect: /** @type {HTMLSelectElement | null} */ (doc.getElementById("period-year-select")),
     switcherWrap: doc.getElementById("workspace-switcher-wrap"),
     switcherSelect: /** @type {HTMLSelectElement | null} */ (doc.getElementById("workspace-role-select")),
+    topbarControls: doc.querySelector(".topbar-controls"),
+    organizationSwitcherWrap: doc.getElementById("organization-switcher-wrap"),
+    organizationSwitcherSelect:
+      /** @type {HTMLSelectElement | null} */ (doc.getElementById("organization-switcher-select")),
     guideBtn: /** @type {HTMLButtonElement | null} */ (doc.getElementById("guide-toggle-btn")),
     logoutBtn: /** @type {HTMLButtonElement | null} */ (doc.getElementById("logout-btn")),
     sidebarNav: doc.getElementById("sidebar-nav"),
     mobileNav: doc.getElementById("mobile-nav"),
+    mobileMorePopover: doc.getElementById("mobile-more-popover"),
+    mobileMoreNav: doc.getElementById("mobile-more-nav"),
     fabQuickAction: /** @type {HTMLButtonElement | null} */ (doc.getElementById("fab-quick-action")),
+    fabActionPopover: doc.getElementById("fab-action-popover"),
+    fabActionMenu: doc.getElementById("fab-action-menu"),
     viewRoot: doc.getElementById("view-root"),
     shellDialogHost: doc.getElementById("shell-dialog-host"),
     loginDialog: /** @type {HTMLDialogElement | null} */ (doc.getElementById("login-dialog")),
@@ -56,7 +69,6 @@ export function getShellDomRefs(doc = globalThis.document) {
     prefLanguage: /** @type {HTMLSelectElement | null} */ (doc.getElementById("pref-ui-language")),
   };
 }
-
 export function getStorageItem(key) {
   try {
     return globalThis.localStorage?.getItem(key) || null;
@@ -64,7 +76,6 @@ export function getStorageItem(key) {
     return null;
   }
 }
-
 export function setStorageItem(key, value) {
   try {
     if (!globalThis.localStorage) {
@@ -79,13 +90,11 @@ export function setStorageItem(key, value) {
     // Ignore storage quota or private browsing errors.
   }
 }
-
 export function resolveInitialBuildingUuid() {
   const params = new URLSearchParams(globalThis.location?.search || "");
   const fromQuery = params.get("building_uuid")?.trim() || null;
   return fromQuery || getStorageItem(BUILDING_STORAGE_KEY);
 }
-
 export function syncBuildingQueryParam(buildingUuid) {
   if (!globalThis.history?.replaceState || !globalThis.location) {
     return;
@@ -98,40 +107,12 @@ export function syncBuildingQueryParam(buildingUuid) {
   }
   globalThis.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
 }
-
 export function viewIdToHash(viewId) {
   return `#${String(viewId || "dashboard").replace(/_/g, "-")}`;
 }
-
 export function routeToViewId(rawHash) {
   const cleaned = String(rawHash || "").replace(/^#/, "").trim().toLowerCase();
   return cleaned ? cleaned.replace(/-/g, "_") : "dashboard";
-}
-
-export function populatePeriodControls(refs) {
-  const { year, month } = store.getPeriod();
-  const lang = getLanguage();
-
-  if (refs.monthSelect) {
-    const monthOpts = Array.from({ length: 12 }, (_, idx) => {
-      const m = idx + 1;
-      return createEl("option", { value: String(m), text: formatLocalizedMonth(m, lang) });
-    });
-    setChildren(refs.monthSelect, monthOpts);
-    refs.monthSelect.value = String(month);
-  }
-
-  if (refs.yearSelect) {
-    const baseYear = new Date().getFullYear();
-    const minYear = Math.min(baseYear - 3, year - 1);
-    const maxYear = Math.max(baseYear + 2, year + 1);
-    const yearOpts = [];
-    for (let y = maxYear; y >= minYear; y -= 1) {
-      yearOpts.push(createEl("option", { value: String(y), text: String(y) }));
-    }
-    setChildren(refs.yearSelect, yearOpts);
-    refs.yearSelect.value = String(year);
-  }
 }
 
 export function renderBuildingSelector(refs, ctx) {
@@ -139,11 +120,11 @@ export function renderBuildingSelector(refs, ctx) {
     return;
   }
   if (ctx?.building_uuid) {
-    const opt = createEl("option", {
-      value: ctx.building_uuid,
-      text: ctx.building_name || ctx.building_uuid,
-    });
-    setChildren(refs.buildingSelect, [opt]);
+    const list = Array.isArray(ctx.buildings) && ctx.buildings.length > 0
+      ? ctx.buildings
+      : [{ public_uuid: ctx.building_uuid, name: ctx.building_name || ctx.building_uuid }];
+    const opts = list.map((b) => createEl("option", { value: b.public_uuid, text: b.name }));
+    setChildren(refs.buildingSelect, opts);
     refs.buildingSelect.value = ctx.building_uuid;
     refs.buildingSelect.disabled = false;
   } else {
@@ -153,8 +134,8 @@ export function renderBuildingSelector(refs, ctx) {
     refs.buildingSelect.value = "";
     refs.buildingSelect.disabled = true;
   }
+  syncMobileTopbarSummary(refs);
 }
-
 export function renderWorkspaceSwitcher(refs, ctx) {
   if (!refs.switcherWrap || !refs.switcherSelect) {
     return;
@@ -165,7 +146,6 @@ export function renderWorkspaceSwitcher(refs, ctx) {
     setChildren(refs.switcherSelect, []);
     return;
   }
-
   const opts = switcher.options.map((opt) =>
     createEl("option", { value: opt.role, text: t(opt.label_key, {}, opt.role) }),
   );
@@ -174,17 +154,71 @@ export function renderWorkspaceSwitcher(refs, ctx) {
   refs.switcherWrap.hidden = false;
 }
 
+export function renderOrganizationSwitcher(refs, switcher) {
+  if (!refs.topbarControls) {
+    return;
+  }
+  const organizations = Array.isArray(switcher?.organizations)
+    ? switcher.organizations.filter((org) => org?.is_active !== false)
+    : [];
+  const canManage = switcher?.can_manage_platform_orgs === true;
+  if (!canManage || organizations.length < 2) {
+    if (refs.organizationSwitcherWrap) {
+      refs.organizationSwitcherWrap.hidden = true;
+    }
+    return;
+  }
+  if (!refs.organizationSwitcherWrap || !refs.organizationSwitcherSelect) {
+    const label = createEl("label", {
+      className: "sr-only",
+      for: "organization-switcher-select",
+      text: t("settings.platform_name_label"),
+    });
+    const select = createEl("select", {
+      id: "organization-switcher-select",
+      "aria-label": t("settings.platform_name_label"),
+    });
+    const wrap = createEl(
+      "div",
+      {
+        id: "organization-switcher-wrap",
+        className: "cluster",
+        "data-guide-id": "organization-switcher",
+      },
+      [label, select],
+    );
+    refs.topbarControls.insertBefore(wrap, refs.guideBtn || null);
+    refs.organizationSwitcherWrap = wrap;
+    refs.organizationSwitcherSelect = select;
+  }
+  const opts = organizations.map((org) =>
+    createEl("option", {
+      value: org.organization_uuid,
+      text: org.name || org.organization_uuid,
+    }),
+  );
+  setChildren(refs.organizationSwitcherSelect, opts);
+  refs.organizationSwitcherSelect.value = switcher.active_organization_uuid || "";
+  refs.organizationSwitcherWrap.hidden = false;
+}
+
 export function renderNavigation(refs, ctx, activeViewId, onReloadView) {
   const items = Array.isArray(ctx?.navigation_items) ? ctx.navigation_items : [];
+  const { drawerEl, drawerNavEl } = ensureMobileHamburgerDrawer(refs);
   const sidebarButtons = [];
-  const mobileButtons = [];
+  const drawerButtons = [];
 
   for (const item of items) {
     const isActive = item.id === activeViewId;
-    const guideId = item.guide_id || `nav-${item.id.replace(/_/g, "-")}`;
+    const guideId = item.guide_id || "nav-" + item.id.replace(/_/g, "-");
     const label = t(item.label_key, {}, item.id);
-
     const onSelect = () => {
+      if (drawerEl?.open) {
+        drawerEl.close();
+      }
+      if (refs.mobileMorePopover?.matches(":popover-open")) {
+        refs.mobileMorePopover.hidePopover();
+      }
       if (item.route && item.route.startsWith("/")) {
         globalThis.location.assign(item.route);
         return;
@@ -196,7 +230,6 @@ export function renderNavigation(refs, ctx, activeViewId, onReloadView) {
         onReloadView(item.id);
       }
     };
-
     sidebarButtons.push(
       createEl(
         "button",
@@ -211,27 +244,25 @@ export function renderNavigation(refs, ctx, activeViewId, onReloadView) {
         [createEl("span", { text: label })],
       ),
     );
-
-    if (item.mobile_primary) {
-      mobileButtons.push(
-        createEl(
-          "button",
-          {
-            type: "button",
-            className: "mobile-nav-item",
-            "data-nav-id": item.id,
-            "aria-current": isActive ? "page" : null,
-            onClick: onSelect,
-          },
-          [createEl("span", { text: label })],
-        ),
-      );
-    }
+    drawerButtons.push(
+      createEl(
+        "button",
+        {
+          type: "button",
+          className: "nav-item",
+          "data-nav-id": item.id,
+          "aria-current": isActive ? "page" : null,
+          onClick: onSelect,
+        },
+        [createEl("span", { text: label })],
+      ),
+    );
   }
 
   setChildren(refs.sidebarNav, sidebarButtons);
-  setChildren(refs.mobileNav, mobileButtons);
-
+  if (drawerNavEl) {
+    setChildren(drawerNavEl, drawerButtons);
+  }
   if (refs.fabQuickAction) {
     const canWrite = items.some((it) => !it.is_read_only && (it.id === "units" || it.id === "payments"));
     refs.fabQuickAction.hidden = !canWrite;
@@ -239,7 +270,8 @@ export function renderNavigation(refs, ctx, activeViewId, onReloadView) {
 }
 
 export function updateNavActiveState(refs, activeViewId) {
-  for (const container of [refs.sidebarNav, refs.mobileNav]) {
+  const drawerNavEl = globalThis.document?.getElementById("mobile-drawer-nav");
+  for (const container of [refs.sidebarNav, drawerNavEl, refs.mobileNav, refs.mobileMoreNav]) {
     if (!container) {
       continue;
     }
@@ -252,6 +284,7 @@ export function updateNavActiveState(refs, activeViewId) {
     }
   }
 }
+
 
 export function syncAccessibilityControls(refs, prefs) {
   if (!prefs) {
@@ -286,7 +319,6 @@ export function syncAccessibilityControls(refs, prefs) {
     refs.prefLanguage.value = prefs.ui_language || getLanguage();
   }
 }
-
 export function showLoginPrompt(refs, message = "") {
   if (!refs.loginDialog) {
     return;
@@ -298,17 +330,14 @@ export function showLoginPrompt(refs, message = "") {
   openDialog(refs.loginDialog, { closeOnBackdrop: false });
   refs.loginEmail?.focus();
 }
-
 export async function handlePreferenceUpdate(refs, patch, onLanguageSwitched) {
   const nextPrefs = store.setAccessibility(patch, { persistCache: true, syncLocale: true });
   syncAccessibilityControls(refs, nextPrefs);
-
   if (patch.ui_language) {
     await setLanguage(patch.ui_language, { hydrate: true });
     populatePeriodControls(refs);
     onLanguageSwitched?.();
   }
-
   const state = store.getState();
   if (!state.authenticated || state.isMagicLink) {
     return;
@@ -329,7 +358,6 @@ export async function handlePreferenceUpdate(refs, patch, onLanguageSwitched) {
     }
   }
 }
-
 export function bindAccessibilityEvents(refs, onLanguageSwitched) {
   refs.prefTheme?.addEventListener("change", () => {
     handlePreferenceUpdate(refs, { theme_mode: refs.prefTheme?.value }, onLanguageSwitched);
@@ -365,7 +393,6 @@ export function bindAccessibilityEvents(refs, onLanguageSwitched) {
     handlePreferenceUpdate(refs, { ui_language: refs.prefLanguage?.value || "el" }, onLanguageSwitched);
   });
 }
-
 export function submitLoginWithLock(refs, submitFn) {
   return withButtonLock(refs.loginSubmitBtn, submitFn);
 }

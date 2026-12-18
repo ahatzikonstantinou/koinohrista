@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from datetime import date
 from typing import Any
 
-from sqlalchemy import or_
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.db.models.building import (
@@ -14,6 +14,7 @@ from app.db.models.building import (
     AllocationProfileShare,
     Apartment,
     Building,
+    BuildingTask,
     Lease,
     LeasePayer,
     OilPurchase,
@@ -25,6 +26,7 @@ from app.domain.building import (
     AllocationProfileShareRecord,
     ApartmentRecord,
     BuildingRecord,
+    BuildingTaskRecord,
     LeasePayerRecord,
     LeaseRecord,
     OilPurchaseRecord,
@@ -35,6 +37,7 @@ from app.repositories._building_mappers import (
     ALLOCATION_PROFILE_FIELDS,
     APARTMENT_FIELDS,
     BUILDING_FIELDS,
+    BUILDING_TASK_FIELDS,
     LEASE_FIELDS,
     LEASE_PAYER_FIELDS,
     OIL_PURCHASE_FIELDS,
@@ -44,18 +47,19 @@ from app.repositories._building_mappers import (
     to_allocation_profile_record,
     to_apartment_record,
     to_building_record,
+    to_building_task_record,
     to_lease_payer_record,
     to_lease_record,
     to_oil_purchase_record,
     to_oil_tank_balance_record,
     to_unit_owner_record,
 )
-from app.repositories.base import BaseRepository
+
+from app.repositories.base import BaseRepository, apply_fields
 
 
 def _assign_apartment_json(orm: Apartment, record: ApartmentRecord) -> None:
     orm.property_identifiers = copy_json_dict(record.property_identifiers)
-    orm.utility_meters = copy_json_dict(record.utility_meters)
 
 
 class SQLAlchemyBuildingRepository(BaseRepository[Building]):
@@ -97,6 +101,19 @@ class SQLAlchemyBuildingRepository(BaseRepository[Building]):
             Building, to_building_record, *criteria, organization_id=organization_id
         )
 
+    def count_buildings(
+        self,
+        organization_id: int,
+        *,
+        active_only: bool = False,
+    ) -> int:
+        stmt = select(func.count()).select_from(Building).where(
+            Building.organization_id == organization_id
+        )
+        if active_only:
+            stmt = stmt.where(Building.is_active.is_(True))
+        return int(self.session.scalar(stmt) or 0)
+
     def update_building(
         self, record: BuildingRecord, *, organization_id: int | None = None
     ) -> BuildingRecord | None:
@@ -124,7 +141,6 @@ class SQLAlchemyBuildingRepository(BaseRepository[Building]):
             to_apartment_record,
             extra_kwargs={
                 "property_identifiers": copy_json_dict(record.property_identifiers),
-                "utility_meters": copy_json_dict(record.utility_meters),
             },
         )
 
@@ -213,7 +229,13 @@ class SQLAlchemyBuildingRepository(BaseRepository[Building]):
         self, record: AllocationProfileRecord
     ) -> AllocationProfileRecord:
         shares = [
-            AllocationProfileShare(apartment_id=share.apartment_id, share_value=share.share_value)
+            AllocationProfileShare(
+                apartment_id=share.apartment_id,
+                share_value=share.share_value,
+                previous_reading=share.previous_reading,
+                current_reading=share.current_reading,
+                rollover_max=share.rollover_max,
+            )
             for share in record.shares
         ]
         return self._create_entity(
@@ -264,9 +286,35 @@ class SQLAlchemyBuildingRepository(BaseRepository[Building]):
         orm.shares.clear()
         self.session.flush()
         orm.shares.extend(
-            AllocationProfileShare(apartment_id=share.apartment_id, share_value=share.share_value)
+            AllocationProfileShare(
+                apartment_id=share.apartment_id,
+                share_value=share.share_value,
+                previous_reading=share.previous_reading,
+                current_reading=share.current_reading,
+                rollover_max=share.rollover_max,
+            )
             for share in shares
         )
+
+        self.session.flush()
+        return to_allocation_profile_record(orm)
+
+    def update_allocation_profile(
+        self,
+        record: AllocationProfileRecord,
+        *,
+        organization_id: int | None = None,
+    ) -> AllocationProfileRecord | None:
+        orm = self._get_orm(
+            AllocationProfile,
+            entity_id=record.id,
+            public_uuid=record.public_uuid,
+            organization_id=organization_id,
+            options=(selectinload(AllocationProfile.shares),),
+        )
+        if orm is None:
+            return None
+        apply_fields(orm, record, ALLOCATION_PROFILE_FIELDS)
         self.session.flush()
         return to_allocation_profile_record(orm)
 
@@ -405,6 +453,22 @@ class SQLAlchemyBuildingRepository(BaseRepository[Building]):
             order_by=(OilTankBalance.measured_at, OilTankBalance.id),
         )
 
+    def update_oil_tank_balance(
+        self, record: OilTankBalanceRecord, *, organization_id: int | None = None
+    ) -> OilTankBalanceRecord | None:
+        return self._update_entity(
+            OilTankBalance,
+            record,
+            OIL_TANK_BALANCE_FIELDS,
+            to_oil_tank_balance_record,
+            organization_id=organization_id,
+        )
+
+    def delete_oil_tank_balance(
+        self, public_uuid: str, *, organization_id: int | None = None
+    ) -> bool:
+        return self._delete_by_uuid(OilTankBalance, public_uuid, organization_id=organization_id)
+
     def create_oil_purchase(self, record: OilPurchaseRecord) -> OilPurchaseRecord:
         return self._create_entity(
             OilPurchase, record, OIL_PURCHASE_FIELDS, to_oil_purchase_record
@@ -454,3 +518,52 @@ class SQLAlchemyBuildingRepository(BaseRepository[Building]):
 
     def delete_oil_purchase(self, public_uuid: str, *, organization_id: int | None = None) -> bool:
         return self._delete_by_uuid(OilPurchase, public_uuid, organization_id=organization_id)
+
+    # --- Building Tasks ---
+
+    def create_building_task(self, record: BuildingTaskRecord) -> BuildingTaskRecord:
+        return self._create_entity(
+            BuildingTask, record, BUILDING_TASK_FIELDS, to_building_task_record
+        )
+
+    def get_building_task_by_uuid(
+        self, public_uuid: str, *, organization_id: int | None = None
+    ) -> BuildingTaskRecord | None:
+        return self._get_record(
+            BuildingTask,
+            to_building_task_record,
+            public_uuid=public_uuid,
+            organization_id=organization_id,
+        )
+
+    def list_building_tasks(
+        self,
+        building_id: int,
+        *,
+        status: str | None = None,
+        organization_id: int | None = None,
+    ) -> list[BuildingTaskRecord]:
+        criteria: list[Any] = [BuildingTask.building_id == building_id]
+        if status is not None:
+            criteria.append(BuildingTask.status == status)
+        return self._list_records(
+            BuildingTask,
+            to_building_task_record,
+            *criteria,
+            organization_id=organization_id,
+            order_by=(BuildingTask.created_at.desc(), BuildingTask.id.desc()),
+        )
+
+    def update_building_task(
+        self, record: BuildingTaskRecord, *, organization_id: int | None = None
+    ) -> BuildingTaskRecord | None:
+        return self._update_entity(
+            BuildingTask,
+            record,
+            BUILDING_TASK_FIELDS,
+            to_building_task_record,
+            organization_id=organization_id,
+        )
+
+    def delete_building_task(self, public_uuid: str, *, organization_id: int | None = None) -> bool:
+        return self._delete_by_uuid(BuildingTask, public_uuid, organization_id=organization_id)

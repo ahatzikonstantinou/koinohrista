@@ -11,6 +11,8 @@ import pytest
 
 from app.countries.registry import CountryRegistry
 from app.domain.building import (
+    AllocationProfileRecord,
+    AllocationProfileShareRecord,
     ApartmentRecord,
     BuildingRecord,
     LeaseRecord,
@@ -64,9 +66,9 @@ def _make_building(
 
 def _make_sample_apartments_and_leases() -> tuple[list[ApartmentRecord], list[LeaseRecord]]:
     apartments = [
-        ApartmentRecord(id=1, organization_id=1, building_id=1, name="Ισόγειο", heating_mills=Decimal("20")),
-        ApartmentRecord(id=2, organization_id=1, building_id=1, name="1ος", heating_mills=Decimal("30")),
-        ApartmentRecord(id=3, organization_id=1, building_id=1, name="2ος", heating_mills=Decimal("50")),
+        ApartmentRecord(id=1, organization_id=1, building_id=1, name="Ισόγειο"),
+        ApartmentRecord(id=2, organization_id=1, building_id=1, name="1ος"),
+        ApartmentRecord(id=3, organization_id=1, building_id=1, name="2ος"),
     ]
     leases = [
         LeaseRecord(
@@ -175,6 +177,20 @@ def test_bidirectional_oil_purchase_calculation_all_three_directions() -> None:
 def test_what_if_oil_purchase_preview_with_30_70_and_manual_overrides() -> None:
     apartments, leases = _make_sample_apartments_and_leases()
     building = _make_building(has_oil_tank=True)
+    profile = AllocationProfileRecord(
+        id=1,
+        organization_id=1,
+        building_id=1,
+        name="Πετρέλαιο / Θέρμανση",
+        code="heating",
+        allocation_method="per_mill",
+        closed_unit_owner_pct=Decimal("30.0000"),
+        shares=(
+            AllocationProfileShareRecord(apartment_id=1, share_value=Decimal("20")),
+            AllocationProfileShareRecord(apartment_id=2, share_value=Decimal("30")),
+            AllocationProfileShareRecord(apartment_id=3, share_value=Decimal("50")),
+        ),
+    )
 
     # Standard 30%/70% closed-unit rule: Apt 3 (50 mills, closed) -> 15% owner, 35% redistributed to Apt 1 (20) & Apt 2 (30)
     # Apt 1 adjusted = 20 + 35 * (20/50) = 34%, Apt 2 adjusted = 30 + 35 * (30/50) = 51%, Apt 3 = 15%
@@ -186,6 +202,7 @@ def test_what_if_oil_purchase_preview_with_30_70_and_manual_overrides() -> None:
         liters=Decimal("1000"),
         total_cost=Decimal("1000.00"),
         building=building,
+        profile=profile,
     )
     assert preview.is_what_if is True
     assert preview.used_manual_overrides is False
@@ -214,6 +231,22 @@ def test_what_if_oil_purchase_preview_with_30_70_and_manual_overrides() -> None:
     assert m_by_apt[1].tenant_charge == Decimal("300.00")
     assert m_by_apt[2].tenant_charge == Decimal("300.00")
     assert m_by_apt[3].total_charge == Decimal("0.00")
+
+
+def test_what_if_oil_purchase_preview_requires_profile_or_manual_overrides() -> None:
+    apartments, leases = _make_sample_apartments_and_leases()
+    building = _make_building(has_oil_tank=True)
+
+    with pytest.raises(EngineValidationError, match="allocation profile or explicit manual share overrides"):
+        preview_oil_purchase_allocation(
+            apartments,
+            leases,
+            year=2025,
+            month=11,
+            liters=Decimal("1000"),
+            price_per_liter=Decimal("1.00"),
+            building=building,
+        )
 
 
 # ---------------------------------------------------------------------------

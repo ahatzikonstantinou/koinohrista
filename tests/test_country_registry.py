@@ -60,13 +60,6 @@ def test_load_gr_country_pack_defaults_and_metadata() -> None:
     assert pack.property_identifiers["atak"]["label_el"] == "ΑΤΑΚ"
     assert pack.property_identifiers["property_number"]["label_el"] == "Αρ. Ιδιοκτησίας"
 
-    # Utility meters metadata (ΔΕΗ, ΕΥΔΑΠ, Φ.Α., Ίντερνετ)
-    assert set(pack.utility_meters.keys()) >= {"electricity", "water", "natural_gas", "internet"}
-    assert "ΔΕΗ" in pack.utility_meters["electricity"]["label_el"]
-    assert "ΕΥΔΑΠ" in pack.utility_meters["water"]["label_el"]
-    assert "Φυσικό Αέριο" in pack.utility_meters["natural_gas"]["label_el"]
-    assert "Ίντερνετ" in pack.utility_meters["internet"]["label_el"]
-
     # Insurance rules metadata (ΕΝΦΙΑ natural disaster reduction & coverage types)
     assert pack.insurance_rules["tax_incentive_eligible"] is True
     assert set(pack.insurance_rules["tax_incentive_required_perils"]) == {

@@ -61,6 +61,10 @@
 - [x] **Φάση 5A:** Bill Ingestion Schema, Quotas (`25`/κτήριο, `15`/διαμ. + `get_monthly_quota`), RF Mod 97 Validation & 2-Tier OCR Core (`app/plugins/ocr/`) *(Gemini Medium — Ολοκληρώθηκε)*
 - [x] **Φάση 5B:** Ingestion Service, 1-to-N Split Τιμολογίου, `pending_review` UI/API (`<canvas>` resize `<=1200px`) & Zero Dead UI AI Quota badge *(Gemini Medium)*
 - [x] **Φάση 5C:** Pluggable Portal & Email Connectors (`app/plugins/bill_connectors/`: `gr_dei_common`, `gr_eydap_common`, `email_imap`, polling & anti-CAPTCHA) *(Gemini Medium)*
+- [x] **Φάση 5D:** Core CRUD Ακινήτων, Μισθώσεων & Πετρελαίου — **Κτήρια**, **Διαμερίσματα & Προφίλ Χιλιοστών**, **Ιδιοκτήτες**, **Μισθώσεις** (`leases.js`), αποθήκευση **Αγοράς/Μέτρησης Πετρελαίου** & καθαρισμός duplicate routes στο `app/routers/ui.py` *(Gemini Medium)*
+- [x] **Φάση 5E:** Οθόνες Λειτουργίας & Οικονομικών — **Δαπάνες** (`expenses.js`), **Κοινόχρηστα** (`common_charges.js`), **Πληρωμές** (`payments.js`) & **Αναφορές** (`reports.js`) + PDF triggers *(Gemini Medium)*
+- [ ] **Φάση 5F-1:** Backend Core, Auth/IAM Lifecycle, Templates & Subscription Guard — Alembic `0005` (`org_admin`, `is_platform_admin`, `document_templates`, subscriptions), `SubscriptionPolicyGuard`, First-Run Web `/setup` + CLI (`app/cli.py`), Self-Registration (`ENABLE_SELF_REGISTRATION`), User CRUD/GDPR, Invite-to-Claim, Magic Link Upgrade & Rotate, `AccountService` (2FA + SVG QR), `TemplateService` (Dual-Role Combined PDF Preview), `SettingsPresenter`, server-side IBAN step-up (`data_io.py`) & `settings`/`iam_admin` routers *(Gemini Medium–High)*
+- [ ] **Φάση 5F-2:** Frontend Vanilla JS & Contract/Full Tests — `setup.html`/`claim.html`, `GET /` -> `303 /setup` (`iam_users == 0`), `import_export.js`, `settings.js` (+ 3 tab modules, copy-paste box + `[Νέο Link / Επανέκδοση]`), `tenant_portal.js` upgrade CTA, `data-guide-id` hooks, `el.json`/`en.json` & contract/integration tests *(Gemini Medium)*
 - [ ] **Φάση 6:** Interactive Contextual Guide / Wizard System (`app/guide/workflows.json`, `GuidePresenter` + Smart Pre-flight API, `app/frontend/js/guide/`, 4+1 αρχικά workflows Κύματος 1) *(Gemini Low–Medium)*
 
 ---
@@ -170,6 +174,54 @@
 Θέλω να σχεδιάσουμε:
 1. app/plugins/bill_connectors/: BaseBillConnector, gr_dei_common (12ψήφιος αρ. συμβολαίου), gr_eydap_common (7 πρώτα ψηφία Α.Μ.), email_imap, με ελαφρύ httpx (ποτέ headless browser).
 2. Περιοδικό polling (24–72h με jitter), αυστηρή πολιτική anti-CAPTCHA/WAF (last_status='blocked_captcha', auto-pause στις 5 αποτυχίες, ειδοποίηση χρήστη), διαχείριση utility_supply_accounts (API/UI) και στοχευμένες ειδοποιήσεις ανά Silo.
+```
+
+#### Prompt 5D — Core CRUD Ακινήτων, Μισθώσεων & Πετρελαίου (`Κτήρια`, `Διαμερίσματα`, `Μισθώσεις`, `Πετρέλαιο`) *(Ολοκληρώθηκε)*
+```text
+/discuss Κύμα 1 — Φάση 5D (Core CRUD Ακινήτων, Μισθώσεων & Πετρελαίου + ui.py cleanup):
+Θέλω να σχεδιάσουμε:
+1. Καθαρισμός τεχνικού ευρήματος: αφαίρεση των 3 duplicate route declarations στο app/routers/ui.py (L359–437 vs L529–606: GET /portal/tenant, POST /heating-oil/what-if, POST /payments/quick).
+2. Silo-scoped CRUD endpoints & Presenters για:
+   - Κτήρια (Building: δημιουργία/επεξεργασία, has_oil_tank, country_code, αποθεματικό — ώστε να μπορεί να δημιουργηθεί το 1ο κτήριο και σε κενή ΒΔ).
+   - Διαμερίσματα (Apartment), Προφίλ/Χιλιοστά Κατανομής (AllocationProfile + AllocationProfileShare) & Ιδιοκτήτες (UnitOwner).
+   - Μισθώσεις (Lease / LeasePayer: έναρξη, ανανέωση, λήξη) και νέα οθόνη app/frontend/js/views/leases.js (για unit_owner, co_owner, property_manager).
+   - Πετρέλαιο Θέρμανσης: αποθήκευση Αγοράς Πετρελαίου (OilPurchase) & Μέτρησης Δεξαμενής (OilTankBalance) μέσα από το heating_oil.js (πέρα από το What-If).
+3. UI modals/forms στο units.js, heating_oil.js & leases.js, σύνδεση στο main_shell.js, i18n (el.json/en.json) & tests.
+```
+
+#### Prompt 5E — Οθόνες Λειτουργίας & Οικονομικών (`Δαπάνες`, `Κοινόχρηστα`, `Πληρωμές`, `Αναφορές`) *(Ολοκληρώθηκε)*
+```text
+/discuss Κύμα 1 — Φάση 5E (Οθόνες Δαπανών, Κοινοχρήστων, Πληρωμών & Αναφορών · αντικατάσταση placeholders στο main_shell.js):
+Θέλω να σχεδιάσουμε:
+1. Presenters & Silo-scoped API endpoints (app/presenters/, app/routers/ui.py) για:
+   - Δαπάνες (expenses): λίστα/CRUD ExpenseBill (περίοδος, κατηγορία, προφίλ κατανομής ή specific_bill, προβολή επισυναπτόμενου παραστατικού).
+   - Κοινόχρηστα (common_charges): Πίνακας Κοινοχρήστων περιόδου (MonthlyActualStatement + PeriodAssessments, 30%/70%, Α/Κ, θέρμανση, αποθεματικό, προηγούμενα υπόλοιπα) & λήψη PDF Πίνακα/Ειδοποιήσεων.
+   - Πληρωμές (payments): ιστορικό Payment/PaymentAllocation, καταχώρηση πληρωμής (ενοίκιο/κοινόχρηστα) & λήψη Απόδειξης Είσπραξης PDF.
+   - Αναφορές (reports): συγκεντρωτικές οικονομικές αναφορές περιόδου/έτους για τον ρόλο accountant (read-only).
+2. Vanilla JS views (app/frontend/js/views/expenses.js, common_charges.js, payments.js, reports.js), σύνδεση στο main_shell.js (μαζί με το buildingUuid guard), Table-to-Card (<768px), i18n (el.json/en.json) & tests.
+```
+
+#### Prompt 5F — Δεδομένα, Ρυθμίσεις & IAM UI (`Εισαγωγή/Εξαγωγή`, `Ρυθμίσεις`, `Magic Links`, `First-Run Setup`)
+```text
+/discuss Κύμα 1 — Φάση 5F (Εισαγωγή/Εξαγωγή, Ρυθμίσεις, IAM/Magic Links UI & First-Run Setup):
+Θέλω να σχεδιάσουμε:
+1. Εισαγωγή/Εξαγωγή (import_export): Vanilla JS UI (app/frontend/js/views/import_export.js — λειτουργεί και χωρίς επιλεγμένο κτήριο σε κενή ΒΔ) πάνω στα υπάρχοντα endpoints του app/routers/data_io.py (Export .xlsx, Smart/Roundtrip Import preview & mapping_overrides + commit, λήψη PDF Κουδουνιών).
+2. Ρυθμίσεις (settings): Presenters, API endpoints & Vanilla JS view (app/frontend/js/views/settings.js — λειτουργεί και χωρίς επιλεγμένο κτήριο) για ρυθμίσεις κτηρίου (IBAN με masking/2FA, πρότυπα PDF receipt/notice με {{...}} placeholders), ρυθμίσεις χρήστη (προφίλ, γλώσσα, αλλαγή κωδικού) & διαχείριση Χρηστών/Ρόλων και έκδοση/ανάκληση Magic Links (/m/{token}) για ενοίκους.
+3. First-Run Setup: καθαρός μηχανισμός αρχικοποίησης (CLI script ή first-run setup flow όταν iam_users == 0) ώστε να δημιουργείται εύκολα ο 1ος οργανισμός & διαχειριστής.
+4. Σύνδεση στο main_shell.js, i18n (el.json/en.json) & contract/integration tests.
+```
+
+#### Prompt 5F-1 — Backend Core, Auth/IAM Lifecycle, Templates & Subscription Guard *(Ολοκληρώθηκε)*
+*(Δεν υπάρχει ξεχωριστό `/discuss` prompt για τη 5F-1: η διάσπαση σε 5F-1 και 5F-2 προέκυψε από το `/discuss` της Φάσης 5F (Prompt 5F) και το `PROGRESS.md` της 5F-1 δημιουργήθηκε απευθείας από εκείνο το `/discuss`.)*
+
+#### Prompt 5F-2 — Frontend Vanilla JS (`Setup`, `Claim`, `Import/Export`, `Settings`, `IAM/Magic Links UI` & `Tenant Upgrade`)
+```text
+/discuss Κύμα 1 — Φάση 5F-2 (Frontend Vanilla JS & Contract/Full Tests · βλ. docs/FINAL_SYSTEM_ARCHITECTURE.md §7.6):
+Με βάση τη σχεδίαση της 5F-2 που έχουμε ήδη συμφωνήσει (χωρίς νέο /discuss), θέλω να συντάξουμε το πλάνο υλοποίησης για:
+1. Onboarding Shells: setup.html / js/setup.js (/setup για First-Run & Self-Registration όταν ENABLE_SELF_REGISTRATION=true), claim.html / js/claim.js (/claim για Invite-to-Claim) & GET / -> 303 /setup όταν iam_users == 0.
+2. Εισαγωγή/Εξαγωγή (js/views/import_export.js + _import_export_renderers.js, <450 γρ.): Export .xlsx (ExcelTheme & scope), Smart/Roundtrip Import (editable mapping_overrides, 10' TTL countdown, server-side IBAN step-up <dialog>) & λήψη PDF Κουδουνιών (λειτουργεί και σε κενή ΒΔ).
+3. Ρυθμίσεις & IAM UI (js/views/settings.js + 3 tab modules: _settings_profile_tab.js, _settings_templates_tab.js, _settings_iam_tab.js): Προφίλ/Προσβασιμότητα/Κωδικός/2FA TOTP SVG QR, IBAN step-up & Editor προτύπων PDF (notice/receipt + clickable PLACEHOLDER_CATALOG chips + Dual-Role 1-σέλιδη Προεπισκόπηση PDF), User CRUD/GDPR, Delegations & Magic Links (copy-paste box + 1-click [Νέο Link / Επανέκδοση] + navigator.share).
+4. Tenant Portal Upgrade CTA (tenant_portal.js -> POST /api/v2/auth/upgrade-magic-link), σύνδεση στο main_shell.js, data-guide-id hooks (εκτός <dialog>), συγχρονισμένα el.json/en.json & contract/full tests.
 ```
 
 #### Prompt 6 — Interactive Contextual Guide / Wizard System

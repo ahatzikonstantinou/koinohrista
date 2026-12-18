@@ -13,7 +13,9 @@ from app.db.models.iam import (
     IamUser,
     IamUserRole,
 )
+from app.db.models.templates import DocumentTemplate
 from app.domain.iam import (
+    DocumentTemplateRecord,
     IamAuditLogRecord,
     IamEmergencyDelegationRecord,
     IamMagicLinkRecord,
@@ -29,6 +31,13 @@ ORGANIZATION_FIELDS = (
     "name",
     "subscription_tier",
     "is_active",
+    "subscription_status",
+    "trial_ends_at",
+    "grace_ends_at",
+    "current_period_ends_at",
+    "max_buildings",
+    "max_units",
+    "billing_customer_id",
 )
 
 USER_FIELDS = (
@@ -47,6 +56,7 @@ USER_FIELDS = (
     "emergency_inactivity_days",
     "last_active_at",
     "is_active",
+    "is_platform_admin",
 )
 
 USER_ROLE_FIELDS = (
@@ -103,6 +113,17 @@ AUDIT_LOG_FIELDS = (
     "action",
     "entity_type",
     "entity_uuid",
+)
+
+DOCUMENT_TEMPLATE_FIELDS = (
+    "scope_type",
+    "scope_id",
+    "template_key",
+    "lang",
+    "custom_title",
+    "custom_body",
+    "custom_css",
+    "updated_by_user_id",
 )
 
 
@@ -187,4 +208,15 @@ def to_audit_log_record(orm: IamAuditLog) -> IamAuditLogRecord:
         new_value_json=copy_optional_json_dict(orm.new_value_json),
         created_at=orm.created_at,
         **extract_fields(orm, AUDIT_LOG_FIELDS),
+    )
+
+
+def to_document_template_record(orm: DocumentTemplate) -> DocumentTemplateRecord:
+    return DocumentTemplateRecord(
+        id=orm.id,
+        public_uuid=orm.public_uuid,
+        organization_id=orm.organization_id,
+        created_at=orm.created_at,
+        updated_at=orm.updated_at,
+        **extract_fields(orm, DOCUMENT_TEMPLATE_FIELDS),
     )

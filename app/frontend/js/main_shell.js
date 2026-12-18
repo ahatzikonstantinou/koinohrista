@@ -1,43 +1,31 @@
 /**
  * Koinohrista v2 — Main Workspace Shell Orchestrator (Vanilla ES6+ Modules).
- * Coordinates context bootstrap, auto-redirect for non-management shells,
- * Multi-Role Workspace Switcher, [ ? ] guide toggle, Global Period events,
- * auth dialog lifecycle, and lazy-loaded view modules.
+ * Coordinates workspace context, navigation, shell events, and lazy views.
  */
-
 import {
   ApiError,
+  fetchPlatformOrganizations,
   fetchUiContext,
   login,
   logout,
   setUnauthorizedHandler,
+  switchOrganization,
   switchWorkspace,
   withButtonLock,
 } from "./core/api.js";
-import {
-  getLanguage,
-  hydrateDom,
-  onLanguageChange,
-  setLanguage,
-  t,
-} from "./core/i18n.js";
+import { getLanguage, hydrateDom, onLanguageChange, setLanguage, t } from "./core/i18n.js";
 import { store } from "./core/store.js";
-import {
-  closeDialog,
-  createEl,
-  renderSkeleton,
-  setChildren,
-  setupDialog,
-  showToast,
-} from "./core/ui_primitives.js";
+import { closeDialog, createEl, renderSkeleton, setChildren, setupDialog, showToast } from "./core/ui_primitives.js";
+import { renderFabActionMenu } from "./_fab_action_menu.js";
+import { bindGlobalNumericAndCurrencyEnhancements } from "./_shell_enhancements.js";
 import {
   BUILDING_STORAGE_KEY,
-  PENDING_QUICK_PAYMENT_KEY,
   bindAccessibilityEvents,
   getShellDomRefs,
   populatePeriodControls,
   renderBuildingSelector,
   renderNavigation,
+  renderOrganizationSwitcher,
   renderWorkspaceSwitcher,
   resolveInitialBuildingUuid,
   routeToViewId,
@@ -49,12 +37,10 @@ import {
   updateNavActiveState,
   viewIdToHash,
 } from "./_shell_controls.js";
-
 let activeViewCleanup = null;
 let activeViewRequestId = 0;
 let initialized = false;
 let ingestionDrawerCtrl = null;
-
 function resolveAvailableViewId(ctx, requestedViewId) {
   const items = Array.isArray(ctx?.navigation_items) ? ctx.navigation_items : [];
   const hashItems = items.filter((it) => !it.route || it.route.startsWith("#"));
@@ -63,19 +49,19 @@ function resolveAvailableViewId(ctx, requestedViewId) {
   }
   return hashItems[0]?.id || "dashboard";
 }
-
-function renderViewPlaceholder(refs, { titleKey, descKey }) {
-  if (!refs.viewRoot) {
-    return;
+function renderViewPlaceholder(refs, { titleKey, descKey, ctaLabelKey = null, onCta = null }) {
+  if (!refs.viewRoot) return;
+  const children = [
+    createEl("h1", { text: t(titleKey) }),
+    createEl("p", { className: "text-secondary", text: t(descKey) }),
+  ];
+  if (ctaLabelKey && typeof onCta === "function") {
+    children.push(createEl("div", { className: "row" }, [
+      createEl("button", { type: "button", className: "btn btn-primary", text: t(ctaLabelKey), onClick: onCta }),
+    ]));
   }
-  setChildren(refs.viewRoot, [
-    createEl("section", { className: "card stack" }, [
-      createEl("h1", { text: t(titleKey) }),
-      createEl("p", { className: "text-secondary", text: t(descKey) }),
-    ]),
-  ]);
+  setChildren(refs.viewRoot, [createEl("section", { className: "card stack" }, children)]);
 }
-
 async function loadAndMountView(refs, viewId) {
   if (!refs.viewRoot) {
     return;
@@ -85,10 +71,8 @@ async function loadAndMountView(refs, viewId) {
   if (!/^[a-z0-9_]+$/.test(resolvedId)) {
     return;
   }
-
   store.setView(resolvedId);
   updateNavActiveState(refs, resolvedId);
-
   if (typeof activeViewCleanup === "function") {
     try {
       activeViewCleanup();
@@ -97,18 +81,22 @@ async function loadAndMountView(refs, viewId) {
     }
     activeViewCleanup = null;
   }
-
-  if (!state.buildingUuid && ["dashboard", "units", "heating_oil", "ingestion"].includes(resolvedId)) {
+  if (!state.buildingUuid && ["dashboard", "tasks", "units", "leases", "ingestion", "expenses", "common_charges", "payments", "reports"].includes(resolvedId)) {
+    const canCreate = Boolean(state.context?.can_create_building);
     renderViewPlaceholder(refs, {
       titleKey: `nav.${resolvedId}`,
       descKey: "topbar.select_building_hint",
+      ctaLabelKey: canCreate ? "building.create_first_cta" : null,
+      onCta: canCreate
+        ? () => {
+            globalThis.location.hash = "#building";
+          }
+        : null,
     });
     return;
   }
-
   const requestId = ++activeViewRequestId;
   renderSkeleton(refs.viewRoot, 3, "card");
-
   try {
     const viewMod = await import(`./views/${resolvedId}.js`);
     if (requestId !== activeViewRequestId) {
@@ -147,7 +135,6 @@ async function loadAndMountView(refs, viewId) {
     });
   }
 }
-
 async function applyContextAndRender(refs, ctx, requestedViewId) {
   if (!ctx) {
     return;
@@ -156,39 +143,54 @@ async function applyContextAndRender(refs, ctx, requestedViewId) {
     globalThis.location.assign(ctx.shell_url);
     return;
   }
-
   const targetLang = ctx.accessibility?.ui_language;
   if (targetLang && targetLang !== getLanguage()) {
     await setLanguage(targetLang, { hydrate: true });
     populatePeriodControls(refs);
   }
-
   store.applyUiContext(ctx);
+  await resolveOrganizationSwitcher(ctx);
   if (ctx.building_uuid) {
     setStorageItem(BUILDING_STORAGE_KEY, ctx.building_uuid);
     syncBuildingQueryParam(ctx.building_uuid);
   }
-
   if (refs.logoutBtn) {
     refs.logoutBtn.hidden = false;
   }
   renderBuildingSelector(refs, ctx);
+  renderOrganizationSwitcher(refs, store.getState().organizationSwitcher);
   renderWorkspaceSwitcher(refs, ctx);
   syncAccessibilityControls(refs, store.getState().accessibility);
-
   const viewId = resolveAvailableViewId(ctx, requestedViewId);
   renderNavigation(refs, ctx, viewId, (id) => loadAndMountView(refs, id));
+  renderFabActionMenu(refs, store);
   await loadAndMountView(refs, viewId);
 }
-
+async function resolveOrganizationSwitcher(ctx) {
+  try {
+    const response = await fetchPlatformOrganizations();
+    const organizations = Array.isArray(response?.organizations) ? response.organizations.filter((org) => org?.is_active !== false) : [];
+    store.setOrganizationSwitcher({
+      can_manage_platform_orgs: true,
+      active_organization_uuid: ctx.organization_uuid,
+      organizations,
+    });
+  } catch (err) {
+    store.setOrganizationSwitcher(null);
+    if (err instanceof ApiError && (err.isNotFound || err.isForbidden)) {
+      return;
+    }
+    showToast(err instanceof ApiError ? err.userMessage : t("errors.unknown_error"), {
+      variant: "danger",
+    });
+  }
+}
 async function loadContextAndBoot(refs) {
   const requestedView = routeToViewId(globalThis.location?.hash);
   let buildingUuid = resolveInitialBuildingUuid();
-
   if (refs.viewRoot) {
     renderSkeleton(refs.viewRoot, 3, "card");
   }
-
   try {
     let ctx;
     try {
@@ -206,18 +208,17 @@ async function loadContextAndBoot(refs) {
     await applyContextAndRender(refs, ctx, requestedView);
   } catch (err) {
     if (err instanceof ApiError && err.isAuthError) {
-      if (refs.viewRoot) {
-        setChildren(refs.viewRoot, []);
-      }
+      if (refs.viewRoot) setChildren(refs.viewRoot, []);
       showLoginPrompt(refs);
       return;
     }
-    showToast(err instanceof ApiError ? err.userMessage : t("errors.unknown_error"), {
-      variant: "danger",
-    });
+    if (err instanceof ApiError && err.isSubscriptionRequired) {
+      showToast(err.userMessage, { variant: "warning" });
+      return;
+    }
+    showToast(err instanceof ApiError ? err.userMessage : t("errors.unknown_error"), { variant: "danger" });
   }
 }
-
 function bindShellEvents(refs) {
   setUnauthorizedHandler(() => {
     ingestionDrawerCtrl?.close();
@@ -227,7 +228,6 @@ function bindShellEvents(refs) {
     }
     showLoginPrompt(refs, t("auth.session_expired"));
   });
-
   if (refs.loginDialog) {
     setupDialog(refs.loginDialog, { closeOnBackdrop: false });
     refs.loginDialog.addEventListener("cancel", (event) => {
@@ -236,7 +236,6 @@ function bindShellEvents(refs) {
       }
     });
   }
-
   refs.loginForm?.addEventListener("submit", async (event) => {
     event.preventDefault();
     const email = refs.loginEmail?.value.trim() || "";
@@ -268,7 +267,6 @@ function bindShellEvents(refs) {
       }
     });
   });
-
   refs.logoutBtn?.addEventListener("click", () => {
     ingestionDrawerCtrl?.close();
     withButtonLock(refs.logoutBtn, async () => {
@@ -289,13 +287,11 @@ function bindShellEvents(refs) {
       }
     });
   });
-
   const onPeriodInput = () => {
     store.setPeriod(Number(refs.yearSelect?.value), Number(refs.monthSelect?.value));
   };
   refs.monthSelect?.addEventListener("change", onPeriodInput);
   refs.yearSelect?.addEventListener("change", onPeriodInput);
-
   refs.buildingSelect?.addEventListener("change", async () => {
     const nextBuildingUuid = refs.buildingSelect?.value || null;
     if (!nextBuildingUuid || nextBuildingUuid === store.getState().buildingUuid) {
@@ -305,7 +301,28 @@ function bindShellEvents(refs) {
     syncBuildingQueryParam(nextBuildingUuid);
     await loadContextAndBoot(refs);
   });
-
+  refs.topbarControls?.addEventListener("change", async (event) => {
+    if (event.target !== refs.organizationSwitcherSelect) {
+      return;
+    }
+    const targetOrganizationUuid = refs.organizationSwitcherSelect?.value;
+    const state = store.getState();
+    if (!targetOrganizationUuid || targetOrganizationUuid === state.organizationUuid) {
+      return;
+    }
+    try {
+      await switchOrganization(targetOrganizationUuid);
+      setStorageItem(BUILDING_STORAGE_KEY, null);
+      syncBuildingQueryParam(null);
+      store.setBuilding(null);
+      globalThis.window?.dispatchEvent(new globalThis.CustomEvent("buildingContextRefreshRequested", {
+        detail: { buildingUuid: null },
+      }));
+    } catch (err) {
+      if (refs.organizationSwitcherSelect) refs.organizationSwitcherSelect.value = state.organizationUuid || "";
+      showToast(err instanceof ApiError ? err.userMessage : t("errors.forbidden"), { variant: "danger" });
+    }
+  });
   refs.switcherSelect?.addEventListener("change", async () => {
     const targetRole = refs.switcherSelect?.value;
     const state = store.getState();
@@ -328,7 +345,6 @@ function bindShellEvents(refs) {
       });
     }
   });
-
   refs.guideBtn?.addEventListener("click", () => {
     const nextActive = refs.guideBtn?.getAttribute("aria-pressed") !== "true";
     refs.guideBtn?.setAttribute("aria-pressed", String(nextActive));
@@ -336,40 +352,37 @@ function bindShellEvents(refs) {
       new globalThis.CustomEvent("guideToggleRequested", { detail: { active: nextActive } }),
     );
   });
-
   refs.fabQuickAction?.addEventListener("click", () => {
-    const { year, month } = store.getPeriod();
-    const { buildingUuid, activeView } = store.getState();
-    const ev = new globalThis.CustomEvent("quickPaymentRequested", {
-      cancelable: true,
-      detail: { buildingUuid, year, month },
-    });
-    const notCancelled = globalThis.window?.dispatchEvent(ev);
-    if (notCancelled && activeView !== "units") {
-      try {
-        globalThis.sessionStorage?.setItem(PENDING_QUICK_PAYMENT_KEY, "1");
-      } catch {
-        // Ignore sessionStorage restriction.
+    if (!refs.fabQuickAction?.hasAttribute("popovertarget") && refs.fabActionPopover) {
+      if (refs.fabActionPopover.matches?.(":popover-open")) {
+        refs.fabActionPopover.hidePopover?.();
+      } else {
+        refs.fabActionPopover.showPopover?.();
       }
-      globalThis.location.hash = "#units";
     }
   });
-
   bindAccessibilityEvents(refs, () => {
     const state = store.getState();
     if (state.context) {
       renderBuildingSelector(refs, state.context);
+      renderOrganizationSwitcher(refs, state.organizationSwitcher);
       renderWorkspaceSwitcher(refs, state.context);
       renderNavigation(refs, state.context, state.activeView, (id) => loadAndMountView(refs, id));
     }
   });
-
   globalThis.window?.addEventListener("hashchange", () => {
     if (store.getState().authenticated) {
       loadAndMountView(refs, routeToViewId(globalThis.location.hash));
     }
   });
-
+  globalThis.window?.addEventListener("buildingContextRefreshRequested", async (event) => {
+    const nextBuildingUuid = event?.detail?.buildingUuid || null;
+    if (nextBuildingUuid) {
+      setStorageItem(BUILDING_STORAGE_KEY, nextBuildingUuid);
+      syncBuildingQueryParam(nextBuildingUuid);
+    }
+    await loadContextAndBoot(refs);
+  });
   globalThis.window?.addEventListener("ingestionReviewRequested", async (event) => {
     event.preventDefault();
     const detail = event.detail || {};
@@ -392,9 +405,12 @@ function bindShellEvents(refs) {
       });
     }
   });
-
+  globalThis.window?.addEventListener("subscriptionRequired", (event) => {
+    showToast(event?.detail?.message || t("errors.subscription_required"), { variant: "warning" });
+  });
   onLanguageChange(() => {
     populatePeriodControls(refs);
+    renderOrganizationSwitcher(refs, store.getState().organizationSwitcher);
     ingestionDrawerCtrl?.rerenderLocale();
   });
 }
@@ -414,9 +430,9 @@ export async function initMainShell() {
   populatePeriodControls(refs);
   syncAccessibilityControls(refs, store.getState().accessibility);
   bindShellEvents(refs);
+  bindGlobalNumericAndCurrencyEnhancements();
   await loadContextAndBoot(refs);
 }
-
 if (globalThis.document) {
   if (globalThis.document.readyState === "loading") {
     globalThis.document.addEventListener("DOMContentLoaded", () => {

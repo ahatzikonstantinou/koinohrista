@@ -28,6 +28,7 @@ from app.iam.interfaces import ActorContext
 from app.importer import (
     META_SHEET_NAME,
     ZERO_ENUMERATION_ERROR_MSG,
+    AllocationShareRow,
     ApartmentRow,
     BuildingRow,
     CanonicalExcelAdapter,
@@ -127,9 +128,6 @@ def _seed_rich_building(
             name="Α1",
             floor="1ος",
             sqm=Decimal("80.0000"),
-            general_mills=Decimal("600.0000"),
-            heating_mills=Decimal("600.0000"),
-            elevator_mills=Decimal("600.0000"),
             property_identifiers={"kaek": "050091234567", "afm": "123456789"},
         )
     )
@@ -140,9 +138,6 @@ def _seed_rich_building(
             name="Β1",
             floor="2ος",
             sqm=Decimal("60.0000"),
-            general_mills=Decimal("400.0000"),
-            heating_mills=Decimal("400.0000"),
-            elevator_mills=Decimal("400.0000"),
         )
     )
     assert apt1.id is not None and apt2.id is not None
@@ -169,6 +164,21 @@ def _seed_rich_building(
         )
     )
 
+    general_profile = b_repo.create_allocation_profile(
+        AllocationProfileRecord(
+            organization_id=org_id,
+            building_id=bld.id,
+            name="Γενικά Κοινόχρηστα",
+            code="general",
+            allocation_method="per_mill",
+            closed_unit_owner_pct=Decimal("30.0000"),
+            is_default=True,
+            shares=(
+                AllocationProfileShareRecord(apartment_id=apt1.id, share_value=Decimal("600.0000")),
+                AllocationProfileShareRecord(apartment_id=apt2.id, share_value=Decimal("400.0000")),
+            ),
+        )
+    )
     profile = b_repo.create_allocation_profile(
         AllocationProfileRecord(
             organization_id=org_id,
@@ -325,6 +335,39 @@ def test_canonical_adapter_rejects_missing_or_wrong_meta_and_catches_bad_refs() 
     assert any(w.code == "unresolved_building_ref" for w in parsed.warnings)
 
 
+def test_canonical_profile_shares_roundtrip_zero_and_normal() -> None:
+    bundle = WorkbookBundle(
+        buildings=(BuildingRow(name="Κτήριο Α", address="Οδός Α"),),
+        apartments=(
+            ApartmentRow(building_address="Οδός Α", name="Α1"),
+            ApartmentRow(building_address="Οδός Α", name="Α2"),
+        ),
+        allocation_shares=(
+            AllocationShareRow(
+                building_address="Οδός Α",
+                profile_name="Κατανομή Α",
+                apartment_name="Α1",
+                share_value=Decimal("0.0000"),
+            ),
+            AllocationShareRow(
+                building_address="Οδός Α",
+                profile_name="Κατανομή Α",
+                apartment_name="Α2",
+                share_value=Decimal("1000.0000"),
+            ),
+        ),
+    )
+
+    xlsx_bytes = ExcelExporter().export_bundle_to_xlsx(bundle)
+    parsed = CanonicalExcelAdapter().parse_file(xlsx_bytes, filename="profile_shares.xlsx")
+
+    assert not parsed.has_errors
+    assert tuple(row.share_value for row in parsed.bundle.allocation_shares) == (
+        Decimal("0.0000"),
+        Decimal("1000.0000"),
+    )
+
+
 def test_full_roundtrip_export_parse_replace_scope_parity_and_iban_preservation(
     db_session: Session, default_org
 ) -> None:
@@ -358,7 +401,7 @@ def test_full_roundtrip_export_parse_replace_scope_parity_and_iban_preservation(
     assert parsed.bundle.buildings[0].iban_masked == "GR16*******************0695"
     assert len(parsed.bundle.apartments) == 2
     assert len(parsed.bundle.owners) == 2
-    assert len(parsed.bundle.allocation_shares) == 2
+    assert len(parsed.bundle.allocation_shares) == 4
     assert len(parsed.bundle.leases) == 1
     assert len(parsed.bundle.expense_bills) == 1
     assert len(parsed.bundle.payments) == 1
@@ -378,7 +421,7 @@ def test_full_roundtrip_export_parse_replace_scope_parity_and_iban_preservation(
     assert result.buildings_created == 1
     assert result.apartments_created == 2
     assert result.owners_created == 2
-    assert result.allocation_shares_written == 2
+    assert result.allocation_shares_written == 4
     assert result.leases_created == 1
     assert result.expense_bills_created == 1
     assert result.payments_created == 1
@@ -562,6 +605,7 @@ def test_role_silo_guards_org_vs_building_admin_vs_owner_vs_tenant(
         buildings=tuple(b for b in all_parsed.buildings if b.address == "Οδός 1"),
         apartments=tuple(a for a in all_parsed.apartments if a.building_address == "Οδός 1"),
         owners=tuple(o for o in all_parsed.owners if o.building_address == "Οδός 1"),
+        allocation_shares=tuple(s for s in all_parsed.allocation_shares if s.building_address == "Οδός 1"),
         leases=tuple(l for l in all_parsed.leases if l.building_address == "Οδός 1"),
         expense_bills=tuple(e for e in all_parsed.expense_bills if e.building_address == "Οδός 1"),
     )

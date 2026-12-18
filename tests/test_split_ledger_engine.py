@@ -10,6 +10,8 @@ from pathlib import Path
 import pytest
 
 from app.domain.building import (
+    AllocationProfileRecord,
+    AllocationProfileShareRecord,
     ApartmentRecord,
     BuildingRecord,
     LeasePayerRecord,
@@ -60,16 +62,12 @@ def _apartments() -> list[ApartmentRecord]:
             organization_id=10,
             building_id=1,
             name="1ος εξωτερικό",
-            general_mills=Decimal("50.0000"),
-            heating_mills=Decimal("50.0000"),
         ),
         ApartmentRecord(
             id=102,
             organization_id=10,
             building_id=1,
             name="2ος εξωτερικό",
-            general_mills=Decimal("50.0000"),
-            heating_mills=Decimal("50.0000"),
         ),
     ]
 
@@ -338,6 +336,18 @@ class TestConsolidatedPeriodAssessmentsAndReconciliation:
         """Multiple monthly bills -> 1 consolidated assessment per payer (no per-bill FIFO)."""
         building = _building()
         apartments = _apartments()
+        profile = AllocationProfileRecord(
+            organization_id=10,
+            building_id=1,
+            name="general",
+            code="general",
+            allocation_method="per_mill",
+            is_default=True,
+            shares=(
+                AllocationProfileShareRecord(apartment_id=101, share_value=Decimal("500.0000")),
+                AllocationProfileShareRecord(apartment_id=102, share_value=Decimal("500.0000")),
+            ),
+        )
         lease_101 = LeaseRecord(
             id=1,
             organization_id=10,
@@ -382,6 +392,7 @@ class TestConsolidatedPeriodAssessmentsAndReconciliation:
             2026,
             3,
             due_date=date(2026, 3, 20),
+            profiles=[profile],
         )
 
         # Total = 100.00 -> Apt 102 closed (50% * 30% = 15.00 owner), Apt 101 open (85.00 tenant)

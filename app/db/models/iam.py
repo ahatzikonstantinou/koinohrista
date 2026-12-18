@@ -25,6 +25,20 @@ class IamOrganization(Base):
     """Tenant organization owning buildings, units, ledger records, and IAM memberships."""
 
     __tablename__ = "iam_organizations"
+    __table_args__ = (
+        CheckConstraint(
+            "subscription_status IN ('active', 'trialing', 'grace', 'expired', 'suspended')",
+            name="subscription_status",
+        ),
+        CheckConstraint(
+            "max_buildings IS NULL OR max_buildings > 0",
+            name="positive_max_buildings",
+        ),
+        CheckConstraint(
+            "max_units IS NULL OR max_units > 0",
+            name="positive_max_units",
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     public_uuid: Mapped[str] = mapped_column(
@@ -44,6 +58,13 @@ class IamOrganization(Base):
         default=utcnow,
         onupdate=utcnow,
     )
+    subscription_status: Mapped[str] = mapped_column(String(24), nullable=False, default="active")
+    trial_ends_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    grace_ends_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    current_period_ends_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    max_buildings: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    max_units: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    billing_customer_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
 
     roles: Mapped[list[IamUserRole]] = relationship(
         back_populates="organization",
@@ -108,6 +129,7 @@ class IamUser(Base):
         default=utcnow,
         onupdate=utcnow,
     )
+    is_platform_admin: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
 
     roles: Mapped[list[IamUserRole]] = relationship(
         back_populates="user",
@@ -130,7 +152,7 @@ class IamUserRole(Base):
             name="scope_type",
         ),
         CheckConstraint(
-            "role IN ('building_admin', 'unit_owner', 'co_owner', 'property_manager', 'tenant', 'field_staff', 'accountant', 'agent')",
+            "role IN ('org_admin', 'building_admin', 'unit_owner', 'co_owner', 'property_manager', 'tenant', 'field_staff', 'accountant', 'agent')",
             name="role",
         ),
     )

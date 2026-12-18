@@ -102,17 +102,23 @@ export function createQuickPaymentController({ hostContainer, store, onPaymentCo
 
   const formEl = /** @type {HTMLFormElement} */ (
     createEl("form", { id: "quick-payment-form", novalidate: true }, [
-      createEl("div", { className: "dialog-body" }, [
+      createEl("div", { className: "dialog-body stack" }, [
         errorAlert,
-        createEl("div", { className: "field" }, [unitLabelEl, unitSelect]),
-        createEl("div", { className: "field" }, [amountLabelEl, amountInput]),
-        createEl("div", { className: "field" }, [dateLabelEl, dateInput]),
-        createEl("div", { className: "field" }, [methodLabelEl, methodSelect]),
+        createEl("div", { className: "form-grid-2" }, [
+          createEl("div", { className: "field" }, [unitLabelEl, unitSelect]),
+          createEl("div", { className: "field" }, [amountLabelEl, amountInput]),
+        ]),
+        createEl("div", { className: "form-grid-2" }, [
+          createEl("div", { className: "field" }, [dateLabelEl, dateInput]),
+          createEl("div", { className: "field" }, [methodLabelEl, methodSelect]),
+        ]),
         disclosureEl,
       ]),
       createEl("div", { className: "dialog-footer" }, [cancelBtn, submitBtn]),
     ])
   );
+
+
 
   const dialogEl = /** @type {HTMLDialogElement} */ (
     createEl("dialog", { id: "quick-payment-dialog", "aria-labelledby": "quick-payment-title" }, [

@@ -119,8 +119,6 @@ def _build_units_scenario(db_session: Session, org_id: int, org_uuid: str):
             name="Α1",
             floor="1",
             sqm=Decimal("75.00"),
-            general_mills=Decimal("400.0000"),
-            heating_mills=Decimal("0.0000"),  # 0% heating share to test §2.3.3 zero-share hiding!
             property_identifiers={"kaek": "05001001"},
         )
     )
@@ -131,8 +129,6 @@ def _build_units_scenario(db_session: Session, org_id: int, org_uuid: str):
             name="Β1",
             floor="2",
             sqm=Decimal("85.00"),
-            general_mills=Decimal("400.0000"),
-            heating_mills=Decimal("600.0000"),
             property_identifiers={"kaek": "05001002"},
         )
     )
@@ -143,8 +139,6 @@ def _build_units_scenario(db_session: Session, org_id: int, org_uuid: str):
             name="Γ1",
             floor="3",
             sqm=Decimal("60.00"),
-            general_mills=Decimal("200.0000"),
-            heating_mills=Decimal("400.0000"),
             property_identifiers={"kaek": "05001003"},
         )
     )
@@ -623,6 +617,9 @@ def test_unit_card_strict_two_section_separation_and_read_only_breakdown(
     assert isinstance(card, UnitCardViewModel)
     assert card.occupancy_status == "Α"
     assert card.property_identifiers == {"kaek": "05001001"}
+    assert not hasattr(card, "general_mills")
+    assert not hasattr(card, "heating_mills")
+    assert not hasattr(card, "elevator_mills")
     assert len(card.owners) == 1 and card.owners[0].is_operational is True
 
     # Section 1: unpaid_period_assessments (May 40 FIFO before June 70, void 999 excluded)
@@ -636,10 +633,16 @@ def test_unit_card_strict_two_section_separation_and_read_only_breakdown(
     assert may_assess.is_read_only is True and may_assess.can_record_payment is False  # tenant CC is read-only for owner!
     assert jun_assess.is_overdue is False and jun_assess.days_overdue is None
 
-    # Read-only breakdown: apt1 has heating_mills=0 -> heating bills MUST be hidden (§2.3.3)!
-    assert [ln.title for ln in may_assess.expense_breakdown] == ["Καθαρισμός Μαΐου"]
+    # Read-only breakdown remains in the allocation-profile domain, not on the unit card.
+    assert [ln.title for ln in may_assess.expense_breakdown] == [
+        "Καθαρισμός Μαΐου",
+        "Πετρέλαιο Μαΐου",
+    ]
     assert all(isinstance(ln, StatementExpenseBreakdownLine) and ln.is_read_only is True for ln in may_assess.expense_breakdown)
-    assert [ln.title for ln in jun_assess.expense_breakdown] == ["ΔΕΗ Κοινοχρήστων"]
+    assert [ln.title for ln in jun_assess.expense_breakdown] == [
+        "ΔΕΗ Κοινοχρήστων",
+        "Θέρμανση Ιουνίου",
+    ]
     assert jun_assess.expense_breakdown[0].is_provider_paid is True
     assert jun_assess.expense_breakdown[0].provider_paid_date == date(2026, 6, 6)
     assert jun_assess.expense_breakdown[0].has_receipt_document is True
@@ -953,7 +956,7 @@ def test_shared_specific_bill_and_fallback_breakdown_without_mills(
 
     bld = b_repo.create_building(BuildingRecord(organization_id=default_org.id, name="Fallback Bldg"))
     assert bld.id is not None
-    # general_mills=0 -> build_monthly_actual_statement falls back cleanly to §2.3.3 ordered bills
+    # Units without legacy mill fields still use the clean profile-based fallback.
     apt = b_repo.create_apartment(ApartmentRecord(organization_id=default_org.id, building_id=bld.id, name="Α1"))
     assert apt.id is not None
 

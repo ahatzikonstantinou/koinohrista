@@ -1,4 +1,4 @@
-"""FastAPI v2 HTML Shells, Portal Registry & PWA Manifest Router.
+﻿"""FastAPI v2 HTML Shells, Portal Registry & PWA Manifest Router.
 
 Serves the Main Workspace Shell (``/``) and declarative Minimal Portal Shells
 registered in ``PORTAL_SHELLS`` (currently ``/portal/tenant``, ready for Wave 2
@@ -11,10 +11,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 import html
 from pathlib import Path
-from typing import Final
+from typing import Annotated, Final
 
-from fastapi import APIRouter, HTTPException, Response, status
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+
+from app.iam.dependencies import get_iam_repository
+from app.repositories.iam_interfaces import IAMRepositoryPort
+from app.services.setup_service import FirstRunSetupService
 
 FRONTEND_DIR: Final[Path] = Path(__file__).resolve().parent.parent / "frontend"
 
@@ -125,8 +129,13 @@ def _serve_shell_manifest(spec: PortalShellSpec) -> Response:
     )
 
 
-def _register_shell_routes(target_router: APIRouter, spec: PortalShellSpec) -> None:
-    """Register HTML and PWA manifest GET routes for a shell specification."""
+def _register_shell_routes(
+    target_router: APIRouter,
+    spec: PortalShellSpec,
+    *,
+    register_html: bool = True,
+) -> None:
+    """Register HTML (optional) and PWA manifest GET routes for a shell specification."""
 
     def _html_endpoint() -> Response:
         return _serve_shell_html(spec)
@@ -137,13 +146,15 @@ def _register_shell_routes(target_router: APIRouter, spec: PortalShellSpec) -> N
     _html_endpoint.__name__ = f"serve_shell_{spec.slug}_html"
     _manifest_endpoint.__name__ = f"serve_shell_{spec.slug}_manifest"
 
-    target_router.add_api_route(
-        spec.route_path,
-        _html_endpoint,
-        methods=["GET"],
-        response_class=HTMLResponse,
-        include_in_schema=False,
-    )
+ 
+    if register_html:
+        target_router.add_api_route(
+            spec.route_path,
+            _html_endpoint,
+            methods=["GET"],
+            response_class=HTMLResponse,
+            include_in_schema=False,
+        )
     target_router.add_api_route(
         spec.manifest_route_path,
         _manifest_endpoint,
@@ -152,7 +163,62 @@ def _register_shell_routes(target_router: APIRouter, spec: PortalShellSpec) -> N
     )
 
 
+SETUP_SHELL: Final[PortalShellSpec] = PortalShellSpec(
+    slug="setup",
+    route_path="/setup",
+    manifest_route_path="/manifest.json",
+    html_relative_path="setup.html",
+    manifest_relative_path="manifest.json",
+    title="Κοινόχρηστα — Αρχική Ρύθμιση",
+)
+
+CLAIM_SHELL: Final[PortalShellSpec] = PortalShellSpec(
+    slug="claim",
+    route_path="/claim",
+    manifest_route_path="/manifest.json",
+    html_relative_path="claim.html",
+    manifest_relative_path="manifest.json",
+    title="Κοινόχρηστα — Ενεργοποίηση Πρόσκλησης",
+)
+
 router = APIRouter(tags=["pages-v2"])
-_register_shell_routes(router, MAIN_WORKSPACE_SHELL)
+_register_shell_routes(router, MAIN_WORKSPACE_SHELL, register_html=False)
+
+
+@router.get("/", response_class=HTMLResponse, include_in_schema=False)
+def serve_main_workspace(
+    iam_repo: Annotated[IAMRepositoryPort, Depends(get_iam_repository)],
+) -> Response:
+    """Serve the main shell, or redirect to ``/setup`` while zero users exist."""
+    if FirstRunSetupService(iam_repo).is_setup_required():
+        return RedirectResponse(
+            url="/setup",
+            status_code=status.HTTP_303_SEE_OTHER,
+            headers=_HTML_SECURITY_HEADERS,
+        )
+    return _serve_shell_html(MAIN_WORKSPACE_SHELL)
+
+
+@router.get("/setup", response_class=HTMLResponse, include_in_schema=False)
+def serve_setup(
+    iam_repo: Annotated[IAMRepositoryPort, Depends(get_iam_repository)],
+) -> Response:
+    """Serve First-Run Setup / Self-Registration shell only when either is available."""
+    service = FirstRunSetupService(iam_repo)
+    if not (service.is_setup_required() or service.is_self_registration_enabled()):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Not found.",
+            headers=_HTML_SECURITY_HEADERS,
+        )
+    return _serve_shell_html(SETUP_SHELL)
+
+
+@router.get("/claim", response_class=HTMLResponse, include_in_schema=False)
+def serve_claim() -> Response:
+    """Serve the Invite-to-Claim shell."""
+    return _serve_shell_html(CLAIM_SHELL)
+
+
 for _portal_spec in PORTAL_SHELLS.values():
     _register_shell_routes(router, _portal_spec)

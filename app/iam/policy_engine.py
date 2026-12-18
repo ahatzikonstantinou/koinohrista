@@ -161,7 +161,7 @@ class SiloPolicyEngine:
 
         resolved = self._resolve_target(org.id, target or PolicyTarget())
         if not resolved.is_empty and parsed_silo in {DataSilo.OWNERSHIP_SILO, DataSilo.TENANCY_SILO}:
-            if resolved.apartment is None:
+            if resolved.apartment is None and actor.active_role != "org_admin":
                 raise SiloAccessDeniedError("Target not found.")
 
         if actor.is_magic_link:
@@ -306,6 +306,12 @@ class SiloPolicyEngine:
         mode: AccessMode,
         on_date: date,
     ) -> PolicyDecision:
+        if active_role == "org_admin":
+            org_roles = [r for r in roles if r.scope_type == "organization"]
+            if not org_roles:
+                raise SiloAccessDeniedError("Target not found.")
+            return self._finalize_decision(silo, mode, active_role, all(r.is_read_only for r in org_roles))
+
         if resolved.is_empty:
             is_ro = self._evaluate_empty_target_roles(active_role, roles, silo, mode)
             return self._finalize_decision(silo, mode, active_role, is_ro)

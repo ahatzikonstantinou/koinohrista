@@ -37,7 +37,10 @@ def test_building_repository_method_signatures_match_port() -> None:
         for name, value in BuildingRepositoryPort.__dict__.items()
         if not name.startswith("_") and callable(value)
     }
-    assert len(protocol_methods) == 42
+    assert len(protocol_methods) == 51
+    assert "count_buildings" in protocol_methods
+    assert "update_oil_tank_balance" in protocol_methods
+    assert "create_building_task" in protocol_methods
     assert "on_date" in inspect.signature(
         BuildingRepositoryPort.list_unit_owners_for_apartment
     ).parameters
@@ -146,8 +149,6 @@ def test_apartment_and_unit_owner_crud_and_isolation(
             name="Ισόγειο",
             floor="0",
             sqm=Decimal("65.5000"),
-            general_mills=Decimal("8.0000"),
-            heating_mills=Decimal("10.0000"),
         )
     )
     apt2 = repo.create_apartment(
@@ -222,42 +223,30 @@ def test_apartment_country_agnostic_json_roundtrip_and_isolation(
     assert building.id is not None
 
     input_identifiers = {"kaek": "050123456789/0/1", "atak": "12345678901"}
-    input_meters = {
-        "electricity": {"meter_no": "EL-9001", "supply_no": "12345"},
-        "water": {"meter_no": "EYDAP-42"},
-    }
     created = repo.create_apartment(
         ApartmentRecord(
             building_id=building.id,
             organization_id=default_org.id,
             name="Α1",
             property_identifiers=input_identifiers,
-            utility_meters=input_meters,
         )
     )
     # Mutating caller dicts after creation must not affect persisted data
     input_identifiers["kaek"] = "CALLER_MUTATED"
-    input_meters["electricity"]["meter_no"] = "CALLER_MUTATED"
     db_session.commit()
     assert created.id is not None
 
     # Mutating returned domain record dicts (including nested dicts) must not leak
     created.property_identifiers["kaek"] = "RETURNED_MUTATED"
-    created.utility_meters["electricity"]["meter_no"] = "RETURNED_MUTATED"
 
     fetched = repo.get_apartment_by_id(created.id, organization_id=default_org.id)
     assert fetched is not None
     assert fetched.property_identifiers == {"kaek": "050123456789/0/1", "atak": "12345678901"}
-    assert fetched.utility_meters == {
-        "electricity": {"meter_no": "EL-9001", "supply_no": "12345"},
-        "water": {"meter_no": "EYDAP-42"},
-    }
 
     updated = repo.update_apartment(
         replace(
             fetched,
             property_identifiers={"kaek": "050123456789/0/2"},
-            utility_meters={"gas": {"meter_no": "EDA-77"}},
         ),
         organization_id=default_org.id,
     )
@@ -266,8 +255,6 @@ def test_apartment_country_agnostic_json_roundtrip_and_isolation(
     refetched = repo.get_apartment_by_uuid(created.public_uuid, organization_id=default_org.id)
     assert refetched is not None
     assert refetched.property_identifiers == {"kaek": "050123456789/0/2"}
-    assert refetched.utility_meters == {"gas": {"meter_no": "EDA-77"}}
-
 
 def test_unit_owner_temporal_queries_and_constraints(
     db_session: Session,

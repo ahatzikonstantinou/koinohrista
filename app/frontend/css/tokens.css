@@ -221,14 +221,25 @@ body {
 }
 
 /* Interactive Controls — Minimum 48x48px (3rem) Touch Target & 8px (0.5rem) Gap */
+/* Interactive Controls — Minimum 48x48px (3rem) Touch Target & 8px (0.5rem) Gap */
 button,
 [role="button"],
 a.btn,
-select,
-input[type="checkbox"],
-input[type="radio"] {
+select {
   min-height: var(--touch-target-min);
   min-width: var(--touch-target-min);
+}
+
+input[type="checkbox"],
+input[type="radio"] {
+  inline-size: 1.25rem;
+  block-size: 1.25rem;
+  min-inline-size: 1.25rem;
+  min-block-size: 1.25rem;
+  margin: 0;
+  accent-color: var(--color-primary);
+  cursor: pointer;
+  flex-shrink: 0;
 }
 
 .touch-group {

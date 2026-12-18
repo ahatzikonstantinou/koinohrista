@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="el" dir="ltr" data-theme="light" data-accent="warm" data-font-scale="100">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#C2410C">
+  <title data-i18n="onboarding.setup_title"></title>
+  <link rel="icon" type="image/svg+xml" href="/static/icons/app-icon.svg">
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/base.css">
+</head>
+<body data-shell="setup">
+  <main class="card stack" data-guide-id="setup-card">
+    <img src="/static/icons/app-icon.svg" alt="" width="48" height="48">
+    <h1 id="setup-title" data-i18n="onboarding.setup_title"></h1>
+    <p id="setup-subtitle" class="text-secondary" data-i18n="onboarding.setup_subtitle"></p>
+
+    <div id="setup-error" class="alert alert-danger" role="alert" hidden></div>
+
+    <form id="setup-form" class="stack" novalidate hidden data-guide-id="setup-form">
+      <div class="field">
+        <label for="setup-language" data-i18n="onboarding.language_label"></label>
+        <select id="setup-language">
+          <option value="el">Ελληνικά</option>
+          <option value="en">English</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="setup-organization" data-i18n="onboarding.organization_label"></label>
+        <input id="setup-organization" name="organization_name" type="text" maxlength="200" required autocomplete="organization">
+      </div>
+      <div class="field">
+        <label for="setup-email" data-i18n="onboarding.email_label"></label>
+        <input id="setup-email" name="email" type="email" maxlength="320" required autocomplete="username">
+      </div>
+      <div class="field">
+        <label for="setup-password" data-i18n="onboarding.password_label"></label>
+        <input id="setup-password" name="password" type="password" minlength="8" maxlength="1024" required autocomplete="new-password">
+        <span class="field-hint" data-i18n="onboarding.password_hint"></span>
+      </div>
+      <div class="field">
+        <label for="setup-password-confirm" data-i18n="onboarding.password_confirm_label"></label>
+        <input id="setup-password-confirm" type="password" minlength="8" maxlength="1024" required autocomplete="new-password">
+      </div>
+      <button id="setup-submit" type="submit" class="btn btn-primary btn-block" data-i18n="onboarding.submit_setup"></button>
+    </form>
+  </main>
+  <script type="module" src="/static/js/setup.js"></script>
+</body>
+</html>

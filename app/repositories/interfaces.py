@@ -22,6 +22,7 @@ from app.domain import (
     ExpenseBillRecord,
     LeasePayerRecord,
     LeaseRecord,
+    BuildingTaskRecord,
     OilPurchaseRecord,
     OilTankBalanceRecord,
     PaymentAllocationRecord,
@@ -57,6 +58,13 @@ class BuildingRepositoryPort(Protocol):
         organization_id: int | None = None,
         active_only: bool = True,
     ) -> list[BuildingRecord]: ...
+
+    def count_buildings(
+        self,
+        organization_id: int,
+        *,
+        active_only: bool = False,
+    ) -> int: ...
 
     def update_building(
         self,
@@ -172,6 +180,13 @@ class BuildingRepositoryPort(Protocol):
         organization_id: int | None = None,
     ) -> AllocationProfileRecord | None: ...
 
+    def update_allocation_profile(
+        self,
+        record: AllocationProfileRecord,
+        *,
+        organization_id: int | None = None,
+    ) -> AllocationProfileRecord | None: ...
+
     def delete_allocation_profile(
         self,
         public_uuid: str,
@@ -274,6 +289,20 @@ class BuildingRepositoryPort(Protocol):
         organization_id: int | None = None,
     ) -> list[OilTankBalanceRecord]: ...
 
+    def update_oil_tank_balance(
+        self,
+        record: OilTankBalanceRecord,
+        *,
+        organization_id: int | None = None,
+    ) -> OilTankBalanceRecord | None: ...
+
+    def delete_oil_tank_balance(
+        self,
+        public_uuid: str,
+        *,
+        organization_id: int | None = None,
+    ) -> bool: ...
+
     def create_oil_purchase(self, record: OilPurchaseRecord) -> OilPurchaseRecord: ...
 
     def get_oil_purchase_by_uuid(
@@ -300,6 +329,38 @@ class BuildingRepositoryPort(Protocol):
     ) -> OilPurchaseRecord | None: ...
 
     def delete_oil_purchase(
+        self,
+        public_uuid: str,
+        *,
+        organization_id: int | None = None,
+    ) -> bool: ...
+
+    # --- Building Tasks ---
+    def create_building_task(self, record: BuildingTaskRecord) -> BuildingTaskRecord: ...
+
+    def get_building_task_by_uuid(
+        self,
+        public_uuid: str,
+        *,
+        organization_id: int | None = None,
+    ) -> BuildingTaskRecord | None: ...
+
+    def list_building_tasks(
+        self,
+        building_id: int,
+        *,
+        status: str | None = None,
+        organization_id: int | None = None,
+    ) -> list[BuildingTaskRecord]: ...
+
+    def update_building_task(
+        self,
+        record: BuildingTaskRecord,
+        *,
+        organization_id: int | None = None,
+    ) -> BuildingTaskRecord | None: ...
+
+    def delete_building_task(
         self,
         public_uuid: str,
         *,
@@ -375,6 +436,13 @@ class LedgerRepositoryPort(Protocol):
         *,
         organization_id: int | None = None,
     ) -> list[CommonChargeAssessmentRecord]: ...
+
+    def delete_assessments_for_statement(
+        self,
+        statement_id: int,
+        *,
+        organization_id: int | None = None,
+    ) -> int: ...
 
     def list_assessments_for_payer(
         self,

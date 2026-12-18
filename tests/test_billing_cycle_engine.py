@@ -12,6 +12,7 @@ import pytest
 from app.countries import CountryRegistry
 from app.domain.building import (
     AllocationProfileRecord,
+    AllocationProfileShareRecord,
     ApartmentRecord,
     BuildingRecord,
     LeaseRecord,
@@ -62,12 +63,34 @@ def _evdoxou_apartments() -> list[ApartmentRecord]:
             organization_id=10,
             building_id=1,
             name=name,
-            general_mills=Decimal(gen),
-            heating_mills=Decimal(heat),
             sqm=Decimal(sqm),
         )
         for apt_id, name, gen, heat, sqm in specs
     ]
+
+
+def _evdoxou_profile_shares(code: str) -> tuple[AllocationProfileShareRecord, ...]:
+    specs = [
+        (1, "8.00", "10.00"),
+        (2, "4.50", "0.00"),
+        (3, "4.50", "0.00"),
+        (4, "9.00", "14.00"),
+        (5, "9.00", "14.00"),
+        (6, "9.00", "14.00"),
+        (7, "9.00", "14.00"),
+        (8, "11.00", "17.00"),
+        (9, "11.00", "17.00"),
+        (10, "18.00", "0.00"),
+        (11, "7.00", "0.00"),
+    ]
+    value_index = 0 if code == "general" else 1
+    return tuple(
+        AllocationProfileShareRecord(
+            apartment_id=apartment_id,
+            share_value=Decimal(values[value_index]),
+        )
+        for apartment_id, *values in specs
+    )
 
 
 def _evdoxou_leases(closed_ids: set[int] | None = None) -> list[LeaseRecord]:
@@ -413,6 +436,7 @@ def test_build_monthly_actual_statement_evdoxou_ordering_and_zero_hiding() -> No
             allocation_method="per_mill",
             closed_unit_owner_pct=Decimal("30.0000"),
             is_default=True,
+            shares=_evdoxou_profile_shares("general"),
         ),
         AllocationProfileRecord(
             id=2,
@@ -422,6 +446,7 @@ def test_build_monthly_actual_statement_evdoxou_ordering_and_zero_hiding() -> No
             code="heating",
             allocation_method="per_mill",
             closed_unit_owner_pct=Decimal("30.0000"),
+            shares=_evdoxou_profile_shares("heating"),
         ),
     ]
 
@@ -566,8 +591,8 @@ def test_build_monthly_actual_statement_evdoxou_ordering_and_zero_hiding() -> No
 def test_build_monthly_actual_statement_owner_bill_and_single_apartment_bill() -> None:
     building = _building(billing_model="monthly_actual")
     apts = [
-        ApartmentRecord(id=1, organization_id=10, building_id=1, name="Α1", general_mills=Decimal("60")),
-        ApartmentRecord(id=2, organization_id=10, building_id=1, name="Α2", general_mills=Decimal("40")),
+        ApartmentRecord(id=1, organization_id=10, building_id=1, name="Α1"),
+        ApartmentRecord(id=2, organization_id=10, building_id=1, name="Α2"),
     ]
     leases = [
         LeaseRecord(id=1, organization_id=10, apartment_id=1, tenant_name="T1", start_date=date(2025, 1, 1)),
@@ -605,7 +630,27 @@ def test_build_monthly_actual_statement_owner_bill_and_single_apartment_bill() -
         ),
     ]
 
-    res = build_monthly_actual_statement(building, apts, leases, bills, year=2025, month=11)
+    profile = AllocationProfileRecord(
+        organization_id=10,
+        building_id=1,
+        name="general",
+        code="general",
+        allocation_method="per_mill",
+        is_default=True,
+        shares=(
+            AllocationProfileShareRecord(apartment_id=1, share_value=Decimal("600.0000")),
+            AllocationProfileShareRecord(apartment_id=2, share_value=Decimal("400.0000")),
+        ),
+    )
+    res = build_monthly_actual_statement(
+        building,
+        apts,
+        leases,
+        bills,
+        year=2025,
+        month=11,
+        profiles=[profile],
+    )
     by_apt = res.by_apartment()
 
     assert res.total_amount == Decimal("140.00")
@@ -622,7 +667,7 @@ def test_build_monthly_actual_statement_owner_bill_and_single_apartment_bill() -
 
 def test_build_monthly_actual_statement_rejects_annual_model_and_empty_period() -> None:
     building_de = _building(billing_model="annual_budget_advance")
-    apts = [ApartmentRecord(id=1, organization_id=10, building_id=1, name="Α1", general_mills=Decimal("100"))]
+    apts = [ApartmentRecord(id=1, organization_id=10, building_id=1, name="Α1")]
 
     with pytest.raises(EngineValidationError, match="monthly_actual"):
         build_monthly_actual_statement(building_de, apts, [], [], year=2026, month=1)

@@ -27,6 +27,14 @@ from app.iam.policy_engine import (
     SiloPolicyEngine,
     resolve_insurance_silo,
 )
+from app.iam.subscription_guard import (
+    DEFAULT_DEPLOYMENT_MODE,
+    SubscriptionPolicyGuard,
+    SubscriptionRequiredError,
+    check_resource_quota,
+    check_write_access,
+    get_deployment_mode,
+)
 
 if TYPE_CHECKING:
     from app.iam.dependencies import (
@@ -50,6 +58,7 @@ __all__ = [
     "BaseAuthProvider",
     "BreakGlassService",
     "DEFAULT_AUTH_PROVIDER",
+    "DEFAULT_DEPLOYMENT_MODE",
     "DataSilo",
     "EmergencyDelegationError",
     "InsuranceScopeTarget",
@@ -65,9 +74,14 @@ __all__ = [
     "SESSION_COOKIE_NAME",
     "SiloAccessDeniedError",
     "SiloPolicyEngine",
+    "SubscriptionPolicyGuard",
+    "SubscriptionRequiredError",
+    "check_resource_quota",
+    "check_write_access",
     "get_auth_provider",
     "get_building_repository",
     "get_current_actor",
+    "get_deployment_mode",
     "get_iam_repository",
     "get_silo_policy_engine",
     "require_insurance_silo_access",

@@ -29,6 +29,7 @@ from app.domain import (
     CommonChargeAssessmentRecord,
     CommonChargeStatementRecord,
     ExpenseBillRecord,
+    DocumentTemplateRecord,
     IamAuditLogRecord,
     IamEmergencyDelegationRecord,
     IamMagicLinkRecord,
@@ -151,6 +152,10 @@ def test_all_domain_records_are_frozen_and_slotted() -> None:
             entity_uuid=str(uuid.uuid4()),
             new_value_json={"mode": "read"},
         ),
+        DocumentTemplateRecord(
+            organization_id=1,
+            template_key="receipt",
+        ),
     ]
 
     for rec in records:
@@ -167,6 +172,25 @@ def test_all_domain_records_are_frozen_and_slotted() -> None:
         records[11].title = "Changed"  # type: ignore[misc]
     with pytest.raises(TypeError):
         BuildingRecord(name="Missing Org")  # type: ignore[call-arg]
+
+
+def test_apartment_record_rejects_removed_mill_fields() -> None:
+    apartment = ApartmentRecord(
+        organization_id=1,
+        building_id=1,
+        name="Ισόγειο",
+    )
+
+    assert not hasattr(apartment, "general_mills")
+    assert not hasattr(apartment, "heating_mills")
+    assert not hasattr(apartment, "elevator_mills")
+    with pytest.raises(TypeError):
+        ApartmentRecord(
+            organization_id=1,
+            building_id=1,
+            name="Ισόγειο",
+            general_mills=Decimal("500"),
+        )
 
 
 def test_building_has_oil_tank_override_logic() -> None:
@@ -247,9 +271,7 @@ def test_apartment_country_agnostic_json_fields_defaults_and_immutability() -> N
     apt_b = ApartmentRecord(organization_id=1, building_id=1, name="Α2")
 
     assert apt_a.property_identifiers == {}
-    assert apt_a.utility_meters == {}
     assert apt_a.property_identifiers is not apt_b.property_identifiers
-    assert apt_a.utility_meters is not apt_b.utility_meters
 
     apt_full = ApartmentRecord(
         organization_id=1,
@@ -260,19 +282,11 @@ def test_apartment_country_agnostic_json_fields_defaults_and_immutability() -> N
             "atak": "12345678901",
             "tax_zone": "B",
         },
-        utility_meters={
-            "electricity_supply_no": "12345678901",
-            "water_meter_no": "EYDAP-42",
-            "natural_gas_supply_no": "GAS-99",
-        },
     )
     assert apt_full.property_identifiers["kaek"] == "050681234001"
-    assert apt_full.utility_meters["water_meter_no"] == "EYDAP-42"
 
     with pytest.raises(FrozenInstanceError):
         apt_full.property_identifiers = {}  # type: ignore[misc]
-    with pytest.raises(FrozenInstanceError):
-        apt_full.utility_meters = {}  # type: ignore[misc]
 
 
 def test_unit_owner_temporal_ownership_defaults_and_is_current() -> None:
@@ -333,9 +347,17 @@ def test_iam_domain_records_defaults_and_immutability() -> None:
     org = IamOrganizationRecord(name="Koinohrista Org")
     assert org.subscription_tier == "free"
     assert org.is_active is True
+    assert org.subscription_status == "active"
+    assert org.trial_ends_at is None
+    assert org.grace_ends_at is None
+    assert org.current_period_ends_at is None
+    assert org.max_buildings is None
+    assert org.max_units is None
+    assert org.billing_customer_id is None
 
     user_a = IamUserRecord(email="a@example.com")
     user_b = IamUserRecord(email="b@example.com")
+    assert user_a.is_platform_admin is False
     assert user_a.locale_country_code == "GR"
     assert user_a.ui_language == "el"
     assert user_a.reporting_currency == "EUR"
@@ -420,6 +442,13 @@ def test_iam_domain_records_defaults_and_immutability() -> None:
         session.active_role = "tenant"  # type: ignore[misc]
     with pytest.raises(FrozenInstanceError):
         audit.action = "tampered"  # type: ignore[misc]
+
+    tmpl = DocumentTemplateRecord(organization_id=1, template_key="notice")
+    assert tmpl.scope_type == "organization"
+    assert tmpl.scope_id is None
+    assert tmpl.lang == "el"
+    with pytest.raises(FrozenInstanceError):
+        tmpl.template_key = "receipt"  # type: ignore[misc]
 
 
 def test_expense_bill_ingestion_fields_defaults_and_overrides() -> None:

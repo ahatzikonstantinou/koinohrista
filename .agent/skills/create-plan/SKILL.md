@@ -16,26 +16,25 @@ description: Μετατροπή των αποφάσεων από το /discuss �
    - **Ομαδοποίηση ανά αρχείο/ενότητα:** Ομαδοποίησε αλλαγές που αφορούν τα ίδια αρχεία (π.χ. Backend Models/DB → Backend Schemas/Routers → Frontend Views/JS → CSS & i18n `el.json`/`en.json` → Tests & `ARCHITECTURE.md`) ώστε να μην ανοίγονται και κλείνονται τα ίδια αρχεία πολλές φορές.
 
 3. **Επιλογή Effort & Μοντέλου (Απόφαση Agent βάσει Διαθέσιμου Roster & Benchmarks):**
-   Αξιολόγησε την **πραγματική λογική πολυπλοκότητα** (όχι απλώς τον αριθμό γραμμών του αρχείου) κάθε βήματος και επέλεξε το καταλληλότερο ζεύγος **Μοντέλο + Thinking Level** με αυστηρό κριτήριο τη σχέση **ακρίβειας / ταχύτητας / οικονομίας quota**:
+   Αξιολόγησε την **πραγματική λογική πολυπλοκότητα** (όχι το πλήθος γραμμών ή τυπικών CRUD endpoints) και επέλεξε το χαμηλότερο επαρκές ζεύγος **Μοντέλο + Effort**:
 
-   | Επίπεδο Δυσκολίας Βήματος | Προτεινόμενο Μοντέλο & Effort | Intelligence | Ταχύτητα | Κόστος API (In/Out 1M) | Είδος Απαίτησης & Κριτήρια Επιλογής |
+   | Επίπεδο Δυσκολίας | Προτεινόμενο Μοντέλο & Effort | Intelligence | Ταχύτητα | Κόστος (1M) | Κριτήρια Επιλογής |
    | :--- | :--- | :---: | :---: | :---: | :--- |
-   | **1. Χαμηλή (Απλό / Μηχανικό)** | **Gemini 4 Hydrogen (`Medium`)** | 41 | ~164 tok/s | $1.50 / $7.50 | Απλές, μηχανικές αλλαγές σε 1–2 αρχεία: καθαρό CSS/HTML styling, i18n (`el.json`/`en.json`), docstrings, ενημέρωση `ARCHITECTURE.md` & τελικό cleanup. |
-   | **2. Μεσαία (Standard Coding — Default)** | **Gemini 4 Hydrogen (`High`)** | 51 | ~168 tok/s | $1.50 / $7.50 | **Προεπιλογή για το 80–85% των `/step`:** Pydantic `schemas.py` (ακόμα και >500 γρ. εφόσον είναι δηλωτικό), CRUD endpoints, JS views (`<500` γρ. ή >500 γρ. όταν πρόκειται για UI layout/tabs/i18n μεταφορές χωρίς πολύπλοκο state), SQLAlchemy queries & unit tests. |
-   | **3. Μεσαία–Υψηλή (Βαθύ Agentic Coding)** | **Gemini 4 Hydrogen (`Xhigh`)** | 54 | ~169 tok/s | $1.50 / $7.50 | Σύνθετοι κανόνες validation/ισοσκελισμού σε 2–3 μεσαία αρχεία (`<500` γρ.) ή πολύπλοκα integration tests με mocks/listeners. |
-   | **4. Υψηλή (Κρίσιμη Λογική / Complex 500+)** | **Gemini 4 Neon (`Medium`)** | 55 | ~99 tok/s | $3.00 / $15.00 | **ΜΟΝΟ** όταν συντρέχει έστω ένα από τα εξής: (α) SQLite table-rebuild migrations & μετατροπή ζωντανών οικονομικών δεδομένων, (β) πυρήνας `Decimal` οικονομικών υπολογισμών/FIFO, (γ) αρχεία `700+` γραμμών με πολλά αλληλεξαρτώμενα states/transactions (`shared_supply_bills.py`, `bills_tab.js`, `payments.js`, `export.py`, `unified.py`). |
-   | **5. Πολύ Υψηλή (Αρχιτεκτονική / Hard Bugs)** | **Gemini 4 Neon (`High` ή `Xhigh`)** | 60–62 | ~100 tok/s | $3.00 / $15.00 | Χρήση **μόνο** στο `/discuss`, `/create-plan` ή σε εξαιρετικά δύσκολα concurrency/race-condition bugs όπου απαιτείται το μέγιστο «ταβάνι» συλλογισμού. |
-   | — | **Claude Sonnet 5.5 (`High`)** | — | — | Περιορισμένο quota | **ΜΗΝ** το προτείνεις από προεπιλογή· μόνο ως 2η γνώμη σε εξαιρετικά δύσκολο bug. |
+   | **1. Low** *(Boilerplate)* | **Gemini 4 Hydrogen (`Low`)** | ~38 | ~180 tok/s | $1.50 / $7.50 | Μηχανικές αλλαγές & δηλωτικά αρχεία: i18n (`el.json`/`en.json`), CSS (`tokens.css`/`workspace.css`), `schemas/*.py`, `api.js` wrappers, route cleanups, `ARCHITECTURE.md` & contract tests. |
+   | **2. Medium** *(Default)* | **Gemini 4 Hydrogen (`Medium`)** | 41 | ~164 tok/s | $1.50 / $7.50 | **Προεπιλογή για το 70–80% των `/step`:** Standard CRUD services & `def` routers, Presenters, Vanilla ES6+ views/modals (`<500` γρ.), SQLAlchemy queries & unit/API tests. |
+   | **3. Medium-High** *(Security / Math)* | **Gemini 4 Hydrogen (`High`)** | 51 | ~168 tok/s | $1.50 / $7.50 | **Μόνο** για κρίσιμους κανόνες: IAM / 3-Silo RBAC / 2FA & `FieldCryptoService`, μεμονωμένους `Decimal` αλγορίθμους (`1000‰`, Mod 97) & SSRF/OCR sanitization pipelines. |
+   | **4. High** *(Complex Refactor)* | **Gemini 4 Hydrogen (`Xhigh`)** | 54 | ~169 tok/s | $1.50 / $7.50 | Πολύπλοκο multi-file refactoring ή δύσκολα integration tests με listeners/mocks, χωρίς αλλαγή σχήματος ΒΔ. |
+   | **5. High** *(Migrations / State)* | **Gemini 4 Neon (`Medium`)** | 55 | ~99 tok/s | $3.00 / $15.00 | **Μόνο** σε 3 περιπτώσεις: (α) **Alembic migrations** (`render_as_batch=True`, constraints, FKs), (β) **State machines** (`BreakGlass`, `Handover`, `OwnershipTransfer`), (γ) νέα **πολυπαραγοντική μηχανή** (`app/engines/` με multi-currency/FIFO/escrow). |
+   | **6. Very High** *(Architecture)* | **Gemini 4 Neon (`High` / `Xhigh`)** | 60–62 | ~100 tok/s | $3.00 / $15.00 | Αποκλειστικά για **`/discuss`**, **`/create-plan`** και επίμονα concurrency/race-condition bugs. |
+   | — | **Gemini 4 Carbon** | — | Πολύ αργό | Πολύ ακριβό | **Ποτέ** σε `/step`. Μόνο ως κλιμάκωση αν αποτύχει το `Neon (Xhigh)` ή για πλήρες **Security/Architecture Audit**. |
+   | — | **Claude Sonnet 5.5 (`High`)** | — | — | Περιορισμένο | **Ποτέ** από προεπιλογή· μόνο ως 2η γνώμη σε κολλημένα bugs. |
 
-   - **Αυστηροί Κανόνες Οικονομίας & Απόδοσης (Quota Guardrails):**
-     1. **Default Workhorse (`Hydrogen High`):** Ξεκίνα **πάντα** με την υπόθεση ότι το βήμα ανήκει στο **`Gemini 4 Hydrogen (High)`** (ή **`Medium`** αν είναι καθαρά CSS/i18n/docs).
-     2. **Όχι `Neon` λόγω μεγέθους δηλωτικών/UI αρχείων:** Μην επιλέγεις `Neon (Medium)` μόνο επειδή το αρχείο έχει 500+ γραμμές. Δηλωτικά αρχεία (`schemas.py`, `style.css`, `locales/*.json`) καθώς και UI συγχωνεύσεις/CRUD σε views (`oil.py`, `tenants.js`, `planning_tab.js`) ανήκουν στο **`Hydrogen (High)`**. Κράτα το `Neon (Medium)` αυστηρά για migrations δεδομένων, `Decimal` οικονομικούς κινητήρες, 15-sheet Excel round-trip και `700+` γραμμών stateful modules.
-     3. **Αποφυγή αντιοικονομικών επιλογών:**
-        - **ΜΗΝ** προτείνεις **`Gemini 4 Carbon`** στα βήματα `/step` (`Neon High` έχει ίδια/καλύτερη ευφυΐα στη διπλάσια ταχύτητα και χαμηλότερο κόστος).
-        - **ΜΗΝ** προτείνεις **`Gemini 4 Neon (Low)`** (`Hydrogen High` είναι εξυπνότερο — 51 vs 44 — ταχύτερο και κοστίζει τα μισά tokens).
-        - **ΜΗΝ** προτείνεις **`Claude Sonnet 5.5`** από προεπιλογή (διατήρησέ το μόνο ως εφεδρικό για 2η γνώμη σε κολλημένα bugs).
+   - **Quota Guardrails:**
+     1. **Ξεκίνα από το `Hydrogen (Medium)`:** Ρίξε σε `Low` αν είναι μηχανικό/δηλωτικό· ανέβασε σε `High` μόνο αν υπάρχει ρίσκο ασφαλείας, κρυπτογραφίας ή `Decimal` υπολογισμών.
+     2. **Ποτέ `Neon (Low)`:** Το `Hydrogen (High)` είναι εξυπνότερο (51 vs 44), ταχύτερο και κοστίζει τα μισά tokens.
    - **Μορφή ετικέτας στον τίτλο κάθε βήματος:**
      `[Δυσκολία: Low|Medium|Medium-High|High|Very High | Model: <Μοντέλο (Effort)>] | Αιτιολόγηση επιλογής: <Σύντομη τεχνική αιτιολόγηση>`
+
 
 4. **Πρότυπο Εγγραφής στο `PROGRESS.md`:**
    Γράψε το `PROGRESS.md` ακριβώς με την παρακάτω δομή:
@@ -66,8 +65,8 @@ description: Μετατροπή των αποφάσεων από το /discuss �
 
    ## Τρέχουσα Κατάσταση
    - **Τελευταίο ολοκληρωμένο βήμα:** Κανένα (νέο πλάνο).
-   - **Επόμενο βήμα:** Βήμα 1 (`<αρχεία>`, `[Δυσκολία: Medium | Model: Gemini 4 Hydrogen (High)]` — <σύντομη περιγραφή>).
-   ```
+   - **Επόμενο βήμα:** Βήμα 1 (`<αρχεία>`, `[Δυσκολία: Medium | Model: Gemini 4 Hydrogen (Medium)]` — `<σύντομη περιγραφή>`).
+
 
 5. **Αυστηροί Περιορισμοί & Τελική Παρουσίαση στον Χρήστη:**
    - **Μην τροποποιήσεις κανένα αρχείο κώδικα** (`app/`, `templates/`, `tests/`). Ενημέρωσε **μόνο** το `PROGRESS.md`.

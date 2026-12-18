@@ -11,6 +11,7 @@ from datetime import datetime
 from typing import Protocol, runtime_checkable
 
 from app.domain.iam import (
+    DocumentTemplateRecord,
     IamAuditLogRecord,
     IamEmergencyDelegationRecord,
     IamMagicLinkRecord,
@@ -37,6 +38,10 @@ class IAMRepositoryPort(Protocol):
     def update_organization(self, record: IamOrganizationRecord) -> IamOrganizationRecord | None: ...
 
     # --- Users ---
+    def count_users(self) -> int: ...
+
+    def count_users_for_organization(self, organization_id: int) -> int: ...
+
     def create_user(self, record: IamUserRecord) -> IamUserRecord: ...
 
     def get_user_by_id(self, user_id: int) -> IamUserRecord | None: ...
@@ -44,6 +49,13 @@ class IAMRepositoryPort(Protocol):
     def get_user_by_uuid(self, public_uuid: str) -> IamUserRecord | None: ...
 
     def get_user_by_email(self, email: str) -> IamUserRecord | None: ...
+
+    def list_users_for_organization(
+        self,
+        organization_id: int,
+        *,
+        include_inactive: bool = False,
+    ) -> list[IamUserRecord]: ...
 
     def update_user(self, record: IamUserRecord) -> IamUserRecord | None: ...
 
@@ -87,6 +99,15 @@ class IAMRepositoryPort(Protocol):
         revocation_reason: str | None = None,
         revoked_at: datetime | None = None,
     ) -> IamUserRoleRecord | None: ...
+
+    def revoke_all_user_roles(
+        self,
+        user_id: int,
+        *,
+        organization_id: int | None = None,
+        revocation_reason: str | None = None,
+        revoked_at: datetime | None = None,
+    ) -> int: ...
 
     # --- Emergency Delegations (Break-Glass) ---
     def create_emergency_delegation(
@@ -143,6 +164,15 @@ class IAMRepositoryPort(Protocol):
         as_of: datetime | None = None,
     ) -> list[IamMagicLinkRecord]: ...
 
+    def list_magic_links_for_user(
+        self,
+        user_id: int,
+        *,
+        organization_id: int | None = None,
+        active_only: bool = True,
+        as_of: datetime | None = None,
+    ) -> list[IamMagicLinkRecord]: ...
+
     def revoke_magic_link(
         self,
         public_uuid: str,
@@ -150,6 +180,15 @@ class IAMRepositoryPort(Protocol):
         organization_id: int | None = None,
         revoked_at: datetime | None = None,
     ) -> IamMagicLinkRecord | None: ...
+
+    def revoke_magic_links_by_scope(
+        self,
+        organization_id: int,
+        scope_type: str,
+        scope_id: int | None = None,
+        *,
+        revoked_at: datetime | None = None,
+    ) -> int: ...
 
     # --- Sessions ---
     def create_session(self, record: IamSessionRecord) -> IamSessionRecord: ...
@@ -189,6 +228,16 @@ class IAMRepositoryPort(Protocol):
         at: datetime | None = None,
     ) -> IamSessionRecord | None: ...
 
+    def update_session_organization_and_role(
+        self,
+        public_uuid: str,
+        target_organization_id: int,
+        active_role: str,
+        *,
+        organization_id: int | None = None,
+        at: datetime | None = None,
+    ) -> IamSessionRecord | None: ...
+
     def revoke_session(
         self,
         public_uuid: str,
@@ -218,3 +267,37 @@ class IAMRepositoryPort(Protocol):
         actor_user_id: int | None = None,
         limit: int = 100,
     ) -> list[IamAuditLogRecord]: ...
+
+    # --- Document Templates ---
+    def get_document_template(
+        self,
+        organization_id: int,
+        template_key: str,
+        *,
+        scope_type: str = "organization",
+        scope_id: int | None = None,
+        lang: str = "el",
+    ) -> DocumentTemplateRecord | None: ...
+
+    def upsert_document_template(
+        self,
+        record: DocumentTemplateRecord,
+    ) -> DocumentTemplateRecord: ...
+
+    def delete_document_template(
+        self,
+        organization_id: int,
+        template_key: str,
+        *,
+        scope_type: str = "organization",
+        scope_id: int | None = None,
+        lang: str = "el",
+    ) -> bool: ...
+
+    def list_document_templates(
+        self,
+        organization_id: int,
+        *,
+        scope_type: str | None = None,
+        scope_id: int | None = None,
+    ) -> list[DocumentTemplateRecord]: ...

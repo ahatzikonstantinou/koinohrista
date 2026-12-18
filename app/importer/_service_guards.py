@@ -274,8 +274,6 @@ def compute_scope_state_hash(
                 {
                     "u": apt.public_uuid,
                     "n": apt.name,
-                    "gm": str(apt.general_mills),
-                    "hm": str(apt.heating_mills),
                     "owners": sorted(
                         (o.public_uuid, o.owner_name, str(o.ownership_share_pct), o.payout_iban_hmac)
                         for o in owners
@@ -286,6 +284,10 @@ def compute_scope_state_hash(
                     ),
                 }
             )
+        apartment_uuid_by_id = {apt.id: apt.public_uuid for apt in apts if apt.id is not None}
+        profiles = building_repo.list_allocation_profiles_for_building(
+            bld.id, organization_id=organization_id
+        )
         bills = ledger_repo.list_expense_bills(bld.id, organization_id=organization_id)
         payments = ledger_repo.list_payments(bld.id, organization_id=organization_id)
         purchases = building_repo.list_oil_purchases(bld.id, organization_id=organization_id)
@@ -298,6 +300,24 @@ def compute_scope_state_hash(
                 "a": bld.address,
                 "ih": bld.iban_hmac,
                 "apts": apt_snaps,
+                "profiles": sorted(
+                    (
+                        profile.public_uuid,
+                        profile.name,
+                        profile.code,
+                        profile.allocation_method,
+                        str(profile.closed_unit_owner_pct),
+                        profile.is_default,
+                        sorted(
+                            (
+                                apartment_uuid_by_id.get(share.apartment_id, str(share.apartment_id)),
+                                str(share.share_value),
+                            )
+                            for share in profile.shares
+                        ),
+                    )
+                    for profile in profiles
+                ),
                 "bills": sorted(
                     (b.public_uuid, b.title, b.billing_year, b.billing_month, str(b.amount_base))
                     for b in bills
@@ -350,8 +370,8 @@ def authorize_import_actor(
 
     policy = SiloPolicyEngine(iam_repo=iam_repo, building_repo=building_repo)
 
-    if role == "building_admin":
-        is_org_admin = any(r.scope_type == "organization" for r in active_roles)
+    if role in {"org_admin", "building_admin"}:
+        is_org_admin = role == "org_admin" or any(r.scope_type == "organization" for r in active_roles)
         if is_org_admin:
             if scope.target_building_uuid is not None:
                 bld = building_repo.get_building_by_uuid(

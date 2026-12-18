@@ -4,12 +4,9 @@
  * Active Role (`roleChanged`), ViewModel context, and `localStorage`-cached
  * accessibility preferences (`applyAccessibilityPreferences`) to prevent FOUC.
  */
-
 import { applyAccessibilityPreferences } from "../utils.js";
 import { normalizeLanguage, setLanguage } from "./i18n.js";
-
 export const PREFS_STORAGE_KEY = "koinohrista.v2.accessibility_prefs";
-
 const VALID_DENSITIES = new Set(["bento_cards", "compact_grid"]);
 
 function getSafeLocalStorage(explicitStorage = undefined) {
@@ -22,7 +19,6 @@ function getSafeLocalStorage(explicitStorage = undefined) {
     return null;
   }
 }
-
 function normalizePrefsPayload(prefs = {}) {
   if (!prefs || typeof prefs !== "object") {
     return null;
@@ -45,7 +41,6 @@ function normalizePrefsPayload(prefs = {}) {
     text_direction: textDirection,
   };
 }
-
 /**
  * Load cached accessibility preferences from `localStorage` without throwing.
  * @param {Storage | null} [storage]
@@ -66,7 +61,6 @@ export function loadCachedAccessibilityPreferences(storage = undefined) {
     return null;
   }
 }
-
 /**
  * Persist sanitized accessibility preferences to `localStorage` for FOUC prevention.
  * @param {Record<string, unknown>} prefs
@@ -87,7 +81,6 @@ export function saveCachedAccessibilityPreferences(prefs, storage = undefined) {
   }
   return normalized;
 }
-
 /**
  * Apply cached accessibility attributes immediately onto `<html>` before data fetch
  * completes so the user sees zero theme/font-scale FOUC.
@@ -102,7 +95,6 @@ export function hydrateCachedAccessibilityPreferences(options = {}) {
   applyAccessibilityPreferences(cached, options.root);
   return cached;
 }
-
 function createInitialState(overrides = {}) {
   const now = new Date();
   const cachedPrefs = loadCachedAccessibilityPreferences(overrides.storage);
@@ -144,7 +136,6 @@ function createInitialState(overrides = {}) {
     context: null,
   };
 }
-
 function prefsEqual(a, b) {
   if (!a || !b) {
     return false;
@@ -158,7 +149,6 @@ function prefsEqual(a, b) {
     a.text_direction === b.text_direction
   );
 }
-
 /**
  * Create a reactive global UI state store backed by an `EventTarget` bus
  * that also broadcasts `CustomEvent`s (`periodChanged`, `roleChanged`, etc.) on `window`.
@@ -171,16 +161,17 @@ export function createStore(initialOverrides = {}) {
   const rootRef = initialOverrides.root;
   const winRef = initialOverrides.window ?? globalThis.window ?? null;
   let state = createInitialState(initialOverrides);
-
   function snapshot() {
     return {
       ...state,
       enabledModules: [...state.enabledModules],
       navigationItems: [...state.navigationItems],
+      organizationSwitcher: state.organizationSwitcher
+        ? { ...state.organizationSwitcher, organizations: [...state.organizationSwitcher.organizations] }
+        : null,
       accessibility: { ...state.accessibility },
     };
   }
-
   function emit(eventName, detail) {
     const EventCtor = globalThis.CustomEvent || Event;
     const busEvent = new EventCtor(eventName, { detail });
@@ -189,7 +180,6 @@ export function createStore(initialOverrides = {}) {
       winRef.dispatchEvent(new EventCtor(eventName, { detail }));
     }
   }
-
   function on(eventName, handler) {
     if (typeof handler !== "function") {
       return () => {};
@@ -197,7 +187,6 @@ export function createStore(initialOverrides = {}) {
     bus.addEventListener(eventName, handler);
     return () => bus.removeEventListener(eventName, handler);
   }
-
   function off(eventName, handler) {
     bus.removeEventListener(eventName, handler);
   }
@@ -284,6 +273,18 @@ export function createStore(initialOverrides = {}) {
       });
     }
     return changed;
+  }
+
+  function setOrganizationSwitcher(switcher) {
+    const nextSwitcher = switcher && typeof switcher === "object"
+      ? {
+          can_manage_platform_orgs: switcher.can_manage_platform_orgs === true,
+          active_organization_uuid: switcher.active_organization_uuid ?? null,
+          organizations: Array.isArray(switcher.organizations) ? switcher.organizations.map((org) => ({ ...org })) : [],
+        }
+      : null;
+    state = { ...state, organizationSwitcher: nextSwitcher };
+    return nextSwitcher;
   }
 
   function setView(viewId, { silent = false } = {}) {
@@ -415,6 +416,7 @@ export function createStore(initialOverrides = {}) {
       enabledModules: [],
       navigationItems: [],
       workspaceSwitcher: null,
+      organizationSwitcher: null,
       authenticated: false,
       context: null,
     };
@@ -429,6 +431,7 @@ export function createStore(initialOverrides = {}) {
     setPeriod,
     setBuilding,
     setActiveRole,
+    setOrganizationSwitcher,
     setView,
     setDensity,
     setAccessibility,

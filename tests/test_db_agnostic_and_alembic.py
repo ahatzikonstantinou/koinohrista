@@ -29,6 +29,15 @@ _EXPENSE_BILL_INGESTION_COLUMNS = (
     "ingestion_source",
     "verification_status",
 )
+_ORG_SUBSCRIPTION_COLUMNS = (
+    "subscription_status",
+    "trial_ends_at",
+    "grace_ends_at",
+    "current_period_ends_at",
+    "max_buildings",
+    "max_units",
+    "billing_customer_id",
+)
 
 
 class _TypeTestBase(DeclarativeBase):
@@ -299,7 +308,7 @@ def test_init_database_runs_alembic_idempotently(tmp_path, monkeypatch):
         tables = set(inspect(test_engine).get_table_names())
         assert "alembic_version" in tables
         assert tables - {"alembic_version"} == set(Base.metadata.tables.keys())
-        assert len(tables - {"alembic_version"}) == 24
+        assert len(tables - {"alembic_version"}) == 26
     finally:
         test_engine.dispose()
 
@@ -317,8 +326,10 @@ def test_all_v2_orm_models_use_custom_types_and_round_trip(tmp_path):
         Apartment,
         AuditLogImmutableError,
         Building,
+        BuildingTask,
         CommonChargeAssessment,
         CommonChargeStatement,
+        DocumentTemplate,
         ExpenseBill,
         IamAuditLog,
         IamEmergencyDelegation,
@@ -336,7 +347,7 @@ def test_all_v2_orm_models_use_custom_types_and_round_trip(tmp_path):
         UnitOwner,
     )
 
-    assert len(Base.metadata.tables) == 24
+    assert len(Base.metadata.tables) == 26
     for table_name, table in Base.metadata.tables.items():
         for col in table.columns:
             assert not isinstance(col.type, Numeric), f"{table_name}.{col.name} still uses raw Numeric"
@@ -385,6 +396,9 @@ def test_all_v2_orm_models_use_custom_types_and_round_trip(tmp_path):
         PaymentAllocation.__table__.c.created_at,
         IamOrganization.__table__.c.created_at,
         IamOrganization.__table__.c.updated_at,
+        IamOrganization.__table__.c.trial_ends_at,
+        IamOrganization.__table__.c.grace_ends_at,
+        IamOrganization.__table__.c.current_period_ends_at,
         IamUser.__table__.c.last_active_at,
         IamUser.__table__.c.created_at,
         IamUserRole.__table__.c.expires_at,
@@ -399,6 +413,8 @@ def test_all_v2_orm_models_use_custom_types_and_round_trip(tmp_path):
         IamSession.__table__.c.last_seen_at,
         IamSession.__table__.c.created_at,
         IamAuditLog.__table__.c.created_at,
+        DocumentTemplate.__table__.c.created_at,
+        DocumentTemplate.__table__.c.updated_at,
     ):
         assert isinstance(col.type, UTCDateTime), f"{col.table.name}.{col.name} must be UTCDateTime"
 
@@ -429,11 +445,7 @@ def test_all_v2_orm_models_use_custom_types_and_round_trip(tmp_path):
                     organization_id=org.id,
                     building_id=b.id,
                     name="Α1",
-                    general_mills=Decimal("250"),
-                    heating_mills=Decimal("250"),
-                    elevator_mills=Decimal("250"),
                     property_identifiers={"kaek": "050681234567/0/1", "atak": "12345678901"},
-                    utility_meters={"electricity": "1-2345678-01", "water": "W-9988"},
                 )
                 session.add(apt)
                 session.flush()
@@ -596,10 +608,6 @@ def test_all_v2_orm_models_use_custom_types_and_round_trip(tmp_path):
                     "kaek": "050681234567/0/1",
                     "atak": "12345678901",
                 }
-                assert apt_db.utility_meters == {
-                    "electricity": "1-2345678-01",
-                    "water": "W-9988",
-                }
 
                 owner_db = session.scalars(select(UnitOwner)).one()
                 assert owner_db.ownership_type == "full_ownership"
@@ -639,6 +647,165 @@ def test_all_v2_orm_models_use_custom_types_and_round_trip(tmp_path):
                 assert audit_db.entity_type == "building"
                 assert audit_db.new_value_json == {"name": "Κτήριο Τύπων v2"}
                 assert audit_db.created_at.tzinfo == timezone.utc
+    finally:
+        eng.dispose()
+
+
+def test_migration_0006_backfills_profile_shares_and_removes_mill_columns(tmp_path):
+    from alembic import command
+    from alembic.config import Config
+
+    from app.db.models import (
+        AllocationProfile,
+        AllocationProfileShare,
+        Apartment,
+        Building,
+        IamOrganization,
+    )
+
+    db_file = tmp_path / "migration_0006.db"
+    db_url = f"sqlite:///{db_file.as_posix()}"
+    cfg = Config(str(db_module.BASE_DIR / "alembic.ini"))
+    cfg.set_main_option("script_location", (db_module.BASE_DIR / "alembic").as_posix())
+    cfg.set_main_option("sqlalchemy.url", db_url)
+
+    command.upgrade(cfg, "0005")
+
+    eng = db_module.create_db_engine(db_url)
+    try:
+        with Session(eng) as session:
+            org = IamOrganization(name="Mill Migration Org")
+            session.add(org)
+            session.flush()
+
+            building = Building(
+                organization_id=org.id,
+                name="Mill Migration Building",
+                city="Athens",
+                address="Test 1",
+            )
+            session.add(building)
+            session.flush()
+
+            now_iso = datetime.now(timezone.utc).isoformat()
+            for apt_name in ("A", "B"):
+                session.execute(
+                    text(
+                        "INSERT INTO apartments (public_uuid, organization_id, building_id, name, "
+                        "unit_mode, occupant_count, property_identifiers_json, utility_meters_json, "
+                        "is_active, created_at, updated_at) "
+                        "VALUES (:uuid, :org_id, :bld_id, :name, 'long_term', 1, '{}', '{}', 1, :ts, :ts)"
+                    ),
+                    {
+                        "uuid": str(uuid.uuid4()),
+                        "org_id": org.id,
+                        "bld_id": building.id,
+                        "name": apt_name,
+                        "ts": now_iso,
+                    },
+                )
+            session.flush()
+            apartment_a = session.scalars(select(Apartment).where(Apartment.name == "A")).one()
+            apartment_b = session.scalars(select(Apartment).where(Apartment.name == "B")).one()
+
+            session.execute(
+                text(
+                    "UPDATE apartments SET general_mills=:ga, heating_mills=:ha, "
+                    "elevator_mills=:ea WHERE id=:apartment_id"
+                ),
+                {
+                    "ga": "600.0000",
+                    "ha": "300.0000",
+                    "ea": "100.0000",
+                    "apartment_id": apartment_a.id,
+                },
+            )
+            session.execute(
+                text(
+                    "UPDATE apartments SET general_mills=:gb, heating_mills=:hb, "
+                    "elevator_mills=:eb WHERE id=:apartment_id"
+                ),
+                {
+                    "gb": "400.0000",
+                    "hb": "700.0000",
+                    "eb": "900.0000",
+                    "apartment_id": apartment_b.id,
+                },
+            )
+
+            existing_general = AllocationProfile(
+                organization_id=org.id,
+                building_id=building.id,
+                name="Existing General",
+                code="general",
+                allocation_method="per_mill",
+            )
+            session.add(existing_general)
+            session.flush()
+            for apt_id, val in ((apartment_a.id, "111.0000"), (apartment_b.id, "222.0000")):
+                session.execute(
+                    text(
+                        "INSERT INTO allocation_profile_shares (profile_id, apartment_id, share_value) "
+                        "VALUES (:pid, :aid, :val)"
+                    ),
+                    {"pid": existing_general.id, "aid": apt_id, "val": val},
+                )
+            session.commit()
+
+        command.upgrade(cfg, "0006")
+
+        insp = inspect(eng)
+        apartment_columns = {column["name"] for column in insp.get_columns("apartments")}
+        assert "general_mills" not in apartment_columns
+        assert "heating_mills" not in apartment_columns
+        assert "elevator_mills" not in apartment_columns
+
+        with Session(eng) as session:
+            profiles = {
+                profile.code: profile
+                for profile in session.scalars(select(AllocationProfile)).all()
+            }
+            assert set(profiles) >= {"general", "heating", "elevator"}
+
+            general_shares = sorted(
+                Decimal(str(val))
+                for val in session.execute(
+                    text("SELECT share_value FROM allocation_profile_shares WHERE profile_id = :pid"),
+                    {"pid": profiles["general"].id},
+                ).scalars().all()
+            )
+            assert general_shares == [Decimal("111.0000"), Decimal("222.0000")]
+
+            for code, expected in (
+                ("heating", (Decimal("300.0000"), Decimal("700.0000"))),
+                ("elevator", (Decimal("100.0000"), Decimal("900.0000"))),
+            ):
+                share_vals = tuple(
+                    Decimal(str(val))
+                    for val in session.execute(
+                        text(
+                            "SELECT share_value FROM allocation_profile_shares "
+                            "WHERE profile_id = :pid ORDER BY apartment_id"
+                        ),
+                        {"pid": profiles[code].id},
+                    ).scalars().all()
+                )
+                assert share_vals == expected
+                assert sum(share_vals, Decimal("0")) == Decimal("1000.0000")
+
+        command.downgrade(cfg, "0005")
+
+        insp = inspect(eng)
+        restored_columns = {column["name"] for column in insp.get_columns("apartments")}
+        assert {"general_mills", "heating_mills", "elevator_mills"} <= restored_columns
+
+        with eng.begin() as conn:
+            rows = conn.execute(text(
+                "SELECT name, general_mills, heating_mills, elevator_mills "
+                "FROM apartments ORDER BY name"
+            )).fetchall()
+            assert rows[0][1:] == (Decimal("111.0000"), Decimal("300.0000"), Decimal("100.0000"))
+            assert rows[1][1:] == (Decimal("222.0000"), Decimal("700.0000"), Decimal("900.0000"))
     finally:
         eng.dispose()
 
@@ -703,7 +870,6 @@ def test_apartment_json_defaults_and_unit_owner_check_constraints(tmp_path):
         with Session(eng) as session:
             apt_db = session.scalars(select(Apartment)).one()
             assert apt_db.property_identifiers == {}
-            assert apt_db.utility_meters == {}
 
             owners_db = session.scalars(select(UnitOwner).order_by(UnitOwner.id)).all()
             assert len(owners_db) == 2
@@ -847,14 +1013,13 @@ def test_alembic_upgrade_downgrade_cycle_and_metadata_parity(tmp_path):
 
     command.upgrade(cfg, "0003")
     command.upgrade(cfg, "0004")
-    command.check(cfg)
 
     eng = db_module.create_db_engine(db_url)
     try:
         insp_0004 = inspect(eng)
         tables_after_0004 = set(insp_0004.get_table_names()) - {"alembic_version"}
-        assert tables_after_0004 == set(Base.metadata.tables.keys())
         assert len(tables_after_0004) == 24
+        assert "document_templates" not in tables_after_0004
         assert set(_INGESTION_TABLES).issubset(tables_after_0004)
         eb_cols = [c["name"] for c in insp_0004.get_columns("expense_bills")]
         assert eb_cols[-4:] == list(_EXPENSE_BILL_INGESTION_COLUMNS)
@@ -895,6 +1060,69 @@ def test_alembic_upgrade_downgrade_cycle_and_metadata_parity(tmp_path):
         eng.dispose()
 
     command.upgrade(cfg, "0004")
+    command.upgrade(cfg, "0005")
+    command.upgrade(cfg, "0006")
+    command.upgrade(cfg, "0007")
+
+    eng = db_module.create_db_engine(db_url)
+    try:
+        insp_0005 = inspect(eng)
+        tables_after_0005 = set(insp_0005.get_table_names()) - {"alembic_version"}
+        assert len(tables_after_0005) == 25
+        assert "document_templates" in tables_after_0005
+        org_cols = [c["name"] for c in insp_0005.get_columns("iam_organizations")]
+        assert org_cols[-7:] == list(_ORG_SUBSCRIPTION_COLUMNS)
+        assert "is_platform_admin" in {c["name"] for c in insp_0005.get_columns("iam_users")}
+        org_checks = {ck["name"] for ck in insp_0005.get_check_constraints("iam_organizations")}
+        assert {
+            "ck_iam_organizations_subscription_status",
+            "ck_iam_organizations_positive_max_buildings",
+            "ck_iam_organizations_positive_max_units",
+        }.issubset(org_checks)
+        tpl_indexes = {idx["name"]: idx for idx in insp_0005.get_indexes("document_templates")}
+        assert tpl_indexes["ix_document_templates_lookup"]["column_names"] == [
+            "organization_id",
+            "scope_type",
+            "scope_id",
+            "template_key",
+            "lang",
+        ]
+        assert not tpl_indexes["ix_document_templates_lookup"]["unique"]
+        assert "general_mills" not in {c["name"] for c in insp_0005.get_columns("apartments")}
+        assert "heating_mills" not in {c["name"] for c in insp_0005.get_columns("apartments")}
+        assert "elevator_mills" not in {c["name"] for c in insp_0005.get_columns("apartments")}
+    finally:
+        eng.dispose()
+
+    command.downgrade(cfg, "0006")
+    command.downgrade(cfg, "0005")
+    eng = db_module.create_db_engine(db_url)
+    try:
+        insp_back_0005 = inspect(eng)
+        assert {"general_mills", "heating_mills", "elevator_mills"} <= {
+            c["name"] for c in insp_back_0005.get_columns("apartments")
+        }
+    finally:
+        eng.dispose()
+
+    command.downgrade(cfg, "0004")
+    eng = db_module.create_db_engine(db_url)
+    try:
+        insp_back_0004 = inspect(eng)
+        tables_back_0004 = set(insp_back_0004.get_table_names()) - {"alembic_version"}
+        assert len(tables_back_0004) == 24
+        assert "document_templates" not in tables_back_0004
+        assert not set(_ORG_SUBSCRIPTION_COLUMNS) & {
+            c["name"] for c in insp_back_0004.get_columns("iam_organizations")
+        }
+        assert "is_platform_admin" not in {c["name"] for c in insp_back_0004.get_columns("iam_users")}
+    finally:
+        eng.dispose()
+
+    command.upgrade(cfg, "0005")
+    command.upgrade(cfg, "0006")
+    command.upgrade(cfg, "0007")
+    command.upgrade(cfg, "head")
     command.check(cfg)
 
     # 2. Full cycle: head -> base -> head
@@ -916,7 +1144,7 @@ def test_alembic_upgrade_downgrade_cycle_and_metadata_parity(tmp_path):
     try:
         insp = inspect(eng)
         migrated_tables = set(insp.get_table_names()) - {"alembic_version"}
-        assert len(migrated_tables) == 24
+        assert len(migrated_tables) == 26
         assert migrated_tables == set(Base.metadata.tables.keys())
 
         for table_name, orm_table in Base.metadata.tables.items():
@@ -1018,7 +1246,7 @@ def test_alembic_cli_uses_database_url_env_override(tmp_path):
     try:
         tables = set(inspect(eng).get_table_names())
         assert "alembic_version" in tables
-        assert len(tables - {"alembic_version"}) == 24
+        assert len(tables - {"alembic_version"}) == 26
     finally:
         eng.dispose()
 
@@ -1433,5 +1661,167 @@ def test_bill_ingestion_models_constraints_defaults_and_ondelete(tmp_path):
             with pytest.raises(IntegrityError):
                 session.execute(text("DELETE FROM iam_organizations WHERE id = :id"), {"id": org_id})
             session.rollback()
+    finally:
+        eng.dispose()
+
+
+def test_migration_0005_org_admin_templates_and_subscriptions(tmp_path):
+    from alembic import command
+    from alembic.config import Config
+
+    from app.db.models import DocumentTemplate, IamOrganization, IamUser, IamUserRole
+
+    db_file = tmp_path / "migration_0005.db"
+    db_url = f"sqlite:///{db_file.as_posix()}"
+    cfg = Config(str(db_module.BASE_DIR / "alembic.ini"))
+    cfg.set_main_option("script_location", (db_module.BASE_DIR / "alembic").as_posix())
+    cfg.set_main_option("sqlalchemy.url", db_url)
+    command.upgrade(cfg, "head")
+
+    athens_tz = timezone(timedelta(hours=3))
+    trial_dt = datetime(2027, 1, 15, 12, 0, 0, tzinfo=athens_tz)
+    grace_dt = datetime(2027, 1, 25, 12, 0, 0, tzinfo=athens_tz)
+    period_dt = datetime(2027, 2, 15, 12, 0, 0, tzinfo=athens_tz)
+
+    eng = db_module.create_db_engine(db_url)
+    try:
+        with Session(eng) as session:
+            org = IamOrganization(name="Default Sub Org")
+            saas_org = IamOrganization(
+                name="SaaS Trial Org",
+                subscription_status="trialing",
+                trial_ends_at=trial_dt,
+                grace_ends_at=grace_dt,
+                current_period_ends_at=period_dt,
+                max_buildings=5,
+                max_units=50,
+                billing_customer_id="cus_test_12345",
+            )
+            admin_user = IamUser(email="platform@example.com", is_platform_admin=True)
+            regular_user = IamUser(email="regular@example.com")
+            session.add_all([org, saas_org, admin_user, regular_user])
+            session.flush()
+
+            org_admin_role = IamUserRole(
+                organization_id=org.id,
+                user_id=admin_user.id,
+                scope_type="organization",
+                role="org_admin",
+            )
+            tpl_org = DocumentTemplate(
+                organization_id=org.id,
+                scope_type="organization",
+                scope_id=None,
+                template_key="receipt",
+                lang="el",
+                custom_title="Απόδειξη Είσπραξης",
+                custom_body="<p>Ευχαριστούμε {{tenant_name}}</p>",
+                custom_css="body { font-size: 12pt; }",
+                updated_by_user_id=admin_user.id,
+            )
+            tpl_building = DocumentTemplate(
+                organization_id=org.id,
+                scope_type="building",
+                scope_id=42,
+                template_key="notice",
+                lang="en",
+                custom_title="Common Charges Notice",
+            )
+            tpl_owner = DocumentTemplate(
+                organization_id=saas_org.id,
+                scope_type="owner",
+                scope_id=regular_user.id,
+                template_key="receipt",
+                lang="el",
+            )
+            session.add_all([org_admin_role, tpl_org, tpl_building, tpl_owner])
+            session.commit()
+
+            org_id, saas_org_id = org.id, saas_org.id
+            admin_user_id = admin_user.id
+            tpl_org_id, tpl_owner_id = tpl_org.id, tpl_owner.id
+
+        with Session(eng) as session:
+            org_db = session.get(IamOrganization, org_id)
+            assert org_db is not None
+            assert org_db.subscription_status == "active"
+            assert org_db.trial_ends_at is None
+            assert org_db.grace_ends_at is None
+            assert org_db.current_period_ends_at is None
+            assert org_db.max_buildings is None
+            assert org_db.max_units is None
+            assert org_db.billing_customer_id is None
+
+            saas_db = session.get(IamOrganization, saas_org_id)
+            assert saas_db is not None
+            assert saas_db.subscription_status == "trialing"
+            assert saas_db.trial_ends_at == datetime(2027, 1, 15, 9, 0, 0, tzinfo=timezone.utc)
+            assert saas_db.grace_ends_at == datetime(2027, 1, 25, 9, 0, 0, tzinfo=timezone.utc)
+            assert saas_db.current_period_ends_at == datetime(2027, 2, 15, 9, 0, 0, tzinfo=timezone.utc)
+            assert saas_db.max_buildings == 5
+            assert saas_db.max_units == 50
+            assert saas_db.billing_customer_id == "cus_test_12345"
+
+            admin_db = session.get(IamUser, admin_user_id)
+            assert admin_db is not None and admin_db.is_platform_admin is True
+            regular_db = session.scalars(select(IamUser).where(IamUser.email == "regular@example.com")).one()
+            assert regular_db.is_platform_admin is False
+
+            role_db = session.scalars(select(IamUserRole).where(IamUserRole.role == "org_admin")).one()
+            assert role_db.organization_id == org_id
+
+            tpl_db = session.get(DocumentTemplate, tpl_org_id)
+            assert tpl_db is not None
+            assert uuid.UUID(tpl_db.public_uuid)
+            assert tpl_db.created_at.tzinfo == timezone.utc
+            assert tpl_db.updated_at.tzinfo == timezone.utc
+            assert tpl_db.updated_by_user_id == admin_user_id
+
+        # CheckConstraint violations
+        invalid_rows = [
+            IamOrganization(name="Bad Status Org", subscription_status="cancelled"),
+            IamOrganization(name="Zero Buildings Org", max_buildings=0),
+            IamOrganization(name="Negative Units Org", max_units=-5),
+            IamUserRole(
+                organization_id=org_id,
+                user_id=admin_user_id,
+                scope_type="organization",
+                role="super_root",
+            ),
+            DocumentTemplate(
+                organization_id=org_id,
+                scope_type="lease",
+                template_key="receipt",
+            ),
+            DocumentTemplate(
+                organization_id=org_id,
+                scope_type="organization",
+                template_key="invoice",
+            ),
+        ]
+        for row in invalid_rows:
+            with Session(eng) as session:
+                session.add(row)
+                with pytest.raises(IntegrityError):
+                    session.commit()
+                session.rollback()
+
+        # ON DELETE SET NULL for updated_by_user_id
+        with Session(eng) as session:
+            session.delete(session.get(IamUser, admin_user_id))
+            session.commit()
+
+        with Session(eng) as session:
+            tpl_db = session.get(DocumentTemplate, tpl_org_id)
+            assert tpl_db is not None
+            assert tpl_db.updated_by_user_id is None
+
+        # ON DELETE CASCADE for organization_id on document_templates
+        with Session(eng) as session:
+            session.delete(session.get(IamOrganization, saas_org_id))
+            session.commit()
+
+        with Session(eng) as session:
+            assert session.get(DocumentTemplate, tpl_owner_id) is None
     finally:
         eng.dispose()

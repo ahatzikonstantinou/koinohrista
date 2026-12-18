@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import hmac
+from collections.abc import Mapping
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -27,6 +28,19 @@ from app.iam.interfaces import (
 from app.repositories.iam_interfaces import IAMRepositoryPort
 
 DEFAULT_MAGIC_LINK_TTL_SECONDS = 30 * 24 * 3600
+
+
+def is_invite_claim_permissions(permissions: Mapping[str, Any] | None) -> bool:
+    """Return True if a magic-link permissions payload represents a one-time invite claim."""
+    if not isinstance(permissions, Mapping):
+        return False
+    purpose = str(permissions.get("purpose") or "").strip().lower()
+    kind = str(permissions.get("kind") or "").strip().lower()
+    return (
+        purpose == "invite_claim"
+        or kind == "invite_claim"
+        or permissions.get("invite_claim") is True
+    )
 
 
 class MagicLinkService:
@@ -65,7 +79,11 @@ class MagicLinkService:
         linked_user: IamUserRecord | None = None
         if user_uuid is not None:
             linked_user = self._repo.get_user_by_uuid(user_uuid)
-            if linked_user is None or linked_user.id is None or not linked_user.is_active:
+            if linked_user is None or linked_user.id is None:
+                raise AuthenticationError("Linked user account not found or inactive.")
+            if linked_user.email.strip().lower().endswith("@anonymized.local"):
+                raise AuthenticationError("Linked user account not found or inactive.")
+            if not linked_user.is_active and not is_invite_claim_permissions(permissions):
                 raise AuthenticationError("Linked user account not found or inactive.")
 
         effective_ttl = self._default_ttl_seconds if ttl_seconds is None else ttl_seconds
@@ -107,6 +125,8 @@ class MagicLinkService:
             raise InvalidTokenError("Invalid magic link token.")
         if magic_link.revoked_at is not None:
             raise InvalidTokenError("Magic link has been revoked.")
+        if is_invite_claim_permissions(magic_link.permissions_json):
+            raise InvalidTokenError("Invite tokens cannot be used for magic-link login.")
 
         now = ensure_utc(as_of or utcnow())
         if ensure_utc(magic_link.expires_at) <= now:

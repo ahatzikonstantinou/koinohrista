@@ -7,31 +7,12 @@
  */
 
 import {
-  ApiError,
-  fetchTenantPortal,
-  fetchUiContext,
-  login,
-  logout,
-  setUnauthorizedHandler,
-  switchWorkspace,
-  withButtonLock,
+  ApiError, fetchTenantPortal, fetchUiContext, login, logout,
+  setUnauthorizedHandler, switchWorkspace, upgradeMagicLink, withButtonLock,
 } from "../core/api.js";
-import {
-  getLanguage,
-  hydrateDom,
-  onLanguageChange,
-  setLanguage,
-  t,
-} from "../core/i18n.js";
+import { getLanguage, hydrateDom, onLanguageChange, setLanguage, t } from "../core/i18n.js";
 import { store } from "../core/store.js";
-import {
-  closeDialog,
-  createEl,
-  renderSkeleton,
-  setChildren,
-  setupDialog,
-  showToast,
-} from "../core/ui_primitives.js";
+import { closeDialog, createEl, openDialog, renderSkeleton, setChildren, setupDialog, showToast } from "../core/ui_primitives.js";
 import {
   bindAccessibilityEvents,
   getShellDomRefs,
@@ -41,12 +22,9 @@ import {
   syncAccessibilityControls,
 } from "../_shell_controls.js";
 import {
-  renderChargesBreakdown,
-  renderCopyHelpersCard,
-  renderDocumentsCard,
-  renderPortalIdentityCard,
-  renderPwaInstallCard,
-  renderTrustBanner,
+  renderChargesBreakdown, renderCopyHelpersCard, renderDocumentsCard,
+  renderOilAnchorCard, renderPortalIdentityCard, renderPwaInstallCard,
+  renderTrustBanner, renderUpgradeCard,
 } from "./_tenant_portal_renderers.js";
 
 let initialized = false;
@@ -93,6 +71,55 @@ function syncHeaderButtons(refs, vm) {
   }
 }
 
+function openUpgradeDialog() {
+  const doc = globalThis.document;
+  if (!doc?.body) return;
+  const errAlert = createEl("div", { className: "alert alert-danger", role: "alert", hidden: true });
+  const emailIn = createEl("input", { type: "email", required: true, autocomplete: "email", placeholder: t("auth.email_placeholder") });
+  const passIn = createEl("input", { type: "password", required: true, minLength: "8", autocomplete: "new-password", placeholder: t("auth.password_placeholder") });
+  const revokeIn = createEl("input", { type: "checkbox" });
+  revokeIn.checked = true;
+  const submitBtn = createEl("button", { type: "submit", className: "btn btn-primary", text: t("tenant_portal.upgrade_submit") });
+  const closeBtn = createEl("button", { type: "button", className: "btn btn-ghost", text: t("actions.close") });
+  const cancelBtn = createEl("button", { type: "button", className: "btn btn-ghost", text: t("actions.cancel") });
+  const form = createEl("form", { className: "stack" }, [
+    createEl("div", { className: "dialog-body stack" }, [
+      createEl("p", { className: "text-sm text-secondary", text: t("tenant_portal.upgrade_desc") }),
+      errAlert,
+      createEl("div", { className: "field" }, [createEl("label", { text: t("tenant_portal.upgrade_email") }), emailIn]),
+      createEl("div", { className: "field" }, [createEl("label", { text: t("tenant_portal.upgrade_password") }), passIn]),
+      createEl("label", { className: "checkbox-row" }, [revokeIn, createEl("span", { text: t("tenant_portal.upgrade_revoke_link") })]),
+    ]),
+    createEl("div", { className: "dialog-footer" }, [cancelBtn, submitBtn]),
+  ]);
+  const dlg = createEl("dialog", { id: "portal-upgrade-dialog", "aria-labelledby": "portal-upgrade-title" }, [
+    createEl("div", { className: "dialog-header" }, [createEl("h2", { id: "portal-upgrade-title", text: t("tenant_portal.upgrade_title") }), closeBtn]),
+    form,
+  ]);
+  doc.body.appendChild(dlg);
+  setupDialog(dlg);
+  const cleanup = () => dlg.remove();
+  closeBtn.addEventListener("click", () => closeDialog(dlg, "cancel"));
+  cancelBtn.addEventListener("click", () => closeDialog(dlg, "cancel"));
+  dlg.addEventListener("close", cleanup, { once: true });
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    await withButtonLock(submitBtn, async () => {
+      errAlert.hidden = true;
+      try {
+        const res = await upgradeMagicLink({ email: emailIn.value.trim(), password: passIn.value, revoke_magic_link: revokeIn.checked });
+        showToast(t("tenant_portal.upgrade_success"), { variant: "success" });
+        closeDialog(dlg, "upgraded");
+        globalThis.location.assign(res?.shell_url || "/portal/tenant");
+      } catch (err) {
+        errAlert.textContent = err instanceof ApiError ? err.userMessage : t("errors.unknown_error");
+        errAlert.hidden = false;
+      }
+    });
+  });
+  openDialog(dlg);
+}
+
 function renderPortalView(refs, vm) {
   if (!refs.portalRoot || !vm) {
     return;
@@ -117,7 +144,9 @@ function renderPortalView(refs, vm) {
     renderTrustBanner(vm, lang),
     renderCopyHelpersCard(vm, lang),
     renderChargesBreakdown(vm, lang),
+    renderOilAnchorCard(vm),
     renderDocumentsCard(vm),
+    renderUpgradeCard(vm, { onOpenUpgrade: openUpgradeDialog }),
     renderPwaInstallCard({
       isStandalone: isStandalonePwa(),
       canPromptInstall: Boolean(deferredInstallPrompt),

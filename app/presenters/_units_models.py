@@ -264,9 +264,6 @@ class UnitCardViewModel(BaseModel):
     sqm: Decimal | None = None
     unit_mode: str = "long_term"
     occupant_count: int = 1
-    general_mills: Decimal = _ZERO
-    heating_mills: Decimal = _ZERO
-    elevator_mills: Decimal = _ZERO
     property_identifiers: dict[str, Any] = Field(default_factory=dict)
     active_role: str
     effective_role: str

@@ -24,6 +24,13 @@ class IamOrganizationRecord:
     public_uuid: str = field(default_factory=_new_uuid)
     subscription_tier: str = "free"
     is_active: bool = True
+    subscription_status: str = "active"
+    trial_ends_at: datetime | None = None
+    grace_ends_at: datetime | None = None
+    current_period_ends_at: datetime | None = None
+    max_buildings: int | None = None
+    max_units: int | None = None
+    billing_customer_id: str | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
 
@@ -51,6 +58,7 @@ class IamUserRecord:
     emergency_inactivity_days: int = 90
     last_active_at: datetime | None = None
     is_active: bool = True
+    is_platform_admin: bool = False
     created_at: datetime | None = None
     updated_at: datetime | None = None
 
@@ -146,3 +154,22 @@ class IamAuditLogRecord:
     old_value_json: dict[str, Any] | None = None
     new_value_json: dict[str, Any] | None = None
     created_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DocumentTemplateRecord:
+    """Domain representation of a Silo-scoped customizable PDF document template."""
+
+    organization_id: int
+    template_key: str
+    id: int | None = None
+    public_uuid: str = field(default_factory=_new_uuid)
+    scope_type: str = "organization"
+    scope_id: int | None = None
+    lang: str = "el"
+    custom_title: str | None = None
+    custom_body: str | None = None
+    custom_css: str | None = None
+    updated_by_user_id: int | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None

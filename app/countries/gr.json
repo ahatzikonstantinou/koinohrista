@@ -40,7 +40,7 @@
       "per_occupant",
       "per_sqm",
       "equal",
-      "submeter"
+      "metered"
     ]
   },
   "property_identifiers": {
@@ -68,56 +68,7 @@
       "required": false,
       "scope": "apartment"
     }
-  },
-  "utility_meters": {
-    "electricity": {
-      "key": "electricity",
-      "label_el": "ΔΕΗ / Παροχή Ρεύματος",
-      "label_en": "Electricity Supply / Meter",
-      "default_provider": "ΔΕΗ",
-      "unit": "kWh",
-      "fields": [
-        "supply_number",
-        "meter_number",
-        "provider"
-      ]
-    },
-    "water": {
-      "key": "water",
-      "label_el": "ΕΥΔΑΠ / Παροχή Νερού",
-      "label_en": "Water Supply / Meter",
-      "default_provider": "ΕΥΔΑΠ",
-      "unit": "m3",
-      "fields": [
-        "supply_number",
-        "meter_number",
-        "provider"
-      ]
-    },
-    "natural_gas": {
-      "key": "natural_gas",
-      "label_el": "Φυσικό Αέριο",
-      "label_en": "Natural Gas Supply / Meter",
-      "default_provider": "Φυσικό Αέριο",
-      "unit": "hours_or_m3",
-      "fields": [
-        "supply_number",
-        "meter_number",
-        "provider"
-      ]
-    },
-    "internet": {
-      "key": "internet",
-      "label_el": "Ίντερνετ / Τηλεφωνία",
-      "label_en": "Internet / Telecom Line",
-      "default_provider": null,
-      "unit": null,
-      "fields": [
-        "line_number",
-        "provider"
-      ]
-    }
-  },
+  },  
   "insurance_rules": {
     "tax_incentive_eligible": true,
     "tax_incentive_name_el": "Μείωση ΕΝΦΙΑ (Φυσικές Καταστροφές)",

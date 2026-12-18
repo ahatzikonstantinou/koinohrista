@@ -268,7 +268,7 @@ class WorkbookImportService:
         preserved_bld_ibans: dict[str, tuple[str | None, str | None]] = {}
         preserved_owner_ibans: dict[str, tuple[str | None, str | None]] = {}
         preserved_owner_user_ids: dict[str, int | None] = {}
-        preserved_apt_meta: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+        preserved_apt_meta: dict[str, dict[str, Any]] = {}
         old_bld_ids: dict[str, int] = {}
         old_apt_ids: dict[str, int] = {}
 
@@ -478,7 +478,7 @@ class WorkbookImportService:
         preserved_bld_ibans: dict[str, tuple[str | None, str | None]],
         preserved_owner_ibans: dict[str, tuple[str | None, str | None]],
         preserved_owner_user_ids: dict[str, int | None],
-        preserved_apt_meta: dict[str, tuple[dict[str, Any], dict[str, Any]]],
+        preserved_apt_meta: dict[str, dict[str, Any]],
         old_bld_ids: dict[str, int],
         old_apt_ids: dict[str, int],
     ) -> None:
@@ -503,14 +503,8 @@ class WorkbookImportService:
             ):
                 assert apt.id is not None
                 target_apt_ids.append(apt.id)
-                preserved_apt_meta[apt.public_uuid] = (
-                    dict(apt.property_identifiers),
-                    dict(apt.utility_meters),
-                )
-                preserved_apt_meta[f"key:{b_key}|{apt.name}"] = (
-                    dict(apt.property_identifiers),
-                    dict(apt.utility_meters),
-                )
+                preserved_apt_meta[apt.public_uuid] = dict(apt.property_identifiers)
+                preserved_apt_meta[f"key:{b_key}|{apt.name}"] = dict(apt.property_identifiers)
                 old_apt_ids[apt.public_uuid] = apt.id
                 old_apt_ids[f"key:{b_key}|{apt.name}"] = apt.id
                 for own in self._building_repo.list_unit_owners_for_apartment(

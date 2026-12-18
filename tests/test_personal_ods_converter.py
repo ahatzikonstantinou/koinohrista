@@ -509,12 +509,22 @@ def test_parse_personal_ods_extracts_all_operational_sheets_and_excludes_helpers
     assert b_by_addr["Ποσειδώνος 65"].includes_utilities is False
     assert b_by_addr["Ποσειδώνος 65"].rent_period_type == "mid_month_15"
 
-    # Apartments with nominal mills from §2.1.2 & natural gas meter on 4ος
+    # Apartments contain no legacy mill fields; nominal weights become allocation profile shares
     apts_by_key = {(a.building_address, a.name): a for a in bundle.apartments}
-    assert apts_by_key[("Ευδόξου 26", "Ισόγειο")].general_mills == Decimal("8.0000")
-    assert apts_by_key[("Ευδόξου 26", "Ισόγειο")].heating_mills == Decimal("10.0000")
-    assert apts_by_key[("Ευδόξου 26", "4ος")].utility_meters["natural_gas"]["floor_4_hours"] == "80"
-    assert apts_by_key[("Ευδόξου 26", "4ος")].utility_meters["natural_gas"]["floor_5_hours"] == "120"
+    iso_apt = apts_by_key[("Ευδόξου 26", "Ισόγειο")]
+    assert not hasattr(iso_apt, "general_mills")
+    assert not hasattr(iso_apt, "heating_mills")
+    assert not hasattr(iso_apt, "elevator_mills")
+    shares_by_key = {
+        (s.building_address, s.profile_code, s.apartment_name): s
+        for s in bundle.allocation_shares
+    }
+    assert shares_by_key[("Ευδόξου 26", "general", "Ισόγειο")].share_value == Decimal("181.8182")
+    assert sum(
+        s.share_value
+        for s in bundle.allocation_shares
+        if s.building_address == "Ευδόξου 26" and s.profile_code == "general"
+    ) == Decimal("1000.0000")
 
     # Leases: Greek salutations normalized & extra doorbell name merged from `Κουδούνια`
     leases_by_apt = {(l.building_address, l.apartment_name): l for l in bundle.leases}

@@ -10,6 +10,7 @@ from app.db.models.building import (
     AllocationProfileShare,
     Apartment,
     Building,
+    BuildingTask,
     Lease,
     LeasePayer,
     OilPurchase,
@@ -21,12 +22,14 @@ from app.domain.building import (
     AllocationProfileShareRecord,
     ApartmentRecord,
     BuildingRecord,
+    BuildingTaskRecord,
     LeasePayerRecord,
     LeaseRecord,
     OilPurchaseRecord,
     OilTankBalanceRecord,
     UnitOwnerRecord,
 )
+
 from app.repositories.base import extract_fields
 
 BUILDING_FIELDS = (
@@ -54,9 +57,6 @@ APARTMENT_FIELDS = (
     "name",
     "floor",
     "sqm",
-    "general_mills",
-    "heating_mills",
-    "elevator_mills",
     "unit_mode",
     "occupant_count",
     "str_night_cap",
@@ -173,7 +173,6 @@ def to_apartment_record(orm: Apartment) -> ApartmentRecord:
         public_uuid=orm.public_uuid,
         organization_id=orm.organization_id,
         property_identifiers=copy_json_dict(orm.property_identifiers),
-        utility_meters=copy_json_dict(orm.utility_meters),
         created_at=orm.created_at,
         updated_at=orm.updated_at,
         **extract_fields(orm, APARTMENT_FIELDS),
@@ -197,6 +196,9 @@ def to_share_record(orm: AllocationProfileShare) -> AllocationProfileShareRecord
         profile_id=orm.profile_id,
         apartment_id=orm.apartment_id,
         share_value=orm.share_value,
+        previous_reading=orm.previous_reading,
+        current_reading=orm.current_reading,
+        rollover_max=orm.rollover_max,
     )
 
 
@@ -248,6 +250,22 @@ def to_oil_tank_balance_record(orm: OilTankBalance) -> OilTankBalanceRecord:
     )
 
 
+BUILDING_TASK_FIELDS = (
+    "building_id",
+    "created_by_user_id",
+    "title",
+    "description",
+    "category",
+    "priority",
+    "status",
+    "due_date",
+    "completed_at",
+    "assignee_name",
+    "estimated_cost",
+    "notes",
+)
+
+
 def to_oil_purchase_record(orm: OilPurchase) -> OilPurchaseRecord:
     return OilPurchaseRecord(
         id=orm.id,
@@ -256,4 +274,15 @@ def to_oil_purchase_record(orm: OilPurchase) -> OilPurchaseRecord:
         created_at=orm.created_at,
         updated_at=orm.updated_at,
         **extract_fields(orm, OIL_PURCHASE_FIELDS),
+    )
+
+
+def to_building_task_record(orm: BuildingTask) -> BuildingTaskRecord:
+    return BuildingTaskRecord(
+        id=orm.id,
+        public_uuid=orm.public_uuid,
+        organization_id=orm.organization_id,
+        created_at=orm.created_at,
+        updated_at=orm.updated_at,
+        **extract_fields(orm, BUILDING_TASK_FIELDS),
     )

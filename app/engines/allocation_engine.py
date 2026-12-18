@@ -261,40 +261,42 @@ def _extract_nominal_weights(
         return weights
 
     if method == "per_mill":
-        if profile is not None and profile.shares:
-            share_map: dict[int, Decimal] = {}
-            for share in profile.shares:
-                if share.apartment_id in share_map:
-                    raise EngineValidationError(
-                        f"Duplicate apartment_id {share.apartment_id} in allocation profile shares"
-                    )
-                val = to_decimal(share.share_value, field_name=f"share[{share.apartment_id}]")
-                if val < 0:
-                    raise EngineValidationError(
-                        f"Profile share for apartment {share.apartment_id} must be non-negative"
-                    )
-                share_map[share.apartment_id] = val
-            return {apt.id: share_map.get(apt.id, Decimal("0")) for apt in apartments if apt.id is not None}
+        if profile is None:
+            raise EngineValidationError(
+                "per_mill allocation requires an explicit allocation profile"
+            )
+        if not profile.shares:
+            raise EngineValidationError(
+                f"Allocation profile '{profile.name}' has no apartment shares"
+            )
 
-        code = profile.code.lower() if profile is not None else "general"
-        weights = {}
+        share_map: dict[int, Decimal] = {}
+        for share in profile.shares:
+            if share.apartment_id in share_map:
+                raise EngineValidationError(
+                    f"Duplicate apartment_id {share.apartment_id} in allocation profile shares"
+                )
+            val = to_decimal(
+                share.share_value,
+                field_name=f"share[{share.apartment_id}]",
+            )
+            if val < 0:
+                raise EngineValidationError(
+                    f"Profile share for apartment {share.apartment_id} must be non-negative"
+                )
+            share_map[share.apartment_id] = val
+
+        weights: dict[int, Decimal] = {}
         for apt in apartments:
             assert apt.id is not None
-            if code == "general":
-                raw_w = apt.general_mills
-            elif code in ("heating", "oil"):
-                raw_w = apt.heating_mills
-            elif code == "elevator":
-                raw_w = apt.elevator_mills
-            else:
+            if apt.is_active and apt.id not in share_map:
                 raise EngineValidationError(
-                    f"Allocation profile '{profile.name if profile else code}' has no shares "
-                    f"and unrecognized built-in code '{code}'"
+                    f"Allocation profile '{profile.name}' is missing a share "
+                    f"for active apartment {apt.id}"
                 )
-            val = to_decimal(raw_w, field_name=f"mills[{apt.id}]")
-            if val < 0:
-                raise EngineValidationError(f"Mills for apartment {apt.id} must be non-negative")
-            weights[apt.id] = val
+            weights[apt.id] = (
+                share_map.get(apt.id, Decimal("0")) if apt.is_active else Decimal("0")
+            )
         return weights
 
     if method == "per_occupant":
@@ -416,7 +418,9 @@ def allocate_expense(
         for apt in apartments:
             assert apt.id is not None
             w = nominal_weights[apt.id]
-            if occupancies[apt.id].is_closed:
+            if w <= 0:
+                adjusted_weights[apt.id] = Decimal("0")
+            elif occupancies[apt.id].is_closed:
                 adjusted_weights[apt.id] = owner_ratio * w
             else:
                 adjusted_weights[apt.id] = w + (redistribute_pool * w / s_open)

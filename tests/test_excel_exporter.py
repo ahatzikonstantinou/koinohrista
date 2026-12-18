@@ -142,9 +142,6 @@ def test_bundle_export_styling_validations_and_security_sanitization() -> None:
                 name="1ος εξωτερικό",
                 floor="1",
                 sqm=Decimal("78.50"),
-                general_mills=Decimal("120.0000"),
-                heating_mills=Decimal("130.0000"),
-                elevator_mills=Decimal("110.0000"),
                 property_identifiers={"kaek": "050123456789", "afm": "123456789"},
             ),
         ),
@@ -277,10 +274,23 @@ def test_bundle_export_styling_validations_and_security_sanitization() -> None:
         assert apt_ws.max_row == 3
         assert apt_ws["A2"].fill.fgColor.rgb.endswith("F4F7FA")
         assert apt_ws["A3"].fill.fgColor.rgb.endswith("FFFFFF")
-        assert apt_ws["Y2"].value == "GR16*******************0695"
-        apt_identifiers = json.loads(apt_ws["M2"].value)
+        assert not any(
+            "Χιλιοστά" in str(cell.value)
+            for row in apt_ws.iter_rows(values_only=False)
+            for cell in row
+        )
+        assert apt_ws["U2"].value == "GR16*******************0695"
+        apt_identifiers = json.loads(apt_ws["J2"].value)
         assert apt_identifiers["kaek"] == "050123456789"
         assert apt_identifiers["afm"] == "******789"
+
+        profile_ws = wb[SHEET_ALLOCATION_PROFILES]
+        profile_headers = [profile_ws.cell(row=1, column=column).value for column in range(1, profile_ws.max_column + 1)]
+        assert "Τιμή Μεριδίου" in profile_headers
+        assert profile_ws["A2"].value == "Ευδόξου 26"
+        assert profile_ws["B2"].value == "Γενικά"
+        assert profile_ws["G2"].value == "1ος εξωτερικό"
+        assert profile_ws["H2"].value == Decimal("120.0000")
 
         lease_ws = wb[SHEET_LEASES]
         assert lease_ws["C2"].value == "'@TenantName"
@@ -336,10 +346,10 @@ def test_organization_export_repositories_silo_isolation_and_crypto(
     assert bld1.id is not None and org2_bld.id is not None
 
     apt1 = bld_repo.create_apartment(
-        ApartmentRecord(organization_id=default_org.id, building_id=bld1.id, name="Α1", general_mills=Decimal("500"))
+        ApartmentRecord(organization_id=default_org.id, building_id=bld1.id, name="Α1")
     )
     apt2 = bld_repo.create_apartment(
-        ApartmentRecord(organization_id=default_org.id, building_id=bld1.id, name="Α2", general_mills=Decimal("500"))
+        ApartmentRecord(organization_id=default_org.id, building_id=bld1.id, name="Α2")
     )
     assert apt1.id is not None and apt2.id is not None
 
@@ -527,8 +537,13 @@ def test_organization_export_repositories_silo_isolation_and_crypto(
     assert raw_bld_iban not in str(bld_rows)
 
     apt_rows = full_raw.get_sheet(SHEET_APARTMENTS_OWNERS).rows  # type: ignore[union-attr]
-    assert any(row[16] == "Ιδιοκτήτης Α1" and row[24] == "GR96*******************8877" for row in apt_rows[1:])
+    assert any(row[12] == "Ιδιοκτήτης Α1" and row[20] == "GR96*******************8877" for row in apt_rows[1:])
     assert raw_owner_iban not in str(apt_rows)
+
+    profile_rows = full_raw.get_sheet(SHEET_ALLOCATION_PROFILES).rows  # type: ignore[union-attr]
+    assert len(profile_rows) == 3
+    assert {row[6] for row in profile_rows[1:]} == {"Α1", "Α2"}
+    assert {row[7] for row in profile_rows[1:]} == {Decimal("500"), Decimal("500")}
 
     # Without crypto_service, encrypted IBAN must fall back to "****" and never leak ciphertext
     no_crypto_xlsx = export_organization_to_xlsx(bld_repo, led_repo, default_org.id)
@@ -546,7 +561,7 @@ def test_organization_export_repositories_silo_isolation_and_crypto(
     bld_silo_raw = read_spreadsheet(bld_silo_xlsx, filename="bld_silo.xlsx")
     assert SHEET_LEASES not in bld_silo_raw.sheet_names
     apt_silo_rows = bld_silo_raw.get_sheet(SHEET_APARTMENTS_OWNERS).rows  # type: ignore[union-attr]
-    assert all(len(r) <= 16 for r in apt_silo_rows[1:])  # owner columns blank/excluded
+    assert all(len(r) <= 12 for r in apt_silo_rows[1:])  # owner columns blank/excluded
     bill_silo_rows = bld_silo_raw.get_sheet(SHEET_EXPENSE_BILLS).rows  # type: ignore[union-attr]
     assert [r[2] for r in bill_silo_rows[1:]] == ["ΔΕΗ Κοινοχρήστων"]
     pmt_silo_rows = bld_silo_raw.get_sheet(SHEET_PAYMENTS).rows  # type: ignore[union-attr]
@@ -563,7 +578,7 @@ def test_organization_export_repositories_silo_isolation_and_crypto(
     )
     owner_silo_raw = read_spreadsheet(owner_silo_xlsx, filename="owner_silo.xlsx")
     assert [r[2] for r in owner_silo_raw.get_sheet(SHEET_LEASES).rows[1:]] == ["Ένοικος Α1"]  # type: ignore[union-attr]
-    assert [r[16] for r in owner_silo_raw.get_sheet(SHEET_APARTMENTS_OWNERS).rows[1:]] == ["Ιδιοκτήτης Α1"]  # type: ignore[union-attr]
+    assert [r[12] for r in owner_silo_raw.get_sheet(SHEET_APARTMENTS_OWNERS).rows[1:]] == ["Ιδιοκτήτης Α1"]  # type: ignore[union-attr]
     assert [r[4] for r in owner_silo_raw.get_sheet(SHEET_CARRYOVERS).rows[1:]] == ["Ένοικος Α1"]  # type: ignore[union-attr]
 
     # 4. TENANCY_SILO scoped to lease1: no AllocationProfiles, no Oil, no OwnerRows, no lease2 data

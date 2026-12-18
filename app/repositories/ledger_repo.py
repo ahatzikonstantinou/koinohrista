@@ -213,6 +213,21 @@ class SQLAlchemyLedgerRepository(BaseRepository[ExpenseBill]):
             order_by=(CommonChargeAssessment.apartment_id, CommonChargeAssessment.id),
         )
 
+    def delete_assessments_for_statement(
+        self,
+        statement_id: int,
+        *,
+        organization_id: int | None = None,
+    ) -> int:
+        stmt = self.select(CommonChargeAssessment, organization_id=organization_id).where(
+            CommonChargeAssessment.statement_id == statement_id
+        )
+        rows = self.session.scalars(stmt).all()
+        for row in rows:
+            self.session.delete(row)
+        self.session.flush()
+        return len(rows)
+
     def list_assessments_for_payer(
         self,
         *,

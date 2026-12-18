@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ast
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -21,6 +23,7 @@ from app.domain.building import (
     LeaseRecord,
 )
 from app.domain.iam import IamUserRecord, IamUserRoleRecord
+from app.domain.ledger import PaymentAllocationRecord, PaymentRecord
 from app.iam import (
     SESSION_COOKIE_NAME,
     ActorContext,
@@ -30,7 +33,11 @@ from app.iam import (
     get_auth_provider,
 )
 from app.main import app
-from app.repositories import SQLAlchemyBuildingRepository, SQLAlchemyIAMRepository
+from app.repositories import (
+    SQLAlchemyBuildingRepository,
+    SQLAlchemyIAMRepository,
+    SQLAlchemyLedgerRepository,
+)
 
 
 def _seed_auth_world(
@@ -93,7 +100,6 @@ def _seed_auth_world(
             building_id=bld.id,
             name="Α1",
             floor="1ος",
-            general_mills=Decimal("500.00"),
         )
     )
     apt2 = b_repo.create_apartment(
@@ -102,7 +108,6 @@ def _seed_auth_world(
             building_id=bld.id,
             name="Α2",
             floor="2ος",
-            general_mills=Decimal("500.00"),
         )
     )
     assert apt1.id is not None and apt2.id is not None
@@ -526,3 +531,473 @@ def test_login_returns_501_when_provider_lacks_password_auth(
         assert resp.status_code == 501
     finally:
         app.dependency_overrides.pop(get_auth_provider, None)
+
+
+def test_onboarding_service_ast_purity() -> None:
+    path = Path(__file__).resolve().parents[1] / "app" / "services" / "onboarding_service.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    forbidden = ("sqlalchemy", "fastapi", "starlette")
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert not alias.name.startswith(forbidden)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            assert not node.module.startswith(forbidden)
+
+
+def test_first_run_setup_auto_login_and_permanent_404_lock(
+    client: TestClient,
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("DEPLOYMENT_MODE", raising=False)
+    monkeypatch.delenv("ENABLE_SELF_REGISTRATION", raising=False)
+
+    status_before = client.get("/api/v2/auth/setup-status")
+    assert status_before.status_code == 200
+    assert status_before.json() == {
+        "setup_required": True,
+        "self_registration_enabled": False,
+        "deployment_mode": "self_hosted",
+    }
+    assert "no-store" in status_before.headers.get("cache-control", "")
+
+    setup_resp = client.post(
+        "/api/v2/auth/first-run-setup",
+        json={
+            "organization_name": "Διαχείριση Ευδόξου",
+            "email": "Owner.Admin@example.com",
+            "password": "SetupPassword#2026",
+            "enable_dual_role": True,
+            "ui_language": "el",
+        },
+    )
+    assert setup_resp.status_code == 201
+    body = setup_resp.json()
+    assert body["authenticated"] is True
+    assert body["active_role"] == "org_admin"
+    assert body["shell_type"] == "main_workspace"
+    assert body["shell_url"] == "/"
+    assert "raw_token" not in body
+    cookies = _set_cookie_headers(setup_resp)
+    assert len(cookies) == 1
+    assert "httponly" in cookies[0].lower()
+    assert "samesite=strict" in cookies[0].lower()
+
+    # Auto-login session cookie works immediately and exposes dual-role switcher
+    ctx_resp = client.get("/api/v2/ui/context")
+    assert ctx_resp.status_code == 200
+    assert ctx_resp.json()["active_role"] == "org_admin"
+    assert ctx_resp.json()["workspace_switcher"]["show"] is True
+
+    iam_repo = SQLAlchemyIAMRepository(db_session)
+    created_user = iam_repo.get_user_by_email("owner.admin@example.com")
+    assert created_user is not None
+    assert created_user.is_platform_admin is True
+    assert created_user.password_hash is not None
+
+    status_after = client.get("/api/v2/auth/setup-status")
+    assert status_after.status_code == 200
+    assert status_after.json()["setup_required"] is False
+
+    # Permanent 404 lock after first user exists (even after logout)
+    assert client.post("/api/v2/auth/logout").status_code == 200
+    locked_resp = client.post(
+        "/api/v2/auth/first-run-setup",
+        json={
+            "organization_name": "Rogue Org",
+            "email": "attacker@example.com",
+            "password": "SetupPassword#2026",
+        },
+    )
+    assert locked_resp.status_code == 404
+
+    # Can log back in with the newly created admin credentials
+    relogin = client.post(
+        "/api/v2/auth/login",
+        json={"email": "owner.admin@example.com", "password": "SetupPassword#2026"},
+    )
+    assert relogin.status_code == 200
+
+
+def test_self_registration_guard_and_saas_register(
+    client: TestClient,
+    db_session: Session,
+    default_org: IamOrganization,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DEPLOYMENT_MODE", "self_hosted")
+    monkeypatch.delenv("ENABLE_SELF_REGISTRATION", raising=False)
+
+    disabled_resp = client.post(
+        "/api/v2/auth/register",
+        json={
+            "organization_name": "Blocked SaaS Org",
+            "email": "blocked@example.com",
+            "password": "RegisterPass#2026",
+        },
+    )
+    assert disabled_resp.status_code == 404
+
+    monkeypatch.setenv("DEPLOYMENT_MODE", "saas")
+    status_resp = client.get("/api/v2/auth/setup-status")
+    assert status_resp.status_code == 200
+    assert status_resp.json()["self_registration_enabled"] is True
+    assert status_resp.json()["deployment_mode"] == "saas"
+
+    reg_resp = client.post(
+        "/api/v2/auth/register",
+        json={
+            "organization_name": "SaaS Customer Org",
+            "email": "saas.owner@example.com",
+            "password": "RegisterPass#2026",
+        },
+    )
+    assert reg_resp.status_code == 201
+    reg_body = reg_resp.json()
+    assert reg_body["organization_uuid"] != default_org.public_uuid
+    assert reg_body["active_role"] == "org_admin"
+    assert client.get("/api/v2/ui/context").status_code == 200
+
+    iam_repo = SQLAlchemyIAMRepository(db_session)
+    org = iam_repo.get_organization_by_uuid(reg_body["organization_uuid"])
+    user = iam_repo.get_user_by_email("saas.owner@example.com")
+    assert org is not None and org.subscription_status == "trialing"
+    assert user is not None and user.is_platform_admin is False
+
+    dup_resp = client.post(
+        "/api/v2/auth/register",
+        json={
+            "organization_name": "Duplicate Org",
+            "email": "saas.owner@example.com",
+            "password": "RegisterPass#2026",
+        },
+    )
+    assert dup_resp.status_code == 409
+
+
+def test_claim_invite_one_time_activation_and_auto_login(
+    client: TestClient,
+    db_session: Session,
+    default_org: IamOrganization,
+    second_org: IamOrganization,
+) -> None:
+    world = _seed_auth_world(db_session, default_org, second_org)
+    iam_repo: SQLAlchemyIAMRepository = world["iam_repo"]
+    provider: LocalBuiltInAuthProvider = world["provider"]
+    org1, apt1 = world["org1"], world["apt1"]
+
+    invited_user = iam_repo.create_user(
+        IamUserRecord(
+            email="invited.owner@example.com",
+            password_hash=None,
+            ui_language="el",
+            is_active=False,
+        )
+    )
+    assert invited_user.id is not None and apt1.id is not None
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(
+            organization_id=org1.id,
+            user_id=invited_user.id,
+            scope_type="unit",
+            scope_id=apt1.id,
+            role="unit_owner",
+        )
+    )
+    invite_ml = provider.issue_magic_link(
+        organization_uuid=org1.public_uuid,
+        scope_type="unit",
+        scope_id=apt1.id,
+        user_uuid=invited_user.public_uuid,
+        permissions={"purpose": "invite_claim", "role": "unit_owner"},
+        ttl_seconds=7 * 24 * 3600,
+    )
+    portal_ml = provider.issue_magic_link(
+        organization_uuid=org1.public_uuid,
+        scope_type="lease",
+        scope_id=world["lease1"].id,
+        permissions={"role": "tenant", "actions": ["view_balance"]},
+    )
+    db_session.commit()
+
+    # Invite token cannot be used on GET /m/{token} and portal magic link cannot be claimed
+    assert client.get(f"/m/{invite_ml.raw_token}", follow_redirects=False).status_code == 401
+    assert (
+        client.post(
+            "/api/v2/auth/claim-invite",
+            json={"token": portal_ml.raw_token, "password": "ClaimedPass#2026"},
+        ).status_code
+        == 401
+    )
+
+    claim_resp = client.post(
+        "/api/v2/auth/claim-invite",
+        json={"token": invite_ml.raw_token, "password": "ClaimedPass#2026"},
+    )
+    assert claim_resp.status_code == 200
+    claim_body = claim_resp.json()
+    assert claim_body["authenticated"] is True
+    assert claim_body["user_uuid"] == invited_user.public_uuid
+    assert claim_body["active_role"] == "unit_owner"
+    assert claim_body["shell_type"] == "main_workspace"
+    assert len(_set_cookie_headers(claim_resp)) == 1
+    assert client.get("/api/v2/ui/context").status_code == 200
+
+    # One-time invite token is revoked after claim
+    replay_resp = client.post(
+        "/api/v2/auth/claim-invite",
+        json={"token": invite_ml.raw_token, "password": "AnotherPass#2026"},
+    )
+    assert replay_resp.status_code == 401
+
+    db_session.expire_all()
+    refreshed = iam_repo.get_user_by_id(invited_user.id)
+    assert refreshed is not None
+    assert refreshed.is_active is True
+    assert refreshed.password_hash is not None
+    audit_logs = iam_repo.list_audit_logs(org1.id, action="invite_claimed")
+    assert len(audit_logs) == 1
+    assert audit_logs[0].entity_uuid == invited_user.public_uuid
+
+    # Password login works after logout
+    assert client.post("/api/v2/auth/logout").status_code == 200
+    login_resp = client.post(
+        "/api/v2/auth/login",
+        json={"email": "invited.owner@example.com", "password": "ClaimedPass#2026"},
+    )
+    assert login_resp.status_code == 200
+
+
+def test_upgrade_magic_link_lease_preserves_history_and_building_staff_with_revoke(
+    client: TestClient,
+    db_session: Session,
+    default_org: IamOrganization,
+    second_org: IamOrganization,
+) -> None:
+    world = _seed_auth_world(db_session, default_org, second_org)
+    iam_repo: SQLAlchemyIAMRepository = world["iam_repo"]
+    b_repo = SQLAlchemyBuildingRepository(db_session)
+    l_repo = SQLAlchemyLedgerRepository(db_session)
+    provider: LocalBuiltInAuthProvider = world["provider"]
+    org1, bld, apt2, lease2 = world["org1"], world["bld"], world["apt2"], world["lease2"]
+
+    # Unlinked LeasePayer (user_id=None) with existing payment history on lease2
+    payer2 = b_repo.create_lease_payer(
+        LeasePayerRecord(
+            organization_id=org1.id,
+            lease_id=lease2.id,
+            user_id=None,
+            payer_name="Ένοικος Α2",
+            payer_role="primary_tenant",
+            charge_category="all",
+            split_type="percentage",
+            split_value=Decimal("100.0000"),
+        )
+    )
+    pmt = l_repo.create_payment(
+        PaymentRecord(
+            organization_id=org1.id,
+            building_id=bld.id,
+            apartment_id=apt2.id,
+            lease_id=lease2.id,
+            amount_base=Decimal("450.00"),
+            amount_original=Decimal("450.00"),
+            payment_date=date(2026, 11, 5),
+            payment_method="bank_transfer",
+            verification_status="verified",
+        )
+    )
+    assert pmt.id is not None and payer2.id is not None
+    l_repo.create_payment_allocation(
+        PaymentAllocationRecord(
+            organization_id=org1.id,
+            payment_id=pmt.id,
+            lease_payer_id=payer2.id,
+            target_type="rent",
+            allocated_amount=Decimal("450.00"),
+        )
+    )
+
+    lease_ml = provider.issue_magic_link(
+        organization_uuid=org1.public_uuid,
+        scope_type="lease",
+        scope_id=lease2.id,
+        permissions={"role": "tenant", "actions": ["view_balance", "submit_payment"]},
+    )
+    staff_ml = provider.issue_magic_link(
+        organization_uuid=org1.public_uuid,
+        scope_type="building",
+        scope_id=bld.id,
+        permissions={"role": "field_staff", "actions": ["upload_receipt"]},
+    )
+    db_session.commit()
+
+    # 1. Password session cannot call upgrade-magic-link -> 403
+    client.post(
+        "/api/v2/auth/login",
+        json={"email": "admin.auth@example.com", "password": "AdminPass#2026"},
+    )
+    assert (
+        client.post(
+            "/api/v2/auth/upgrade-magic-link",
+            json={"email": "x@example.com", "password": "UpgradePass#2026"},
+        ).status_code
+        == 403
+    )
+    client.post("/api/v2/auth/logout")
+
+    # 2. Authenticate via lease magic link
+    assert client.get(f"/m/{lease_ml.raw_token}", follow_redirects=False).status_code == 303
+
+    # Attempting to hijack an existing admin email with wrong password -> 409
+    hijack_resp = client.post(
+        "/api/v2/auth/upgrade-magic-link",
+        json={"email": "admin.auth@example.com", "password": "WrongPassword#2026"},
+    )
+    assert hijack_resp.status_code == 409
+
+    # Valid lease magic-link upgrade (keep magic link active)
+    upgrade_resp = client.post(
+        "/api/v2/auth/upgrade-magic-link",
+        json={
+            "email": "tenant.a2@example.com",
+            "password": "TenantA2Pass#2026",
+            "revoke_magic_link": False,
+        },
+    )
+    assert upgrade_resp.status_code == 200
+    up_body = upgrade_resp.json()
+    assert up_body["active_role"] == "tenant"
+    assert up_body["shell_type"] == "tenant_portal"
+    assert up_body["shell_url"] == "/portal/tenant"
+    assert len(_set_cookie_headers(upgrade_resp)) == 1
+
+    # New session cookie accesses Tenant Portal and retains existing payment history
+    portal_resp = client.get("/api/v2/ui/portal/tenant", params={"year": 2026, "month": 12})
+    assert portal_resp.status_code == 200
+    trust_banner = portal_resp.json()["trust_banner"]
+    assert trust_banner["is_first_payment"] is False
+    assert Decimal(str(trust_banner["last_payment_amount"])) == Decimal("450.00")
+
+    db_session.expire_all()
+    upgraded_user = iam_repo.get_user_by_email("tenant.a2@example.com")
+    assert upgraded_user is not None and upgraded_user.id is not None
+    linked_payer = b_repo.get_lease_payer_by_uuid(payer2.public_uuid, organization_id=org1.id)
+    assert linked_payer is not None and linked_payer.user_id == upgraded_user.id
+
+    # Old magic link remains valid when revoke_magic_link=False, and password login also works
+    client.post("/api/v2/auth/logout")
+    assert (
+        client.post(
+            "/api/v2/auth/login",
+            json={"email": "tenant.a2@example.com", "password": "TenantA2Pass#2026"},
+        ).status_code
+        == 200
+    )
+    client.post("/api/v2/auth/logout")
+    assert client.get(f"/m/{lease_ml.raw_token}", follow_redirects=False).status_code == 303
+    client.post("/api/v2/auth/logout")
+
+    # 3. Building-scoped field_staff magic link upgrade with revoke_magic_link=True
+    assert client.get(f"/m/{staff_ml.raw_token}", follow_redirects=False).status_code == 303
+    staff_upgrade = client.post(
+        "/api/v2/auth/upgrade-magic-link",
+        json={
+            "email": "staff.evdoxou@example.com",
+            "password": "StaffPass#2026",
+            "revoke_magic_link": True,
+        },
+    )
+    assert staff_upgrade.status_code == 200
+    assert staff_upgrade.json()["active_role"] == "field_staff"
+
+    # Old staff magic link is now revoked (401), while password login works
+    assert client.get(f"/m/{staff_ml.raw_token}", follow_redirects=False).status_code == 401
+    staff_login = client.post(
+        "/api/v2/auth/login",
+        json={"email": "staff.evdoxou@example.com", "password": "StaffPass#2026"},
+    )
+    assert staff_login.status_code == 200
+    assert staff_login.json()["active_role"] == "field_staff"
+    assert len(iam_repo.list_audit_logs(org1.id, action="magic_link_upgraded")) == 2
+
+
+def test_switch_organization_endpoint_and_security_guards(
+    client: TestClient,
+    db_session: Session,
+    default_org: IamOrganization,
+    second_org: IamOrganization,
+) -> None:
+    world = _seed_auth_world(db_session, default_org, second_org)
+    assert default_org.id is not None and second_org.id is not None
+
+    world["iam_repo"].grant_user_role(
+        IamUserRoleRecord(
+            organization_id=second_org.id,
+            user_id=world["admin_user"].id,
+            scope_type="organization",
+            role="building_admin",
+        )
+    )
+    world["iam_repo"].grant_user_role(
+        IamUserRoleRecord(
+            organization_id=second_org.id,
+            user_id=world["admin_user"].id,
+            scope_type="organization",
+            role="org_admin",
+        )
+    )
+    db_session.commit()
+
+    login = client.post(
+        "/api/v2/auth/login",
+        json={"email": "admin.auth@example.com", "password": "AdminPass#2026"},
+    )
+    assert login.status_code == 200
+    raw_token = client.cookies.get(SESSION_COOKIE_NAME)
+    assert raw_token is not None
+
+    switched = client.post(
+        "/api/v2/auth/switch-organization",
+        json={"organization_uuid": second_org.public_uuid},
+    )
+    assert switched.status_code == 200
+    assert switched.json() == {
+        "organization_uuid": second_org.public_uuid,
+        "active_role": "org_admin",
+    }
+    assert "no-store" in switched.headers.get("cache-control", "")
+
+    resolved = world["provider"].resolve_session(raw_token)
+    assert resolved.organization_uuid == second_org.public_uuid
+    assert resolved.active_role == "org_admin"
+    assert len(
+        world["iam_repo"].list_audit_logs(
+            second_org.id,
+            entity_type="session",
+            entity_uuid=resolved.session_uuid,
+            action="session_organization_switched",
+        )
+    ) == 1
+
+    unknown = client.post(
+        "/api/v2/auth/switch-organization",
+        json={"organization_uuid": "unknown-org"},
+    )
+    assert unknown.status_code == 404
+    assert unknown.json()["detail"] == "Organization unavailable."
+
+    magic_link = world["provider"].issue_magic_link(
+        organization_uuid=second_org.public_uuid,
+        scope_type="organization",
+    )
+    db_session.commit()
+    client.cookies.clear()
+    client.cookies.set(SESSION_COOKIE_NAME, magic_link.raw_token)
+    magic_switch = client.post(
+        "/api/v2/auth/switch-organization",
+        json={"organization_uuid": default_org.public_uuid},
+    )
+    assert magic_switch.status_code == 401
+    assert magic_switch.json()["detail"] == "Invalid or expired authentication credentials."

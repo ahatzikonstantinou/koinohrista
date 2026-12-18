@@ -136,8 +136,12 @@ class UnitsPresenter:
             policy_engine=self._policy_engine,
             as_of=now,
         )
-        ownership_apt_ids = resolve_unit_ownership_apt_ids(
-            actor=actor, scope=scope, policy_engine=self._policy_engine, as_of=now
+        ownership_apt_ids = (
+            frozenset(a.id for a in scope.visible_apartments if a.id is not None)
+            if scope.effective_role == "org_admin"
+            else resolve_unit_ownership_apt_ids(
+                actor=actor, scope=scope, policy_engine=self._policy_engine, as_of=now
+            )
         )
 
         ui_prefs, user_locale_input = resolve_user_locale_inputs(actor=actor, user=user)
@@ -319,8 +323,11 @@ class UnitsPresenter:
         if apt.id not in scope.visible_apartment_ids:
             raise SiloAccessDeniedError("Target not found.")
 
-        has_unit_ownership = apt.id in resolve_unit_ownership_apt_ids(
-            actor=actor, scope=scope, policy_engine=self._policy_engine, as_of=now, target_apartment=apt
+        has_unit_ownership = scope.effective_role == "org_admin" or (
+            apt.id
+            in resolve_unit_ownership_apt_ids(
+                actor=actor, scope=scope, policy_engine=self._policy_engine, as_of=now, target_apartment=apt
+            )
         )
         _, user_locale_input = resolve_user_locale_inputs(actor=actor, user=user)
         effective_config = resolve_building_effective_config(
@@ -347,9 +354,6 @@ class UnitsPresenter:
             "sqm": apt.sqm,
             "unit_mode": apt.unit_mode,
             "occupant_count": apt.occupant_count,
-            "general_mills": apt.general_mills,
-            "heating_mills": apt.heating_mills,
-            "elevator_mills": apt.elevator_mills,
             "property_identifiers": prop_ids,
             "active_role": actor.active_role,
             "effective_role": scope.effective_role,

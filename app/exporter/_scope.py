@@ -199,7 +199,6 @@ def sanitize_bundle_for_export(bundle: WorkbookBundle) -> WorkbookBundle:
             replace(
                 a,
                 property_identifiers=sanitize_identifiers_dict(a.property_identifiers),
-                utility_meters=sanitize_identifiers_dict(a.utility_meters),
             )
             for a in bundle.apartments
         ),

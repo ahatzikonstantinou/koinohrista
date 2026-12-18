@@ -1,15 +1,15 @@
 """FastAPI v2 Authentication & Magic-Link Session Router.
 
-Provides cookie-backed password login/logout and zero-token-leakage magic-link
+Provides cookie-backed password login/logout, zero-token-leakage magic-link
 consumption (``GET /m/{token}`` -> ``HttpOnly; SameSite=Strict`` cookie +
-``303 See Other`` redirect to the target portal with ``Referrer-Policy: no-referrer``).
+``303 See Other`` redirect to the target portal with ``Referrer-Policy: no-referrer``),
+and onboarding routes mounted from ``app.routers._auth_onboarding``.
 """
 
 from __future__ import annotations
 
-import os
-from datetime import datetime, timezone
-from typing import Annotated, Any
+from datetime import datetime
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import RedirectResponse
@@ -22,21 +22,28 @@ from app.iam.interfaces import (
     ActorContext,
     AuthenticationError,
     BaseAuthProvider,
+    InvalidCredentialsError,
+    InvalidTokenError,
     IssuedSession,
 )
-from app.presenters.context import ShellType, ShellUrl, resolve_shell_for_role
+from app.presenters.context import resolve_shell_for_role
+from app.routers._auth_onboarding import (
+    _NO_STORE_HEADERS,
+    LoginResponse,
+    _apply_no_store_headers,
+    _clear_session_cookie,
+    _extract_client_ip,
+    _extract_user_agent,
+    _seconds_until,
+    _set_session_cookie,
+    build_login_response_from_session,
+    onboarding_router,
+)
 
 router = APIRouter(tags=["auth-v2"])
+router.include_router(onboarding_router)
 
-_TRUE_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
-_FALSE_ENV_VALUES = frozenset({"0", "false", "no", "off"})
-_PROD_ENV_VALUES = frozenset({"prod", "production"})
 _ACTIVE_SHELL_URLS = frozenset({"/", "/portal/tenant"})
-_NO_STORE_HEADERS = {
-    "Cache-Control": "no-store, no-cache, must-revalidate",
-    "Pragma": "no-cache",
-    "Referrer-Policy": "no-referrer",
-}
 
 
 class LoginRequest(BaseModel):
@@ -73,22 +80,6 @@ class LoginRequest(BaseModel):
         return cleaned or None
 
 
-class LoginResponse(BaseModel):
-    """Non-secret session summary returned after successful login."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    authenticated: bool = True
-    session_uuid: str
-    expires_at: datetime
-    organization_uuid: str
-    user_uuid: str | None = None
-    active_role: str
-    shell_type: ShellType
-    shell_url: ShellUrl
-    user_locale_pack: dict[str, Any] = Field(default_factory=dict)
-
-
 class LogoutResponse(BaseModel):
     """Result returned by ``POST /api/v2/auth/logout``."""
 
@@ -98,72 +89,29 @@ class LogoutResponse(BaseModel):
     session_revoked: bool = False
 
 
-def _is_secure_cookie_request(request: Request) -> bool:
-    """Return True when cookies must carry the ``Secure`` attribute (HTTPS or prod)."""
-    explicit = os.getenv("KOINOHRISTA_COOKIE_SECURE")
-    if explicit is not None:
-        normalized = explicit.strip().lower()
-        if normalized in _TRUE_ENV_VALUES:
-            return True
-        if normalized in _FALSE_ENV_VALUES:
-            return False
+class SwitchOrganizationRequest(BaseModel):
+    """Target organization payload for ``POST /api/v2/auth/switch-organization``."""
 
-    if request.url.scheme.lower() == "https":
-        return True
+    model_config = ConfigDict(extra="forbid")
 
-    forwarded_proto = request.headers.get("x-forwarded-proto", "")
-    first_proto = forwarded_proto.split(",")[0].strip().lower()
-    if first_proto == "https":
-        return True
+    organization_uuid: str = Field(..., min_length=1, max_length=64)
 
-    env_name = (
-        os.getenv("KOINOHRISTA_ENV")
-        or os.getenv("APP_ENV")
-        or os.getenv("ENV")
-        or ""
-    ).strip().lower()
-    return env_name in _PROD_ENV_VALUES
+    @field_validator("organization_uuid")
+    @classmethod
+    def _validate_organization_uuid(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Organization UUID must not be empty.")
+        return cleaned
 
 
-def _set_session_cookie(
-    response: Response,
-    request: Request,
-    raw_token: str,
-    *,
-    max_age: int | None = None,
-) -> None:
-    response.set_cookie(
-        key=SESSION_COOKIE_NAME,
-        value=raw_token,
-        max_age=max_age,
-        path="/",
-        httponly=True,
-        samesite="strict",
-        secure=_is_secure_cookie_request(request),
-    )
+class SwitchOrganizationResponse(BaseModel):
+    """Authenticated organization and role selected after a session switch."""
 
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
-def _clear_session_cookie(response: Response, request: Request) -> None:
-    response.delete_cookie(
-        key=SESSION_COOKIE_NAME,
-        path="/",
-        httponly=True,
-        samesite="strict",
-        secure=_is_secure_cookie_request(request),
-    )
-
-
-def _apply_no_store_headers(response: Response) -> None:
-    for header_name, header_value in _NO_STORE_HEADERS.items():
-        response.headers[header_name] = header_value
-
-
-def _seconds_until(expires_at: datetime | None) -> int | None:
-    if expires_at is None:
-        return None
-    normalized = expires_at if expires_at.tzinfo is not None else expires_at.replace(tzinfo=timezone.utc)
-    delta = int((normalized.astimezone(timezone.utc) - datetime.now(timezone.utc)).total_seconds())
-    return max(1, delta)
+    organization_uuid: str
+    active_role: str
 
 
 def _magic_link_max_age(actor: ActorContext) -> int | None:
@@ -177,19 +125,6 @@ def _magic_link_max_age(actor: ActorContext) -> int | None:
             return _seconds_until(datetime.fromisoformat(raw_expires))
         except ValueError:
             return None
-    return None
-
-
-def _extract_client_ip(request: Request) -> str | None:
-    if request.client is not None and request.client.host:
-        return request.client.host[:45]
-    return None
-
-
-def _extract_user_agent(request: Request) -> str | None:
-    user_agent = request.headers.get("user-agent")
-    if user_agent:
-        return user_agent[:500]
     return None
 
 
@@ -262,29 +197,7 @@ def login_with_password(
         ) from exc
 
     db.commit()
-    _set_session_cookie(
-        response,
-        request,
-        issued.raw_token,
-        max_age=_seconds_until(issued.expires_at),
-    )
-    _apply_no_store_headers(response)
-
-    shell_type, shell_url = resolve_shell_for_role(
-        issued.actor.active_role,
-        magic_link_scope=issued.actor.magic_link_scope,
-    )
-    return LoginResponse(
-        authenticated=True,
-        session_uuid=issued.session_uuid,
-        expires_at=issued.expires_at,
-        organization_uuid=issued.actor.organization_uuid,
-        user_uuid=issued.actor.user_uuid,
-        active_role=issued.actor.active_role,
-        shell_type=shell_type,
-        shell_url=shell_url,
-        user_locale_pack=dict(issued.actor.user_locale_pack),
-    )
+    return build_login_response_from_session(issued=issued, request=request, response=response)
 
 
 @router.post("/api/v2/auth/logout", response_model=LogoutResponse)
@@ -306,6 +219,64 @@ def logout_session(
     _clear_session_cookie(response, request)
     _apply_no_store_headers(response)
     return LogoutResponse(logged_out=True, session_revoked=session_revoked)
+
+
+@router.post(
+    "/api/v2/auth/switch-organization",
+    response_model=SwitchOrganizationResponse,
+)
+def switch_organization(
+    payload: SwitchOrganizationRequest,
+    request: Request,
+    response: Response,
+    db: Annotated[Session, Depends(get_db)],
+    auth_provider: Annotated[BaseAuthProvider, Depends(get_auth_provider)],
+) -> SwitchOrganizationResponse:
+    """Switch the current stateful session to a granted active organization."""
+    raw_token = request.cookies.get(SESSION_COOKIE_NAME)
+    if not raw_token or not raw_token.strip():
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired authentication credentials.",
+            headers={"WWW-Authenticate": "Bearer", **_NO_STORE_HEADERS},
+        )
+
+    try:
+        actor = auth_provider.resolve_session(raw_token, touch_last_seen=False)
+    except AuthenticationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired authentication credentials.",
+            headers={"WWW-Authenticate": "Bearer", **_NO_STORE_HEADERS},
+        ) from exc
+
+    if actor.is_magic_link or actor.session_uuid is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired authentication credentials.",
+            headers={"WWW-Authenticate": "Bearer", **_NO_STORE_HEADERS},
+        )
+
+    try:
+        switched = auth_provider.switch_session_organization(
+            actor.session_uuid,
+            payload.organization_uuid,
+            organization_uuid=actor.organization_uuid,
+        )
+    except (InvalidCredentialsError, InvalidTokenError) as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Organization unavailable.",
+            headers=_NO_STORE_HEADERS,
+        ) from exc
+
+    db.commit()
+    _apply_no_store_headers(response)
+    return SwitchOrganizationResponse(
+        organization_uuid=switched.organization_uuid,
+        active_role=switched.active_role,
+    )
 
 
 @router.get("/m/{token}")

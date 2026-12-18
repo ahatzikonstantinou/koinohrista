@@ -343,6 +343,22 @@ koinohrista/
 
 ---
 
+### 7.6 Onboarding, User/Role Lifecycle, Custom PDF Templates & Subscription Guard (`Φάση 5F-1 & 5F-2`)
+
+1. **Alembic `0005` (`org_admin`, `is_platform_admin`, `document_templates`, Subscriptions):**
+   - Προσθήκη `'org_admin'` στο `iam_user_roles.role` (και στο `SiloPolicyEngine`), `is_platform_admin` στο `iam_users`, πεδία συνδρομής/χάριτος στο `iam_organizations` (`subscription_status`, `trial_ends_at`, `grace_ends_at`, `current_period_ends_at`, `max_buildings`, `max_units`, `billing_customer_id`) και νέο πίνακα `document_templates` (`receipt`/`notice`, `organization|building|owner` cascade).
+2. **Self-Hosted vs SaaS (`SubscriptionPolicyGuard` & `ENABLE_SELF_REGISTRATION`):**
+   - `DEPLOYMENT_MODE=self_hosted|saas` (default `self_hosted` για RPi4: `SubscriptionPolicyGuard` no-op, `ENABLE_SELF_REGISTRATION=false` -> HTTP `404`).
+   - Σε `saas`: `expired|suspended` -> HTTP `402` σε writes/OCR με διατήρηση Read-Only & Export `.xlsx`. Το `grant-grace-period` εκτελείται από `is_platform_admin` ή CLI (`python -m app.cli grant-grace`) με `IamAuditLog`.
+3. **First-Run Setup, Invite-to-Claim & Magic Link Lifecycle:**
+   - **First-Run (`iam_users == 0`):** Web `/setup` (`setup.html`) + `POST /api/v2/auth/first-run-setup` (auto-login, default Dual-Role `building_admin + unit_owner`, μόνιμο `404` μόλις υπάρξει χρήστης) + CLI `python -m app.cli create-admin`.
+   - **User Lifecycle:** `org_admin` CRUD, GDPR ανωνυμοποίηση (`deleted_<uuid>@anonymized.local`, διατήρηση append-only `iam_audit_logs`), **Invite-to-Claim** (`/claim` + `POST /api/v2/auth/claim-invite`), **Magic Link Upgrade** (`POST /api/v2/auth/upgrade-magic-link` χωρίς απώλεια ιστορικού), auto-revocation magic links στη λήξη μίσθωσης/ρόλου & **1-click Rotate** στην καρτέλα χρήστη (zero plaintext tokens στη ΒΔ).
+4. **2FA TOTP, Dual-Role Combined Receipt Preview & Server-Side IBAN Step-Up:**
+   - Pure-Python SVG QR (`_qr_svg.py`) για 2FA TOTP, `TemplateService` με 1-σέλιδη συνδυασμένη Απόδειξη (`Μέρος Α: Ενοίκιο + Μέρος Β: Κοινόχρηστα`) & server-side `totp_code`/`current_password` step-up στο `data_io.py`.
+   - **Frontend (5F-2):** `setup.html`/`claim.html`, `GET /` -> `303 /setup` όταν `iam_users == 0`, `import_export.js`, `settings.js` (+ 3 tab modules: Profile/2FA, IBAN/Templates/Dual-Role Preview, IAM Users/Invites/Magic Links με copy-paste box & `[Νέο Link / Επανέκδοση]`), `tenant_portal.js` upgrade CTA, `data-guide-id` εκτός `<dialog>` & συγχρονισμένα `el.json`/`en.json`.
+
+---
+
 ## 8. Σταδιακό Πλάνο Υλοποίησης για τον AI Coding Agent (2 Κύματα — βλ. `docs/V2_TRANSITION_ROADMAP.md`)
 
 Η μετάβαση εκτελείται σε **2 Κύματα** για ταχύτερη παράδοση λειτουργικού MVP που αντικαθιστά το Excel:

@@ -26,6 +26,7 @@ from app.iam.dependencies import (
 )
 from app.iam.interfaces import ActorContext, SiloAccessDeniedError
 from app.iam.policy_engine import AccessMode, DataSilo, PolicyDecision, SiloPolicyEngine
+from app.iam.subscription_guard import SubscriptionPolicyGuard, SubscriptionRequiredError
 from app.importer import (
     PREVIEW_TOKEN_TTL_SECONDS,
     CanonicalExcelAdapter,
@@ -59,9 +60,11 @@ from app.routers._data_io_helpers import (
     StagedPreviewStore,
     commit_result_to_response,
     importer_http_exception,
+    is_iban_step_up_warning,
     parse_mapping_overrides_json,
     parse_sections_param,
     preview_to_response,
+    resolve_commit_step_up,
     resolve_export_scope_for_actor,
     resolve_theme_param,
 )
@@ -179,7 +182,6 @@ def import_preview(
     building_uuid: str | None = Form(default=None),
     default_building_address: str | None = Form(default=None),
     mapping_overrides: str | None = Form(default=None),
-    step_up_2fa_verified: bool = Form(default=False),
 ) -> ImportPreviewResponse:
     """Parse an uploaded `.xlsx`/`.ods`/`.xls` file (10MB guard) and return a 10-min TTL Dry-Run Preview."""
     eff_mode = (request.query_params.get("mode") or mode).strip().lower()
@@ -190,8 +192,6 @@ def import_preview(
     eff_bld_uuid = request.query_params.get("building_uuid") or building_uuid
     eff_default_addr = request.query_params.get("default_building_address") or default_building_address
     eff_overrides_raw = request.query_params.get("mapping_overrides") or mapping_overrides
-    qp_2fa = request.query_params.get("step_up_2fa_verified")
-    eff_2fa = qp_2fa.strip().lower() in {"1", "true", "yes"} if qp_2fa is not None else step_up_2fa_verified
 
     try:
         overrides_dict = parse_mapping_overrides_json(eff_overrides_raw)
@@ -203,9 +203,9 @@ def import_preview(
         scope = ImportScope(
             import_strategy=eff_strategy,
             target_building_uuid=eff_bld_uuid,
-            step_up_2fa_verified=eff_2fa,
+            step_up_2fa_verified=False,
         )
-        authorize_import_actor(actor, scope, iam_repo=iam_repo, building_repo=building_repo, now=now)
+        auth_ctx = authorize_import_actor(actor, scope, iam_repo=iam_repo, building_repo=building_repo, now=now)
         raw_wb = read_spreadsheet(file.file, filename=file.filename or "workbook.xlsx")
         if eff_mode == "standard":
             parsed = CanonicalExcelAdapter().parse_workbook(raw_wb)
@@ -245,8 +245,17 @@ def import_preview(
         ),
         now=now,
     )
-    response = preview_to_response(preview)
-    response.can_commit = preview.can_commit and not parse_has_errors
+    iban_change_detected = any(is_iban_step_up_warning(w) for w in preview.warnings)
+    requires_totp = iban_change_detected and bool(auth_ctx.user.totp_secret_enc)
+    has_non_step_up_errors = any(
+        w.severity == "error" and not is_iban_step_up_warning(w) for w in preview.warnings
+    )
+    response = preview_to_response(
+        preview,
+        iban_change_detected=iban_change_detected,
+        requires_totp=requires_totp,
+    )
+    response.can_commit = (not has_non_step_up_errors) and (not parse_has_errors)
     return response
 
 
@@ -266,28 +275,32 @@ def import_commit(
     import_strategy: Literal["append_upsert", "replace_scope"] = Query(default="append_upsert"),
     building_uuid: str | None = Query(default=None),
     default_building_address: str | None = Query(default=None),
-    step_up_2fa_verified: bool = Query(default=False),
+    totp_code: str | None = Query(default=None, max_length=16),
+    current_password: str | None = Query(default=None, max_length=256),
 ) -> ImportCommitResponse:
-    """Commit a dry-run previewed workbook in 1 atomic DB transaction with Silo & state-hash checks."""
+    """Commit a dry-run previewed workbook in 1 atomic DB transaction with Silo, subscription & IBAN step-up checks."""
     eff_token = payload.preview_token if payload is not None else (preview_token or "")
     eff_mode = payload.mode if payload is not None else mode
     eff_strategy = payload.import_strategy if payload is not None else import_strategy
     eff_bld_uuid = payload.building_uuid if payload is not None else building_uuid
     eff_default_addr = payload.default_building_address if payload is not None else default_building_address
     eff_overrides = payload.mapping_overrides if payload is not None else None
-    eff_2fa = payload.step_up_2fa_verified if payload is not None else step_up_2fa_verified
+    eff_totp = payload.totp_code if (payload is not None and payload.totp_code is not None) else totp_code
+    eff_pwd = payload.current_password if (payload is not None and payload.current_password is not None) else current_password
 
     if not eff_token.strip():
         raise HTTPException(status_code=400, detail="Απαιτείται έγκυρο preview_token.")
 
     now = datetime.now(timezone.utc)
     try:
-        scope = ImportScope(
+        initial_scope = ImportScope(
             import_strategy=eff_strategy,
             target_building_uuid=eff_bld_uuid,
-            step_up_2fa_verified=eff_2fa,
+            step_up_2fa_verified=False,
         )
-        authorize_import_actor(actor, scope, iam_repo=iam_repo, building_repo=building_repo, now=now)
+        auth_ctx = authorize_import_actor(actor, initial_scope, iam_repo=iam_repo, building_repo=building_repo, now=now)
+        SubscriptionPolicyGuard().check_write_access(auth_ctx.org, as_of=now)
+
         staged = staged_store.get(eff_token, now=now)
         if staged is None:
             raise PreviewTokenError("Μη έγκυρο, ληγμένο ή ήδη χρησιμοποιημένο preview_token.")
@@ -316,16 +329,28 @@ def import_commit(
                 detail="; ".join(err_msgs) if err_msgs else "Το αρχείο περιέχει σφάλματα ανάλυσης.",
             )
 
+        commit_scope = resolve_commit_step_up(
+            bundle,
+            auth_ctx,
+            initial_scope,
+            building_repo=building_repo,
+            crypto_service=crypto,
+            totp_code=eff_totp,
+            current_password=eff_pwd,
+            now=now,
+        )
         service = WorkbookImportService(db, crypto_service=crypto, preview_store=preview_store)
         result = service.commit(
             bundle,
             actor,
-            scope=scope,
+            scope=commit_scope,
             preview_token=eff_token,
             mode=eff_mode,
             ip_address=request.client.host if request.client else None,
             as_of=now,
         )
+    except SubscriptionRequiredError as exc:
+        raise HTTPException(status_code=status.HTTP_402_PAYMENT_REQUIRED, detail=str(exc)) from exc
     except ImporterError as exc:
         raise importer_http_exception(exc) from exc
     except EngineError as exc:

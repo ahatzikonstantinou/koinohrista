@@ -119,7 +119,6 @@ class CountryPack:
     default_allocation_method: str
     allocation_methods: tuple[str, ...]
     property_identifiers: Mapping[str, Mapping[str, Any]]
-    utility_meters: Mapping[str, Mapping[str, Any]]
     insurance_rules: Mapping[str, Any]
     localization: Mapping[str, Any]
     raw_defaults: Mapping[str, Any]
@@ -153,7 +152,6 @@ class EffectiveConfig:
     default_allocation_method: str
     allocation_methods: tuple[str, ...]
     property_identifiers: Mapping[str, Mapping[str, Any]]
-    utility_meters: Mapping[str, Mapping[str, Any]]
     insurance_rules: Mapping[str, Any]
     localization: Mapping[str, Any]
     unit_mode: str = "long_term"
@@ -238,7 +236,6 @@ def _validate_pack_payload(data: dict[str, Any], expected_code: str) -> CountryP
         "modules",
         "defaults",
         "property_identifiers",
-        "utility_meters",
         "insurance_rules",
     )
     missing = [key for key in required_top_keys if key not in data]
@@ -279,7 +276,7 @@ def _validate_pack_payload(data: dict[str, Any], expected_code: str) -> CountryP
     if not isinstance(raw_modules, Mapping):
         raise CountryPackValidationError("'modules' must be an object")
 
-    for section_name in ("property_identifiers", "utility_meters", "insurance_rules"):
+    for section_name in ("property_identifiers", "insurance_rules"):
         if not isinstance(data[section_name], Mapping):
             raise CountryPackValidationError(f"'{section_name}' must be an object")
 
@@ -318,7 +315,6 @@ def _validate_pack_payload(data: dict[str, Any], expected_code: str) -> CountryP
         default_allocation_method=default_alloc,
         allocation_methods=alloc_methods,
         property_identifiers=_freeze_value(data["property_identifiers"]),
-        utility_meters=_freeze_value(data["utility_meters"]),
         insurance_rules=_freeze_value(insurance_rules),
         localization=_freeze_value(data.get("localization") or {}),
         raw_defaults=_freeze_value(defaults),
@@ -477,7 +473,6 @@ class CountryRegistry:
             default_allocation_method=default_allocation_method,
             allocation_methods=pack.allocation_methods,
             property_identifiers=pack.property_identifiers,
-            utility_meters=pack.utility_meters,
             insurance_rules=pack.insurance_rules,
             localization=pack.localization,
             unit_mode=unit_mode,

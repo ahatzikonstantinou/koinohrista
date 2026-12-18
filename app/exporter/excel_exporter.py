@@ -132,11 +132,10 @@ class ExcelExporter:
                 apartment_rows.append(
                     ApartmentRow(
                         building_address=b_key, name=apt.name, floor=apt.floor, sqm=apt.sqm,
-                        general_mills=apt.general_mills, heating_mills=apt.heating_mills,
-                        elevator_mills=apt.elevator_mills, unit_mode=apt.unit_mode,
+                        unit_mode=apt.unit_mode,
                         occupant_count=apt.occupant_count, str_night_cap=apt.str_night_cap,
                         str_license_number=apt.str_license_number, ical_import_url=apt.ical_import_url,
-                        property_identifiers=apt.property_identifiers, utility_meters=apt.utility_meters,
+                        property_identifiers=apt.property_identifiers,
                         is_active=apt.is_active, public_uuid=apt.public_uuid,
                     )
                 )

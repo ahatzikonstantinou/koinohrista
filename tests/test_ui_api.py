@@ -11,6 +11,8 @@ from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
 from app.domain.building import (
+    AllocationProfileRecord,
+    AllocationProfileShareRecord,
     ApartmentRecord,
     BuildingRecord,
     LeasePayerRecord,
@@ -79,8 +81,6 @@ def _seed_ui_world(db_session: Session, default_org, second_org) -> dict:
             name="Α1",
             floor="1ος",
             sqm=Decimal("75.00"),
-            general_mills=Decimal("500.00"),
-            heating_mills=Decimal("500.00"),
         )
     )
     apt2 = b_repo.create_apartment(
@@ -90,8 +90,21 @@ def _seed_ui_world(db_session: Session, default_org, second_org) -> dict:
             name="Α2",
             floor="2ος",
             sqm=Decimal("75.00"),
-            general_mills=Decimal("500.00"),
-            heating_mills=Decimal("500.00"),
+        )
+    )
+    assert apt1.id is not None and apt2.id is not None
+    heating_profile = b_repo.create_allocation_profile(
+        AllocationProfileRecord(
+            organization_id=org1_id,
+            building_id=b1.id,
+            name="Θέρμανση",
+            code="heating",
+            allocation_method="per_mill",
+            is_default=True,
+            shares=(
+                AllocationProfileShareRecord(apartment_id=apt1.id, share_value=Decimal("500.0000")),
+                AllocationProfileShareRecord(apartment_id=apt2.id, share_value=Decimal("500.0000")),
+            ),
         )
     )
     b2_apts = [
@@ -101,7 +114,6 @@ def _seed_ui_world(db_session: Session, default_org, second_org) -> dict:
                 building_id=b2.id,
                 name=f"Β{i}",
                 floor=f"{i}ος",
-                general_mills=Decimal("200.00"),
             )
         )
         for i in range(1, 6)
@@ -111,7 +123,6 @@ def _seed_ui_world(db_session: Session, default_org, second_org) -> dict:
             organization_id=org2_id,
             building_id=b_other.id,
             name="Ξ1",
-            general_mills=Decimal("1000.00"),
         )
     )
     assert apt1.id is not None and apt2.id is not None and apt_other.id is not None
@@ -331,6 +342,7 @@ def _seed_ui_world(db_session: Session, default_org, second_org) -> dict:
         "b_other": b_other,
         "apt1": apt1,
         "apt2": apt2,
+        "heating_profile": heating_profile,
         "b2_apts": b2_apts,
         "apt_other": apt_other,
         "lease1": lease1,
@@ -390,7 +402,8 @@ def test_ui_context_zero_dead_ui_and_zero_enumeration(
     assert body_b1["shell_type"] == "main_workspace"
     assert body_b1["has_oil_tank"] is True
     assert "heating_oil" in body_b1["enabled_modules"]
-    assert any(item["id"] == "heating_oil" for item in body_b1["navigation_items"])
+    assert any(item["id"] == "building" for item in body_b1["navigation_items"])
+    assert all(item["id"] != "heating_oil" for item in body_b1["navigation_items"])
     assert body_b1["density"] == "bento_cards"
     assert body_b1["apartment_count"] == 2
 
@@ -827,6 +840,7 @@ def test_ui_heating_oil_what_if_endpoint_bidirectional_and_400_guard(
         "/api/v2/ui/heating-oil/what-if",
         json={
             "building_uuid": world["b1"].public_uuid,
+            "allocation_profile_uuid": world["heating_profile"].public_uuid,
             "year": 2026,
             "month": 3,
             "liters": "500.00",
@@ -849,6 +863,7 @@ def test_ui_heating_oil_what_if_endpoint_bidirectional_and_400_guard(
         "/api/v2/ui/heating-oil/what-if",
         json={
             "building_uuid": world["b1"].public_uuid,
+            "allocation_profile_uuid": world["heating_profile"].public_uuid,
             "year": 2026,
             "month": 3,
             "liters": "500.00",

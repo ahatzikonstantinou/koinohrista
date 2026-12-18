@@ -83,7 +83,7 @@ async function decodeImageSource(file) {
       el.onerror = () => reject(new Error(t("ingestion.error_canvas_failed")));
       el.src = objectUrl;
     });
-    return { source: img, width: img.naturalWidth || img.width, height: img.naturalHeight || img.height, release: () => {} };
+    return { source: img, width: img.naturalWidth || img.width, height: img.naturalHeight || img.height, release: () => { } };
   } finally {
     urlApi.revokeObjectURL?.(objectUrl);
   }
@@ -179,6 +179,7 @@ function quotaOutToBadgeVm(quotaOut, prevQuota) {
 export async function mount({ root, store, navigate, openReviewDrawer }) {
   let unmounted = false;
   let activeController = null;
+  let activeTab = "upload";
   let currentCtx = null;
   let pendingJobs = [];
   let supplyAccounts = [];
@@ -262,9 +263,9 @@ export async function mount({ root, store, navigate, openReviewDrawer }) {
         }
         uploadStatusText = prepared.wasResized
           ? t("ingestion.upload_resized_note", {
-              before: formatByteSize(prepared.originalSize),
-              after: formatByteSize(prepared.finalSize),
-            })
+            before: formatByteSize(prepared.originalSize),
+            after: formatByteSize(prepared.finalSize),
+          })
           : "";
         showToast(t("ingestion.upload_success"), { variant: "success" });
         await loadData({ keepUploadStatus: true });
@@ -349,7 +350,42 @@ export async function mount({ root, store, navigate, openReviewDrawer }) {
       onDelete: (acc, btn) => handleDeleteSupplyAccount(acc, btn, () => loadData()),
     });
 
-    setChildren(mainHost, [toolbar, uploadCard, pendingSection, supplySection]);
+    const tabSpecs = [
+      { id: "upload", label: t("ingestion.upload_title") },
+      { id: "pending", label: `${t("ingestion.pending_title")} (${pendingJobs.length})` },
+      { id: "supplies", label: `${t("ingestion.supply_title")} (${supplyAccounts.length})` },
+    ];
+    if (!tabSpecs.some((tb) => tb.id === activeTab)) {
+      activeTab = "upload";
+    }
+    const tabBar = createEl(
+      "div",
+      { className: "density-toggle", role: "tablist", "data-guide-id": "ingestion-tabs" },
+      tabSpecs.map((tb) => {
+        const isSelected = tb.id === activeTab;
+        return createEl("button", {
+          type: "button",
+          role: "tab",
+          "aria-selected": String(isSelected),
+          "aria-pressed": String(isSelected),
+          text: tb.label,
+          onClick: () => {
+            if (activeTab === tb.id) return;
+            activeTab = tb.id;
+            renderView();
+          },
+        });
+      }),
+    );
+
+    const activePanel =
+      activeTab === "pending"
+        ? pendingSection
+        : activeTab === "supplies"
+          ? supplySection
+          : uploadCard;
+
+    setChildren(mainHost, [toolbar, tabBar, activePanel]);
   }
 
   function renderError(err) {

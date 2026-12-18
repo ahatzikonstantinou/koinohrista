@@ -119,8 +119,6 @@ def _build_full_scenario(db_session: Session, org_id: int, org_uuid: str):
             organization_id=org_id,
             building_id=building.id,
             name="Α1",
-            general_mills=Decimal("400.0000"),
-            heating_mills=Decimal("400.0000"),
         )
     )
     apt2 = b_repo.create_apartment(
@@ -128,8 +126,6 @@ def _build_full_scenario(db_session: Session, org_id: int, org_uuid: str):
             organization_id=org_id,
             building_id=building.id,
             name="Β1",
-            general_mills=Decimal("400.0000"),
-            heating_mills=Decimal("400.0000"),
         )
     )
     apt3 = b_repo.create_apartment(
@@ -137,8 +133,6 @@ def _build_full_scenario(db_session: Session, org_id: int, org_uuid: str):
             organization_id=org_id,
             building_id=building.id,
             name="Γ1",
-            general_mills=Decimal("200.0000"),
-            heating_mills=Decimal("200.0000"),
         )
     )
     assert apt1.id is not None and apt2.id is not None and apt3.id is not None

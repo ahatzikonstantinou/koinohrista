@@ -10,6 +10,7 @@ import hmac
 from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Any
+from uuid import UUID
 
 from argon2 import PasswordHasher
 
@@ -33,6 +34,7 @@ from app.iam._auth_helpers import (
     generate_raw_token,
     hash_token,
     resolve_optional_org_id,
+    select_organization_switch_role,
     utcnow,
 )
 from app.iam.break_glass import DEFAULT_EMERGENCY_GRACE_DAYS, BreakGlassService
@@ -310,6 +312,113 @@ class LocalBuiltInAuthProvider:
         return ActorContext(
             user_uuid=user.public_uuid,
             organization_uuid=org.public_uuid,
+            active_role=updated_session.active_role,
+            user_locale_pack=build_user_locale_pack(user),
+            is_magic_link=False,
+            magic_link_scope=None,
+            session_uuid=updated_session.public_uuid,
+        )
+
+    def switch_session_organization(
+        self,
+        session_uuid: str,
+        target_organization_uuid: str,
+        *,
+        organization_uuid: str | None = None,
+        as_of: datetime | None = None,
+    ) -> ActorContext:
+        """Move an active non-magic-link session to a granted target organization."""
+        if not isinstance(session_uuid, str) or not session_uuid.strip():
+            raise InvalidTokenError("Missing session identifier.")
+        stripped_session_uuid = session_uuid.strip()
+
+        ok, current_org_id = resolve_optional_org_id(self._repo, organization_uuid)
+        if not ok:
+            raise InvalidTokenError("Session not found.")
+
+        if self._repo.get_magic_link_by_uuid(
+            stripped_session_uuid,
+            organization_id=current_org_id,
+        ) is not None:
+            raise InvalidTokenError("Magic-link actors cannot switch organizations.")
+
+        session = self._repo.get_session_by_uuid(
+            stripped_session_uuid,
+            organization_id=current_org_id,
+        )
+        if session is None:
+            raise InvalidTokenError("Session not found.")
+        if session.revoked_at is not None:
+            raise InvalidTokenError("Session has been revoked.")
+
+        now = ensure_utc(as_of or utcnow())
+        if ensure_utc(session.expires_at) <= now:
+            raise InvalidTokenError("Session has expired.")
+
+        current_org = self._repo.get_organization_by_id(session.organization_id)
+        if current_org is None or current_org.id is None or not current_org.is_active:
+            raise InvalidTokenError("Organization is inactive.")
+
+        try:
+            target_uuid = target_organization_uuid.strip()
+            UUID(target_uuid)
+        except (AttributeError, ValueError) as exc:
+            raise InvalidCredentialsError("Target organization is unavailable.") from exc
+        target_org = self._repo.get_organization_by_uuid(target_uuid)
+        if target_org is None or target_org.id is None or not target_org.is_active:
+            raise InvalidCredentialsError("Target organization is unavailable.")
+
+        user = self._repo.get_user_by_id(session.user_id)
+        if user is None or user.id is None or not user.is_active:
+            raise InvalidTokenError("User account is inactive.")
+
+        target_roles = self._repo.list_active_user_roles(
+            user.id,
+            organization_id=target_org.id,
+            as_of=now,
+        )
+        selected_role = select_organization_switch_role(
+            (role.role for role in target_roles),
+            session.active_role,
+        )
+        if selected_role is None:
+            raise InvalidCredentialsError("User has no active role in target organization.")
+
+        updated_session = self._repo.update_session_organization_and_role(
+            session.public_uuid,
+            target_org.id,
+            selected_role,
+            organization_id=current_org.id,
+            at=now,
+        )
+        if updated_session is None:
+            raise InvalidTokenError("Session not found.")
+
+        self._repo.touch_user_last_active(user.id, at=now)
+        self._repo.append_audit_log(
+            IamAuditLogRecord(
+                organization_id=target_org.id,
+                actor_user_id=user.id,
+                actor_magic_link_id=None,
+                ip_address=session.ip_address,
+                action="session_organization_switched",
+                entity_type="session",
+                entity_uuid=updated_session.public_uuid,
+                old_value_json={
+                    "organization_uuid": current_org.public_uuid,
+                    "active_role": session.active_role,
+                },
+                new_value_json={
+                    "organization_uuid": target_org.public_uuid,
+                    "active_role": updated_session.active_role,
+                },
+                created_at=now,
+            )
+        )
+
+        return ActorContext(
+            user_uuid=user.public_uuid,
+            organization_uuid=target_org.public_uuid,
             active_role=updated_session.active_role,
             user_locale_pack=build_user_locale_pack(user),
             is_magic_link=False,

@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="el" dir="ltr" data-theme="light" data-accent="warm" data-font-scale="100">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#C2410C">
+  <meta name="referrer" content="no-referrer">
+  <title data-i18n="onboarding.claim_title"></title>
+  <link rel="icon" type="image/svg+xml" href="/static/icons/app-icon.svg">
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/base.css">
+</head>
+<body data-shell="claim">
+  <main class="card stack" data-guide-id="claim-card">
+    <img src="/static/icons/app-icon.svg" alt="" width="48" height="48">
+    <h1 data-i18n="onboarding.claim_title"></h1>
+    <p class="text-secondary" data-i18n="onboarding.claim_subtitle"></p>
+
+    <div id="claim-error" class="alert alert-danger" role="alert" hidden></div>
+
+    <form id="claim-form" class="stack" novalidate data-guide-id="claim-form">
+      <div class="field">
+        <label for="claim-language" data-i18n="onboarding.language_label"></label>
+        <select id="claim-language">
+          <option value="el">Ελληνικά</option>
+          <option value="en">English</option>
+        </select>
+      </div>
+      <div id="claim-token-field" class="field" hidden>
+        <label for="claim-token" data-i18n="onboarding.claim_token_label"></label>
+        <input id="claim-token" name="token" type="text" maxlength="512" autocomplete="off" autocapitalize="off" spellcheck="false">
+      </div>
+      <div class="field">
+        <label for="claim-password" data-i18n="onboarding.claim_new_password"></label>
+        <input id="claim-password" name="password" type="password" minlength="8" maxlength="1024" required autocomplete="new-password">
+        <span class="field-hint" data-i18n="onboarding.password_hint"></span>
+      </div>
+      <div class="field">
+        <label for="claim-password-confirm" data-i18n="onboarding.claim_confirm_password"></label>
+        <input id="claim-password-confirm" type="password" minlength="8" maxlength="1024" required autocomplete="new-password">
+      </div>
+      <button id="claim-submit" type="submit" class="btn btn-primary btn-block" data-i18n="onboarding.claim_submit"></button>
+    </form>
+  </main>
+  <script type="module" src="/static/js/claim.js"></script>
+</body>
+</html>

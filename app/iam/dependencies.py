@@ -29,6 +29,7 @@ from app.repositories.building_repo import SQLAlchemyBuildingRepository
 from app.repositories.iam_interfaces import IAMRepositoryPort
 from app.repositories.iam_repo import SQLAlchemyIAMRepository
 from app.repositories.interfaces import BuildingRepositoryPort
+from app.services.platform_org_service import PlatformOrgService
 
 SESSION_COOKIE_NAME = "koinohrista_session"
 MAGIC_LINK_HEADER_NAME = "X-Magic-Link-Token"
@@ -64,6 +65,14 @@ def get_silo_policy_engine(
 ) -> SiloPolicyEngine:
     """Provide a request-scoped ``SiloPolicyEngine`` backed by repository ports."""
     return SiloPolicyEngine(iam_repo, building_repo)
+
+
+def get_platform_org_service(
+    iam_repo: Annotated[IAMRepositoryPort, Depends(get_iam_repository)],
+    building_repo: Annotated[BuildingRepositoryPort, Depends(get_building_repository)],
+) -> PlatformOrgService:
+    """Provide a request-scoped pure platform organization service."""
+    return PlatformOrgService(iam_repo, building_repo)
 
 
 def _unauthorized(detail: str) -> HTTPException:

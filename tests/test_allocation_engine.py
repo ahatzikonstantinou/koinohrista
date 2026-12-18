@@ -48,8 +48,6 @@ def _evdoxou_26_apartments() -> list[ApartmentRecord]:
             organization_id=1,
             building_id=1,
             name=name,
-            general_mills=Decimal(gen),
-            heating_mills=Decimal(heat),
             sqm=Decimal(sqm),
             occupant_count=occ_cnt,
         )
@@ -235,6 +233,16 @@ def test_allocate_evdoxou_26_general_with_two_closed_apartments() -> None:
         code="general",
         allocation_method="per_mill",
         closed_unit_owner_pct=Decimal("30.0000"),
+        shares=tuple(
+            AllocationProfileShareRecord(
+                apartment_id=apt_id,
+                share_value=Decimal(share),
+            )
+            for apt_id, share in enumerate(
+                ("8", "4.50", "4.50", "9", "9", "9", "9", "11", "11", "18", "7"),
+                start=1,
+            )
+        ),
     )
 
     # S_closed = 9 + 11 = 20%, S_open = 80%
@@ -285,6 +293,16 @@ def test_allocate_evdoxou_26_heating_with_zero_mill_and_closed_apartments() -> N
         code="heating",
         allocation_method="per_mill",
         closed_unit_owner_pct=Decimal("30.0000"),
+        shares=tuple(
+            AllocationProfileShareRecord(
+                apartment_id=apt_id,
+                share_value=Decimal(share),
+            )
+            for apt_id, share in enumerate(
+                ("10", "0", "0", "14", "14", "14", "14", "17", "17", "0", "0"),
+                start=1,
+            )
+        ),
     )
 
     # P_closed = 14 + 17 = 31%, P_open = 69%
@@ -345,11 +363,21 @@ def test_allocate_profile_explicit_shares_and_custom_closed_pct() -> None:
 
 def test_allocate_all_closed_units_no_division_by_zero() -> None:
     apts = [
-        ApartmentRecord(id=1, organization_id=1, building_id=1, name="A", general_mills=Decimal("40")),
-        ApartmentRecord(id=2, organization_id=1, building_id=1, name="B", general_mills=Decimal("60")),
+        ApartmentRecord(id=1, organization_id=1, building_id=1, name="A"),
+        ApartmentRecord(id=2, organization_id=1, building_id=1, name="B"),
     ]
     occ = resolve_apartment_occupancy(apts, [], year=2025, month=5)
-    res = allocate_expense(Decimal("100.00"), apts, occ)
+    profile = AllocationProfileRecord(
+        id=1,
+        organization_id=1,
+        building_id=1,
+        name="Closed",
+        shares=(
+            AllocationProfileShareRecord(apartment_id=1, share_value=Decimal("40")),
+            AllocationProfileShareRecord(apartment_id=2, share_value=Decimal("60")),
+        ),
+    )
+    res = allocate_expense(Decimal("100.00"), apts, occ, profile=profile)
     by_apt = res.by_apartment()
 
     assert res.closed_unit_rule_applied is False
@@ -425,27 +453,37 @@ def test_allocate_per_occupant_per_sqm_per_sqft_and_equal() -> None:
 
 def test_allocate_credit_and_zero_amount() -> None:
     apts = [
-        ApartmentRecord(id=1, organization_id=1, building_id=1, name="A", general_mills=Decimal("50")),
-        ApartmentRecord(id=2, organization_id=1, building_id=1, name="B", general_mills=Decimal("50")),
+        ApartmentRecord(id=1, organization_id=1, building_id=1, name="A"),
+        ApartmentRecord(id=2, organization_id=1, building_id=1, name="B"),
     ]
     leases = [
         LeaseRecord(id=1, organization_id=1, apartment_id=1, tenant_name="T1", start_date=date(2025, 1, 1)),
         LeaseRecord(id=2, organization_id=1, apartment_id=2, tenant_name="T2", start_date=date(2025, 1, 1)),
     ]
     occ = resolve_apartment_occupancy(apts, leases, year=2025, month=5)
+    profile = AllocationProfileRecord(
+        id=1,
+        organization_id=1,
+        building_id=1,
+        name="50/50",
+        shares=(
+            AllocationProfileShareRecord(apartment_id=1, share_value=Decimal("50")),
+            AllocationProfileShareRecord(apartment_id=2, share_value=Decimal("50")),
+        ),
+    )
 
-    r_neg = allocate_expense(Decimal("-10.01"), apts, occ)
+    r_neg = allocate_expense(Decimal("-10.01"), apts, occ, profile=profile)
     assert r_neg.total_allocated == Decimal("-10.01")
     assert r_neg.by_apartment()[1].tenant_charge == Decimal("-5.01")
     assert r_neg.by_apartment()[2].tenant_charge == Decimal("-5.00")
 
-    r_zero = allocate_expense(Decimal("0.00"), apts, occ)
+    r_zero = allocate_expense(Decimal("0.00"), apts, occ, profile=profile)
     assert r_zero.total_allocated == Decimal("0.00")
     assert all(line.total_charge == Decimal("0.00") for line in r_zero.lines)
 
 
 def test_allocate_expense_validation_errors() -> None:
-    apt = ApartmentRecord(id=1, organization_id=1, building_id=1, name="A", general_mills=Decimal("100"))
+    apt = ApartmentRecord(id=1, organization_id=1, building_id=1, name="A")
     occ = resolve_apartment_occupancy([apt], [], year=2025, month=5)
 
     with pytest.raises(EngineValidationError):
@@ -460,11 +498,29 @@ def test_allocate_expense_validation_errors() -> None:
     with pytest.raises(EngineValidationError):
         allocate_expense(Decimal("100"), [apt], occ, closed_unit_owner_pct=Decimal("120"))
 
+    with pytest.raises(EngineValidationError, match="explicit allocation profile"):
+        allocate_expense(Decimal("100"), [apt], occ, allocation_method="per_mill")
+
     empty_custom = AllocationProfileRecord(
         id=1, organization_id=1, building_id=1, name="Empty", code="custom", shares=()
     )
     with pytest.raises(EngineValidationError):
         allocate_expense(Decimal("100"), [apt], occ, profile=empty_custom)
+
+    missing_share = AllocationProfileRecord(
+        id=2,
+        organization_id=1,
+        building_id=1,
+        name="Missing apartment",
+        shares=(
+            AllocationProfileShareRecord(
+                apartment_id=2,
+                share_value=Decimal("100"),
+            ),
+        ),
+    )
+    with pytest.raises(EngineValidationError, match="missing a share for active apartment 1"):
+        allocate_expense(Decimal("100"), [apt], occ, profile=missing_share)
 
 
 # ---------------------------------------------------------------------------

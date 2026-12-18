@@ -1,4 +1,4 @@
-"""Tests for Static Mount, HTML Shells, PORTAL_SHELLS Registry & PWA Manifests."""
+﻿"""Tests for Static Mount, HTML Shells, PORTAL_SHELLS Registry & PWA Manifests."""
 
 from __future__ import annotations
 
@@ -7,6 +7,9 @@ from pathlib import Path
 from fastapi import APIRouter, FastAPI, HTTPException
 from fastapi.testclient import TestClient
 import pytest
+from sqlalchemy.orm import Session
+
+from app.db.models import IamUser
 
 import app.routers.pages as pages_mod
 from app.routers.pages import (
@@ -23,7 +26,58 @@ def _assert_security_headers(headers) -> None:
     assert headers.get("x-content-type-options") == "nosniff"
 
 
-def test_main_workspace_html_route_and_headers(client: TestClient) -> None:
+@pytest.fixture()
+def seeded_users(db_session: Session) -> None:
+    """Ensure at least one user exists so First-Run Setup is no longer required."""
+    db_session.add(IamUser(email="seed@example.com"))
+    db_session.commit()
+
+
+def test_root_redirects_to_setup_when_no_users(client: TestClient) -> None:
+    resp = client.get("/", follow_redirects=False)
+    assert resp.status_code == 303
+    assert resp.headers["location"] == "/setup"
+    _assert_security_headers(resp.headers)
+    assert "no-store" in resp.headers.get("cache-control", "")
+
+
+def test_root_serves_index_when_users_exist(client: TestClient, seeded_users: None) -> None:
+    resp = client.get("/", follow_redirects=False)
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/html")
+
+
+def test_setup_served_on_empty_db(client: TestClient) -> None:
+    resp = client.get("/setup")
+    assert resp.status_code == 200
+    _assert_security_headers(resp.headers)
+
+
+def test_setup_404_when_users_exist_and_self_registration_disabled(
+    client: TestClient, seeded_users: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ENABLE_SELF_REGISTRATION", "false")
+    resp = client.get("/setup")
+    assert resp.status_code == 404
+    _assert_security_headers(resp.headers)
+
+
+def test_setup_200_when_users_exist_and_self_registration_enabled(
+    client: TestClient, seeded_users: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ENABLE_SELF_REGISTRATION", "true")
+    resp = client.get("/setup")
+    assert resp.status_code == 200
+    _assert_security_headers(resp.headers)
+
+
+def test_claim_served(client: TestClient) -> None:
+    resp = client.get("/claim")
+    assert resp.status_code == 200
+    _assert_security_headers(resp.headers)
+
+
+def test_main_workspace_html_route_and_headers(client: TestClient, seeded_users: None) -> None:
     resp = client.get("/")
     assert resp.status_code == 200
     assert resp.headers["content-type"].startswith("text/html")
@@ -160,7 +214,9 @@ def test_portal_shells_registry_extensibility_and_disk_html_serving(
         _assert_security_headers(manifest_resp.headers)
 
 
-def test_main_workspace_shell_html_and_module_contracts(client: TestClient) -> None:
+def test_main_workspace_shell_html_and_module_contracts(
+    client: TestClient, seeded_users: None
+) -> None:
     import json
     import re
 
@@ -210,7 +266,6 @@ def test_main_workspace_shell_html_and_module_contracts(client: TestClient) -> N
         "ctx.shell_url",
         "./views/${resolvedId}.js",
         "guideToggleRequested",
-        "quickPaymentRequested",
     ):
         assert token in js_text, f"Missing {token!r} in main_shell.js"
     assert "patchUiPreferences" in controls_text
@@ -218,7 +273,8 @@ def test_main_workspace_shell_html_and_module_contracts(client: TestClient) -> N
     for view_path in (
         "/static/js/views/dashboard.js",
         "/static/js/views/units.js",
-        "/static/js/views/heating_oil.js",
+        "/static/js/views/building.js",
+        "/static/js/views/leases.js",
         "/static/js/views/_heating_oil_renderers.js",
         "/static/js/views/_units_renderers.js",
         "/static/js/views/_unit_drawer.js",

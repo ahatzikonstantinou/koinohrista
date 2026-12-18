@@ -13,9 +13,25 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.database import SessionLocal, init_database
+from app.iam.interfaces import SiloAccessDeniedError
+from app.iam.subscription_guard import SubscriptionRequiredError
 from app.logging_config import setup_logging
 from app.plugins.ocr import create_ocr_provider
-from app.routers import auth_router, data_io_router, ingestion_router, pages_router, ui_router
+from app.routers import (
+    auth_router,
+    buildings_router,
+    common_charges_router,
+    data_io_router,
+    expenses_router,
+    iam_admin_router,
+    ingestion_router,
+    leases_router,
+    pages_router,
+    payments_router,
+    reports_router,
+    settings_router,
+    ui_router,
+)
 from app.services.supply_account_service import DuePollingRunReport, run_due_connector_polls
 
 logger = setup_logging()
@@ -136,8 +152,16 @@ app.mount(
     name="static",
 )
 app.include_router(auth_router)
+app.include_router(buildings_router)
+app.include_router(common_charges_router)
 app.include_router(data_io_router)
+app.include_router(expenses_router)
+app.include_router(iam_admin_router)
 app.include_router(ingestion_router)
+app.include_router(leases_router)
+app.include_router(payments_router)
+app.include_router(reports_router)
+app.include_router(settings_router)
 app.include_router(ui_router)
 app.include_router(pages_router)
 
@@ -183,6 +207,16 @@ async def structured_request_logger(request: Request, call_next):
     )
     response.headers["X-Request-ID"] = request_id
     return response
+
+
+@app.exception_handler(SubscriptionRequiredError)
+async def subscription_required_handler(request: Request, exc: SubscriptionRequiredError):
+    return JSONResponse(status_code=402, content={"detail": str(exc)})
+
+
+@app.exception_handler(SiloAccessDeniedError)
+async def silo_access_denied_handler(request: Request, exc: SiloAccessDeniedError):
+    return JSONResponse(status_code=404, content={"detail": "Not found"})
 
 
 @app.exception_handler(Exception)

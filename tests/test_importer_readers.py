@@ -16,6 +16,7 @@ import xlrd
 from odf.opendocument import OpenDocumentSpreadsheet
 from odf.table import Table, TableCell, TableRow
 from odf.text import P
+from app.importer.smart_adapter import SmartHeuristicAdapter
 
 from app.importer import (
     CANONICAL_SHEETS,
@@ -144,10 +145,9 @@ def test_canonical_schema_constants_and_frozen_dataclasses() -> None:
     now = datetime(2026, 12, 12, 8, 0, tzinfo=timezone.utc)
 
     b = BuildingRow(name="Ευδόξου 26", address="Ευδόξου 26", city="Αθήνα")
-    a1 = ApartmentRow(building_address="Ευδόξου 26", name="1ος εξωτερικό", general_mills=Decimal("9.0"))
+    a1 = ApartmentRow(building_address="Ευδόξου 26", name="1ος εξωτερικό", sqm=Decimal("72.50"))
     a2 = ApartmentRow(building_address="Ευδόξου 26", name="1ος εσωτερικό")
     assert a1.property_identifiers is not a2.property_identifiers
-    assert a1.utility_meters is not a2.utility_meters
 
     o = OwnerRow(building_address="Ευδόξου 26", apartment_name="1ος εξωτερικό", owner_name="Χατζηκωνσταντίνου Αχιλλέας")
     s = AllocationShareRow(building_address="Ευδόξου 26", profile_name="Φυσικό Αέριο", apartment_name="4ος", share_value=Decimal("60"))
@@ -189,6 +189,41 @@ def test_canonical_schema_constants_and_frozen_dataclasses() -> None:
         b.name = "Modified"  # type: ignore[misc]
     with pytest.raises(FrozenInstanceError):
         prev1.can_commit = False  # type: ignore[misc]
+
+
+def test_smart_import_does_not_map_apartment_mills_to_units() -> None:
+    xlsx_bytes = _build_xlsx_bytes(
+        {
+            "Διαμερίσματα": [
+                ["Κτήριο", "Διαμέρισμα", "Τετραγωνικά", "Χιλιοστά γενικά"],
+                ["Ευδόξου 26", "1ος εξωτερικό", 72.5, 100],
+            ],
+            "Προφίλ Κατανομής": [
+                ["Κτήριο", "Όνομα προφίλ", "Διαμέρισμα", "Μερίδιο"],
+                ["Ευδόξου 26", "Γενικά", "1ος εξωτερικό", 100],
+            ],
+        }
+    )
+
+    preview = SmartHeuristicAdapter().preview_file(
+        xlsx_bytes,
+        filename="profiles.xlsx",
+        default_building_address="Ευδόξου 26",
+    )
+
+    apartment_preview = next(
+        sheet for sheet in preview.sheet_previews if sheet.target_entity == "apartments_owners"
+    )
+    apartment_targets = {
+        mapping.target_field
+        for mapping in apartment_preview.column_mappings
+        if not mapping.is_ignored and mapping.target_field is not None
+    }
+    assert "general_mills" not in apartment_targets
+    assert "heating_mills" not in apartment_targets
+    assert "elevator_mills" not in apartment_targets
+    assert len(preview.bundle.allocation_shares) == 1
+    assert preview.bundle.allocation_shares[0].share_value == Decimal("100")
 
 
 def test_cell_error_and_decimal_date_bool_parsers() -> None:

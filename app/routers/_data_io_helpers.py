@@ -14,11 +14,15 @@ from pydantic import BaseModel, Field
 from app.exporter import ExportScope, resolve_theme
 from app.iam.interfaces import ActorContext, SiloAccessDeniedError
 from app.iam.policy_engine import AccessMode, DataSilo, PolicyTarget, SiloPolicyEngine
-from app.importer import ZERO_ENUMERATION_ERROR_MSG, ImportAuthorizationError, ImporterError
+from app.importer import ZERO_ENUMERATION_ERROR_MSG, ImportAuthorizationError, ImporterError, ImportScope
+from app.importer._service_guards import AuthorizedImportContext, validate_bundle_silo_and_iban
 from app.importer.readers import RawWorkbook
 from app.importer.schema import ImportCommitResult, ImportPreview, ImportWarning, WorkbookBundle
 from app.repositories.iam_interfaces import IAMRepositoryPort
 from app.repositories.interfaces import BuildingRepositoryPort
+from app.iam._auth_helpers import Argon2PasswordService
+from app.iam.crypto import FieldCryptoService
+from app.iam.step_up import StepUpCryptoError, StepUpRequiredError, verify_step_up_auth
 
 
 class ImportWarningOut(BaseModel):
@@ -63,6 +67,8 @@ class ImportPreviewResponse(BaseModel):
     counts: dict[str, int] = Field(default_factory=dict)
     warnings: list[ImportWarningOut] = Field(default_factory=list)
     sheet_previews: list[SheetMappingPreviewOut] = Field(default_factory=list)
+    iban_change_detected: bool = False
+    requires_totp: bool = False
 
 
 class ImportCommitRequest(BaseModel):
@@ -72,7 +78,8 @@ class ImportCommitRequest(BaseModel):
     building_uuid: str | None = None
     default_building_address: str | None = None
     mapping_overrides: dict[str, Any] | None = None
-    step_up_2fa_verified: bool = False
+    totp_code: str | None = Field(default=None, max_length=16)
+    current_password: str | None = Field(default=None, max_length=256)
 
 
 class ImportCommitResponse(BaseModel):
@@ -114,7 +121,12 @@ def _warnings_out(warnings: tuple[ImportWarning, ...]) -> list[ImportWarningOut]
     ]
 
 
-def preview_to_response(preview: ImportPreview) -> ImportPreviewResponse:
+def preview_to_response(
+    preview: ImportPreview,
+    *,
+    iban_change_detected: bool = False,
+    requires_totp: bool = False,
+) -> ImportPreviewResponse:
     """Serialize `ImportPreview` dataclass into `ImportPreviewResponse`."""
     return ImportPreviewResponse(
         preview_token=preview.preview_token,
@@ -151,6 +163,8 @@ def preview_to_response(preview: ImportPreview) -> ImportPreviewResponse:
             )
             for sp in preview.sheet_previews
         ],
+        iban_change_detected=iban_change_detected,
+        requires_totp=requires_totp,
     )
 
 
@@ -225,6 +239,53 @@ class StagedPreviewStore:
     def _prune_locked(self, now: datetime) -> None:
         for tok in [t for t, item in self._entries.items() if now > item.expires_at]:
             self._entries.pop(tok, None)
+
+
+def is_iban_step_up_warning(warning: ImportWarning) -> bool:
+    """Return True when a warning flags an IBAN change awaiting server-side 2FA/password step-up."""
+    return warning.code == "iban_step_up_required" and "2FA step-up" in warning.message
+
+
+def resolve_commit_step_up(
+    bundle: WorkbookBundle,
+    auth_ctx: AuthorizedImportContext,
+    initial_scope: ImportScope,
+    *,
+    building_repo: BuildingRepositoryPort,
+    crypto_service: FieldCryptoService | None,
+    totp_code: str | None,
+    current_password: str | None,
+    now: datetime,
+) -> ImportScope:
+    """Enforce server-side 2FA/password verification only when the bundle changes an IBAN."""
+    guard_warnings = validate_bundle_silo_and_iban(
+        bundle, auth_ctx, initial_scope, building_repo=building_repo, crypto_service=crypto_service
+    )
+    if not any(is_iban_step_up_warning(w) for w in guard_warnings):
+        return initial_scope
+    if auth_ctx.user.totp_secret_enc and crypto_service is None:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Απαιτείται ενεργή υπηρεσία κρυπτογράφησης (FieldCryptoService) για επαλήθευση 2FA.",
+        )
+    try:
+        verify_step_up_auth(
+            auth_ctx.user,
+            crypto_service=crypto_service,
+            password_service=Argon2PasswordService(),
+            totp_code=totp_code,
+            current_password=current_password,
+            now=now,
+        )
+    except StepUpRequiredError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except StepUpCryptoError as exc:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)) from exc
+    return ImportScope(
+        import_strategy=initial_scope.import_strategy,
+        target_building_uuid=initial_scope.target_building_uuid,
+        step_up_2fa_verified=True,
+    )
 
 
 def importer_http_exception(exc: ImporterError) -> HTTPException:
@@ -340,7 +401,12 @@ def resolve_export_scope_for_actor(
     if not active_roles and role != "emergency_delegate":
         raise SiloAccessDeniedError("Target not found.")
 
-    if role == "building_admin" and any(r.scope_type == "organization" for r in active_roles):
+    is_org_level_admin = (
+        role == "org_admin" and any(r.scope_type == "organization" for r in active_roles)
+    ) or (
+        role == "building_admin" and any(r.scope_type == "organization" for r in active_roles)
+    )
+    if is_org_level_admin:
         if lease_uuid is not None:
             policy.evaluate(actor, DataSilo.TENANCY_SILO, target, AccessMode.READ)
         elif apartment_uuid is not None:

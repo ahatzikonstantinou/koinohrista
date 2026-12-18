@@ -10,6 +10,7 @@ import { formatLocalizedMonth, getLanguage, onLanguageChange, t } from "../core/
 import { createEl, renderSkeleton, setChildren, showToast } from "../core/ui_primitives.js";
 import { formatCurrency } from "../utils.js";
 import { createQuickPaymentController } from "./_quick_payment_dialog.js";
+import { createApartmentCrudDialog } from "./_unit_crud_modals.js";
 import { createUnitDrawerController } from "./_unit_drawer.js";
 import { buildUnitBentoCard, buildUnitsCompactGrid } from "./_units_renderers.js";
 
@@ -20,14 +21,18 @@ const PENDING_UNIT_DRAWER_KEY = "koinohrista.v2.pending_unit_drawer";
 function consumeSessionKey(key, parseJson = false) {
   try {
     const raw = globalThis.sessionStorage?.getItem(key);
-    if (!raw) {
-      return null;
-    }
+    if (!raw) return null;
     globalThis.sessionStorage.removeItem(key);
     return parseJson ? JSON.parse(raw) : raw;
   } catch {
     return null;
   }
+}
+
+function canCreateApartmentForData(data) {
+  if (!data || data.is_magic_link) return false;
+  const role = data.effective_role || data.active_role;
+  return (data.visible_silos || []).includes("BUILDING_SILO") && !["field_staff", "accountant", "agent", "tenant", "co_tenant", "magic_link"].includes(role);
 }
 
 /**
@@ -59,14 +64,36 @@ export async function mount({ root, store }) {
     },
   });
 
+  const apartmentCrudCtrl = createApartmentCrudDialog({
+    hostContainer: dialogHost,
+    onSaved: ({ deleted } = {}) => {
+      if (deleted) {
+        drawerCtrl.close();
+      }
+      loadUnits();
+      drawerCtrl.refreshIfOpen();
+    },
+  });
+
   const drawerCtrl = createUnitDrawerController({
     hostContainer: dialogHost,
     store,
-    onRecordPayment: (prefill) => {
-      // Close Top-Layer drawer first so the 8s Undo Toast stays visible above canvas.
-      drawerCtrl.close();
-      quickPaymentCtrl.open(prefill);
+    onRecordPayment: (prefill, triggerBtn) => {
+      quickPaymentCtrl.open(prefill, triggerBtn);
     },
+    onEditApartment: (card, perms, triggerBtn) => {
+      apartmentCrudCtrl.openEdit(
+        {
+          buildingUuid: card.building_uuid,
+          countryCode: card.country_code || "GR",
+          apartment: card,
+          canEditBuildingFields: perms.canEditBuildingFields,
+          canEditOwnershipFields: perms.canEditOwnershipFields,
+        },
+        triggerBtn,
+      );
+    },
+    onUnitsChanged: () => loadUnits(),
   });
 
   const rendererActions = {
@@ -111,14 +138,26 @@ export async function mount({ root, store }) {
     });
   }
 
+  function makeAddApartmentButton(data, primary = false) {
+    return createEl("button", {
+      type: "button",
+      className: primary ? "btn btn-primary" : "btn btn-secondary",
+      text: t("unit_crud.add_apartment"),
+      onClick: (ev) =>
+        apartmentCrudCtrl.openCreate({ buildingUuid: data.building_uuid, countryCode: data.country_code || "GR" }, ev.currentTarget),
+    });
+  }
+
   function renderContentInto(host, items, data, activeDensity, lang) {
     if (data.apartment_count === 0) {
-      setChildren(host, [
-        createEl("section", { className: "card stack empty-state-card" }, [
-          createEl("h2", { text: t("units.empty_title") }),
-          createEl("p", { className: "text-secondary", text: t("units.empty_desc") }),
-        ]),
-      ]);
+      const emptyChildren = [
+        createEl("h2", { text: t("units.empty_title") }),
+        createEl("p", { className: "text-secondary", text: t("units.empty_desc") }),
+        canCreateApartmentForData(data)
+          ? createEl("div", { className: "cluster", style: { justifyContent: "center" } }, [makeAddApartmentButton(data, true)])
+          : null,
+      ].filter(Boolean);
+      setChildren(host, [createEl("section", { className: "card stack empty-state-card" }, emptyChildren)]);
       return;
     }
     if (items.length === 0) {
@@ -182,17 +221,21 @@ export async function mount({ root, store }) {
     const hasWritableUnit = (data.items || []).some((it) => !it.is_read_only && it.show_financials);
     const periodLabel = `${formatLocalizedMonth(data.month, lang)} ${data.year}`;
 
-    const headerActions = hasWritableUnit
-      ? [
-          createEl("button", {
-            type: "button",
-            className: "btn btn-primary",
-            "data-guide-id": "units-quick-payment-btn",
-            text: t("actions.record_payment"),
-            onClick: (ev) => quickPaymentCtrl.open({}, ev.currentTarget),
-          }),
-        ]
-      : [];
+    const headerActions = [];
+    if (canCreateApartmentForData(data)) {
+      headerActions.push(makeAddApartmentButton(data, false));
+    }
+    if (hasWritableUnit) {
+      headerActions.push(
+        createEl("button", {
+          type: "button",
+          className: "btn btn-primary",
+          "data-guide-id": "units-quick-payment-btn",
+          text: t("actions.record_payment"),
+          onClick: (ev) => quickPaymentCtrl.open({}, ev.currentTarget),
+        }),
+      );
+    }
 
     const searchInput = createEl("input", {
       type: "search",
@@ -388,6 +431,7 @@ export async function mount({ root, store }) {
     unsubLanguage();
     globalThis.window?.removeEventListener("quickPaymentRequested", onQuickPaymentRequested);
     drawerCtrl.destroy();
+    apartmentCrudCtrl.destroy();
     quickPaymentCtrl.destroy();
   };
 }

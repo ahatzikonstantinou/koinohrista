@@ -154,13 +154,38 @@
     data-i18n-aria="nav.mobile_nav_aria"
   ></nav>
 
+  <div
+    id="mobile-more-popover"
+    class="mobile-more-popover"
+    popover="auto"
+    role="dialog"
+    aria-labelledby="mobile-more-popover-title"
+  >
+    <h2 id="mobile-more-popover-title" data-i18n="nav.more"></h2>
+    <nav id="mobile-more-nav" class="mobile-more-nav" data-i18n-aria="nav.mobile_more_nav_aria"></nav>
+  </div>
+
+  <div
+    id="fab-action-popover"
+    class="fab-action-popover"
+    popover="auto"
+    role="dialog"
+    aria-labelledby="fab-action-popover-title"
+  >
+    <h2 id="fab-action-popover-title" data-i18n="topbar.action_menu_title"></h2>
+    <nav id="fab-action-menu" class="fab-action-menu"></nav>
+  </div>
+
   <button
     type="button"
     id="fab-quick-action"
     class="fab-quick-action"
-    data-guide-id="quick-payment-fab"
-    data-i18n-aria="topbar.open_quick_payment"
-    data-i18n-title="topbar.open_quick_payment"
+    popovertarget="fab-action-popover"
+    data-guide-id="quick-action-fab"
+    data-i18n-aria="topbar.open_action_menu"
+    data-i18n-title="topbar.open_action_menu"
+    aria-haspopup="dialog"
+    aria-controls="fab-action-popover"
     hidden
   >+</button>
 

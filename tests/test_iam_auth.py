@@ -20,7 +20,75 @@ from app.iam import (
     InvalidTokenError,
     LocalBuiltInAuthProvider,
 )
+from app.iam._auth_helpers import TEST_ARGON2_MEMORY_COST, TEST_ARGON2_PARALLELISM, TEST_ARGON2_TIME_COST, Argon2PasswordService
+from app.iam.crypto import FieldCryptoService
+from app.iam.step_up import (
+    StepUpRequiredError,
+    verify_step_up_auth,
+)
 from app.repositories import SQLAlchemyIAMRepository
+
+
+def test_password_step_up_does_not_load_crypto(monkeypatch: pytest.MonkeyPatch) -> None:
+    passwords = Argon2PasswordService(
+        time_cost=TEST_ARGON2_TIME_COST,
+        memory_cost=TEST_ARGON2_MEMORY_COST,
+        parallelism=TEST_ARGON2_PARALLELISM,
+    )
+    password_hash = passwords.hash_password("CorrectPass!1")
+    user = IamUserRecord(email="step-up@example.com", password_hash=password_hash)
+
+    def fail_crypto_load() -> FieldCryptoService:
+        raise AssertionError("crypto must not be loaded for password-only step-up")
+
+    monkeypatch.setattr("app.iam.step_up.get_field_crypto_service", fail_crypto_load)
+
+    verify_step_up_auth(
+        user,
+        crypto_service=None,
+        password_service=passwords,
+        totp_code=None,
+        current_password="CorrectPass!1",
+        now=datetime.now(timezone.utc),
+    )
+
+    with pytest.raises(StepUpRequiredError):
+        verify_step_up_auth(
+            user,
+            crypto_service=None,
+            password_service=passwords,
+            totp_code=None,
+            current_password="WrongPass!1",
+            now=datetime.now(timezone.utc),
+        )
+
+
+def test_missing_totp_code_does_not_load_crypto(monkeypatch: pytest.MonkeyPatch) -> None:
+    passwords = Argon2PasswordService(
+        time_cost=TEST_ARGON2_TIME_COST,
+        memory_cost=TEST_ARGON2_MEMORY_COST,
+        parallelism=TEST_ARGON2_PARALLELISM,
+    )
+    user = IamUserRecord(
+        email="totp-step-up@example.com",
+        password_hash=passwords.hash_password("CorrectPass!1"),
+        totp_secret_enc="encrypted-secret",
+    )
+
+    def fail_crypto_load() -> FieldCryptoService:
+        raise AssertionError("crypto must not be loaded before validating the TOTP code")
+
+    monkeypatch.setattr("app.iam.step_up.get_field_crypto_service", fail_crypto_load)
+
+    with pytest.raises(StepUpRequiredError, match="TOTP code is required"):
+        verify_step_up_auth(
+            user,
+            crypto_service=None,
+            password_service=passwords,
+            totp_code=None,
+            current_password="CorrectPass!1",
+            now=datetime.now(timezone.utc),
+        )
 
 
 def test_iam_package_has_zero_sqlalchemy_or_fastapi_dependencies() -> None:
@@ -693,4 +761,115 @@ def test_switch_session_role_lifecycle_and_guards(
             issued.session_uuid,
             "building_admin",
             as_of=t_switch + timedelta(minutes=2),
+        )
+
+
+def test_switch_session_organization_lifecycle_and_role_selection(
+    db_session: Session,
+    default_org: IamOrganization,
+    second_org: IamOrganization,
+) -> None:
+    repo = SQLAlchemyIAMRepository(db_session)
+    provider = LocalBuiltInAuthProvider.for_testing(repo, default_session_ttl_seconds=3600)
+
+    t0 = datetime(2026, 11, 1, 9, 0, tzinfo=timezone.utc)
+    user = repo.create_user(
+        IamUserRecord(
+            email="org-switch@example.com",
+            password_hash=provider.hash_password("OrgSwitch#2026"),
+        )
+    )
+    assert user.id is not None
+
+    repo.grant_user_role(
+        IamUserRoleRecord(
+            organization_id=default_org.id,
+            user_id=user.id,
+            scope_type="organization",
+            role="building_admin",
+        )
+    )
+    repo.grant_user_role(
+        IamUserRoleRecord(
+            organization_id=second_org.id,
+            user_id=user.id,
+            scope_type="organization",
+            role="building_admin",
+        )
+    )
+    repo.grant_user_role(
+        IamUserRoleRecord(
+            organization_id=second_org.id,
+            user_id=user.id,
+            scope_type="organization",
+            role="org_admin",
+        )
+    )
+    db_session.commit()
+
+    issued = provider.authenticate_with_password(
+        email="org-switch@example.com",
+        password="OrgSwitch#2026",
+        organization_uuid=default_org.public_uuid,
+        preferred_role="building_admin",
+        ip_address="10.0.0.5",
+        as_of=t0,
+    )
+    db_session.commit()
+
+    switched = provider.switch_session_organization(
+        issued.session_uuid,
+        second_org.public_uuid,
+        organization_uuid=default_org.public_uuid,
+        as_of=t0 + timedelta(minutes=5),
+    )
+    db_session.commit()
+
+    assert switched.organization_uuid == second_org.public_uuid
+    assert switched.active_role == "org_admin"
+    assert switched.session_uuid == issued.session_uuid
+    assert provider.resolve_session(
+        issued.raw_token,
+        as_of=t0 + timedelta(minutes=6),
+    ).organization_uuid == second_org.public_uuid
+
+    audit_entries = repo.list_audit_logs(
+        second_org.id,
+        entity_type="session",
+        entity_uuid=issued.session_uuid,
+        action="session_organization_switched",
+    )
+    assert len(audit_entries) == 1
+    assert audit_entries[0].old_value_json == {
+        "organization_uuid": default_org.public_uuid,
+        "active_role": "building_admin",
+    }
+    assert audit_entries[0].new_value_json == {
+        "organization_uuid": second_org.public_uuid,
+        "active_role": "org_admin",
+    }
+
+    provider.switch_session_role(
+        issued.session_uuid,
+        "building_admin",
+        organization_uuid=second_org.public_uuid,
+        as_of=t0 + timedelta(minutes=8),
+    )
+    db_session.commit()
+    switched_back = provider.switch_session_organization(
+        issued.session_uuid,
+        default_org.public_uuid,
+        organization_uuid=second_org.public_uuid,
+        as_of=t0 + timedelta(minutes=10),
+    )
+    db_session.commit()
+    assert switched_back.organization_uuid == default_org.public_uuid
+    assert switched_back.active_role == "building_admin"
+
+    with pytest.raises(InvalidCredentialsError):
+        provider.switch_session_organization(
+            issued.session_uuid,
+            "unknown-org",
+            organization_uuid=default_org.public_uuid,
+            as_of=t0 + timedelta(minutes=15),
         )
