@@ -10,8 +10,12 @@ from app.domain.building import (
     BuildingTaskRecord,
     LeasePayerRecord,
     LeaseRecord,
+    OilPurchaseAllocationRecord,
     OilPurchaseRecord,
     OilTankBalanceRecord,
+    OilTankSettlementPayerRecord,
+    OilTankSettlementRecord,
+    ReserveFundEntryRecord,
     UnitOwnerRecord,
 )
 from app.domain.iam import (
@@ -50,9 +54,18 @@ from app.domain.ingestion import (
 from app.domain.ledger import (
     CommonChargeAssessmentRecord,
     CommonChargeStatementRecord,
+    ExpenseAllocationRecord,
     ExpenseBillRecord,
     PaymentAllocationRecord,
     PaymentRecord,
+)
+from app.domain.rent import (
+    LeaseRentTermRecord,
+    RentChargeBeneficiaryRecord,
+    RentChargePayerRecord,
+    RentChargeRecord,
+    RentCorrectionRecord,
+    RentSettlementRecord,
 )
 
 __all__ = [
@@ -65,9 +78,14 @@ __all__ = [
     "LeasePayerRecord",
     "OilTankBalanceRecord",
     "OilPurchaseRecord",
+    "OilPurchaseAllocationRecord",
+    "OilTankSettlementRecord",
+    "OilTankSettlementPayerRecord",
+    "ReserveFundEntryRecord",
     "CommonChargeStatementRecord",
     "CommonChargeAssessmentRecord",
     "ExpenseBillRecord",
+    "ExpenseAllocationRecord",
     "PaymentRecord",
     "PaymentAllocationRecord",
     "DocumentTemplateRecord",
@@ -100,4 +118,10 @@ __all__ = [
     "SUPPLY_ACCOUNT_AUDIT_EVENTS",
     "default_ocr_monthly_limit",
     "BuildingTaskRecord",
+    "LeaseRentTermRecord",
+    "RentChargeRecord",
+    "RentChargePayerRecord",
+    "RentChargeBeneficiaryRecord",
+    "RentSettlementRecord",
+    "RentCorrectionRecord",
 ]

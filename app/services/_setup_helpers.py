@@ -9,8 +9,11 @@ import os
 import re
 import uuid
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
+from typing import TypedDict
 
+from app.countries import CountryPack, CountryPackError, CountryRegistry
+from app.countries.rental_policy import RentalPolicy
 from app.domain.iam import (
     IamOrganizationRecord,
     IamUserRecord,
@@ -75,6 +78,25 @@ class SetupConflictError(SetupError):
 
     http_status: int = 409
     error_key: str = "errors.setup_conflict"
+
+
+class PropertyJurisdiction(TypedDict):
+    property_country_code: str
+    property_subdivision: str | None
+    property_time_zone: str
+
+
+@dataclass(frozen=True, slots=True)
+class PropertySubdivisionOptions:
+    subdivision: str | None
+    time_zones: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class PropertyCountryOptions:
+    country_code: str
+    country_name: str
+    subdivisions: tuple[PropertySubdivisionOptions, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,6 +182,97 @@ def _validate_country(value: str, *, field_name: str) -> str:
     if not _COUNTRY_RE.match(cleaned):
         raise SetupValidationError(f"Invalid country code for {field_name}: {value!r}")
     return cleaned
+
+
+def _active_property_policies(pack: CountryPack, reference_date: date) -> list[RentalPolicy]:
+    return [
+        policy for policy in pack.rental_policies
+        if policy.locality is None
+        and policy.effective_from <= reference_date
+        and (policy.effective_to is None or reference_date < policy.effective_to)
+    ]
+
+
+def _property_subdivisions(active_policies: list[RentalPolicy]) -> list[str]:
+    return sorted({policy.subdivision for policy in active_policies if policy.subdivision is not None})
+
+
+def _property_time_zones(active_policies: list[RentalPolicy], subdivision: str | None) -> list[str]:
+    # A regional zone replaces the national zone for the same contract category.
+    zone_rules = {
+        policy.contract_category: policy.rent["time_zone"]
+        for scope in (None, subdivision)
+        for policy in active_policies
+        if policy.subdivision == scope and "time_zone" in policy.rent
+    }
+    zones = {rule.default for rule in zone_rules.values()}
+    for rule in zone_rules.values():
+        if "organization" in rule.override_at:
+            zones.update(rule.allowed)
+
+    return sorted(zones)
+
+
+def list_property_jurisdiction_options(reference_date: date) -> list[PropertyCountryOptions]:
+    """Expose installed, selectable combinations without returning policy details."""
+    countries: list[PropertyCountryOptions] = []
+    for country_code in CountryRegistry.list_available():
+        try:
+            pack = CountryRegistry.load(country_code)
+        except CountryPackError:
+            continue
+        active_policies = _active_property_policies(pack, reference_date)
+        subdivisions: list[PropertySubdivisionOptions] = []
+        for subdivision in _property_subdivisions(active_policies) or [None]:
+            zones = _property_time_zones(active_policies, subdivision)
+            if zones:
+                subdivisions.append(PropertySubdivisionOptions(subdivision, tuple(zones)))
+        if subdivisions:
+            countries.append(PropertyCountryOptions(pack.country_code, pack.country_name, tuple(subdivisions)))
+    return countries
+
+
+def _validate_property_jurisdiction(
+    country_code: str | None,
+    subdivision: str | None,
+    time_zone: str | None,
+    reference_date: date,
+) -> PropertyJurisdiction:
+    if country_code is None:
+        countries = CountryRegistry.list_available()
+        if len(countries) != 1:
+            raise SetupValidationError("Select a property country from the installed country packs.")
+        country_code = countries[0]
+    country_code = _validate_country(country_code, field_name="property_country_code")
+    try:
+        pack = CountryRegistry.load(country_code)
+    except CountryPackError as exc:
+        raise SetupValidationError(f"Property country {country_code} is unavailable: {exc}") from exc
+
+    active_policies = _active_property_policies(pack, reference_date)
+    subdivisions = _property_subdivisions(active_policies)
+    if subdivision is not None:
+        if not isinstance(subdivision, str) or subdivision.strip().upper() not in subdivisions:
+            raise SetupValidationError(f"Select a supported property subdivision for {country_code}.")
+        subdivision = subdivision.strip().upper()
+    elif len(subdivisions) > 1:
+        raise SetupValidationError(f"Select a property subdivision for {country_code}.")
+    elif subdivisions:
+        subdivision = subdivisions[0]
+
+    zones = _property_time_zones(active_policies, subdivision)
+    if not zones:
+        raise SetupValidationError(f"No active property time zone is configured for {subdivision or country_code}.")
+    if time_zone is None and len(zones) == 1:
+        time_zone = zones[0]
+    if not isinstance(time_zone, str) or time_zone.strip() not in zones:
+        raise SetupValidationError(f"Select a supported property time zone ({', '.join(zones)}).")
+
+    return {
+        "property_country_code": country_code,
+        "property_subdivision": subdivision,
+        "property_time_zone": time_zone.strip(),
+    }
 
 
 def _validate_currency(value: str) -> str:

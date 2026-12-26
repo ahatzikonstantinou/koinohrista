@@ -738,14 +738,14 @@ def test_confirm_1_to_n_split_discard_and_break_glass(
                     "amount_base": "100.00",
                     "billing_year": 2026,
                     "billing_month": 12,
-                    "include_in_monthly_sheet": True,
+                    "collection_mode": "common_charges",
                 },
                 {
                     "title": "Ιδιωτική Δαπάνη Α1",
                     "amount_base": "40.00",
                     "billing_year": 2026,
                     "billing_month": 12,
-                    "include_in_monthly_sheet": False,
+                    "collection_mode": "standalone",
                     "apartment_uuid": world["apt1"].public_uuid,
                 },
             ],
@@ -765,14 +765,14 @@ def test_confirm_1_to_n_split_discard_and_break_glass(
                     "amount_base": "100.00",
                     "billing_year": 2026,
                     "billing_month": 12,
-                    "include_in_monthly_sheet": True,
+                    "collection_mode": "common_charges",
                 },
                 {
                     "title": "Ξένο Διαμέρισμα",
                     "amount_base": "50.00",
                     "billing_year": 2026,
                     "billing_month": 12,
-                    "include_in_monthly_sheet": False,
+                    "collection_mode": "standalone",
                     "apartment_uuid": world["apt_b2"].public_uuid,
                 },
             ],
@@ -780,7 +780,7 @@ def test_confirm_1_to_n_split_discard_and_break_glass(
     )
     assert cross_split.status_code == 404
 
-    # 3. Valid 1-to-N Split (monthly_sheet + specific_bill) via Break-Glass emergency_delegate
+    # 3. Valid 1-to-N Split (common_charges + standalone) via Break-Glass emergency_delegate
     split_resp = client.post(
         f"/api/v2/ingestion/{job_id}/confirm",
         headers=_bearer(world["bg_admin_tok"]),
@@ -792,8 +792,9 @@ def test_confirm_1_to_n_split_discard_and_break_glass(
                     "amount_base": "100.00",
                     "billing_year": 2026,
                     "billing_month": 12,
-                    "category": "electricity",
-                    "include_in_monthly_sheet": True,
+                    "collection_mode": "common_charges",
+                    "silo": "building",
+                    "beneficiary_type": "building",
                     "allocation_profile_uuid": world["prof_b1"].public_uuid,
                     "payment_reference_code": "RF18 1234 5678 9012 3456 7890 1",
                 },
@@ -802,8 +803,9 @@ def test_confirm_1_to_n_split_discard_and_break_glass(
                     "amount_base": "50.00",
                     "billing_year": 2026,
                     "billing_month": 12,
-                    "category": "electricity",
-                    "include_in_monthly_sheet": False,
+                    "collection_mode": "standalone",
+                    "silo": "building",
+                    "beneficiary_type": "building",
                     "apartment_uuid": world["apt1"].public_uuid,
                 },
             ],
@@ -818,11 +820,15 @@ def test_confirm_1_to_n_split_discard_and_break_glass(
     assert s_json["job"]["has_staged_file"] is False
     assert len(s_json["created_bills"]) == 2
     assert s_json["created_bills"][0]["allocation_profile_uuid"] == world["prof_b1"].public_uuid
-    assert s_json["created_bills"][0]["include_in_monthly_sheet"] is True
-    assert s_json["created_bills"][0]["track_settlement"] is False
+    assert s_json["created_bills"][0]["collection_mode"] == "common_charges"
+    assert s_json["created_bills"][0]["status"] == "draft"
+    assert s_json["created_bills"][0]["silo"] == "building"
+    assert s_json["created_bills"][0]["beneficiary_type"] == "building"
     assert s_json["created_bills"][1]["apartment_uuid"] == world["apt1"].public_uuid
-    assert s_json["created_bills"][1]["include_in_monthly_sheet"] is False
-    assert s_json["created_bills"][1]["track_settlement"] is True
+    assert s_json["created_bills"][1]["collection_mode"] == "standalone"
+    assert s_json["created_bills"][1]["status"] == "draft"
+    assert s_json["created_bills"][1]["silo"] == "building"
+    assert s_json["created_bills"][1]["beneficiary_type"] == "building"
 
     # Confirming again -> 409 Conflict
     assert (

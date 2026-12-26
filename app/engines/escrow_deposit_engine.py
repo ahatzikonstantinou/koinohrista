@@ -14,14 +14,16 @@ Zero framework, database, repository, or IAM dependencies.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from decimal import Decimal
 from types import MappingProxyType
-from typing import Literal
+from typing import Literal, Protocol
 
 from app.engines._common import (
     EngineValidationError,
+    currency_minor_units,
+    money_calculation_context,
     quantize_money,
     to_decimal,
     zero_if_dust,
@@ -38,7 +40,7 @@ VALID_DEDUCTION_CATEGORIES: frozenset[str] = frozenset(
     {"unpaid_rent", "unpaid_utilities", "damages", "cleaning", "other"}
 )
 VALID_RESERVE_ENTRY_TYPES: frozenset[str] = frozenset(
-    {"contribution", "withdrawal", "replenishment"}
+    {"contribution", "withdrawal", "replenishment", "offset_recovery"}
 )
 VALID_RESERVE_PARTY_TYPES: frozenset[str] = frozenset({"building", "owner", "tenant"})
 
@@ -46,9 +48,16 @@ _ZERO_MONEY = Decimal("0.00")
 _HUNDRED = Decimal("100")
 
 
+def _non_negative(value: Decimal | int | str | float, field: str) -> Decimal:
+    amount = to_decimal(value, field_name=field)
+    if amount < 0:
+        raise EngineValidationError(f"{field} must be non-negative, got {amount}")
+    return amount
+
+
 @dataclass(frozen=True, slots=True)
 class LeaseDepositAccountRecord:
-    """Pure domain representation of a lease security-deposit escrow account."""
+    """Lease escrow account whose principal is the amount actually received."""
 
     lease_id: int
     holder_type: str  # "landlord" | "escrow_bank" | "government_scheme"
@@ -69,15 +78,9 @@ class LeaseDepositAccountRecord:
             raise EngineValidationError(
                 f"Invalid holder_type {self.holder_type!r}; expected one of {sorted(VALID_DEPOSIT_HOLDER_TYPES)}"
             )
-        principal = to_decimal(self.principal_amount, field_name="principal_amount")
-        if principal < 0:
-            raise EngineValidationError(f"principal_amount must be non-negative, got {principal}")
-        rate = to_decimal(self.annual_interest_rate_pct, field_name="annual_interest_rate_pct")
-        if rate < 0:
-            raise EngineValidationError(f"annual_interest_rate_pct must be non-negative, got {rate}")
-        accrued = to_decimal(self.accrued_interest, field_name="accrued_interest")
-        if accrued < 0:
-            raise EngineValidationError(f"accrued_interest must be non-negative, got {accrued}")
+        _non_negative(self.principal_amount, "principal_amount")
+        _non_negative(self.annual_interest_rate_pct, "annual_interest_rate_pct")
+        _non_negative(self.accrued_interest, "accrued_interest")
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,11 +115,28 @@ class DepositComplianceStatus:
 
 @dataclass(frozen=True, slots=True)
 class DepositDeduction:
-    """Itemized deduction applied against a security deposit at lease end."""
+    """Documented deduction request, linked to a payer share for unpaid rent."""
 
     category: str
     description: str
     amount: Decimal
+    rent_charge_payer_id: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DepositRentClaim:
+    """Open balance of one issued rent payer share in the lease currency."""
+
+    rent_charge_payer_id: int
+    cycle_start: date
+    outstanding_amount: Decimal
+
+
+@dataclass(frozen=True, slots=True)
+class DepositRentBalance:
+    claim: DepositRentClaim
+    applied_offset: Decimal
+    remaining_due: Decimal
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,6 +154,16 @@ class DepositSettlementResult:
     additional_owed_by_tenant: Decimal
     deductions_by_category: Mapping[str, Decimal]
     deductions: tuple[DepositDeduction, ...]
+    applied_items: tuple[DepositDeduction, ...]
+    rent_balances: tuple[DepositRentBalance, ...]
+
+
+class _ReserveEntryLike(Protocol):
+    entry_date: date
+    entry_type: str
+    amount: Decimal
+    party_type: str
+    apartment_id: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,7 +171,7 @@ class ReserveFundEntry:
     """Single movement in a building's reserve fund ledger."""
 
     entry_date: date
-    entry_type: str  # "contribution" | "withdrawal" | "replenishment"
+    entry_type: str  # "contribution" | "withdrawal" | "replenishment" | "offset_recovery"
     amount: Decimal
     party_type: str = "building"  # "building" | "owner" | "tenant"
     apartment_id: int | None = None
@@ -174,6 +204,7 @@ def calculate_deposit_interest(
     method: str = "simple",
     compounding: str = "annual",
     day_count_basis: int = 365,
+    currency: str = "EUR",
 ) -> DepositInterestResult:
     """Calculate simple or compound interest on a security deposit (e.g. Mietkaution)."""
     if method not in VALID_INTEREST_METHODS:
@@ -189,45 +220,24 @@ def calculate_deposit_interest(
     if end_date < start_date:
         raise EngineValidationError(f"end_date ({end_date}) cannot be before start_date ({start_date})")
 
-    principal = quantize_money(to_decimal(principal_amount, field_name="principal_amount"), decimals=2)
-    rate_pct = to_decimal(annual_rate_pct, field_name="annual_rate_pct")
-    if principal < 0:
-        raise EngineValidationError(f"principal_amount must be non-negative, got {principal}")
-    if rate_pct < 0:
-        raise EngineValidationError(f"annual_rate_pct must be non-negative, got {rate_pct}")
-
+    decimals = currency_minor_units(currency)
+    principal = quantize_money(_non_negative(principal_amount, "principal_amount"), decimals=decimals)
+    rate_pct = _non_negative(annual_rate_pct, "annual_rate_pct")
     days_elapsed = (end_date - start_date).days
-    if days_elapsed == 0 or principal == 0 or rate_pct == 0:
-        return DepositInterestResult(
-            principal_amount=principal,
-            annual_rate_pct=quantize_money(rate_pct, decimals=4),
-            start_date=start_date,
-            end_date=end_date,
-            days_elapsed=days_elapsed,
-            method=method,
-            compounding=compounding,
-            accrued_interest=_ZERO_MONEY,
-            total_balance=principal,
-        )
-
-    rate_dec = rate_pct / _HUNDRED
-    years = Decimal(days_elapsed) / Decimal(day_count_basis)
-
-    if method == "simple":
-        raw_interest = principal * rate_dec * years
-    else:
-        periods_per_year = VALID_COMPOUNDING_FREQUENCIES[compounding]
-        total_periods = years * Decimal(periods_per_year)
-        whole_periods = int(total_periods)
-        fractional_period = total_periods - Decimal(whole_periods)
-        periodic_rate = rate_dec / Decimal(periods_per_year)
-        growth_factor = (Decimal("1") + periodic_rate) ** whole_periods
-        if fractional_period > 0:
-            growth_factor *= Decimal("1") + periodic_rate * fractional_period
-        raw_interest = principal * (growth_factor - Decimal("1"))
-
-    accrued = quantize_money(raw_interest, decimals=2)
-    total_balance = quantize_money(principal + accrued, decimals=2)
+    with money_calculation_context():
+        rate = rate_pct / _HUNDRED
+        years = Decimal(days_elapsed) / day_count_basis
+        raw_interest = principal * rate * years
+        if method == "compound" and raw_interest:
+            periods_per_year = VALID_COMPOUNDING_FREQUENCIES[compounding]
+            total_periods = years * periods_per_year
+            whole_periods = int(total_periods)
+            fractional_period = total_periods - whole_periods
+            periodic_rate = rate / periods_per_year
+            growth = (1 + periodic_rate) ** whole_periods * (1 + periodic_rate * fractional_period)
+            raw_interest = principal * (growth - 1)
+        accrued = quantize_money(raw_interest, decimals=decimals)
+        total_balance = quantize_money(principal + accrued, decimals=decimals)
     return DepositInterestResult(
         principal_amount=principal,
         annual_rate_pct=quantize_money(rate_pct, decimals=4),
@@ -327,50 +337,82 @@ def settle_deposit_return(
     account: LeaseDepositAccountRecord,
     deductions: Sequence[DepositDeduction] = (),
     *,
+    rent_claims: Sequence[DepositRentClaim] = (),
+    allow_rent_offset: bool = False,
     additional_accrued_interest: Decimal | int | str | float = _ZERO_MONEY,
+    prior_debits: Decimal | int | str | float = _ZERO_MONEY,
 ) -> DepositSettlementResult:
-    """Settle a security deposit return at lease end with itemized deductions."""
-    extra_interest = quantize_money(
-        to_decimal(additional_accrued_interest, field_name="additional_accrued_interest"),
-        decimals=2,
-    )
-    if extra_interest < 0:
-        raise EngineValidationError(
-            f"additional_accrued_interest must be non-negative, got {extra_interest}"
-        )
+    """Preview approved deductions in input order against confirmed funds.
 
-    principal = quantize_money(account.principal_amount, decimals=2)
-    total_interest = quantize_money(account.accrued_interest + extra_interest, decimals=2)
-    gross_available = quantize_money(principal + total_interest, decimals=2)
+    The caller supplies authorized deductions, any separately approved new interest,
+    and confirmed debits (including earlier refunds). Rent offsets also require
+    explicit permission and a unique issued payer-share target.
+    """
+    decimals = currency_minor_units(account.currency)
+    zero = quantize_money(0, decimals=decimals)
 
+    def amount(value: Decimal | int | str | float, field: str) -> Decimal:
+        return quantize_money(_non_negative(value, field), decimals=decimals)
+
+    principal = amount(account.principal_amount, "principal_amount")
+    confirmed_interest = amount(account.accrued_interest, "accrued_interest")
+    new_interest = amount(additional_accrued_interest, "additional_accrued_interest")
+    debits = amount(prior_debits, "prior_debits")
+    if not principal and (confirmed_interest or new_interest):
+        raise EngineValidationError("Deposit interest requires a confirmed receipt")
+    claims: dict[int, DepositRentClaim] = {}
+    for claim in rent_claims:
+        target = claim.rent_charge_payer_id
+        if type(target) is not int or target < 1 or target in claims:
+            raise EngineValidationError("Rent claims require unique positive payer-share IDs")
+        claims[target] = replace(claim, outstanding_amount=amount(claim.outstanding_amount, "outstanding_amount"))
+
+    eligible_items: list[DepositDeduction] = []
+    applied_items: list[DepositDeduction] = []
     by_category: dict[str, Decimal] = {}
-    normalized_deductions: list[DepositDeduction] = []
-    total_deductions = _ZERO_MONEY
+    requested_targets: set[int] = set()
+    offsets: dict[int, Decimal] = {}
+    non_rent_shortfall = zero
+    with money_calculation_context():
+        if debits > principal + confirmed_interest:
+            raise EngineValidationError("Prior deposit debits exceed confirmed funds")
+        total_interest = confirmed_interest + new_interest
+        gross_available = principal + total_interest - debits
+        available = gross_available
+        for item in deductions:
+            if item.category not in VALID_DEDUCTION_CATEGORIES or not item.description.strip():
+                raise EngineValidationError("Deductions require a valid category and a reason")
+            requested = amount(item.amount, "deduction.amount")
+            target = item.rent_charge_payer_id
+            if item.category == "unpaid_rent":
+                if type(target) is not int or target not in claims or target in requested_targets:
+                    raise EngineValidationError("Each rent deduction requires a distinct open payer-share target")
+                if requested > claims[target].outstanding_amount:
+                    raise EngineValidationError("Rent deduction exceeds the payer-share balance")
+                requested_targets.add(target)
+                if not allow_rent_offset:
+                    continue
+            elif target is not None:
+                raise EngineValidationError("Only rent deductions may target a rent payer share")
 
-    for item in deductions:
-        if item.category not in VALID_DEDUCTION_CATEGORIES:
-            raise EngineValidationError(
-                f"Invalid deduction category {item.category!r}; expected one of {sorted(VALID_DEDUCTION_CATEGORIES)}"
-            )
-        amt = quantize_money(to_decimal(item.amount, field_name="deduction.amount"), decimals=2)
-        if amt < 0:
-            raise EngineValidationError(f"Deduction amount must be non-negative, got {amt}")
-        total_deductions = quantize_money(total_deductions + amt, decimals=2)
-        by_category[item.category] = quantize_money(by_category.get(item.category, _ZERO_MONEY) + amt, decimals=2)
-        normalized_deductions.append(
-            DepositDeduction(category=item.category, description=item.description, amount=amt)
+            applied = min(requested, available)
+            available -= applied
+            eligible_items.append(replace(item, amount=requested))
+            by_category[item.category] = by_category.get(item.category, zero) + requested
+            if applied:
+                applied_items.append(replace(item, amount=applied))
+            if target is None:
+                non_rent_shortfall += requested - applied
+            else:
+                offsets[target] = applied
+
+        rent_balances = tuple(
+            DepositRentBalance(claim, offsets.get(target, zero), claim.outstanding_amount - offsets.get(target, zero))
+            for target, claim in claims.items()
         )
-
-    net_balance = zero_if_dust(gross_available - total_deductions)
-    if net_balance >= 0:
-        refund_to_tenant = net_balance
-        additional_owed = _ZERO_MONEY
-        applied_deductions = total_deductions
-    else:
-        refund_to_tenant = _ZERO_MONEY
-        additional_owed = abs(net_balance)
-        applied_deductions = gross_available
-
+        total_deductions = sum(by_category.values(), zero)
+        applied_deductions = gross_available - available
+        additional_owed = non_rent_shortfall + sum((balance.remaining_due for balance in rent_balances), zero)
     return DepositSettlementResult(
         lease_id=account.lease_id,
         currency=account.currency,
@@ -379,21 +421,23 @@ def settle_deposit_return(
         gross_available=gross_available,
         total_deductions=total_deductions,
         applied_deductions=applied_deductions,
-        refund_to_tenant=refund_to_tenant,
+        refund_to_tenant=available,
         additional_owed_by_tenant=additional_owed,
         deductions_by_category=MappingProxyType(by_category),
-        deductions=tuple(normalized_deductions),
+        deductions=tuple(eligible_items),
+        applied_items=tuple(applied_items),
+        rent_balances=rent_balances,
     )
 
 
 def calculate_reserve_fund_balance(
     initial_reserve_fund: Decimal | int | str | float,
-    entries: Sequence[ReserveFundEntry] = (),
+    entries: Sequence[_ReserveEntryLike] = (),
     *,
     as_of_date: date | None = None,
     target_minimum_balance: Decimal | int | str | float | None = None,
 ) -> ReserveFundBalanceResult:
-    """Calculate building reserve-fund balance (`initial + contributions - withdrawals`)."""
+    """Calculate building reserve-fund balance (`initial + contributions + offset_recoveries - withdrawals`)."""
     initial = quantize_money(to_decimal(initial_reserve_fund, field_name="initial_reserve_fund"), decimals=2)
     if initial < 0:
         raise EngineValidationError(f"initial_reserve_fund must be non-negative, got {initial}")
@@ -434,7 +478,7 @@ def calculate_reserve_fund_balance(
             raise EngineValidationError(f"Reserve fund entry amount must be non-negative, got {amt}")
 
         processed += 1
-        if entry.entry_type in ("contribution", "replenishment"):
+        if entry.entry_type in ("contribution", "replenishment", "offset_recovery"):
             total_contributions = quantize_money(total_contributions + amt, decimals=2)
             signed = amt
         else:

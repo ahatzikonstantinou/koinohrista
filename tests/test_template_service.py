@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from app.domain.building import (
     ApartmentRecord,
     BuildingRecord,
+    LeasePayerRecord,
     LeaseRecord,
     UnitOwnerRecord,
 )
@@ -25,6 +26,7 @@ from app.domain.iam import (
 )
 from app.domain.ledger import ExpenseBillRecord
 from app.iam.interfaces import ActorContext, SiloAccessDeniedError
+from app.iam.policy_engine import SiloPolicyEngine
 from app.iam.subscription_guard import SubscriptionRequiredError
 from app.repositories import (
     SQLAlchemyBuildingRepository,
@@ -35,6 +37,7 @@ from app.routers._data_io_pdf import (
     load_lease_notice_document,
     load_lease_receipt_document,
 )
+from app.repositories.rent_repo import SQLAlchemyRentRepository
 from app.services import (
     TemplateService,
     TemplateValidationError,
@@ -192,7 +195,16 @@ def test_template_cascade_save_reset_and_audit_logs(db_session: Session) -> None
     default_view = svc.get_template(org_actor, "notice", lang="el")
     assert default_view.is_customized is False
     assert default_view.scope_type == "default"
-    assert len(default_view.placeholder_catalog) >= 30
+    notice_keys = {item["key"] for item in default_view.placeholder_catalog}
+    assert "utilities_summary_line" in notice_keys
+    assert "credit_applied_amount" in notice_keys
+    assert "rent_monthly_amount" not in notice_keys
+    assert "surplus_credit_amount" not in notice_keys
+    receipt_view = svc.get_template(org_actor, "receipt", lang="el")
+    receipt_keys = {item["key"] for item in receipt_view.placeholder_catalog}
+    assert len(receipt_keys) >= 30
+    assert "payment_targets_table" in receipt_keys
+    assert "surplus_credit_amount" in receipt_keys
 
     # 2. Save organization-level notice
     saved_org = svc.save_template(
@@ -267,6 +279,8 @@ def test_combined_receipt_preview_empty_db_and_real_data(
     assert "Μαρία Παπαδοπούλου" in html_preview.content
     assert "Καθαρισμός &amp; Φωτισμός Κοινοχρήστων" in html_preview.content
     assert "550,00 €" in html_preview.content
+    assert "15,00 €" in html_preview.content
+    assert "payment-targets" in html_preview.content
 
     # PDF preview via mocked WeasyPrint
     class _FakeHTML:
@@ -320,7 +334,9 @@ def test_combined_receipt_preview_empty_db_and_real_data(
             billing_year=today.year,
             billing_month=today.month,
             amount_base=Decimal("42.00"),
-            category="general",
+            collection_mode="common_charges",
+            status="issued",
+            silo="building",
         )
     )
     real_preview = svc.render_template_preview(
@@ -336,7 +352,9 @@ def test_combined_receipt_preview_empty_db_and_real_data(
     assert "ΔΕΗ Κλιμακοστασίου" in real_preview.content
 
 
-def test_data_io_pdf_loaders_apply_custom_templates_via_cascade(db_session: Session) -> None:
+def test_data_io_pdf_loaders_apply_custom_templates_via_cascade(
+    db_session: Session, record_verified_november_rent,
+) -> None:
     w = _seed_template_world(db_session)
     svc: TemplateService = w["service"]
     iam_repo: SQLAlchemyIAMRepository = w["iam_repo"]
@@ -372,6 +390,11 @@ def test_data_io_pdf_loaders_apply_custom_templates_via_cascade(db_session: Sess
         )
     )
 
+    payer = bld_repo.create_lease_payer(LeasePayerRecord(
+        organization_id=org.id, lease_id=lease.id, payer_name=lease.tenant_name,
+    ))
+    record_verified_november_rent(bld, lease, payer, Decimal("500.00"))
+
     org_actor = _actor(org, w["org_admin"], "org_admin")
     owner_actor = _actor(org, w["owner_user"], "unit_owner")
     svc.save_template(
@@ -397,11 +420,11 @@ def test_data_io_pdf_loaders_apply_custom_templates_via_cascade(db_session: Sess
         iam_repo=iam_repo,
         building_repo=bld_repo,
         ledger_repo=ledger_repo,
+        rent_repo=SQLAlchemyRentRepository(db_session),
+        policy_engine=SiloPolicyEngine(iam_repo, bld_repo),
         year=2026,
         month=11,
         lang="el",
-        rent_paid_amount=Decimal("500.00"),
-        previous_rent_paid=Decimal("0.00"),
     )
     assert receipt_doc.custom_title == "Custom Owner Receipt"
     assert receipt_doc.custom_body == "<p>Custom Receipt {{rent_paid_amount}}</p>"

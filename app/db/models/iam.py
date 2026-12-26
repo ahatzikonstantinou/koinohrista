@@ -13,6 +13,7 @@ from sqlalchemy import (
     Integer,
     String,
     event,
+    false,
 )
 from sqlalchemy.orm import Mapped, Session, mapped_column, relationship
 
@@ -38,6 +39,16 @@ class IamOrganization(Base):
             "max_units IS NULL OR max_units > 0",
             name="positive_max_units",
         ),
+        CheckConstraint(
+            "length(property_country_code) BETWEEN 2 AND 4 "
+            "AND property_country_code = upper(trim(property_country_code))",
+            name="property_country_code",
+        ),
+        CheckConstraint(
+            "property_subdivision IS NULL OR length(trim(property_subdivision)) > 0",
+            name="property_subdivision",
+        ),
+        CheckConstraint("length(trim(property_time_zone)) > 0", name="property_time_zone"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -65,6 +76,17 @@ class IamOrganization(Base):
     max_buildings: Mapped[int | None] = mapped_column(Integer, nullable=True)
     max_units: Mapped[int | None] = mapped_column(Integer, nullable=True)
     billing_customer_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    property_country_code: Mapped[str] = mapped_column(String(4), nullable=False, default="GR")
+    property_subdivision: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    property_time_zone: Mapped[str] = mapped_column(
+        String(128), nullable=False, default="Europe/Athens"
+    )
+    allow_multi_country: Mapped[bool] = mapped_column(
+        Boolean(create_constraint=True, name="allow_multi_country"),
+        nullable=False,
+        default=False,
+        server_default=false(),
+    )
 
     roles: Mapped[list[IamUserRole]] = relationship(
         back_populates="organization",

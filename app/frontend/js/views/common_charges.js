@@ -14,6 +14,7 @@ import {
   withButtonLock,
 } from "../core/api.js";
 import { getLanguage, onLanguageChange, t } from "../core/i18n.js";
+import { createTableWithViewToggle } from "../core/view_mode_toggle.js";
 import {
   canWebShare,
   createEl,
@@ -23,9 +24,13 @@ import {
   showToast,
 } from "../core/ui_primitives.js";
 import {
+  STATUS_FILTER_KEYS,
   buildAdjustmentBanner,
   buildApartmentsTable,
+  buildAssessmentsTable,
   buildSummaryCards,
+  filterApartmentsByStatus,
+  filterAssessmentsByStatus,
   openManualAdjustmentDialog,
 } from "./_common_charges_renderers.js";
 
@@ -52,6 +57,7 @@ export async function mount({ root, store }) {
 
   let unmounted = false;
   let lastVm = null;
+  let activeStatusFilter = "all";
 
   async function handleCalculate(btn) {
     const state = store.getState();
@@ -199,36 +205,101 @@ export async function mount({ root, store }) {
       }
     }
 
-    const header = createEl("div", { className: "view-header", "data-guide-id": "common-charges-header" }, [
-      createEl("div", { className: "stack-xs" }, [
+    const header = createEl("div", { className: "page-header", "data-guide-id": "common-charges-header" }, [
+      createEl("div", { className: "page-header-main" }, [
         createEl("h1", { className: "view-title", text: t("common_charges.title") }),
         createEl("p", { className: "text-muted", text: t("common_charges.subtitle") }),
       ]),
-      createEl("div", { className: "cluster" }, headerActions),
+      createEl("div", { className: "page-header-actions" }, headerActions),
     ]);
 
     const summary = buildSummaryCards(vm, lang);
     const banner = buildAdjustmentBanner(vm, {
       onRecalculateAdjustment: handleRecalculateAdjustment,
     });
-    const content =
-      Array.isArray(vm.apartments) && vm.apartments.length > 0
-        ? buildApartmentsTable(vm, lang, {
-            onShareNotice: (row) =>
-              shareContent({
-                title: `${t("common_charges.notice_pdf_btn")} — ${row.display_name || row.apartment_name}`,
-                url: `${globalThis.location?.origin || ""}${row.notice_pdf_url}`,
-              }),
-          })
-        : createEl("div", { className: "card empty-state" }, [
+
+    const filteredApartments = filterApartmentsByStatus(vm.apartments, activeStatusFilter);
+    const filteredAssessments = filterAssessmentsByStatus(vm.assessments, activeStatusFilter);
+    const filterButtons = STATUS_FILTER_KEYS.map((key, idx) => {
+      const count = filterApartmentsByStatus(vm.apartments, key).length;
+      const isSelected = activeStatusFilter === key;
+      return createEl("button", {
+        type: "button",
+        role: "tab",
+        "aria-selected": String(isSelected),
+        "aria-pressed": String(isSelected),
+        tabindex: isSelected ? "0" : "-1",
+        "data-filter": key,
+        className: "filter-pill",
+        text: `${t(`finance_v2.filter_${key}`)} (${count})`,
+        onClick: () => {
+          activeStatusFilter = key;
+          renderView();
+        },
+        onKeydown: (ev) => {
+          let nextIdx = idx;
+          if (ev.key === "ArrowRight") nextIdx = (idx + 1) % STATUS_FILTER_KEYS.length;
+          else if (ev.key === "ArrowLeft") nextIdx = (idx - 1 + STATUS_FILTER_KEYS.length) % STATUS_FILTER_KEYS.length;
+          else if (ev.key === "Home") nextIdx = 0;
+          else if (ev.key === "End") nextIdx = STATUS_FILTER_KEYS.length - 1;
+          else return;
+          ev.preventDefault();
+          activeStatusFilter = STATUS_FILTER_KEYS[nextIdx];
+          renderView();
+          mainArea.querySelector(`[data-filter="${activeStatusFilter}"]`)?.focus();
+        },
+      });
+    });
+    const shareNotice = (row) =>
+      shareContent({
+        title: `${t("common_charges.notice_pdf_btn")} — ${row.display_name || row.apartment_name}`,
+        url: `${globalThis.location?.origin || ""}${row.notice_pdf_url}`,
+      });
+
+    const apartmentsSection =
+      filteredApartments.length > 0
+        ? createTableWithViewToggle({
+          tableKey: "common_charges_apartments",
+          guideId: "common-charges-apartments-density-toggle",
+          leftContent: createEl("div", {
+            className: "filter-pills",
+            role: "tablist",
+            "aria-label": t("common_charges.col_status"),
+            "data-guide-id": "common-charges-filters",
+          }, filterButtons),
+          tableEl: buildApartmentsTable(vm, lang, { onShareNotice: shareNotice, apartments: filteredApartments }),
+        })
+        : createEl("div", { className: "stack-sm" }, [
+          createEl("section", {
+            className: "view-toolbar",
+            "data-guide-id": "common-charges-filters",
+          }, [
+            createEl("div", {
+              className: "filter-pills",
+              role: "tablist",
+              "aria-label": t("common_charges.col_status"),
+            }, filterButtons),
+          ]),
+          createEl("div", { className: "card empty-state" }, [
             createEl("p", { className: "text-muted", text: t("common_charges.empty_state") }),
-          ]);
+          ]),
+        ]);
 
     const nodes = [header, summary];
     if (banner) {
       nodes.push(banner);
     }
-    nodes.push(content);
+    nodes.push(apartmentsSection);
+    if (filteredAssessments.length > 0) {
+      nodes.push(createEl("section", { className: "stack-sm" }, [
+        createTableWithViewToggle({
+          tableKey: "common_charges_assessments",
+          guideId: "common-charges-assessments-density-toggle",
+          leftContent: createEl("h2", { className: "section-title", text: t("unit_card.section_period_assessments") }),
+          tableEl: buildAssessmentsTable(vm, filteredAssessments, lang, { onShareNotice: shareNotice }),
+        }),
+      ]));
+    }
     setChildren(mainArea, nodes);
   }
 

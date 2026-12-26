@@ -22,18 +22,22 @@ from app.iam.interfaces import ActorContext, SiloAccessDeniedError
 from app.iam.policy_engine import AccessMode, DataSilo, PolicyTarget, SiloPolicyEngine
 from app.importer.readers import ImporterError
 from app.importer.schema import (
+    AMBIGUOUS_RENT_TARGET_MESSAGE,
+    SHEET_ALLOCATION_PROFILES,
     SHEET_APARTMENTS_OWNERS,
     SHEET_BUILDINGS,
     SHEET_CARRYOVERS,
     SHEET_EXPENSE_BILLS,
     SHEET_LEASES,
-    SHEET_OIL,
+    SHEET_OIL_MEASUREMENTS,
+    SHEET_OIL_PURCHASES,
+    SHEET_OIL_SETTLEMENTS,
     SHEET_PAYMENTS,
     ImportWarning,
     WorkbookBundle,
 )
 from app.repositories.iam_interfaces import IAMRepositoryPort
-from app.repositories.interfaces import BuildingRepositoryPort, LedgerRepositoryPort
+from app.repositories.interfaces import BuildingRepositoryPort, FinanceLedgerRepositoryPort, LedgerRepositoryPort
 
 ZERO_ENUMERATION_ERROR_MSG = "Μη έγκυρος ή μη εξουσιοδοτημένος κωδικός διαμερίσματος/κτηρίου"
 PREVIEW_TOKEN_TTL_SECONDS = 600  # 10 minutes
@@ -82,12 +86,19 @@ class ImportScope:
     import_strategy: str = "append_upsert"  # append_upsert | replace_scope
     target_building_uuid: str | None = None
     step_up_2fa_verified: bool = False
+    create_owner_users: bool = False
 
     def __post_init__(self) -> None:
         if self.import_strategy not in VALID_IMPORT_STRATEGIES:
             raise ImportValidationError(
                 f"Μη υποστηριζόμενη στρατηγική εισαγωγής '{self.import_strategy}' "
                 f"(επιτρέπονται: {sorted(VALID_IMPORT_STRATEGIES)})."
+            )
+        if self.create_owner_users and (
+            self.import_strategy != "append_upsert" or self.target_building_uuid is not None
+        ):
+            raise ImportValidationError(
+                "Η δημιουργία λογαριασμών ιδιοκτητών απαιτεί συγχώνευση σε επίπεδο οργανισμού."
             )
 
 
@@ -115,6 +126,7 @@ class PreviewTokenRecord:
     active_role: str
     import_strategy: str
     target_building_uuid: str | None
+    create_owner_users: bool
 
 
 class PreviewTokenStore:
@@ -143,6 +155,7 @@ class PreviewTokenStore:
             active_role=actor.active_role,
             import_strategy=scope.import_strategy,
             target_building_uuid=scope.target_building_uuid,
+            create_owner_users=scope.create_owner_users,
         )
         self._tokens[token] = record
         return record
@@ -168,6 +181,7 @@ class PreviewTokenStore:
             or record.active_role != actor.active_role
             or record.import_strategy != scope.import_strategy
             or record.target_building_uuid != scope.target_building_uuid
+            or record.create_owner_users != scope.create_owner_users
         ):
             raise PreviewTokenError("Το preview_token δεν αντιστοιχεί στον τρέχοντα χρήστη ή scope.")
         if record.state_hash != current_state_hash:
@@ -251,6 +265,7 @@ def compute_scope_state_hash(
     organization_id: int,
     *,
     target_building_uuid: str | None = None,
+    finance_repo: FinanceLedgerRepositoryPort | None = None,
 ) -> str:
     """Compute a deterministic SHA-256 fingerprint of current DB state within the target scope."""
     buildings = building_repo.list_buildings(organization_id=organization_id, active_only=False)
@@ -275,7 +290,8 @@ def compute_scope_state_hash(
                     "u": apt.public_uuid,
                     "n": apt.name,
                     "owners": sorted(
-                        (o.public_uuid, o.owner_name, str(o.ownership_share_pct), o.payout_iban_hmac)
+                        (o.public_uuid, o.owner_name, str(o.ownership_share_pct), o.payout_iban_hmac,
+                         o.user_id, o.is_active, str(o.valid_from), str(o.valid_to))
                         for o in owners
                     ),
                     "leases": sorted(
@@ -288,10 +304,24 @@ def compute_scope_state_hash(
         profiles = building_repo.list_allocation_profiles_for_building(
             bld.id, organization_id=organization_id
         )
+        submeters = building_repo.list_submeters_for_building(
+            bld.id, organization_id=organization_id, active_only=False
+        )
+        meter_readings = building_repo.list_meter_readings_for_building(
+            bld.id, organization_id=organization_id
+        )
         bills = ledger_repo.list_expense_bills(bld.id, organization_id=organization_id)
         payments = ledger_repo.list_payments(bld.id, organization_id=organization_id)
         purchases = building_repo.list_oil_purchases(bld.id, organization_id=organization_id)
         balances = building_repo.list_oil_tank_balances(bld.id, organization_id=organization_id)
+        purchase_shares = building_repo.list_oil_purchase_allocations_for_purchases(
+            [p.id for p in purchases if p.id is not None], organization_id=organization_id,
+        )
+        expense_shares = ledger_repo.list_expense_allocations(
+            expense_bill_ids=[b.id for b in bills if b.id is not None], organization_id=organization_id,
+        )
+        settlements = building_repo.list_oil_tank_settlements(organization_id=organization_id, building_id=bld.id)
+        reserve = building_repo.list_reserve_fund_entries(organization_id=organization_id, building_id=bld.id)
         stmts = ledger_repo.list_statements_for_building(bld.id, organization_id=organization_id)
         snapshot.append(
             {
@@ -311,7 +341,7 @@ def compute_scope_state_hash(
                         sorted(
                             (
                                 apartment_uuid_by_id.get(share.apartment_id, str(share.apartment_id)),
-                                str(share.share_value),
+                                f"{share.share_value:.4f}",
                             )
                             for share in profile.shares
                         ),
@@ -319,7 +349,8 @@ def compute_scope_state_hash(
                     for profile in profiles
                 ),
                 "bills": sorted(
-                    (b.public_uuid, b.title, b.billing_year, b.billing_month, str(b.amount_base))
+                    (b.public_uuid, b.title, b.billing_year, b.billing_month, str(b.amount_base),
+                     b.collection_mode, b.status, b.silo, b.beneficiary_type)
                     for b in bills
                 ),
                 "payments": sorted(
@@ -328,11 +359,66 @@ def compute_scope_state_hash(
                 ),
                 "oil_p": sorted((op.public_uuid, str(op.purchase_date), str(op.total_cost)) for op in purchases),
                 "oil_b": sorted((ot.public_uuid, str(ot.measured_at), str(ot.liters)) for ot in balances),
+                "submeters": sorted(
+                    (m.public_uuid, m.meter_code, f"{m.initial_reading:.4f}", m.is_active)
+                    for m in submeters
+                ),
+                "submeter_participants": sorted(
+                    (pt.public_uuid, p.public_uuid, apartment_uuid_by_id.get(pt.apartment_id, str(pt.apartment_id)), pt.is_active)
+                    for p in profiles
+                    for pt in p.participants
+                ),
+                "meter_readings": sorted(
+                    (r.public_uuid, str(r.reading_date), r.reading_type, f"{r.current_reading:.4f}", r.is_frozen)
+                    for r in meter_readings
+                ),
+                "oil_ledger": [
+                    sorted((row.public_uuid, str(row.updated_at)) for row in rows)
+                    for rows in (purchase_shares, expense_shares, settlements, reserve)
+                ],
                 "stmts": sorted((s.public_uuid, s.year, s.month, str(s.total_amount), s.status) for s in stmts),
             }
         )
 
-    payload = json.dumps({"org": organization_id, "scope": target_building_uuid, "b": snapshot}, sort_keys=True)
+    finance_snap: dict[str, Any] = {}
+    if finance_repo is not None:
+        sources = finance_repo.list_credit_sources(
+            organization_id=organization_id, include_restricted=True
+        )
+        src_ids = tuple(s.id for s in sources if s.id is not None)
+        entries = finance_repo.list_credit_entries(
+            organization_id=organization_id, credit_source_ids=src_ids
+        ) if src_ids else []
+        inter_silo = finance_repo.list_inter_silo_settlements(organization_id=organization_id)
+        advances = finance_repo.list_advance_requests(organization_id=organization_id)
+        adv_settles = finance_repo.list_advance_settlements(organization_id=organization_id)
+        finance_snap = {
+            "credit_sources": sorted(
+                (s.public_uuid, s.source_type, s.currency, str(s.original_amount), s.is_restricted)
+                for s in sources
+            ),
+            "credit_entries": sorted(
+                (e.public_uuid, e.entry_type, e.currency, str(e.amount))
+                for e in entries
+            ),
+            "inter_silo": sorted(
+                (i.public_uuid, i.from_silo, i.to_silo, i.currency, str(i.amount), i.cash_status)
+                for i in inter_silo
+            ),
+            "advances": sorted(
+                (a.public_uuid, a.status, a.currency, str(a.total_requested), str(a.updated_at))
+                for a in advances
+            ),
+            "advance_settlements": sorted(
+                (s.public_uuid, s.currency, str(s.actual_total_amount), str(s.collected_total_amount))
+                for s in adv_settles
+            ),
+        }
+
+    payload = json.dumps(
+        {"org": organization_id, "scope": target_building_uuid, "b": snapshot, "f": finance_snap},
+        sort_keys=True,
+    )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -349,6 +435,8 @@ def authorize_import_actor(
         raise ImportAuthorizationError("Δεν επιτρέπεται εισαγωγή δεδομένων μέσω Magic Link.")
 
     role = actor.active_role.strip().lower()
+    if scope.create_owner_users and role != "org_admin":
+        raise ImportAuthorizationError(ZERO_ENUMERATION_ERROR_MSG)
     if role in FORBIDDEN_IMPORT_ROLES:
         raise ImportAuthorizationError("Ο ρόλος σας δεν επιτρέπει εισαγωγή δεδομένων.")
 
@@ -371,7 +459,9 @@ def authorize_import_actor(
     policy = SiloPolicyEngine(iam_repo=iam_repo, building_repo=building_repo)
 
     if role in {"org_admin", "building_admin"}:
-        is_org_admin = role == "org_admin" or any(r.scope_type == "organization" for r in active_roles)
+        is_org_admin = any(r.scope_type == "organization" for r in active_roles)
+        if role == "org_admin" and not is_org_admin:
+            raise ImportAuthorizationError(ZERO_ENUMERATION_ERROR_MSG)
         if is_org_admin:
             if scope.target_building_uuid is not None:
                 bld = building_repo.get_building_by_uuid(
@@ -529,10 +619,21 @@ def validate_bundle_silo_and_iban(
             )
         )
 
+    def _add_building_scope_error(sheet: str, row_num: int) -> None:
+        if auth_ctx.role == "org_admin" and scope.target_building_uuid is not None:
+            warnings.append(ImportWarning(
+                sheet_name=sheet, row_number=row_num, code="building_scope_mismatch",
+                severity="error",
+                message="Η εγγραφή είναι εκτός του επιλεγμένου κτηρίου. "
+                        "Επιλέξτε «Όλα τα προσβάσιμα ακίνητα» και εκτελέστε νέα προεπισκόπηση.",
+            ))
+        else:
+            _add_zero_enum_error(sheet, row_num)
+
     for idx, b_row in enumerate(bundle.buildings, start=2):
         b_key = b_row.address.strip() or b_row.name.strip()
         if auth_ctx.ownership_silo_only or not _is_building_allowed(b_key, b_row.public_uuid):
-            _add_zero_enum_error(SHEET_BUILDINGS, idx)
+            _add_building_scope_error(SHEET_BUILDINGS, idx)
             continue
         if not is_masked_secret(b_row.iban_masked):
             existing_bld = (
@@ -560,11 +661,11 @@ def validate_bundle_silo_and_iban(
 
     for idx, apt_row in enumerate(bundle.apartments, start=2):
         if not _is_apartment_allowed(apt_row.building_address, apt_row.name, apt_row.public_uuid):
-            _add_zero_enum_error(SHEET_APARTMENTS_OWNERS, idx)
+            _add_building_scope_error(SHEET_APARTMENTS_OWNERS, idx)
 
     for idx, own_row in enumerate(bundle.owners, start=2):
         if not _is_apartment_allowed(own_row.building_address, own_row.apartment_name):
-            _add_zero_enum_error(SHEET_APARTMENTS_OWNERS, idx)
+            _add_building_scope_error(SHEET_APARTMENTS_OWNERS, idx)
             continue
         if not is_masked_secret(own_row.payout_iban_masked):
             existing_enc = owner_by_key.get(
@@ -592,31 +693,45 @@ def validate_bundle_silo_and_iban(
 
     for idx, lease_row in enumerate(bundle.leases, start=2):
         if not _is_apartment_allowed(lease_row.building_address, lease_row.apartment_name):
-            _add_zero_enum_error(SHEET_LEASES, idx)
+            _add_building_scope_error(SHEET_LEASES, idx)
+
+    for idx, share_row in enumerate(bundle.allocation_shares, start=2):
+        if auth_ctx.ownership_silo_only or not _is_building_allowed(share_row.building_address):
+            _add_building_scope_error(SHEET_ALLOCATION_PROFILES, idx)
 
     for idx, eb_row in enumerate(bundle.expense_bills, start=2):
         if auth_ctx.ownership_silo_only:
-            if not eb_row.apartment_name or not _is_apartment_allowed(
-                eb_row.building_address, eb_row.apartment_name
-            ):
+            if not eb_row.apartment_name and not eb_row.apartment_uuid:
+                _add_zero_enum_error(SHEET_EXPENSE_BILLS, idx)
+            elif not _is_apartment_allowed(eb_row.building_address, eb_row.apartment_name or "", eb_row.apartment_uuid):
                 _add_zero_enum_error(SHEET_EXPENSE_BILLS, idx)
         elif not _is_building_allowed(eb_row.building_address):
-            _add_zero_enum_error(SHEET_EXPENSE_BILLS, idx)
+            _add_building_scope_error(SHEET_EXPENSE_BILLS, idx)
 
     for idx, pmt_row in enumerate(bundle.payments, start=2):
         if not _is_apartment_allowed(pmt_row.building_address, pmt_row.apartment_name):
-            _add_zero_enum_error(SHEET_PAYMENTS, idx)
+            _add_building_scope_error(SHEET_PAYMENTS, idx)
+        elif pmt_row.target_type.casefold() == "rent":
+            warnings.append(ImportWarning(
+                sheet_name=SHEET_PAYMENTS, row_number=idx, code="ambiguous_rent_target",
+                severity="error", message=AMBIGUOUS_RENT_TARGET_MESSAGE,
+            ))
 
     for idx, co_row in enumerate(bundle.carryovers, start=2):
         if not _is_apartment_allowed(co_row.building_address, co_row.apartment_name):
-            _add_zero_enum_error(SHEET_CARRYOVERS, idx)
+            _add_building_scope_error(SHEET_CARRYOVERS, idx)
 
     for idx, op_row in enumerate(bundle.oil_purchases, start=2):
         if auth_ctx.ownership_silo_only or not _is_building_allowed(op_row.building_address):
-            _add_zero_enum_error(SHEET_OIL, idx)
+            _add_building_scope_error(SHEET_OIL_PURCHASES, idx)
 
     for idx, ot_row in enumerate(bundle.oil_tank_balances, start=2):
         if auth_ctx.ownership_silo_only or not _is_building_allowed(ot_row.building_address):
-            _add_zero_enum_error(SHEET_OIL, idx)
+            target_sheet = (
+                SHEET_OIL_SETTLEMENTS
+                if (ot_row.measurement_type in ("move_out", "move_in", "handover") or ot_row.apartment_name is not None)
+                else SHEET_OIL_MEASUREMENTS
+            )
+            _add_building_scope_error(target_sheet, idx)
 
     return warnings

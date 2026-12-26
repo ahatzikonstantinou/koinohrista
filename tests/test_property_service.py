@@ -6,7 +6,11 @@ import ast
 import base64
 import hashlib
 import hmac
+import json
 import struct
+import zoneinfo
+from collections.abc import Callable, Iterator
+from dataclasses import replace
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -14,6 +18,7 @@ from pathlib import Path
 import pytest
 from sqlalchemy.orm import Session
 
+from app.countries import CountryPackValidationError, CountryRegistry, registry
 from app.db.models import IamOrganization
 from app.domain.iam import IamUserRecord, IamUserRoleRecord
 from app.iam._auth_helpers import TEST_ARGON2_MEMORY_COST, TEST_ARGON2_PARALLELISM, TEST_ARGON2_TIME_COST, Argon2PasswordService
@@ -21,8 +26,10 @@ from app.iam.crypto import FieldCryptoService
 from app.iam.interfaces import ActorContext, SiloAccessDeniedError
 from app.iam.step_up import StepUpRequiredError, verify_step_up_auth
 from app.iam.subscription_guard import SubscriptionPolicyGuard, SubscriptionRequiredError
-from app.repositories import SQLAlchemyBuildingRepository, SQLAlchemyIAMRepository
+from app.repositories import SQLAlchemyBuildingRepository, SQLAlchemyIAMRepository, SQLAlchemyLedgerRepository
+from app.services.platform_org_service import PlatformOrgNotFoundError, PlatformOrgService, PlatformOrgValidationError
 from app.services.property_service import (
+    JurisdictionChangeRequest,
     PropertyConflictError,
     PropertyService,
     PropertyStepUpRequiredError,
@@ -50,6 +57,7 @@ def _make_service(
     db_session: Session,
     *,
     subscription_guard: SubscriptionPolicyGuard | None = None,
+    now_fn: Callable[[], datetime] = lambda: FIXED_NOW,
 ) -> tuple[PropertyService, SQLAlchemyBuildingRepository, SQLAlchemyIAMRepository, FieldCryptoService, Argon2PasswordService]:
     building_repo = SQLAlchemyBuildingRepository(db_session)
     iam_repo = SQLAlchemyIAMRepository(db_session)
@@ -65,9 +73,61 @@ def _make_service(
         crypto_service=crypto,
         password_service=pwd_svc,
         subscription_guard=subscription_guard,
-        now_fn=lambda: FIXED_NOW,
+        now_fn=now_fn,
     )
     return svc, building_repo, iam_repo, crypto, pwd_svc
+
+
+@pytest.fixture(scope="module", autouse=True)
+def local_property_time_zones(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    root = tmp_path_factory.mktemp("property_zones")
+    zones = {"Europe/Athens": 2, "Test/East": 9, "Test/West": -5}
+    for key, offset in zones.items():
+        path = root.joinpath(*key.split("/"))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(
+            struct.pack(">4sc15x6I", b"TZif", b"\0", 0, 0, 0, 0, 1, 4)
+            + struct.pack(">iBB", offset * 3600, 0, 0) + b"TST\0"
+        )
+    original_path = zoneinfo.TZPATH
+    zoneinfo.ZoneInfo.clear_cache(only_keys=zones)
+    zoneinfo.reset_tzpath([str(root), *original_path])
+    try:
+        yield
+    finally:
+        zoneinfo.ZoneInfo.clear_cache(only_keys=zones)
+        zoneinfo.reset_tzpath(original_path)
+
+
+@pytest.fixture
+def jurisdiction_packs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    base = json.loads((registry.COUNTRIES_DIR / "gr.json").read_text(encoding="utf-8"))
+    (tmp_path / "gr.json").write_text(json.dumps(base), encoding="utf-8")
+    synthetic = dict(base, country_code="XA", base_currency="KWD", rental_policies=[
+        {
+            "policy_version": version, "contract_category": "residential", "subdivision": subdivision,
+            "effective_from": start, **({"effective_to": end} if end else {}), "rent": {"time_zone": zone},
+        }
+        for version, subdivision, start, end, zone in (
+            ("xa-north-v1", "XA-N", "2025-01-01", "2026-12-15", "Test/East"),
+            ("xa-north-v2", "XA-N", "2026-12-15", None, "Test/East"),
+            ("xa-south-v1", "XA-S", "2025-01-01", None, "Test/West"),
+        )
+    ], property_address_rules=[
+        {"city": "Northport", "subdivision": "XA-N"},
+        {"city": "Southport", "subdivision": "XA-S"},
+        {"postal_code_prefix": "20", "subdivision": "XA-N"},
+        {"postal_code_prefix": "20", "subdivision": "XA-S"},
+        {"postal_code_prefix": "90", "subdivision": "XA-S"},
+    ])
+    path = tmp_path / "xa.json"
+    path.write_text(json.dumps(synthetic), encoding="utf-8")
+    monkeypatch.setattr(registry, "COUNTRIES_DIR", tmp_path)
+    CountryRegistry.load.cache_clear()
+    try:
+        yield path
+    finally:
+        CountryRegistry.load.cache_clear()
 
 
 def test_common_step_up_auth_rejects_missing_and_invalid_credentials() -> None:
@@ -149,7 +209,8 @@ def _create_user_with_role(
 
 
 def test_property_service_has_zero_framework_imports() -> None:
-    for filename in ("property_service.py", "_property_helpers.py", "_property_auth.py"):
+    for filename in ("property_service.py", "_property_buildings.py", "_property_jurisdiction.py",
+                     "_property_helpers.py", "_property_auth.py", "platform_org_service.py"):
         source = (SERVICES_DIR / filename).read_text(encoding="utf-8")
         tree = ast.parse(source, filename=filename)
         for node in ast.walk(tree):
@@ -288,6 +349,176 @@ def test_building_country_validation_and_cross_org_zero_enumeration(
         svc.get_building(admin2, bld.building.public_uuid)
     with pytest.raises(SiloAccessDeniedError):
         svc.update_building(admin2, bld.building.public_uuid, name="Cross Org")
+
+
+def test_platform_admin_creates_and_changes_property_defaults_without_rewriting_buildings(
+    db_session: Session, default_org: IamOrganization, jurisdiction_packs: Path,
+) -> None:
+    svc, building_repo, iam_repo, crypto, pwd_svc = _make_service(db_session)
+    _, org_admin = _create_user_with_role(
+        iam_repo, pwd_svc, crypto, org=default_org, email="org-admin@example.com", role="org_admin",
+    )
+    platform_admin = iam_repo.create_user(IamUserRecord(email="platform@example.com", is_platform_admin=True))
+    organizations = PlatformOrgService(iam_repo, building_repo, now_fn=lambda: FIXED_NOW)
+    inputs = dict(name="Regional Portfolio", initial_admin_email="portfolio-admin@example.com", property_country_code=" xa ")
+    with pytest.raises(PlatformOrgNotFoundError):
+        organizations.create_organization(org_admin, **inputs)
+    with pytest.raises(PlatformOrgValidationError, match="Select a property subdivision"):
+        organizations.create_organization(platform_admin, **inputs)
+    with pytest.raises(PlatformOrgValidationError, match="supported property time zone"):
+        organizations.create_organization(platform_admin, **inputs, property_subdivision="XA-N", property_time_zone="Test/West")
+    assert iam_repo.get_user_by_email(inputs["initial_admin_email"]) is None
+    assert {org.id for org in iam_repo.list_organizations()} == {default_org.id}
+
+    org = organizations.create_organization(
+        platform_admin, **inputs, property_subdivision="xa-n", allow_multi_country=True,
+    ).organization
+    assert (org.property_country_code, org.property_subdivision, org.property_time_zone, org.allow_multi_country) == (
+        "XA", "XA-N", "Test/East", True,
+    )
+    actor = ActorContext(user_uuid=platform_admin.public_uuid, organization_uuid=org.public_uuid, active_role="org_admin")
+    building = svc.create_building(actor, name="Inherited Building").building
+    assert (building.country_code, building.subdivision, building.time_zone, building.base_currency) == (
+        "XA", "XA-N", "Test/East", "KWD",
+    )
+    assert building.policy_version == "xa-north-v1"
+    assert building.jurisdiction_source == "organization"
+    organizations.update_organization(platform_admin, org.public_uuid, property_country_code="GR", allow_multi_country=False)
+    assert svc.get_building(actor, building.public_uuid).building == building
+    assert svc.create_building(actor, name="New Defaults").building.country_code == "GR"
+    org_logs = {log.action: log for log in iam_repo.list_audit_logs(org.id, entity_type="organization")}
+    assert org_logs["platform_org_created"].new_value_json["property_country_code"] == "XA"
+    assert org_logs["platform_org_updated"].old_value_json["property_time_zone"] == "Test/East"
+    assert org_logs["platform_org_updated"].new_value_json["property_time_zone"] == "Europe/Athens"
+
+
+def test_address_resolves_subdivision_and_ambiguity_from_installed_pack(
+    db_session: Session, default_org: IamOrganization, jurisdiction_packs: Path,
+) -> None:
+    svc, _, iam_repo, crypto, pwd_svc = _make_service(
+        db_session, now_fn=lambda: datetime(2026, 12, 14, 22, tzinfo=timezone.utc),
+    )
+    org = iam_repo.get_organization_by_uuid(default_org.public_uuid)
+    iam_repo.update_organization(replace(org, property_country_code="XA", property_subdivision="XA-S", property_time_zone="Test/West"))
+    _, actor = _create_user_with_role(
+        iam_repo, pwd_svc, crypto, org=default_org, email="regional@example.com", role="building_admin",
+    )
+    with pytest.raises(PropertyValidationError, match="address is ambiguous"):
+        svc.create_building(actor, name="Ambiguous", postal_code="20 800")
+    with pytest.raises(PropertyValidationError, match="different property jurisdictions"):
+        svc.create_building(actor, name="Conflicting", city="Northport", postal_code="90000")
+    with pytest.raises(PropertyValidationError, match="conflicts with the address"):
+        svc.create_building(actor, name="Conflicting selection", postal_code="90000", subdivision="XA-N")
+
+    clarified = svc.create_building(actor, name="Clarified", postal_code="20800", subdivision="xa-n").building
+    resolved = svc.create_building(actor, name="Resolved", city=" northport ", postal_code="20-800").building
+    for building in (clarified, resolved):
+        assert (building.country_code, building.subdivision, building.time_zone) == ("XA", "XA-N", "Test/East")
+        assert building.jurisdiction_source == "address"
+        assert building.jurisdiction_effective_from == date(2026, 12, 15)
+        assert building.policy_version == "xa-north-v2"
+    with pytest.raises(PropertyValidationError, match="requires a jurisdiction change preview"):
+        svc.update_building(actor, resolved.public_uuid, city="Southport", postal_code="90000")
+    assert svc.get_building(actor, resolved.public_uuid).building == resolved
+
+
+def test_country_override_requires_opt_in_and_writable_org_admin(
+    db_session: Session, default_org: IamOrganization, jurisdiction_packs: Path,
+) -> None:
+    svc, _, iam_repo, crypto, pwd_svc = _make_service(db_session)
+    _, admin = _create_user_with_role(
+        iam_repo, pwd_svc, crypto, org=default_org, email="admin@example.com", role="org_admin",
+    )
+    _, building_admin = _create_user_with_role(
+        iam_repo, pwd_svc, crypto, org=default_org, email="build-admin@example.com", role="building_admin",
+    )
+    inputs = dict(name="Foreign", country_code="XA", postal_code="90000")
+    with pytest.raises(SiloAccessDeniedError):
+        svc.create_building(admin, **inputs)
+    org = iam_repo.get_organization_by_uuid(default_org.public_uuid)
+    iam_repo.update_organization(replace(org, allow_multi_country=True))
+    _, read_only = _create_user_with_role(
+        iam_repo, pwd_svc, crypto, org=default_org, email="read-only@example.com", role="org_admin", is_read_only=True,
+    )
+    forged_role = building_admin.model_copy(update={"active_role": "org_admin"})
+    for actor in (building_admin, forged_role, read_only):
+        with pytest.raises(SiloAccessDeniedError):
+            svc.create_building(actor, **inputs)
+    created = svc.create_building(admin, **inputs).building
+    assert (created.country_code, created.subdivision, created.jurisdiction_source) == ("XA", "XA-S", "override")
+    assert created.base_currency == "KWD"
+
+
+def test_jurisdiction_preview_revalidates_date_and_revision_and_keeps_financial_history(
+    db_session: Session, default_org: IamOrganization, second_org: IamOrganization, jurisdiction_packs: Path,
+) -> None:
+    now = FIXED_NOW
+    svc, repo, iam_repo, crypto, pwd_svc = _make_service(db_session, now_fn=lambda: now)
+    for org in (default_org, second_org):
+        persisted = iam_repo.get_organization_by_uuid(org.public_uuid)
+        iam_repo.update_organization(replace(persisted, allow_multi_country=True))
+    _, admin = _create_user_with_role(iam_repo, pwd_svc, crypto, org=default_org, email="admin@example.com", role="org_admin")
+    _, other_admin = _create_user_with_role(iam_repo, pwd_svc, crypto, org=second_org, email="other@example.com", role="org_admin")
+    _, building_admin = _create_user_with_role(
+        iam_repo, pwd_svc, crypto, org=default_org, email="build@example.com", role="building_admin",
+    )
+    building = svc.create_building(admin, name="Current", city="Athens").building
+    uuid = building.public_uuid
+    ledger = SQLAlchemyLedgerRepository(db_session)
+    old_charge = ledger.get_or_create_statement(building.id, 2026, 11, organization_id=default_org.id)
+    old_charge = ledger.update_statement_status(
+        old_charge.public_uuid, "issued", total_amount=Decimal("135.25"), issued_at=FIXED_NOW,
+        organization_id=default_org.id,
+    )
+    request = JurisdictionChangeRequest(date(2026, 12, 15), country_code="XA", city="Northport", postal_code="20800")
+    for actor in (building_admin, other_admin):
+        with pytest.raises(SiloAccessDeniedError):
+            svc.preview_building_jurisdiction_change(actor, uuid, request)
+    with pytest.raises(PropertyValidationError, match="requires a jurisdiction change preview"):
+        svc.update_building(admin, uuid, country_code="XA")
+
+    preview = svc.preview_building_jurisdiction_change(admin, uuid, request)
+    assert preview.differences["jurisdiction_effective_from"] == ("2026-12-14", "2026-12-15")
+    assert preview.differences["base_currency"] == ("EUR", "KWD")
+    assert preview.proposed.policy_version == "xa-north-v2"
+    assert svc.get_building(admin, uuid).building == building
+    assert [log.action for log in iam_repo.list_audit_logs(default_org.id, entity_uuid=uuid)] == ["building_created"]
+    with pytest.raises(PropertyValidationError, match="on its local effective date"):
+        svc.confirm_building_jurisdiction_change(admin, uuid, preview)
+
+    svc.update_building(admin, uuid, name="Renamed")
+    assert repo.update_building(building, organization_id=default_org.id, expected_updated_at=building.updated_at) is None
+    with pytest.raises(PropertyConflictError, match="changed after the jurisdiction preview"):
+        svc.confirm_building_jurisdiction_change(admin, uuid, preview)
+    preview = svc.preview_building_jurisdiction_change(admin, uuid, request)
+    now = datetime(2026, 12, 14, 22, tzinfo=timezone.utc)
+    with pytest.raises(PropertyConflictError, match="jurisdiction changed after the preview"):
+        svc.confirm_building_jurisdiction_change(admin, uuid, replace(preview, proposed=preview.current))
+    persisted_org = iam_repo.get_organization_by_uuid(default_org.public_uuid)
+    iam_repo.update_organization(replace(persisted_org, allow_multi_country=False))
+    with pytest.raises(SiloAccessDeniedError):
+        svc.confirm_building_jurisdiction_change(admin, uuid, preview)
+    iam_repo.update_organization(replace(persisted_org, allow_multi_country=True))
+    confirmed = svc.confirm_building_jurisdiction_change(admin, uuid, preview, ip_address="127.0.0.1")
+    assert confirmed.building.name == "Renamed"
+    assert (confirmed.building.city, confirmed.postal_code) == ("Northport", "20800")
+    assert confirmed.building.jurisdiction_effective_from == request.effective_from
+    assert ledger.get_statement_by_uuid(old_charge.public_uuid, organization_id=default_org.id) == old_charge
+    logs = iam_repo.list_audit_logs(default_org.id, entity_uuid=uuid, action="building_jurisdiction_changed")
+    assert len(logs) == 1
+    assert logs[0].old_value_json == preview.current.audit_values()
+    assert logs[0].new_value_json == preview.proposed.audit_values()
+    assert logs[0].ip_address == "127.0.0.1"
+    with pytest.raises(PropertyConflictError):
+        svc.confirm_building_jurisdiction_change(admin, uuid, preview)
+
+
+def test_pack_validates_jurisdictions_in_local_address_rules(jurisdiction_packs: Path) -> None:
+    pack = json.loads(jurisdiction_packs.read_text(encoding="utf-8"))
+    pack["property_address_rules"][0]["subdivision"] = "XA-UNKNOWN"
+    jurisdiction_packs.write_text(json.dumps(pack), encoding="utf-8")
+    with pytest.raises(CountryPackValidationError, match="references an unknown rental jurisdiction"):
+        CountryRegistry.load("XA")
 
 
 # ---------------------------------------------------------------------------
@@ -590,3 +821,172 @@ def test_unit_owners_silo_isolation_types_percentages_and_payout_iban(
     assert svc.delete_unit_owner(admin, bld.building.public_uuid, apt2.apartment.public_uuid, o_hist.owner.public_uuid) is True
     owner_logs = iam_repo.list_audit_logs(default_org.id, entity_type="unit_owner")
     assert len(owner_logs) >= 5
+
+
+# ---------------------------------------------------------------------------
+# 6. Submeter Profile Rules & Unified Method Validation (Step 12)
+# ---------------------------------------------------------------------------
+
+
+def test_submeter_profile_rules_and_legacy_metered_rejection(
+    db_session: Session, default_org: IamOrganization
+) -> None:
+    svc, _, iam_repo, crypto, pwd_svc = _make_service(db_session)
+    _, admin = _create_user_with_role(
+        iam_repo, pwd_svc, crypto, org=default_org, email="sub_adm@example.com", role="building_admin", scope_type="organization"
+    )
+    b1 = svc.create_building(admin, name="Κτήριο Α", country_code="GR")
+    b2 = svc.create_building(admin, name="Κτήριο Β", country_code="GR")
+    a1 = svc.create_apartment(admin, b1.building.public_uuid, name="4ος")
+    a2 = svc.create_apartment(admin, b1.building.public_uuid, name="Γκαρσονιέρα")
+    other_apt = svc.create_apartment(admin, b2.building.public_uuid, name="Ξένο")
+
+    # Legacy 'metered' method is rejected on create
+    with pytest.raises(PropertyValidationError, match="submeter"):
+        svc.create_allocation_profile(
+            admin, b1.building.public_uuid, name="Old Metered", allocation_method="metered"
+        )
+
+    # Invalid default_collection_mode is rejected
+    with pytest.raises(PropertyValidationError, match="default_collection_mode"):
+        svc.create_allocation_profile(
+            admin,
+            b1.building.public_uuid,
+            name="Bad Mode",
+            allocation_method="submeter",
+            default_collection_mode="invalid",
+        )
+
+    # Submeter rejects closed_unit_owner_pct and shares
+    with pytest.raises(PropertyValidationError, match="closed_unit_owner_pct"):
+        svc.create_allocation_profile(
+            admin,
+            b1.building.public_uuid,
+            name="Gas Closed",
+            allocation_method="submeter",
+            closed_unit_owner_pct=Decimal("30.00"),
+            participants=[a1.apartment.public_uuid],
+        )
+    with pytest.raises(PropertyValidationError, match="participants"):
+        svc.create_allocation_profile(
+            admin,
+            b1.building.public_uuid,
+            name="Gas Shares",
+            allocation_method="submeter",
+            shares=[(a1.apartment.public_uuid, Decimal("100"))],
+        )
+
+    # Submeter rejects duplicate apartments, foreign-building apartments, and legacy reading keys
+    with pytest.raises(PropertyValidationError, match="Duplicate"):
+        svc.create_allocation_profile(
+            admin,
+            b1.building.public_uuid,
+            name="Gas Dup",
+            allocation_method="submeter",
+            participants=[a1.apartment.public_uuid, a1.apartment.public_uuid],
+        )
+    with pytest.raises(PropertyValidationError, match="does not belong"):
+        svc.create_allocation_profile(
+            admin,
+            b1.building.public_uuid,
+            name="Gas Other Bldg",
+            allocation_method="submeter",
+            participants=[a1.apartment.public_uuid, other_apt.apartment.public_uuid],
+        )
+    for forbidden_key, forbidden_val in (
+        ("previous_reading", Decimal("10")),
+        ("current_reading", Decimal("20")),
+        ("rollover_max", Decimal("9999")),
+        ("share_value", Decimal("500")),
+        ("closed_unit_owner_pct", Decimal("30")),
+    ):
+        with pytest.raises(PropertyValidationError, match=forbidden_key):
+            svc.create_allocation_profile(
+                admin,
+                b1.building.public_uuid,
+                name="Gas Forbidden",
+                allocation_method="submeter",
+                participants=[{"apartment_uuid": a1.apartment.public_uuid, forbidden_key: forbidden_val}],
+            )
+
+    # Valid submeter profile with unique selected apartments and standalone default
+    gas = svc.create_allocation_profile(
+        admin,
+        b1.building.public_uuid,
+        name="Φυσικό Αέριο",
+        allocation_method="submeter",
+        default_collection_mode="standalone",
+        participants=[a1.apartment.public_uuid, {"apartment_uuid": a2.apartment.public_uuid, "is_active": True}],
+    )
+    assert gas.profile.allocation_method == "submeter"
+    assert gas.profile.default_collection_mode == "standalone"
+    assert gas.profile.shares == ()
+    assert {p.apartment_id for p in gas.profile.participants} == {a1.apartment.id, a2.apartment.id}
+
+    # Updating submeter to 'metered' or setting closed_unit_owner_pct is rejected
+    with pytest.raises(PropertyValidationError, match="submeter"):
+        svc.update_allocation_profile(
+            admin, b1.building.public_uuid, gas.profile.public_uuid, allocation_method="metered"
+        )
+    with pytest.raises(PropertyValidationError, match="closed_unit_owner_pct"):
+        svc.update_allocation_profile(
+            admin, b1.building.public_uuid, gas.profile.public_uuid, closed_unit_owner_pct=Decimal("25")
+        )
+
+    # Updating participants replaces them cleanly
+    gas_updated = svc.update_allocation_profile(
+        admin,
+        b1.building.public_uuid,
+        gas.profile.public_uuid,
+        participants=[a2.apartment.public_uuid],
+    )
+    assert [p.apartment_id for p in gas_updated.profile.participants] == [a2.apartment.id]
+
+    # Non-submeter profile rejects reading keys on shares and participants
+    with pytest.raises(PropertyValidationError, match="previous_reading"):
+        svc.create_allocation_profile(
+            admin,
+            b1.building.public_uuid,
+            name="Mills Readings",
+            allocation_method="per_mill",
+            shares=[{"apartment_uuid": a1.apartment.public_uuid, "share_value": Decimal("1000"), "previous_reading": Decimal("1")}],
+        )
+    with pytest.raises(PropertyValidationError, match="submeter"):
+        svc.create_allocation_profile(
+            admin,
+            b1.building.public_uuid,
+            name="Mills Participants",
+            allocation_method="per_mill",
+            participants=[a1.apartment.public_uuid],
+        )
+
+    # Switching from submeter -> per_mill clears participants and validates 1000‰
+    with pytest.raises(PropertyValidationError, match="1000.0000"):
+        svc.update_allocation_profile(
+            admin, b1.building.public_uuid, gas.profile.public_uuid, allocation_method="per_mill"
+        )
+    switched = svc.update_allocation_profile(
+        admin,
+        b1.building.public_uuid,
+        gas.profile.public_uuid,
+        allocation_method="per_mill",
+        default_collection_mode="common_charges",
+        closed_unit_owner_pct=Decimal("30"),
+        shares=[(a1.apartment.public_uuid, Decimal("600")), (a2.apartment.public_uuid, Decimal("400"))],
+    )
+    assert switched.profile.allocation_method == "per_mill"
+    assert switched.profile.default_collection_mode == "common_charges"
+    assert switched.profile.participants == ()
+    assert len(switched.shares) == 2
+
+    # Switching back to submeter clears shares
+    switched_back = svc.update_allocation_profile(
+        admin,
+        b1.building.public_uuid,
+        gas.profile.public_uuid,
+        allocation_method="submeter",
+        participants=[a1.apartment.public_uuid, a2.apartment.public_uuid],
+    )
+    assert switched_back.profile.allocation_method == "submeter"
+    assert switched_back.profile.shares == ()
+    assert len(switched_back.profile.participants) == 2

@@ -21,7 +21,9 @@ from app.importer.schema import (
     SHEET_CARRYOVERS,
     SHEET_EXPENSE_BILLS,
     SHEET_LEASES,
-    SHEET_OIL,
+    SHEET_OIL_MEASUREMENTS,
+    SHEET_OIL_PURCHASES,
+    SHEET_OIL_SETTLEMENTS,
     SHEET_PAYMENTS,
 )
 
@@ -139,7 +141,7 @@ class ExcelTheme:
             return self.tab_color_tenancy
         if sheet_name in (SHEET_EXPENSE_BILLS, SHEET_PAYMENTS, SHEET_CARRYOVERS):
             return self.tab_color_ledger
-        if sheet_name == SHEET_OIL:
+        if sheet_name in (SHEET_OIL_PURCHASES, SHEET_OIL_MEASUREMENTS, SHEET_OIL_SETTLEMENTS):
             return self.tab_color_oil
         return self.header_bg
 

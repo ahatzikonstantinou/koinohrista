@@ -14,7 +14,7 @@ from typing import Any
 from markupsafe import Markup, escape
 
 from app import greek_utils, i18n_loader
-from app.engines._common import quantize_money
+from app.engines._common import currency_minor_units, quantize_money
 
 _PLACEHOLDER_RE = re.compile(r"\{\{(.*?)\}\}", re.DOTALL)
 _JINJA_BLOCK_RE = re.compile(r"\{%.*?%\}", re.DOTALL)
@@ -83,6 +83,9 @@ PDF_LABELS: dict[str, dict[str, str]] = {
         "next_carryover": "Υπόλοιπο μεταφοράς",
         "payer_share": "Μερίδιο υπόχρεου",
         "rent_breakdown": "Ανάλυση Ενοικίου",
+        "rent_amount_due": "Οφειλή πληρωτή",
+        "rent_installment_label": "Χαρακτηρισμός δόσης",
+        "rent_receipt_heading": "ΑΠΟΔΕΙΞΗ ΕΙΣΠΡΑΞΗΣ ΕΝΟΙΚΙΟΥ",
         "monthly_rent": "Συμβατικό ενοίκιο",
         "previous_rent_paid": "Προηγούμενες καταβολές",
         "current_rent_paid": "Τρέχουσα καταβολή",
@@ -124,6 +127,19 @@ PDF_LABELS: dict[str, dict[str, str]] = {
         "status_open_short": "Α",
         "status_closed_short": "Κ",
         "no_monthly_bills": "Δεν υπάρχουν λογαριασμοί κοινοχρήστων για την περίοδο.",
+        "credit_applied": "Εφαρμοσμένη πίστωση / συμψηφισμός",
+        "surplus_credit": "Πλεόνασμα σε πίστωση",
+        "payment_targets_heading": "Εξοφλούμενοι στόχοι",
+        "target_type": "Είδος",
+        "target_description": "Στόχος / Περιγραφή",
+        "target_common_charges": "Κοινόχρηστα",
+        "target_standalone": "Αυτοτελής δαπάνη",
+        "target_rent": "Ενοίκιο",
+        "target_advance": "Προκαταβολή",
+        "payment_amount_received": "Καταβληθέν ποσό",
+        "net_payable_after_credit": "Τελικό πληρωτέο",
+        "cost_breakdown_heading": "Ανάλυση κόστους",
+        "surplus_credit_note": "Το πλεόνασμα πιστώθηκε στο ελεύθερο υπόλοιπο του πληρωτή.",
     },
     "en": {
         "receipt_doc_title": "Payment Receipt",
@@ -159,6 +175,9 @@ PDF_LABELS: dict[str, dict[str, str]] = {
         "next_carryover": "Carryover balance",
         "payer_share": "Payer share",
         "rent_breakdown": "Rent Breakdown",
+        "rent_amount_due": "Payer's amount due",
+        "rent_installment_label": "Installment",
+        "rent_receipt_heading": "RENT RECEIPT",
         "monthly_rent": "Contract monthly rent",
         "previous_rent_paid": "Previous rent payments",
         "current_rent_paid": "Current payment",
@@ -200,10 +219,34 @@ PDF_LABELS: dict[str, dict[str, str]] = {
         "status_open_short": "O",
         "status_closed_short": "C",
         "no_monthly_bills": "No common charge bills recorded for this period.",
+        "credit_applied": "Applied credit / offset",
+        "surplus_credit": "Surplus to credit",
+        "payment_targets_heading": "Applied payment targets",
+        "target_type": "Type",
+        "target_description": "Target / Description",
+        "target_common_charges": "Common charges",
+        "target_standalone": "Standalone expense",
+        "target_rent": "Rent",
+        "target_advance": "Advance",
+        "payment_amount_received": "Amount received",
+        "net_payable_after_credit": "Net payable",
+        "cost_breakdown_heading": "Cost breakdown",
+        "surplus_credit_note": "Overpayment surplus was credited to the payer's free balance.",
     },
 }
 
 PLACEHOLDER_CATALOG: tuple[dict[str, str], ...] = (
+    # Canonical rent placeholders from RENT_MANAGEMENT §8.  Keep these
+    # explicit in the catalog even where the renderer already exposes a
+    # semantically equivalent v2 field, so editors can rely on the documented
+    # receipt contract.
+    {"key": "contractual_rent", "group": "rent", "label_el": "Συμβατικό ενοίκιο", "label_en": "Contractual rent"},
+    {"key": "rent_amount_due", "group": "rent", "label_el": "Οφειλή ενοικίου", "label_en": "Rent amount due"},
+    {"key": "rent_previous_paid", "group": "rent", "label_el": "Προηγούμενες καταβολές", "label_en": "Previous rent paid"},
+    {"key": "rent_current_payment", "group": "rent", "label_el": "Τρέχουσα καταβολή", "label_en": "Current rent payment"},
+    {"key": "rent_installment_label", "group": "rent", "label_el": "Χαρακτηρισμός δόσης", "label_en": "Rent installment label"},
+    {"key": "rent_payer_name", "group": "recipient", "label_el": "Ονοματεπώνυμο πληρωτή", "label_en": "Payer name"},
+    {"key": "rent_beneficiary_name", "group": "property", "label_el": "Δικαιούχος", "label_en": "Beneficiary name"},
     {"key": "owner_name", "group": "property"},
     {"key": "building_name", "group": "property"},
     {"key": "building_street", "group": "property"},
@@ -236,13 +279,52 @@ PLACEHOLDER_CATALOG: tuple[dict[str, str], ...] = (
     {"key": "utilities_carryover_balance", "group": "utilities"},
     {"key": "utilities_summary_line", "group": "utilities"},
     {"key": "utilities_paid_status_text", "group": "utilities"},
+    {"key": "credit_applied_amount", "group": "credits"},
+    {"key": "surplus_credit_amount", "group": "credits"},
+    {"key": "payment_amount_received", "group": "receipt"},
     {"key": "total_payable_amount", "group": "totals"},
     {"key": "payer_share_block", "group": "blocks"},
     {"key": "rent_breakdown_table", "group": "blocks"},
     {"key": "utilities_bills_table", "group": "blocks"},
+    {"key": "payment_targets_table", "group": "blocks"},
+    {"key": "credit_applied_block", "group": "blocks"},
+    {"key": "surplus_credit_block", "group": "blocks"},
     {"key": "oil_settlement_table", "group": "blocks"},
     {"key": "oil_tank_balance_table", "group": "blocks"},
     {"key": "signatures_block", "group": "blocks"},
+)
+
+_NOTICE_GROUPS: frozenset[str] = frozenset({"property", "recipient", "period", "utilities", "credits", "totals"})
+_NOTICE_EXTRA_KEYS: frozenset[str] = frozenset({
+    "payer_share_block",
+    "utilities_bills_table",
+    "credit_applied_block",
+    "oil_settlement_table",
+    "oil_tank_balance_table",
+})
+_RECEIPT_EXCLUDED_KEYS: frozenset[str] = frozenset({"due_date"})
+
+NOTICE_PLACEHOLDER_CATALOG: tuple[dict[str, str], ...] = tuple(
+    item for item in PLACEHOLDER_CATALOG
+    if (item["group"] in _NOTICE_GROUPS and item["key"] != "surplus_credit_amount")
+    or item["key"] in _NOTICE_EXTRA_KEYS
+)
+RECEIPT_PLACEHOLDER_CATALOG: tuple[dict[str, str], ...] = tuple(
+    item for item in PLACEHOLDER_CATALOG
+    if item["key"] not in _RECEIPT_EXCLUDED_KEYS
+)
+STATEMENT_PLACEHOLDER_CATALOG: tuple[dict[str, str], ...] = tuple(
+    item for item in PLACEHOLDER_CATALOG
+    if item["group"] in {"property", "period", "utilities", "credits", "totals"}
+    or item["key"] in {"utilities_bills_table", "credit_applied_block"}
+)
+
+NOTICE_ALLOWED_KEYS: frozenset[str] = frozenset(item["key"] for item in NOTICE_PLACEHOLDER_CATALOG)
+RECEIPT_ALLOWED_KEYS: frozenset[str] = frozenset(item["key"] for item in RECEIPT_PLACEHOLDER_CATALOG)
+RECEIPT_UTILITY_KEYS: frozenset[str] = frozenset(
+    item["key"] for item in PLACEHOLDER_CATALOG
+    if item["group"] == "utilities"
+    or item["key"] in {"utilities_bills_table", "oil_settlement_table", "oil_tank_balance_table"}
 )
 
 
@@ -270,7 +352,7 @@ def format_decimal(value: Decimal, lang: str, decimals: int = 2) -> str:
 
 def format_money(value: Decimal, currency: str, lang: str) -> str:
     """Format a monetary amount with its currency symbol."""
-    return f"{format_decimal(value, lang, 2)} {currency_symbol(currency)}"
+    return f"{format_decimal(value, lang, currency_minor_units(currency))} {currency_symbol(currency)}"
 
 
 def format_date(value: date | None, lang: str) -> str:
@@ -303,7 +385,12 @@ def format_amount_words(amount: Decimal, currency: str, lang: str, case: str = "
             return f"{words} ευρώ"
         return words
     locale_data = i18n_loader.load_locale(base)
-    return i18n_loader.amount_in_words(amount, base, curr, locale_data)
+    decimals = currency_minor_units(curr)
+    rounded = quantize_money(amount, decimals=decimals)
+    whole = int(rounded)
+    words = i18n_loader.amount_in_words(Decimal(whole), base, curr, locale_data)
+    fraction = int(abs(rounded - whole).scaleb(decimals))
+    return f"{words} {fraction:0{decimals}d}/{10 ** decimals}" if fraction else words
 
 
 def sanitize_css(css_text: str | None) -> str:
@@ -334,8 +421,14 @@ def render_placeholder_template(template_text: str, context: Mapping[str, Any]) 
     return Markup(_PLACEHOLDER_RE.sub(_replace, cleaned))
 
 
-def get_placeholder_catalog() -> tuple[dict[str, str], ...]:
-    """Return supported ``{{...}}`` placeholder descriptors for custom templates."""
+def get_placeholder_catalog(template_key: str | None = None) -> tuple[dict[str, str], ...]:
+    """Return supported ``{{...}}`` placeholder descriptors, optionally scoped by template key."""
+    if template_key == "notice":
+        return NOTICE_PLACEHOLDER_CATALOG
+    if template_key == "receipt":
+        return RECEIPT_PLACEHOLDER_CATALOG
+    if template_key == "statement":
+        return STATEMENT_PLACEHOLDER_CATALOG
     return PLACEHOLDER_CATALOG
 
 

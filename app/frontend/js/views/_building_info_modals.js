@@ -3,12 +3,135 @@
  * Keeps `data-guide-id` strictly outside `<dialog>` modals.
  */
 
-import { ApiError, createBuilding, updateBuilding, withButtonLock } from "../core/api.js";
+import { ApiError, createBuilding, previewBuildingJurisdiction, updateBuilding, withButtonLock } from "../core/api.js";
 import { getLanguage, t } from "../core/i18n.js";
 import { closeDialog, createEl, openDialog, setChildren, setupDialog, showToast } from "../core/ui_primitives.js";
 import { formatDecimalDisplay, parseDecimalInput } from "../utils.js";
 
-const COUNTRY_OPTIONS = ["GR", "DE", "FR", "ES", "IT", "GB", "US"];
+export { createReserveFundEntryDialog } from "./_building_reserve_modal.js";
+
+function jurisdictionSummary(jurisdiction) {
+  const { country_code, subdivision, locality, base_currency, time_zone } = jurisdiction;
+  const area = [country_code, subdivision, locality].filter(Boolean).join(" / ");
+  return t("building.jurisdiction_summary", { area, currency: base_currency, zone: time_zone });
+}
+
+function buildJurisdictionFields({ initial, prefix, cityInput, postalInput }) {
+  const summary = createEl("p", { className: "text-sm", role: "status" });
+  if (initial) {
+    summary.textContent = jurisdictionSummary(initial);
+    return { element: summary, collect: () => ({}) };
+  }
+
+  const country = createEl("select", { id: `${prefix}-country` });
+  const exception = createEl("details", { hidden: true }, [
+    createEl("summary", { text: t("building.country_exception") }),
+    createEl("div", { className: "field" }, [
+      createEl("label", { for: country.id, text: t("building.country_label") }),
+      country,
+    ]),
+  ]);
+  const choice = createEl("select", { id: `${prefix}-jurisdiction-choice`, required: true });
+  const choiceField = createEl("div", { className: "field", hidden: true }, [
+    createEl("label", { for: choice.id, text: t("building.jurisdiction_choice") }),
+    choice,
+  ]);
+  let choices = [];
+  let preview = null;
+  let pending = null;
+  let controller;
+  let timer;
+
+  function selection() {
+    return choices[Number.parseInt(choice.value, 10)] || {};
+  }
+
+  async function refresh() {
+    globalThis.clearTimeout(timer);
+    controller?.abort();
+    const request = new AbortController();
+    controller = request;
+    preview = null;
+    const countryCode = country.value;
+    const payload = {
+      city: cityInput.value.trim() || null,
+      postal_code: postalInput.value.trim() || null,
+      ...(countryCode ? { country_code: countryCode } : {}),
+      ...selection(),
+    };
+    summary.textContent = t("building.jurisdiction_loading");
+    try {
+      const result = await previewBuildingJurisdiction(payload, { signal: request.signal });
+      if (request.signal.aborted) return;
+      const countries = result.exception_countries;
+      setChildren(country, [
+        createEl("option", { value: "", text: t("building.organization_country") }),
+        ...countries.map((code) => createEl("option", { value: code, text: code })),
+      ]);
+      exception.hidden = countries.length === 0;
+      country.value = countries.includes(countryCode) ? countryCode : "";
+      if (result.choices.length) {
+        choices = result.choices;
+        setChildren(choice, [
+          createEl("option", { value: "", text: t("building.jurisdiction_choose"), selected: true }),
+          ...choices.map(({ subdivision, locality }, index) => createEl("option", {
+            value: String(index),
+            text: [subdivision, locality].filter(Boolean).join(" / "),
+          })),
+        ]);
+        choiceField.hidden = false;
+      }
+      preview = result.jurisdiction;
+      summary.textContent = preview ? jurisdictionSummary(preview) : t("building.jurisdiction_required");
+    } catch (err) {
+      if (request.signal.aborted) return;
+      summary.textContent = err instanceof ApiError && !err.isValidationError
+        ? err.userMessage
+        : t("building.jurisdiction_invalid");
+    }
+  }
+
+  function scheduleRefresh() {
+    controller?.abort();
+    globalThis.clearTimeout(timer);
+    preview = null;
+    pending = null;
+    choices = [];
+    setChildren(choice, []);
+    choiceField.hidden = true;
+    summary.textContent = t("building.jurisdiction_loading");
+    timer = globalThis.setTimeout(() => { pending = refresh(); }, 250);
+  }
+
+  for (const input of [cityInput, postalInput]) input.addEventListener("input", scheduleRefresh);
+  country.addEventListener("change", scheduleRefresh);
+  choice.addEventListener("change", () => { pending = refresh(); });
+  pending = refresh();
+  return {
+    element: createEl("div", { className: "stack" }, [summary, choiceField, exception]),
+    refresh: scheduleRefresh,
+    async collect() {
+      const needsReview = country.value && !preview;
+      if (!pending) pending = refresh();
+      const submittedPreview = pending;
+      await submittedPreview;
+      if (submittedPreview !== pending) return { error: t("building.jurisdiction_loading") };
+      if (!preview) {
+        if (choiceField.hidden) pending = null;
+        else choice.focus();
+        return { error: summary.textContent };
+      }
+      if (needsReview) return { error: t("building.jurisdiction_review") };
+      return {
+        payload: {
+          ...(country.value ? { country_code: country.value } : {}),
+          ...selection(),
+          expected_jurisdiction: preview,
+        },
+      };
+    },
+  };
+}
 
 export function dispatchBuildingContextRefresh(buildingUuid = null) {
   globalThis.window?.dispatchEvent(
@@ -52,17 +175,7 @@ export function buildBuildingFormFields({ initial = null, readOnly = false, pref
     disabled: readOnly,
     value: initial?.postal_code || "",
   });
-  const countrySelect = createEl(
-    "select",
-    { id: `${prefix}-country`, disabled: readOnly },
-    COUNTRY_OPTIONS.map((code) =>
-      createEl("option", {
-        value: code,
-        selected: (initial?.country_code || "GR") === code,
-        text: code,
-      }),
-    ),
-  );
+  const jurisdiction = buildJurisdictionFields({ initial, prefix, cityInput, postalInput });
   const reserveInput = createEl("input", {
     type: "text",
     id: `${prefix}-reserve`,
@@ -70,9 +183,8 @@ export function buildBuildingFormFields({ initial = null, readOnly = false, pref
     disabled: readOnly,
     value:
       initial?.reserve_fund_target != null
-        ? formatDecimalDisplay(initial.reserve_fund_target, lang, { decimals: 2 })
+        ? formatDecimalDisplay(initial.reserve_fund_target, lang, { minimumFractionDigits: 2 })
         : "",
-    placeholder: "0,00",
   });
   const hasOilCheckbox = createEl("input", {
     type: "checkbox",
@@ -100,21 +212,16 @@ export function buildBuildingFormFields({ initial = null, readOnly = false, pref
   });
 
   const gridEl = createEl("div", { className: "stack" }, [
-    createEl("div", { className: "form-grid-2" }, [
-      createEl("div", { className: "field" }, [
-        createEl("label", { for: `${prefix}-name`, text: t("building.name_label") }),
-        nameInput,
-      ]),
-      createEl("div", { className: "field" }, [
-        createEl("label", { for: `${prefix}-country`, text: t("building.country_label") }),
-        countrySelect,
-      ]),
+    createEl("div", { className: "field" }, [
+      createEl("label", { for: `${prefix}-name`, text: t("building.name_label") }),
+      nameInput,
     ]),
+    jurisdiction.element,
     createEl("div", { className: "field" }, [
       createEl("label", { for: `${prefix}-address`, text: t("building.address_label") }),
       addressInput,
     ]),
-    createEl("div", { className: "form-grid-3" }, [
+    createEl("div", { className: "form-grid-2" }, [
       createEl("div", { className: "field" }, [
         createEl("label", { for: `${prefix}-city`, text: t("building.city_label") }),
         cityInput,
@@ -135,7 +242,7 @@ export function buildBuildingFormFields({ initial = null, readOnly = false, pref
     oilTankFieldsWrap,
   ]);
 
-  function collectPayload() {
+  async function collectPayload() {
     const name = nameInput.value.trim();
     if (!name) {
       return { error: t("building.name_required") };
@@ -158,13 +265,15 @@ export function buildBuildingFormFields({ initial = null, readOnly = false, pref
       return { error: t("building.invalid_number") };
     }
 
+    const resolved = await jurisdiction.collect();
+    if (resolved.error) return resolved;
     return {
       payload: {
         name,
         address: addressInput.value.trim() || null,
         city: cityInput.value.trim() || null,
         postal_code: postalInput.value.trim() || null,
-        country_code: countrySelect.value || "GR",
+        ...resolved.payload,
         has_oil_tank: hasOil,
         reserve_fund_target: reserve,
         oil_tank_length_cm: lenRes.val,
@@ -173,7 +282,13 @@ export function buildBuildingFormFields({ initial = null, readOnly = false, pref
     };
   }
 
-  return { gridEl, collectPayload };
+  function refreshJurisdictionOnError(error) {
+    if (error instanceof ApiError && (error.isConflict || error.detail?.code === "building_jurisdiction_selection_required")) {
+      jurisdiction.refresh?.();
+    }
+  }
+
+  return { gridEl, collectPayload, refreshJurisdictionOnError };
 }
 
 export function createIbanStepUpDialog({ dialogHost, detail, onSaved }) {
@@ -340,19 +455,20 @@ export function createNewBuildingDialog({ dialogHost }) {
       return;
     }
     errorEl.hidden = true;
-    const { error, payload } = formController.collectPayload();
-    if (error) {
-      errorEl.textContent = error;
-      errorEl.hidden = false;
-      return;
-    }
     await withButtonLock(saveBtn, async () => {
+      const { error, payload } = await formController.collectPayload();
+      if (error) {
+        errorEl.textContent = error;
+        errorEl.hidden = false;
+        return;
+      }
       try {
         const created = await createBuilding(payload);
         showToast(t("building.created_toast"), { variant: "success" });
         closeDialog(dialogEl, "saved");
         dispatchBuildingContextRefresh(created.public_uuid);
       } catch (err) {
+        formController.refreshJurisdictionOnError(err);
         errorEl.textContent = err instanceof ApiError ? err.userMessage : t("errors.unknown_error");
         errorEl.hidden = false;
       }

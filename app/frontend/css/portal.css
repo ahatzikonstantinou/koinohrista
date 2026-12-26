@@ -37,17 +37,23 @@
   flex-wrap: wrap;
   align-items: center;
   gap: var(--touch-gap-min);
+  min-inline-size: 0;
+  max-inline-size: 100%;
 }
 
 .period-selector {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
+  min-inline-size: 0;
+  max-inline-size: 100%;
 }
 
 .period-selector select {
   inline-size: auto;
-  min-inline-size: 6.75rem;
+  min-inline-size: min(100%, 6.75rem);
+  max-inline-size: 100%;
 }
 
 .portal-shell {
@@ -85,7 +91,7 @@
 
 .portal-metrics-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 8.5rem), 1fr));
   gap: var(--space-3);
 }
 
@@ -93,6 +99,7 @@
   display: flex;
   flex-direction: column;
   gap: var(--space-1);
+  overflow-wrap: anywhere;
 }
 
 .portal-breakdown-row {
@@ -204,7 +211,39 @@
 
 .copy-helper-status {
   font-weight: 700;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+}
+
+#tenant-payment-dialog .dialog-body {
+  padding: 0;
+}
+
+.portal-payment-qr {
+  display: block;
+  inline-size: min(12rem, 100%);
+  max-inline-size: 100%;
+  aspect-ratio: 1;
+  block-size: auto;
+  object-fit: contain;
+  contain: layout paint;
+}
+
+.portal-shell,
+.portal-card,
+.trust-banner,
+.copy-helper-btn {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 47.9375rem) {
+  .portal-shell {
+    padding-inline: var(--space-3);
+  }
+
+  .portal-payment-qr {
+    inline-size: min(10rem, 70vw);
+  }
 }
 
 /* --------------------------------------------------------------------------

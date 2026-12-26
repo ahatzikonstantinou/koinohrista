@@ -15,11 +15,14 @@ from app.domain.building import (
     AllocationProfileShareRecord,
     ApartmentRecord,
     BuildingRecord,
+    LeasePayerRecord,
     LeaseRecord,
+    OilPurchaseAllocationRecord,
     OilPurchaseRecord,
 )
 from app.engines import (
     DEFAULT_OIL_CM_TO_LITERS,
+    BuildingSiloDebtItem,
     DepositDeduction,
     EngineValidationError,
     LeaseDepositAccountRecord,
@@ -29,16 +32,21 @@ from app.engines import (
     apply_unused_oil_advances,
     calculate_deposit_interest,
     calculate_move_in_oil_settlement,
+    calculate_move_in_oil_settlement_plan,
     calculate_move_out_oil_settlement,
+    calculate_move_out_oil_settlement_plan,
     calculate_oil_purchase_fields,
     calculate_reserve_fund_balance,
     convert_tank_cm_to_liters,
     evaluate_deposit_compliance,
+    plan_oil_settlement_payers_and_offsets,
     preview_oil_purchase_allocation,
     require_oil_tank_enabled,
     settle_deposit_return,
     valuate_oil_inventory,
+    valuate_oil_layers_for_tenant,
 )
+from app.engines.escrow_deposit_engine import DepositRentClaim
 
 
 def _make_building(
@@ -498,7 +506,7 @@ def test_deposit_compliance_deadlines_and_scheme_reference() -> None:
         LeaseDepositAccountRecord(lease_id=3, holder_type="crypto_wallet", principal_amount=Decimal("500"))
 
 
-def test_settle_deposit_return_refund_and_shortfall() -> None:
+def test_settle_deposit_return_with_interest_and_itemized_deductions() -> None:
     account = LeaseDepositAccountRecord(
         lease_id=10,
         holder_type="escrow_bank",
@@ -521,17 +529,124 @@ def test_settle_deposit_return_refund_and_shortfall() -> None:
     assert res_refund.additional_owed_by_tenant == Decimal("0.00")
     assert res_refund.deductions_by_category["damages"] == Decimal("140.00")
 
-    # Deductions exceed deposit -> shortfall owed by tenant
-    res_shortfall = settle_deposit_return(
-        account,
-        deductions=[
-            DepositDeduction(category="unpaid_rent", description="2 ενοίκια", amount=Decimal("1200.00")),
-        ],
+
+def test_deposit_return_applies_only_the_permitted_rent_offset() -> None:
+    account = LeaseDepositAccountRecord(10, "landlord", Decimal("600"))
+    claim = DepositRentClaim(32, date(2026, 11, 1), Decimal("200"))
+    deductions = (
+        DepositDeduction("unpaid_rent", "November rent", Decimal("200"), rent_charge_payer_id=32),
+        DepositDeduction("damages", "Agreed repair", Decimal("50")),
     )
-    assert res_shortfall.gross_available == Decimal("1025.50")
-    assert res_shortfall.applied_deductions == Decimal("1025.50")
-    assert res_shortfall.refund_to_tenant == Decimal("0.00")
-    assert res_shortfall.additional_owed_by_tenant == Decimal("174.50")
+
+    permitted = settle_deposit_return(account, deductions, rent_claims=(claim,), allow_rent_offset=True)
+    assert permitted.refund_to_tenant == Decimal("350.00")
+    assert permitted.additional_owed_by_tenant == Decimal("0.00")
+    assert permitted.applied_items == deductions
+    assert permitted.rent_balances[0].claim == claim
+    assert permitted.rent_balances[0].applied_offset == Decimal("200.00")
+    assert permitted.rent_balances[0].remaining_due == Decimal("0.00")
+
+    prohibited = settle_deposit_return(account, deductions, rent_claims=(claim,))
+    assert prohibited.refund_to_tenant == Decimal("550.00")
+    assert prohibited.applied_items == (deductions[1],)
+    assert prohibited.additional_owed_by_tenant == Decimal("200.00")
+    assert prohibited.rent_balances[0].applied_offset == Decimal("0.00")
+    assert prohibited.rent_balances[0].remaining_due == Decimal("200.00")
+
+
+def test_deposit_return_caps_each_deduction_and_preserves_uncovered_claims() -> None:
+    account = LeaseDepositAccountRecord(10, "landlord", Decimal("600"), accrued_interest=Decimal("8"))
+    claims = (
+        DepositRentClaim(32, date(2026, 10, 1), Decimal("100")),
+        DepositRentClaim(33, date(2026, 11, 1), Decimal("200")),
+        DepositRentClaim(34, date(2026, 12, 1), Decimal("75")),
+    )
+    deductions = (
+        DepositDeduction("damages", "Agreed repair", Decimal("300")),
+        DepositDeduction("unpaid_rent", "October rent", Decimal("60"), rent_charge_payer_id=32),
+        DepositDeduction("unpaid_rent", "November rent", Decimal("200"), rent_charge_payer_id=33),
+    )
+    result = settle_deposit_return(
+        account,
+        deductions,
+        rent_claims=claims,
+        allow_rent_offset=True,
+        prior_debits=Decimal("150"),
+        additional_accrued_interest=Decimal("2"),
+    )
+
+    assert result.principal_amount == Decimal("600.00")
+    assert result.total_accrued_interest == Decimal("10.00")
+    assert result.gross_available == result.applied_deductions == Decimal("460.00")
+    assert result.total_deductions == Decimal("560.00")
+    assert result.refund_to_tenant == Decimal("0.00")
+    assert result.additional_owed_by_tenant == Decimal("215.00")
+    assert [(item.rent_charge_payer_id, item.amount) for item in result.applied_items] == [
+        (None, Decimal("300.00")), (32, Decimal("60.00")), (33, Decimal("100.00")),
+    ]
+    assert [(balance.applied_offset, balance.remaining_due) for balance in result.rent_balances] == [
+        (Decimal("60.00"), Decimal("40.00")),
+        (Decimal("100.00"), Decimal("100.00")),
+        (Decimal("0.00"), Decimal("75.00")),
+    ]
+
+
+def test_deposit_return_with_no_receipt_cannot_offset_rent() -> None:
+    account = LeaseDepositAccountRecord(10, "landlord", Decimal("0"))
+    claim = DepositRentClaim(32, date(2026, 11, 1), Decimal("200"))
+    deductions = (DepositDeduction("unpaid_rent", "November rent", Decimal("200"), 32),)
+    result = settle_deposit_return(account, deductions, rent_claims=(claim,), allow_rent_offset=True)
+    assert result.applied_items == ()
+    assert result.refund_to_tenant == Decimal("0.00")
+    assert result.additional_owed_by_tenant == Decimal("200.00")
+    with pytest.raises(EngineValidationError, match="interest requires a confirmed receipt"):
+        settle_deposit_return(account, additional_accrued_interest=Decimal("10"))
+
+
+@pytest.mark.parametrize(
+    ("currency", "principal", "rate", "interest", "deduction", "refund"),
+    [
+        ("KWD", "0.010", "10", "0.001", "0.010", "0.001"),
+        ("JPY", "101", "1.5", "2", "102", "1"),
+    ],
+)
+def test_deposit_return_preserves_currency_minor_units(
+    currency: str, principal: str, rate: str, interest: str, deduction: str, refund: str,
+) -> None:
+    accrued = calculate_deposit_interest(
+        principal, rate, date(2025, 1, 1), date(2026, 1, 1), currency=currency,
+    )
+    assert accrued.accrued_interest.as_tuple() == Decimal(interest).as_tuple()
+    account = LeaseDepositAccountRecord(10, "escrow_bank", Decimal(principal), currency=currency)
+    result = settle_deposit_return(
+        account,
+        (DepositDeduction("damages", "Agreed repair", Decimal(deduction)),),
+        additional_accrued_interest=accrued.accrued_interest,
+    )
+    assert result.refund_to_tenant.as_tuple() == Decimal(refund).as_tuple()
+
+
+def test_deposit_return_rejects_unlinked_excess_and_duplicate_rent_offsets() -> None:
+    account = LeaseDepositAccountRecord(10, "landlord", Decimal("600"))
+    claim = DepositRentClaim(32, date(2026, 11, 1), Decimal("200"))
+    requested = DepositDeduction("unpaid_rent", "November rent", Decimal("150"), 32)
+    with pytest.raises(EngineValidationError, match="distinct open payer-share"):
+        settle_deposit_return(account, (requested,), allow_rent_offset=True)
+    with pytest.raises(EngineValidationError, match="distinct open payer-share"):
+        settle_deposit_return(account, (requested, requested), rent_claims=(claim,), allow_rent_offset=True)
+    with pytest.raises(EngineValidationError, match="exceeds the payer-share balance"):
+        settle_deposit_return(
+            account, (DepositDeduction("unpaid_rent", "November rent", Decimal("201"), 32),),
+            rent_claims=(claim,), allow_rent_offset=True,
+        )
+
+
+def test_deposit_return_rejects_invalid_movement_amounts() -> None:
+    account = LeaseDepositAccountRecord(10, "landlord", Decimal("600"))
+    with pytest.raises(EngineValidationError, match="debits exceed"):
+        settle_deposit_return(account, prior_debits=Decimal("601"), additional_accrued_interest=Decimal("10"))
+    with pytest.raises(EngineValidationError, match="deduction.amount must be non-negative"):
+        settle_deposit_return(account, (DepositDeduction("damages", "Agreed repair", Decimal("-0.001")),))
 
 
 # ---------------------------------------------------------------------------
@@ -603,7 +718,446 @@ def test_calculate_reserve_fund_balance_and_party_tracking() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 8. AST Purity Guard
+# 8. Layered N -> N-1 Oil Tank Settlements, Roommates, BUILDING_SILO Offsets & Reserve Entries
+# ---------------------------------------------------------------------------
+
+
+def test_move_out_layered_valuation_n_to_n_minus_1_with_move_in_fallback_and_debt_isolation() -> None:
+    """Layer N uses historical oil_purchase_allocation; pre-entry layer N-1 falls back to Move-In share.
+
+    Unpaid debts NEVER reduce the gross valuation share (handled separately via BUILDING_SILO offset).
+    Future purchases after settlement_date are ignored.
+    """
+    building = _make_building(has_oil_tank=True)
+    purchases = [
+        OilPurchaseRecord(
+            id=1,
+            organization_id=1,
+            building_id=1,
+            purchase_date=date(2025, 11, 1),
+            liters=Decimal("1000"),
+            price_per_liter=Decimal("1.20"),
+            total_cost=Decimal("1200.00"),
+        ),
+        OilPurchaseRecord(
+            id=2,
+            organization_id=1,
+            building_id=1,
+            purchase_date=date(2026, 1, 15),
+            liters=Decimal("500"),
+            price_per_liter=Decimal("1.40"),
+            total_cost=Decimal("700.00"),
+        ),
+        # Future purchase after settlement_date must be ignored
+        OilPurchaseRecord(
+            id=3,
+            organization_id=1,
+            building_id=1,
+            purchase_date=date(2026, 4, 1),
+            liters=Decimal("400"),
+            price_per_liter=Decimal("1.90"),
+            total_cost=Decimal("760.00"),
+        ),
+    ]
+    allocations = [
+        # Purchase 1 happened BEFORE tenant moved in (apt 3 was closed -> 15% owner)
+        OilPurchaseAllocationRecord(
+            id=101,
+            organization_id=1,
+            oil_purchase_id=1,
+            apartment_id=3,
+            lease_id=None,
+            payer_responsibility="owner",
+            share_pct=Decimal("15.0000"),
+            is_closed_unit=True,
+        ),
+        # Purchase 2 happened DURING lease 30 (apt 2 was closed so apt 3 participated at 60%)
+        OilPurchaseAllocationRecord(
+            id=102,
+            organization_id=1,
+            oil_purchase_id=2,
+            apartment_id=3,
+            lease_id=30,
+            payer_responsibility="tenant",
+            share_pct=Decimal("60.0000"),
+            is_closed_unit=False,
+        ),
+    ]
+
+    val = valuate_oil_layers_for_tenant(
+        Decimal("700"),
+        purchases,
+        apartment_id=3,
+        settlement_type="move_out",
+        lease_id=30,
+        lease_start_date=date(2025, 12, 1),
+        move_in_date=date(2025, 12, 1),
+        move_in_share_pct=Decimal("50"),
+        settlement_date=date(2026, 3, 1),
+        purchase_allocations=allocations,
+        building=building,
+    )
+
+    assert val.valuation_method == "fifo_layers"
+    assert val.remaining_liters == Decimal("700.00")
+    assert val.tank_total_value == Decimal("940.00")  # 500*1.40 + 200*1.20
+    assert val.gross_amount == Decimal("540.00")  # 700*60% (420) + 240*50% (120)
+    assert val.reference_purchase_id == 2
+    assert len(val.layers) == 2
+
+    # Layer N (Purchase 2): uses historical 60% allocation
+    assert val.layers[0].purchase_id == 2
+    assert val.layers[0].liters_used == Decimal("500.00")
+    assert val.layers[0].share_pct == Decimal("60.0000")
+    assert val.layers[0].share_source == "oil_purchase_allocation"
+    assert val.layers[0].purchase_allocation_id == 102
+    assert val.layers[0].tenant_amount == Decimal("420.00")
+
+    # Layer N-1 (Purchase 1): pre-entry -> ignores closed-unit 15% and uses Move-In 50% fallback
+    assert val.layers[1].purchase_id == 1
+    assert val.layers[1].liters_used == Decimal("200.00")
+    assert val.layers[1].share_pct == Decimal("50.0000")
+    assert val.layers[1].share_source == "move_in_fallback"
+    assert val.layers[1].purchase_allocation_id is None
+    assert val.layers[1].tenant_amount == Decimal("120.00")
+
+    # Exact reconciliation invariants
+    assert sum((layer.layer_tank_value for layer in val.layers), Decimal("0.00")) == val.tank_total_value
+    assert sum((layer.tenant_amount for layer in val.layers), Decimal("0.00")) == val.gross_amount
+
+
+def test_layered_valuation_handles_uncovered_pre_purchase_liters_and_zero_liters() -> None:
+    purchases = [
+        OilPurchaseRecord(
+            id=1,
+            organization_id=1,
+            building_id=1,
+            purchase_date=date(2026, 1, 10),
+            liters=Decimal("300"),
+            price_per_liter=Decimal("1.50"),
+            total_cost=Decimal("450.00"),
+        ),
+    ]
+    allocs = [
+        OilPurchaseAllocationRecord(
+            id=10,
+            organization_id=1,
+            oil_purchase_id=1,
+            apartment_id=1,
+            lease_id=10,
+            share_pct=Decimal("40"),
+        ),
+    ]
+
+    # Without fallback_unit_price, exceeding purchased liters raises validation error
+    with pytest.raises(EngineValidationError, match="exceeds eligible purchased liters"):
+        valuate_oil_layers_for_tenant(
+            Decimal("500"),
+            purchases,
+            apartment_id=1,
+            lease_id=10,
+            move_in_share_pct=Decimal("25"),
+            purchase_allocations=allocs,
+        )
+
+    # With fallback_unit_price, uncovered 200 L use move_in_share_pct @ fallback_unit_price
+    val = valuate_oil_layers_for_tenant(
+        Decimal("500"),
+        purchases,
+        apartment_id=1,
+        lease_id=10,
+        lease_start_date=date(2025, 11, 1),
+        move_in_share_pct=Decimal("25"),
+        fallback_unit_price=Decimal("1.20"),
+        purchase_allocations=allocs,
+    )
+    assert len(val.layers) == 2
+    assert val.layers[0].tenant_amount == Decimal("180.00")  # 300 * 1.50 * 40%
+    assert val.layers[1].purchase_id is None
+    assert val.layers[1].share_source == "move_in_fallback"
+    assert val.layers[1].tenant_amount == Decimal("60.00")  # 200 * 1.20 * 25%
+    assert val.gross_amount == Decimal("240.00")
+
+    # Zero liters succeeds cleanly even with no purchases
+    zero_val = valuate_oil_layers_for_tenant(
+        Decimal("0"),
+        (),
+        apartment_id=1,
+        lease_id=10,
+        move_in_share_pct=Decimal("25"),
+    )
+    assert zero_val.gross_amount == Decimal("0.00")
+    assert zero_val.layers == ()
+
+
+def test_move_in_and_move_out_roommate_split_building_silo_offsets_and_coupled_reserve_entries() -> None:
+    """Roommates split Move-In/Move-Out via split_tenant_liability; Move-Out offsets are isolated per payer
+    within BUILDING_SILO and produce coupled (-withdrawal / +offset_recovery) reserve movements.
+    """
+    building = _make_building(has_oil_tank=True)
+    lease = LeaseRecord(
+        id=30,
+        organization_id=1,
+        apartment_id=3,
+        tenant_name="Γιώργος & Άννα",
+        start_date=date(2025, 12, 1),
+    )
+    payers = [
+        LeasePayerRecord(
+            id=301,
+            organization_id=1,
+            lease_id=30,
+            payer_name="Γιώργος",
+            payer_role="primary_tenant",
+            charge_category="all",
+            split_type="percentage",
+            split_value=Decimal("60"),
+            grace_days=0,
+        ),
+        LeasePayerRecord(
+            id=302,
+            organization_id=1,
+            lease_id=30,
+            payer_name="Άννα",
+            payer_role="co_tenant",
+            charge_category="oil",
+            split_type="percentage",
+            split_value=Decimal("40"),
+            grace_days=5,
+        ),
+        # Rent-only subsidy payer must NOT participate in oil Move-In / Move-Out
+        LeasePayerRecord(
+            id=303,
+            organization_id=1,
+            lease_id=30,
+            payer_name="ΟΠΕΚΑ Επίδομα",
+            payer_role="third_party",
+            charge_category="rent",
+            split_type="fixed_amount",
+            split_value=Decimal("150"),
+        ),
+    ]
+    purchases = [
+        OilPurchaseRecord(
+            id=1,
+            organization_id=1,
+            building_id=1,
+            purchase_date=date(2025, 11, 1),
+            liters=Decimal("1000"),
+            price_per_liter=Decimal("1.00"),
+            total_cost=Decimal("1000.00"),
+        ),
+        OilPurchaseRecord(
+            id=2,
+            organization_id=1,
+            building_id=1,
+            purchase_date=date(2026, 1, 15),
+            liters=Decimal("500"),
+            price_per_liter=Decimal("1.00"),
+            total_cost=Decimal("500.00"),
+        ),
+    ]
+
+    # 1. Move-In plan: 500 L @ 1.00 = 500.00, 40% share = 200.00 -> 120.00 (Γιώργος) + 80.00 (Άννα)
+    move_in_plan = calculate_move_in_oil_settlement_plan(
+        lease=lease,
+        lease_payers=payers,
+        settlement_date=date(2025, 12, 1),
+        share_pct=Decimal("40"),
+        remaining_liters=Decimal("500"),
+        purchases=purchases,
+        building=building,
+        base_due_date=date(2025, 12, 10),
+    )
+    assert move_in_plan.direction == "charge"
+    assert move_in_plan.gross_amount == Decimal("200.00")
+    assert move_in_plan.offset_amount == Decimal("0.00")
+    assert move_in_plan.net_amount == Decimal("200.00")
+    assert move_in_plan.reserve_movements == ()
+    assert [(p.lease_payer_id, p.gross_amount, p.due_date) for p in move_in_plan.payers] == [
+        (301, Decimal("120.00"), date(2025, 12, 10)),
+        (302, Decimal("80.00"), date(2025, 12, 15)),
+    ]
+
+    # 2. Move-Out plan: 500 L from Purchase 2 @ 1.00 with 40% allocation -> gross = 200.00
+    #    Γιώργος (60% -> 120.00) owes 90.00 unpaid oil_purchase + 50.00 common charges (total 140.00 > 120.00)
+    #    Άννα (40% -> 80.00) owes 0.00 -> MUST keep full 80.00 refund (never eaten by Γιώργος's 20.00 leftover!)
+    allocs = [
+        OilPurchaseAllocationRecord(
+            id=50,
+            organization_id=1,
+            oil_purchase_id=2,
+            apartment_id=3,
+            lease_id=30,
+            share_pct=Decimal("40"),
+        )
+    ]
+    open_debts = [
+        BuildingSiloDebtItem(
+            target_type="common_charge_assessment",
+            target_id=900,
+            lease_id=30,
+            lease_payer_id=301,
+            due_date=date(2026, 1, 10),
+            outstanding_amount=Decimal("50.00"),
+            origin_type="manual",
+            description="Κοινόχρηστα Ιαν",
+        ),
+        BuildingSiloDebtItem(
+            target_type="expense_allocation",
+            target_id=901,
+            expense_bill_id=80,
+            lease_id=30,
+            lease_payer_id=301,
+            due_date=date(2026, 1, 20),
+            outstanding_amount=Decimal("90.00"),
+            origin_type="oil_purchase",
+            description="Αγορά πετρελαίου Ιαν",
+        ),
+    ]
+
+    move_out_plan = calculate_move_out_oil_settlement_plan(
+        lease=lease,
+        lease_payers=payers,
+        settlement_date=date(2026, 3, 1),
+        remaining_liters=Decimal("500"),
+        purchases=purchases,
+        purchase_allocations=allocs,
+        move_in_share_pct=Decimal("40"),
+        building=building,
+        open_debts=open_debts,
+    )
+    assert move_out_plan.direction == "refund"
+    assert move_out_plan.gross_amount == Decimal("200.00")
+    assert move_out_plan.offset_amount == Decimal("120.00")
+    assert move_out_plan.net_amount == Decimal("80.00")
+
+    p_giorgos, p_anna = move_out_plan.payers
+    # Oil debt (90.00) is prioritized before common charges (remaining 30.00 of 50.00)
+    assert p_giorgos.lease_payer_id == 301
+    assert p_giorgos.gross_amount == Decimal("120.00")
+    assert p_giorgos.offset_amount == Decimal("120.00")
+    assert p_giorgos.net_amount == Decimal("0.00")
+    assert [(o.target_type, o.target_id, o.applied_amount, o.remaining_outstanding) for o in p_giorgos.offsets] == [
+        ("expense_allocation", 901, Decimal("90.00"), Decimal("0.00")),
+        ("common_charge_assessment", 900, Decimal("30.00"), Decimal("20.00")),
+    ]
+
+    # Anna is 100% insulated from Giorgos's remaining 20.00 debt
+    assert p_anna.lease_payer_id == 302
+    assert p_anna.gross_amount == Decimal("80.00")
+    assert p_anna.offset_amount == Decimal("0.00")
+    assert p_anna.net_amount == Decimal("80.00")
+    assert p_anna.offsets == ()
+
+    # Coupled reserve movements: -120 + 120 (Giorgos) and -80 (Anna) => net -80.00
+    assert [(m.lease_payer_id, m.entry_type, m.source_type, m.amount) for m in move_out_plan.reserve_movements] == [
+        (301, "withdrawal", "oil_move_out", Decimal("120.00")),
+        (301, "offset_recovery", "oil_move_out_offset", Decimal("120.00")),
+        (302, "withdrawal", "oil_move_out", Decimal("80.00")),
+    ]
+
+    # Direct integration with calculate_reserve_fund_balance: 1000 - 200 + 120 = 920.00
+    rf_balance = calculate_reserve_fund_balance(
+        initial_reserve_fund=Decimal("1000.00"),
+        entries=move_out_plan.reserve_movements,
+    )
+    assert rf_balance.total_withdrawals == Decimal("200.00")
+    assert rf_balance.total_contributions == Decimal("120.00")
+    assert rf_balance.closing_balance == Decimal("920.00")
+
+    # Valuation snapshot contains serializable strings and layers
+    snapshot = move_out_plan.to_valuation_snapshot()
+    assert snapshot["gross_amount"] == "200.00"
+    assert snapshot["offset_amount"] == "120.00"
+    assert snapshot["net_amount"] == "80.00"
+    assert len(snapshot["layers"]) == 1
+
+
+def test_move_out_offsets_enforce_building_silo_and_manual_selection_guards() -> None:
+    lease = LeaseRecord(id=40, organization_id=1, apartment_id=1, tenant_name="Ένοικος", start_date=date(2025, 1, 1))
+    payer = LeasePayerRecord(id=401, organization_id=1, lease_id=40, payer_name="Ένοικος", split_value=Decimal("100"))
+
+    # Rent (OWNERSHIP_SILO) MUST be rejected
+    rent_debt = BuildingSiloDebtItem(
+        target_type="rent",  # type: ignore[arg-type]
+        target_id=1,
+        lease_id=40,
+        lease_payer_id=401,
+        due_date=date(2026, 2, 1),
+        outstanding_amount=Decimal("100.00"),
+    )
+    with pytest.raises(EngineValidationError, match="OWNERSHIP_SILO forbidden"):
+        plan_oil_settlement_payers_and_offsets(
+            settlement_type="move_out",
+            gross_amount=Decimal("150.00"),
+            lease=lease,
+            lease_payers=[payer],
+            settlement_date=date(2026, 3, 1),
+            open_debts=[rent_debt],
+        )
+
+    # Wrong lease_id MUST be rejected
+    other_lease_debt = BuildingSiloDebtItem(
+        target_type="expense_allocation",
+        target_id=2,
+        lease_id=999,
+        lease_payer_id=401,
+        due_date=date(2026, 2, 1),
+        outstanding_amount=Decimal("50.00"),
+    )
+    with pytest.raises(EngineValidationError, match="belongs to lease 999"):
+        plan_oil_settlement_payers_and_offsets(
+            settlement_type="move_out",
+            gross_amount=Decimal("150.00"),
+            lease=lease,
+            lease_payers=[payer],
+            settlement_date=date(2026, 3, 1),
+            open_debts=[other_lease_debt],
+        )
+
+    # Explicit partial selection works and respects caps
+    valid_debt = BuildingSiloDebtItem(
+        target_type="expense_allocation",
+        target_id=10,
+        lease_id=40,
+        lease_payer_id=401,
+        due_date=date(2026, 2, 1),
+        outstanding_amount=Decimal("80.00"),
+        origin_type="oil_purchase",
+    )
+    payers_res, moves_res = plan_oil_settlement_payers_and_offsets(
+        settlement_type="move_out",
+        gross_amount=Decimal("150.00"),
+        lease=lease,
+        lease_payers=[payer],
+        settlement_date=date(2026, 3, 1),
+        open_debts=[valid_debt],
+        selected_offsets={("expense_allocation", 10): Decimal("35.00")},
+    )
+    assert payers_res[0].offset_amount == Decimal("35.00")
+    assert payers_res[0].net_amount == Decimal("115.00")
+    assert payers_res[0].offsets[0].remaining_outstanding == Decimal("45.00")
+    assert [(m.entry_type, m.amount) for m in moves_res] == [
+        ("withdrawal", Decimal("150.00")),
+        ("offset_recovery", Decimal("35.00")),
+    ]
+
+    # Exceeding payer credit is rejected
+    with pytest.raises(EngineValidationError, match="exceed their Move-Out credit"):
+        plan_oil_settlement_payers_and_offsets(
+            settlement_type="move_out",
+            gross_amount=Decimal("20.00"),
+            lease=lease,
+            lease_payers=[payer],
+            settlement_date=date(2026, 3, 1),
+            open_debts=[valid_debt],
+            selected_offsets={("expense_allocation", 10): Decimal("30.00")},
+        )
+
+
+# ---------------------------------------------------------------------------
+# 9. AST Purity Guard
 # ---------------------------------------------------------------------------
 
 
@@ -611,6 +1165,7 @@ def test_inventory_and_escrow_engines_have_zero_framework_imports() -> None:
     forbidden = {"sqlalchemy", "fastapi", "starlette", "pydantic", "app.db", "app.repositories", "app.iam"}
     engine_files = [
         Path("app/engines/inventory_settlement_engine.py"),
+        Path("app/engines/_oil_tank_settlements.py"),
         Path("app/engines/escrow_deposit_engine.py"),
     ]
     for path in engine_files:

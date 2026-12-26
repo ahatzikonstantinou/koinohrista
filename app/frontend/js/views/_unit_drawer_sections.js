@@ -8,6 +8,7 @@
 import { formatLocalizedDate, formatLocalizedMonth, t } from "../core/i18n.js";
 import { createEl } from "../core/ui_primitives.js";
 import { formatCurrency, formatDecimalDisplay } from "../utils.js";
+import { buildPaymentProfileAction } from "./_payment_profiles.js";
 
 const STATUS_BADGE_MAP = {
   paid: "badge badge-success",
@@ -67,6 +68,14 @@ export function buildOwnersSection(card, lang, ownerActions = null) {
         }),
       );
     }
+    if (ownerActions?.onPaymentProfiles && !card.is_magic_link && own.can_manage_payment_profile) {
+      badges.push(buildPaymentProfileAction({
+        targetUuid: own.unit_owner_uuid,
+        canEdit: Boolean(own.can_manage_payment_profile),
+        reason: own.payment_profile_reason || t("payment_profiles.read_only_reason"),
+        onOpen: (_targetUuid, trigger) => ownerActions.onPaymentProfiles(own, trigger),
+      }));
+    }
     return createEl("div", { className: "bill-row" }, [
       createEl("strong", { text: own.owner_name }),
       createEl("div", { className: "cluster" }, badges),
@@ -95,32 +104,56 @@ export function buildOwnersSection(card, lang, ownerActions = null) {
   ]);
 }
 
-export function buildRentSection(card, lang, onRecordPayment) {
+export function buildPayerBalancesSection(card, lang) {
+  const rowsData = card.payer_balances || [];
+  if (rowsData.length === 0) {
+    return null;
+  }
+  const rows = rowsData.map((row) => {
+    const cur = row.currency || card.base_currency;
+    const metrics = [
+      buildMetricCell(t("unit_card.balance_due"), formatCurrency(row.total_due, cur, lang)),
+    ];
+    if (Number(row.free_credit_available || 0) > 0) {
+      metrics.push(
+        buildMetricCell(
+          t("tenant_portal.free_credit_label"),
+          formatCurrency(row.free_credit_available, cur, lang),
+        ),
+      );
+    }
+    if (Number(row.restricted_credit_amount || 0) > 0) {
+      metrics.push(
+        buildMetricCell(
+          t("tenant_portal.restricted_credit_label"),
+          formatCurrency(row.restricted_credit_amount, cur, lang),
+        ),
+      );
+    }
+    return createEl("article", { className: "card stack" }, [
+      createEl("div", { className: "card-header" }, [
+        createEl("strong", { text: row.payer_name }),
+        createEl("span", {
+          className: "badge badge-neutral",
+          text: `${responsibilityLabel(row.payer_responsibility)} · ${cur}`,
+        }),
+      ]),
+      createEl("div", { className: "summary-metrics" }, metrics),
+    ]);
+  });
+
+  return createEl("section", { className: "unit-card-section stack" }, [
+    createEl("h3", { text: t("unit_card.payers_title") }),
+    ...rows,
+  ]);
+}
+
+export function buildRentSection(card, lang, actions) {
   const rent = card.rent_summary;
   if (!rent) {
     return null;
   }
   const cur = rent.currency || card.base_currency;
-  const actions = rent.can_record_payment
-    ? [
-        createEl("button", {
-          type: "button",
-          className: "btn btn-primary",
-          text: t("actions.record_payment"),
-          onClick: () =>
-            onRecordPayment({
-              apartment_uuid: card.apartment_uuid,
-              amount: rent.balance_due,
-              currency: cur,
-              target_type: "rent",
-              target_uuid: rent.lease_uuid,
-              year: card.year,
-              month: card.month,
-              unit_card: card,
-            }),
-        }),
-      ]
-    : [];
 
   return createEl("section", { className: "unit-card-section stack" }, [
     createEl("div", { className: "card-header" }, [
@@ -134,7 +167,7 @@ export function buildRentSection(card, lang, onRecordPayment) {
       buildMetricCell(t("unit_card.amount_paid"), formatCurrency(rent.amount_paid, cur, lang)),
       buildMetricCell(t("unit_card.balance_due"), formatCurrency(rent.balance_due, cur, lang)),
     ]),
-    actions.length > 0 ? createEl("div", { className: "cluster" }, actions) : null,
+    actions,
   ]);
 }
 
@@ -188,7 +221,7 @@ function buildExpenseBreakdownDetails(lines, fallbackCurrency, lang) {
   ]);
 }
 
-export function buildAssessmentCard(assess, card, lang, onRecordPayment) {
+export function buildAssessmentCard(assess, card, lang) {
   const cur = assess.currency || card.base_currency;
   const periodTitle = `${formatLocalizedMonth(assess.month, lang)} ${assess.year}`;
   const badges = [
@@ -230,29 +263,6 @@ export function buildAssessmentCard(assess, card, lang, onRecordPayment) {
     );
   }
 
-  if (assess.can_record_payment) {
-    children.push(
-      createEl("div", { className: "cluster" }, [
-        createEl("button", {
-          type: "button",
-          className: "btn btn-primary",
-          text: t("actions.record_payment"),
-          onClick: () =>
-            onRecordPayment({
-              apartment_uuid: card.apartment_uuid,
-              amount: assess.balance_due,
-              currency: cur,
-              target_type: "common_charge_assessment",
-              target_uuid: assess.assessment_uuid,
-              year: assess.year,
-              month: assess.month,
-              unit_card: card,
-            }),
-        }),
-      ]),
-    );
-  }
-
   const breakdownEl = buildExpenseBreakdownDetails(assess.expense_breakdown, cur, lang);
   if (breakdownEl) {
     children.push(breakdownEl);
@@ -260,7 +270,7 @@ export function buildAssessmentCard(assess, card, lang, onRecordPayment) {
   return createEl("article", { className: "card stack" }, children);
 }
 
-export function buildSpecificBillCard(bill, card, lang, onRecordPayment) {
+export function buildSpecificBillCard(bill, card, lang) {
   const cur = bill.currency || card.base_currency;
   const badges = [
     createEl("span", { className: STATUS_BADGE_MAP[bill.status] || "badge badge-neutral", text: t(`status.${bill.status || "unpaid"}`) }),
@@ -324,29 +334,6 @@ export function buildSpecificBillCard(bill, card, lang, onRecordPayment) {
           createEl("span", { className: "badge badge-neutral num", text: String(bill.payer_settlements.length) }),
         ]),
         createEl("div", {}, payerRows),
-      ]),
-    );
-  }
-
-  if (bill.can_record_payment) {
-    children.push(
-      createEl("div", { className: "cluster" }, [
-        createEl("button", {
-          type: "button",
-          className: "btn btn-primary",
-          text: t("actions.record_payment"),
-          onClick: () =>
-            onRecordPayment({
-              apartment_uuid: card.apartment_uuid,
-              amount: bill.balance_due,
-              currency: cur,
-              target_type: "specific_bill",
-              target_uuid: bill.bill_uuid,
-              year: bill.billing_year,
-              month: bill.billing_month,
-              unit_card: card,
-            }),
-        }),
       ]),
     );
   }

@@ -13,9 +13,11 @@ from typing import Any
 
 from app.countries import CountryPack, CountryPackError, CountryRegistry, validate_property_identifiers
 from app.domain.building import (
+    COLLECTION_MODES,
     AllocationProfileShareRecord,
     ApartmentRecord,
     BuildingRecord,
+    SubmeterParticipantRecord,
     UnitOwnerRecord,
 )
 from app.domain.iam import IamUserRecord
@@ -51,7 +53,19 @@ PER_MILL_TARGET = Decimal("1000.0000")
 _ZERO = Decimal("0.0000")
 _HUNDRED_PCT = Decimal("100.0000")
 VALID_ALLOCATION_METHODS: frozenset[str] = frozenset(
-    {"per_mill", "per_occupant", "per_sqm", "per_sqft", "equal", "metered", "submeter", "custom"}
+    {"per_mill", "per_occupant", "per_sqm", "per_sqft", "equal", "submeter", "custom"}
+)
+_FORBIDDEN_SUBMETER_KEYS: tuple[str, ...] = (
+    "previous_reading",
+    "current_reading",
+    "rollover_max",
+    "share_value",
+    "closed_unit_owner_pct",
+)
+_FORBIDDEN_SHARE_READING_KEYS: tuple[str, ...] = (
+    "previous_reading",
+    "current_reading",
+    "rollover_max",
 )
 
 
@@ -192,49 +206,76 @@ def validate_apartment_identifiers(pack: CountryPack, identifiers: Mapping[str, 
         raise PropertyValidationError(str(exc)) from exc
 
 
-def compute_metered_consumption(
+def validate_allocation_method(pack: CountryPack, allocation_method: str) -> str:
+    """Normalize and validate an allocation method, unifying metered usage into ``submeter``."""
+    method = allocation_method.strip().lower()
+    if method == "metered":
+        raise PropertyValidationError(
+            "Allocation method 'metered' is no longer supported; use 'submeter'."
+        )
+    if method not in VALID_ALLOCATION_METHODS:
+        raise PropertyValidationError(f"Unsupported allocation_method {allocation_method!r}.")
+    allowed_methods = (set(pack.allocation_methods) - {"metered"}) | {"submeter"}
+    if method not in allowed_methods:
+        raise PropertyValidationError(
+            f"Allocation method {method!r} is not supported for country {pack.country_code}."
+        )
+    return method
+
+
+def validate_default_collection_mode(value: str | None) -> str:
+    """Validate the default collection mode for an allocation profile."""
+    if value is None:
+        return "common_charges"
+    mode = value.strip().lower()
+    if mode not in COLLECTION_MODES:
+        raise PropertyValidationError(
+            f"Unsupported default_collection_mode {value!r}; expected one of {sorted(COLLECTION_MODES)}."
+        )
+    return mode
+
+
+def validate_submeter_participants(
     *,
-    previous_reading: Decimal | None,
-    current_reading: Decimal | None,
-    rollover_max: Decimal | None = None,
-    fallback_share: Decimal | None = None,
-) -> tuple[Decimal, Decimal | None, Decimal | None, Decimal | None]:
-    """Compute consumption delta from cumulative meter readings (supporting rollover)."""
-    if previous_reading is None and current_reading is None:
-        if fallback_share is None:
+    building: BuildingRecord,
+    org_id: int,
+    participants_input: Sequence[Any],
+    building_repo: BuildingRepositoryPort,
+) -> list[SubmeterParticipantRecord]:
+    """Resolve unique active apartments in ``building`` for a ``submeter`` profile (no readings or mills)."""
+    assert building.id is not None
+    seen_apts: set[int] = set()
+    resolved: list[SubmeterParticipantRecord] = []
+    for item in participants_input:
+        if isinstance(item, Mapping):
+            for forbidden in _FORBIDDEN_SUBMETER_KEYS:
+                if item.get(forbidden) is not None:
+                    raise PropertyValidationError(
+                        f"Submeter participants do not accept {forbidden!r}."
+                    )
+            apt_uuid = item.get("apartment_uuid")
+            is_active = bool(item.get("is_active", True))
+        else:
+            apt_uuid = item
+            is_active = True
+
+        norm_uuid = normalize_uuid_or_404(apt_uuid)
+        apt = building_repo.get_apartment_by_uuid(norm_uuid, organization_id=org_id)
+        if apt is None or apt.id is None or not apt.is_active:
+            raise SiloAccessDeniedError("Target not found.")
+        if apt.building_id != building.id:
             raise PropertyValidationError(
-                "Metered shares require current_reading (or explicit share_value)."
+                "Allocation profile apartment does not belong to target building."
             )
-        val = quantize_money(to_dec(fallback_share, field_name="share_value"), decimals=4)
-        if val < Decimal("0"):
-            raise PropertyValidationError("Allocation share_value must not be negative.")
-        return val, None, None, None
-
-    prev_dec = _ZERO if previous_reading is None else quantize_money(to_dec(previous_reading, field_name="previous_reading"), decimals=4)
-    if prev_dec < _ZERO:
-        raise PropertyValidationError("previous_reading must not be negative.")
-    if current_reading is None:
-        raise PropertyValidationError("current_reading is required when previous_reading is provided.")
-    curr_dec = quantize_money(to_dec(current_reading, field_name="current_reading"), decimals=4)
-    if curr_dec < _ZERO:
-        raise PropertyValidationError("current_reading must not be negative.")
-
-    roll_dec: Decimal | None = None
-    if rollover_max is not None:
-        roll_dec = quantize_money(to_dec(rollover_max, field_name="rollover_max"), decimals=4)
-        if roll_dec <= _ZERO:
-            raise PropertyValidationError("rollover_max must be greater than zero.")
-
-    if curr_dec >= prev_dec:
-        consumption = quantize_money(curr_dec - prev_dec, decimals=4)
-    else:
-        if roll_dec is None or roll_dec <= prev_dec:
+        if apt.id in seen_apts:
             raise PropertyValidationError(
-                "current_reading cannot be less than previous_reading without a valid rollover_max > previous_reading."
+                f"Duplicate apartment_uuid {norm_uuid!r} in submeter participants."
             )
-        consumption = quantize_money((roll_dec - prev_dec) + curr_dec, decimals=4)
-
-    return consumption, prev_dec, curr_dec, roll_dec
+        seen_apts.add(apt.id)
+        resolved.append(
+            SubmeterParticipantRecord(apartment_id=apt.id, is_active=is_active)
+        )
+    return resolved
 
 
 def validate_profile_shares(
@@ -245,27 +286,30 @@ def validate_profile_shares(
     shares_input: Sequence[Any],
     building_repo: BuildingRepositoryPort,
 ) -> list[AllocationProfileShareRecord]:
-    """Resolve apartment UUIDs, enforce CountryPack methods, and compute metered deltas / 1000‰ totals."""
+    """Resolve apartment UUIDs, enforce CountryPack methods, and enforce 1000‰ totals for ``per_mill``."""
     assert building.id is not None
     pack = load_country_pack(building.country_code)
-    allowed_methods = set(pack.allocation_methods) | {"metered", "submeter"}
-    if allocation_method not in allowed_methods:
-        raise PropertyValidationError(
-            f"Allocation method {allocation_method!r} is not supported for country {pack.country_code}."
-        )
+    method = validate_allocation_method(pack, allocation_method)
+    if method == "submeter":
+        if shares_input:
+            raise PropertyValidationError(
+                "Submeter profiles use apartment participants, not shares or meter readings."
+            )
+        return []
 
     seen_apts: set[int] = set()
     resolved_shares: list[AllocationProfileShareRecord] = []
     for item in shares_input:
         if isinstance(item, Mapping):
+            for forbidden in _FORBIDDEN_SHARE_READING_KEYS:
+                if item.get(forbidden) is not None:
+                    raise PropertyValidationError(
+                        f"Allocation profile shares do not accept {forbidden!r}."
+                    )
             apt_uuid = item.get("apartment_uuid")
             raw_value = item.get("share_value")
-            prev_raw = item.get("previous_reading")
-            curr_raw = item.get("current_reading")
-            roll_raw = item.get("rollover_max")
         else:
             apt_uuid, raw_value = item
-            prev_raw = curr_raw = roll_raw = None
 
         norm_uuid = normalize_uuid_or_404(apt_uuid)
         apt = building_repo.get_apartment_by_uuid(norm_uuid, organization_id=org_id)
@@ -277,31 +321,14 @@ def validate_profile_shares(
             raise PropertyValidationError(f"Duplicate apartment_uuid {norm_uuid!r} in allocation shares.")
         seen_apts.add(apt.id)
 
-        if allocation_method == "metered":
-            val, prev_dec, curr_dec, roll_dec = compute_metered_consumption(
-                previous_reading=prev_raw,
-                current_reading=curr_raw,
-                rollover_max=roll_raw,
-                fallback_share=raw_value,
-            )
-            resolved_shares.append(
-                AllocationProfileShareRecord(
-                    apartment_id=apt.id,
-                    share_value=val,
-                    previous_reading=prev_dec,
-                    current_reading=curr_dec,
-                    rollover_max=roll_dec,
-                )
-            )
-        else:
-            if raw_value is None:
-                raise PropertyValidationError("Allocation share_value is required.")
-            val = quantize_money(to_dec(raw_value, field_name="share_value"), decimals=4)
-            if val < Decimal("0"):
-                raise PropertyValidationError("Allocation share_value must not be negative.")
-            resolved_shares.append(AllocationProfileShareRecord(apartment_id=apt.id, share_value=val))
+        if raw_value is None:
+            raise PropertyValidationError("Allocation share_value is required.")
+        val = quantize_money(to_dec(raw_value, field_name="share_value"), decimals=4)
+        if val < Decimal("0"):
+            raise PropertyValidationError("Allocation share_value must not be negative.")
+        resolved_shares.append(AllocationProfileShareRecord(apartment_id=apt.id, share_value=val))
 
-    if allocation_method == "per_mill":
+    if method == "per_mill":
         validate_per_mill_total([s.share_value for s in resolved_shares])
     return resolved_shares
 
@@ -354,7 +381,6 @@ def build_updated_building_record(
     address: Any,
     city: Any,
     postal_code: Any,
-    country_code: Any,
     has_oil_tank: Any,
     reserve_fund_target: Any,
     oil_tank_length_cm: Any = UNSET,
@@ -381,15 +407,6 @@ def build_updated_building_record(
     if has_oil_tank is not UNSET and has_oil_tank is not None:
         overrides["has_oil_tank"] = bool(has_oil_tank)
 
-    new_cc, new_cur, new_bm, new_rp = existing.country_code, existing.base_currency, existing.billing_model, existing.rent_period_type
-    if country_code is not UNSET and country_code is not None:
-        pack = load_country_pack(country_code)
-        new_cc, new_cur = pack.country_code, pack.base_currency
-        if new_bm not in pack.supported_billing_models:
-            new_bm = pack.billing_model
-        if new_rp not in pack.supported_rent_period_types:
-            new_rp = pack.default_rent_period_type
-
     new_reserve = existing.initial_reserve_fund
     if reserve_fund_target is not UNSET:
         new_reserve = _ZERO if reserve_fund_target is None else quantize_money(to_dec(reserve_fund_target, field_name="reserve_fund_target"), decimals=4)
@@ -410,8 +427,7 @@ def build_updated_building_record(
         get_crypto_fn=get_crypto_fn, password_service=password_service, now=now,
     )
     return replace(
-        existing, name=new_name, address=new_addr, city=new_city, country_code=new_cc,
-        base_currency=new_cur, billing_model=new_bm, rent_period_type=new_rp, module_overrides=overrides,
+        existing, name=new_name, address=new_addr, city=new_city, module_overrides=overrides,
         initial_reserve_fund=new_reserve, oil_tank_length_cm=new_len, oil_tank_width_cm=new_wid,
         oil_tank_height_cm=new_h, oil_cm_to_liters=new_c2l, iban_encrypted=iban_enc, iban_hmac=iban_hmac,
     ), iban_changed

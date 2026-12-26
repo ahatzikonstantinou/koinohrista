@@ -24,7 +24,8 @@ import {
   ensureMobileHamburgerDrawer, 
   ensurePeriodStepButtons, 
   populatePeriodControls,
-  syncMobileTopbarSummary 
+  syncMobileTopbarSummary,
+  syncTopbarHeightVar,
 } from "./_shell_mobile_nav.js";
 export { populatePeriodControls };
 export const BUILDING_STORAGE_KEY = "koinohrista.v2.building_uuid";
@@ -111,7 +112,7 @@ export function viewIdToHash(viewId) {
   return `#${String(viewId || "dashboard").replace(/_/g, "-")}`;
 }
 export function routeToViewId(rawHash) {
-  const cleaned = String(rawHash || "").replace(/^#/, "").trim().toLowerCase();
+  const cleaned = String(rawHash || "").split("?", 1)[0].replace(/^#/, "").trim().toLowerCase();
   return cleaned ? cleaned.replace(/-/g, "_") : "dashboard";
 }
 
@@ -203,6 +204,7 @@ export function renderOrganizationSwitcher(refs, switcher) {
 }
 
 export function renderNavigation(refs, ctx, activeViewId, onReloadView) {
+  syncTopbarHeightVar(refs);
   const items = Array.isArray(ctx?.navigation_items) ? ctx.navigation_items : [];
   const { drawerEl, drawerNavEl } = ensureMobileHamburgerDrawer(refs);
   const sidebarButtons = [];

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from collections.abc import Sequence
 from typing import Any
 
 from app.db.models.building import (
@@ -13,8 +14,15 @@ from app.db.models.building import (
     BuildingTask,
     Lease,
     LeasePayer,
+    MeterReadingSnapshot,
     OilPurchase,
+    OilPurchaseAllocation,
     OilTankBalance,
+    OilTankSettlement,
+    OilTankSettlementPayer,
+    ReserveFundEntry,
+    Submeter,
+    SubmeterParticipant,
     UnitOwner,
 )
 from app.domain.building import (
@@ -25,8 +33,15 @@ from app.domain.building import (
     BuildingTaskRecord,
     LeasePayerRecord,
     LeaseRecord,
+    MeterReadingSnapshotRecord,
+    OilPurchaseAllocationRecord,
     OilPurchaseRecord,
     OilTankBalanceRecord,
+    OilTankSettlementPayerRecord,
+    OilTankSettlementRecord,
+    ReserveFundEntryRecord,
+    SubmeterParticipantRecord,
+    SubmeterRecord,
     UnitOwnerRecord,
 )
 
@@ -37,6 +52,12 @@ BUILDING_FIELDS = (
     "city",
     "address",
     "country_code",
+    "subdivision",
+    "locality",
+    "time_zone",
+    "jurisdiction_source",
+    "jurisdiction_effective_from",
+    "policy_version",
     "base_currency",
     "billing_model",
     "rent_period_type",
@@ -86,8 +107,47 @@ ALLOCATION_PROFILE_FIELDS = (
     "name",
     "code",
     "allocation_method",
+    "default_collection_mode",
     "closed_unit_owner_pct",
     "is_default",
+)
+
+SUBMETER_FIELDS = (
+    "building_id",
+    "apartment_id",
+    "profile_id",
+    "replaces_meter_id",
+    "meter_code",
+    "unit",
+    "initial_reading",
+    "initial_reading_date",
+    "rollover_max",
+    "final_reading",
+    "final_reading_date",
+    "is_active",
+    "notes",
+)
+
+METER_READING_SNAPSHOT_FIELDS = (
+    "building_id",
+    "apartment_id",
+    "meter_id",
+    "expense_bill_id",
+    "base_reading_id",
+    "reading_date",
+    "current_reading",
+    "reading_type",
+    "previous_reading",
+    "previous_reading_date",
+    "rollover_max",
+    "consumption_delta",
+    "allocated_share_pct",
+    "allocated_amount",
+    "unit",
+    "period_start",
+    "period_end",
+    "is_frozen",
+    "notes",
 )
 
 LEASE_FIELDS = (
@@ -116,6 +176,8 @@ LEASE_PAYER_FIELDS = (
     "split_value",
     "grace_days",
     "preferred_currency",
+    "valid_from",
+    "valid_to",
     "is_active",
 )
 
@@ -149,10 +211,81 @@ OIL_PURCHASE_FIELDS = (
     "notes",
 )
 
+OIL_PURCHASE_ALLOCATION_FIELDS = (
+    "oil_purchase_id",
+    "apartment_id",
+    "lease_id",
+    "allocation_profile_id",
+    "expense_bill_id",
+    "payer_responsibility",
+    "share_pct",
+    "allocated_liters",
+    "allocated_amount",
+    "is_closed_unit",
+    "notes",
+)
+
+OIL_TANK_SETTLEMENT_FIELDS = (
+    "building_id",
+    "apartment_id",
+    "lease_id",
+    "oil_tank_balance_id",
+    "expense_bill_id",
+    "settlement_type",
+    "settlement_date",
+    "currency",
+    "valuation_method",
+    "remaining_liters",
+    "effective_unit_price",
+    "tank_total_value",
+    "share_pct",
+    "gross_amount",
+    "offset_amount",
+    "net_amount",
+    "status",
+    "manual_override",
+    "notes",
+    "created_by_user_id",
+)
+
+OIL_TANK_SETTLEMENT_PAYER_FIELDS = (
+    "settlement_id",
+    "lease_payer_id",
+    "payer_name",
+    "split_pct",
+    "gross_amount",
+    "offset_amount",
+    "net_amount",
+)
+
+RESERVE_FUND_ENTRY_FIELDS = (
+    "building_id",
+    "apartment_id",
+    "lease_id",
+    "lease_payer_id",
+    "oil_tank_settlement_id",
+    "payment_id",
+    "entry_date",
+    "entry_type",
+    "party_type",
+    "source_type",
+    "currency",
+    "amount",
+    "manual_override",
+    "description",
+    "notes",
+    "created_by_user_id",
+)
+
 
 def copy_json_dict(value: dict[str, Any] | None) -> dict[str, Any]:
     """Return a deep copy of a JSON mapping to isolate immutable domain records from ORM state."""
     return copy.deepcopy(dict(value or {}))
+
+
+def copy_json_list(value: Sequence[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """Return a deep copy of a JSON list to isolate immutable domain records from ORM state."""
+    return copy.deepcopy(list(value or []))
 
 
 def to_building_record(orm: Building) -> BuildingRecord:
@@ -196,9 +329,40 @@ def to_share_record(orm: AllocationProfileShare) -> AllocationProfileShareRecord
         profile_id=orm.profile_id,
         apartment_id=orm.apartment_id,
         share_value=orm.share_value,
-        previous_reading=orm.previous_reading,
-        current_reading=orm.current_reading,
-        rollover_max=orm.rollover_max,
+    )
+
+
+def to_submeter_participant_record(orm: SubmeterParticipant) -> SubmeterParticipantRecord:
+    return SubmeterParticipantRecord(
+        id=orm.id,
+        public_uuid=orm.public_uuid,
+        profile_id=orm.profile_id,
+        apartment_id=orm.apartment_id,
+        meter_id=orm.meter_id,
+        is_active=orm.is_active,
+    )
+
+
+def to_submeter_record(orm: Submeter) -> SubmeterRecord:
+    return SubmeterRecord(
+        id=orm.id,
+        public_uuid=orm.public_uuid,
+        organization_id=orm.organization_id,
+        created_at=orm.created_at,
+        updated_at=orm.updated_at,
+        **extract_fields(orm, SUBMETER_FIELDS),
+    )
+
+
+def to_meter_reading_snapshot_record(
+    orm: MeterReadingSnapshot,
+) -> MeterReadingSnapshotRecord:
+    return MeterReadingSnapshotRecord(
+        id=orm.id,
+        public_uuid=orm.public_uuid,
+        organization_id=orm.organization_id,
+        created_at=orm.created_at,
+        **extract_fields(orm, METER_READING_SNAPSHOT_FIELDS),
     )
 
 
@@ -207,11 +371,19 @@ def to_allocation_profile_record(orm: AllocationProfile) -> AllocationProfileRec
         to_share_record(share)
         for share in sorted(orm.shares, key=lambda item: (item.apartment_id, item.id or 0))
     )
+    participants = tuple(
+        to_submeter_participant_record(participant)
+        for participant in sorted(
+            orm.submeter_participants,
+            key=lambda item: (item.apartment_id, item.id or 0),
+        )
+    )
     return AllocationProfileRecord(
         id=orm.id,
         public_uuid=orm.public_uuid,
         organization_id=orm.organization_id,
         shares=shares,
+        participants=participants,
         created_at=orm.created_at,
         updated_at=orm.updated_at,
         **extract_fields(orm, ALLOCATION_PROFILE_FIELDS),
@@ -274,6 +446,59 @@ def to_oil_purchase_record(orm: OilPurchase) -> OilPurchaseRecord:
         created_at=orm.created_at,
         updated_at=orm.updated_at,
         **extract_fields(orm, OIL_PURCHASE_FIELDS),
+    )
+
+
+def to_oil_purchase_allocation_record(orm: OilPurchaseAllocation) -> OilPurchaseAllocationRecord:
+    return OilPurchaseAllocationRecord(
+        id=orm.id,
+        public_uuid=orm.public_uuid,
+        organization_id=orm.organization_id,
+        created_at=orm.created_at,
+        updated_at=orm.updated_at,
+        **extract_fields(orm, OIL_PURCHASE_ALLOCATION_FIELDS),
+    )
+
+
+def to_oil_tank_settlement_payer_record(
+    orm: OilTankSettlementPayer,
+) -> OilTankSettlementPayerRecord:
+    return OilTankSettlementPayerRecord(
+        id=orm.id,
+        public_uuid=orm.public_uuid,
+        organization_id=orm.organization_id,
+        offset_details=copy_json_list(orm.offset_details),
+        created_at=orm.created_at,
+        updated_at=orm.updated_at,
+        **extract_fields(orm, OIL_TANK_SETTLEMENT_PAYER_FIELDS),
+    )
+
+
+def to_oil_tank_settlement_record(orm: OilTankSettlement) -> OilTankSettlementRecord:
+    payers = tuple(
+        to_oil_tank_settlement_payer_record(payer)
+        for payer in sorted(orm.payers, key=lambda item: (item.lease_payer_id, item.id or 0))
+    )
+    return OilTankSettlementRecord(
+        id=orm.id,
+        public_uuid=orm.public_uuid,
+        organization_id=orm.organization_id,
+        valuation_snapshot=copy_json_dict(orm.valuation_snapshot),
+        payers=payers,
+        created_at=orm.created_at,
+        updated_at=orm.updated_at,
+        **extract_fields(orm, OIL_TANK_SETTLEMENT_FIELDS),
+    )
+
+
+def to_reserve_fund_entry_record(orm: ReserveFundEntry) -> ReserveFundEntryRecord:
+    return ReserveFundEntryRecord(
+        id=orm.id,
+        public_uuid=orm.public_uuid,
+        organization_id=orm.organization_id,
+        created_at=orm.created_at,
+        updated_at=orm.updated_at,
+        **extract_fields(orm, RESERVE_FUND_ENTRY_FIELDS),
     )
 
 

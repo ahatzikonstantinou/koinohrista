@@ -7,13 +7,17 @@ and exposing only ``public_uuid`` identifiers and masked IBANs.
 
 from __future__ import annotations
 
+from datetime import date, datetime, timezone
+from decimal import Decimal
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
 from app.countries import CountryPackError
 from app.database import get_db
+from app.domain.building import SubmeterRecord
 from app.engines._common import EngineError
 from app.iam.crypto import CryptoConfigurationError, FieldCryptoService, get_field_crypto_service
 from app.iam.dependencies import (
@@ -23,10 +27,13 @@ from app.iam.dependencies import (
     get_silo_policy_engine,
 )
 from app.iam.interfaces import ActorContext, SiloAccessDeniedError
-from app.iam.policy_engine import SiloPolicyEngine
+from app.iam.policy_engine import AccessMode, SiloPolicyEngine
 from app.presenters import BuildingDetailViewModel, BuildingPresenter
 from app.repositories.iam_interfaces import IAMRepositoryPort
-from app.repositories.interfaces import BuildingRepositoryPort
+from app.repositories.interfaces import BuildingRepositoryPort, FinanceLedgerRepositoryPort, LedgerRepositoryPort
+from app.routers._building_oil_routes import router as _building_oil_router
+from app.routers._ingestion_deps import get_ledger_repository
+from app.routers._payments_credits_routes import get_finance_repository
 from app.schemas.property import (
     AllocationProfileCreateRequest,
     AllocationProfileOut,
@@ -36,6 +43,10 @@ from app.schemas.property import (
     ApartmentOut,
     ApartmentUpdateRequest,
     BuildingCreateRequest,
+    BuildingJurisdictionChoice,
+    BuildingJurisdictionInput,
+    BuildingJurisdictionOut,
+    BuildingJurisdictionPreviewOut,
     BuildingOut,
     BuildingTaskCreateRequest,
     BuildingTaskOut,
@@ -47,6 +58,8 @@ from app.schemas.property import (
     OilTankBalanceCreateRequest,
     OilTankBalanceOut,
     OilTankBalanceUpdateRequest,
+    SubmeterOut,
+    SubmeterParticipantOut,
     UnitOwnerCreateRequest,
     UnitOwnerOut,
     UnitOwnerUpdateRequest,
@@ -58,6 +71,7 @@ from app.services import (
     BuildingTaskService,
     BuildingTaskView,
     BuildingView,
+    JurisdictionSelectionRequired,
     OilError,
     OilPurchaseView,
     OilService,
@@ -67,8 +81,11 @@ from app.services import (
     PropertyService,
     UnitOwnerView,
 )
+from app.services._expense_files import ExpenseError
+from app.services.meter_service import MeterService, authorize_building_meter_op
 
 router = APIRouter(prefix="/api/v2/buildings", tags=["buildings-v2"])
+router.include_router(_building_oil_router)
 
 
 def _client_ip(request: Request) -> str | None:
@@ -84,7 +101,12 @@ def _not_found_404() -> HTTPException:
 def _handle_domain_error(exc: Exception) -> HTTPException:
     if isinstance(exc, (SiloAccessDeniedError, PropertyNotFoundError)):
         return _not_found_404()
-    if isinstance(exc, (PropertyError, OilError, BuildingTaskError, EngineError, CountryPackError)):
+    if isinstance(exc, JurisdictionSelectionRequired):
+        return HTTPException(status_code=exc.http_status, detail={
+            "code": "building_jurisdiction_selection_required",
+            "choices": [choice.model_dump() for choice in _jurisdiction_choices(exc.choices)],
+        })
+    if isinstance(exc, (PropertyError, OilError, BuildingTaskError, ExpenseError, EngineError, CountryPackError)):
         http_status = getattr(exc, "http_status", status.HTTP_400_BAD_REQUEST)
         return HTTPException(status_code=http_status, detail=str(exc))
     return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
@@ -114,11 +136,15 @@ def _get_property_service(
 def _get_oil_service(
     building_repo: Annotated[BuildingRepositoryPort, Depends(get_building_repository)],
     iam_repo: Annotated[IAMRepositoryPort, Depends(get_iam_repository)],
+    ledger_repo: Annotated[LedgerRepositoryPort, Depends(get_ledger_repository)],
+    finance_repo: Annotated[FinanceLedgerRepositoryPort, Depends(get_finance_repository)],
     policy_engine: Annotated[SiloPolicyEngine, Depends(get_silo_policy_engine)],
 ) -> OilService:
     return OilService(
         building_repo=building_repo,
         iam_repo=iam_repo,
+        ledger_repo=ledger_repo,
+        finance_repo=finance_repo,
         policy_engine=policy_engine,
     )
 
@@ -163,7 +189,7 @@ def _building_to_out(view: BuildingView) -> BuildingOut:
         address=b.address or None,
         city=b.city or None,
         postal_code=view.postal_code,
-        country_code=b.country_code,
+        **BuildingJurisdictionOut.model_validate(b, from_attributes=True).model_dump(),
         has_oil_tank=b.has_oil_tank,
         reserve_fund_target=b.initial_reserve_fund,
         oil_tank_length_cm=b.oil_tank_length_cm,
@@ -175,12 +201,31 @@ def _building_to_out(view: BuildingView) -> BuildingOut:
     )
 
 
+def _jurisdiction_choices(choices: tuple[tuple[str | None, str | None], ...]) -> list[BuildingJurisdictionChoice]:
+    return [BuildingJurisdictionChoice(subdivision=region, locality=place) for region, place in choices]
+
+
+class SubmeterBaselineCreateRequest(BaseModel):
+    """Request payload for registering a submeter and its frozen baseline reading."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    apartment_uuid: str = Field(..., min_length=1, max_length=64)
+    meter_code: str = Field(..., min_length=1, max_length=64)
+    unit: str = Field(default="m3", min_length=1, max_length=32)
+    initial_reading: Decimal = Field(..., ge=Decimal("0"))
+    initial_reading_date: date
+    rollover_max: Decimal | None = Field(default=None, gt=Decimal("0"))
+    notes: str | None = Field(default=None, max_length=500)
+
+
 def _profile_to_out(view: AllocationProfileView) -> AllocationProfileOut:
     p = view.profile
     return AllocationProfileOut(
         public_uuid=p.public_uuid,
         name=p.name,
         allocation_method=p.allocation_method,
+        default_collection_mode=p.default_collection_mode,
         closed_unit_owner_pct=p.closed_unit_owner_pct,
         is_default=p.is_default,
         shares=[
@@ -188,12 +233,33 @@ def _profile_to_out(view: AllocationProfileView) -> AllocationProfileOut:
                 apartment_uuid=s.apartment_uuid,
                 apartment_name=s.apartment_name,
                 share_value=s.share_value,
-                previous_reading=s.previous_reading,
-                current_reading=s.current_reading,
-                rollover_max=s.rollover_max,
             )
             for s in view.shares
         ],
+        participants=[
+            SubmeterParticipantOut(
+                apartment_uuid=pt.apartment_uuid,
+                apartment_name=pt.apartment_name,
+                is_active=pt.is_active,
+            )
+            for pt in view.participants
+        ],
+    )
+
+
+def _submeter_to_out(meter: SubmeterRecord, *, profile_uuid: str, apartment_uuid: str) -> SubmeterOut:
+    return SubmeterOut(
+        public_uuid=meter.public_uuid,
+        profile_uuid=profile_uuid,
+        apartment_uuid=apartment_uuid,
+        meter_label=meter.meter_code,
+        unit_of_measure=meter.unit,
+        rollover_max=meter.rollover_max,
+        installed_at=meter.initial_reading_date,
+        retired_at=meter.final_reading_date,
+        is_active=meter.is_active,
+        initial_reading=meter.initial_reading,
+        initial_reading_date=meter.initial_reading_date,
     )
 
 
@@ -335,6 +401,36 @@ def get_building_detail(
     )
 
 
+@router.post("/jurisdiction/preview", response_model=BuildingJurisdictionPreviewOut)
+def preview_building_jurisdiction(
+    payload: BuildingJurisdictionInput,
+    actor: Annotated[ActorContext, Depends(get_current_actor)],
+    service: Annotated[PropertyService, Depends(_get_property_service)],
+) -> BuildingJurisdictionPreviewOut:
+    """Resolve the proposed jurisdiction before creating a building."""
+    try:
+        jurisdiction, choices, countries = service.preview_building_creation(actor, **payload.model_dump())
+    except (SiloAccessDeniedError, PropertyError, EngineError, CountryPackError) as exc:
+        raise _handle_domain_error(exc) from exc
+    return BuildingJurisdictionPreviewOut(
+        jurisdiction=BuildingJurisdictionOut.model_validate(jurisdiction, from_attributes=True) if jurisdiction else None,
+        choices=_jurisdiction_choices(choices),
+        exception_countries=countries,
+    )
+
+
+@router.get("/{building_uuid}", response_model=BuildingOut)
+def get_building(
+    building_uuid: str,
+    actor: Annotated[ActorContext, Depends(get_current_actor)],
+    service: Annotated[PropertyService, Depends(_get_property_service)],
+) -> BuildingOut:
+    try:
+        return _building_to_out(service.get_building(actor, building_uuid))
+    except (SiloAccessDeniedError, PropertyError) as exc:
+        raise _handle_domain_error(exc) from exc
+
+
 @router.post("", response_model=BuildingOut, status_code=status.HTTP_201_CREATED)
 def create_building(
     request: Request,
@@ -352,6 +448,10 @@ def create_building(
             city=payload.city,
             postal_code=payload.postal_code,
             country_code=payload.country_code,
+            subdivision=payload.subdivision,
+            locality=payload.locality,
+            time_zone=payload.time_zone,
+            expected_jurisdiction=payload.expected_jurisdiction.model_dump() if payload.expected_jurisdiction else None,
             has_oil_tank=payload.has_oil_tank,
             reserve_fund_target=payload.reserve_fund_target,
             oil_tank_length_cm=payload.oil_tank_length_cm,
@@ -436,9 +536,11 @@ def create_allocation_profile(
             building_uuid,
             name=payload.name,
             allocation_method=payload.allocation_method,
+            default_collection_mode=payload.default_collection_mode,
             closed_unit_owner_pct=payload.closed_unit_owner_pct,
             is_default=payload.is_default,
             shares=[s.model_dump() for s in payload.shares],
+            participants=[pt.model_dump() for pt in payload.participants],
             ip_address=_client_ip(request),
         )
     except (SiloAccessDeniedError, PropertyError, EngineError) as exc:
@@ -461,11 +563,13 @@ def update_allocation_profile(
     """Update an allocation profile and/or its shares."""
     kwargs: dict[str, Any] = {
         field: getattr(payload, field)
-        for field in ("name", "allocation_method", "closed_unit_owner_pct", "is_default")
+        for field in ("name", "allocation_method", "default_collection_mode", "closed_unit_owner_pct", "is_default")
         if field in payload.model_fields_set
     }
     if "shares" in payload.model_fields_set and payload.shares is not None:
         kwargs["shares"] = [s.model_dump() for s in payload.shares]
+    if "participants" in payload.model_fields_set and payload.participants is not None:
+        kwargs["participants"] = [pt.model_dump() for pt in payload.participants]
     try:
         view = service.update_allocation_profile(
             actor,
@@ -503,6 +607,113 @@ def delete_allocation_profile(
         raise _handle_domain_error(exc) from exc
     db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get("/{building_uuid}/allocation-profiles/{profile_uuid}/submeters", response_model=list[SubmeterOut])
+def list_profile_submeters(
+    request: Request,
+    building_uuid: str,
+    profile_uuid: str,
+    actor: Annotated[ActorContext, Depends(get_current_actor)],
+    iam_repo: Annotated[IAMRepositoryPort, Depends(get_iam_repository)],
+    building_repo: Annotated[BuildingRepositoryPort, Depends(get_building_repository)],
+    policy_engine: Annotated[SiloPolicyEngine, Depends(get_silo_policy_engine)],
+) -> list[SubmeterOut]:
+    """List physical submeters and baseline readings for a building allocation profile."""
+    try:
+        org, _, bld, prof = authorize_building_meter_op(
+            actor=actor, iam_repo=iam_repo, building_repo=building_repo,
+            policy_engine=policy_engine, now=datetime.now(timezone.utc),
+            building_uuid=building_uuid, profile_uuid=profile_uuid,
+            mode=AccessMode.READ, ip_address=_client_ip(request),
+        )
+        assert org.id is not None and bld.id is not None and prof.id is not None
+        apts = building_repo.list_apartments_for_building(bld.id, organization_id=org.id, active_only=False)
+        apt_uuid_by_id = {a.id: a.public_uuid for a in apts if a.id is not None}
+        meters = building_repo.list_submeters_for_building(
+            bld.id, organization_id=org.id, profile_id=prof.id, active_only=False
+        )
+    except (SiloAccessDeniedError, PropertyError, ExpenseError) as exc:
+        raise _handle_domain_error(exc) from exc
+    return [
+        _submeter_to_out(m, profile_uuid=prof.public_uuid, apartment_uuid=apt_uuid_by_id[m.apartment_id])
+        for m in meters
+        if m.apartment_id in apt_uuid_by_id
+    ]
+
+
+@router.post(
+    "/{building_uuid}/allocation-profiles/{profile_uuid}/submeters",
+    response_model=SubmeterOut,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_profile_submeter_baseline(
+    request: Request,
+    building_uuid: str,
+    profile_uuid: str,
+    payload: SubmeterBaselineCreateRequest,
+    actor: Annotated[ActorContext, Depends(get_current_actor)],
+    db: Annotated[Session, Depends(get_db)],
+    iam_repo: Annotated[IAMRepositoryPort, Depends(get_iam_repository)],
+    building_repo: Annotated[BuildingRepositoryPort, Depends(get_building_repository)],
+    policy_engine: Annotated[SiloPolicyEngine, Depends(get_silo_policy_engine)],
+) -> SubmeterOut:
+    """Register a physical submeter and its frozen ``initial`` baseline reading (without an expense bill)."""
+    try:
+        org, _, bld, prof = authorize_building_meter_op(
+            actor=actor, iam_repo=iam_repo, building_repo=building_repo,
+            policy_engine=policy_engine, now=datetime.now(timezone.utc),
+            building_uuid=building_uuid, profile_uuid=profile_uuid,
+            mode=AccessMode.WRITE, ip_address=_client_ip(request),
+        )
+        assert org.id is not None and bld.id is not None and prof.id is not None
+        if prof.allocation_method != "submeter":
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Submeters can only be registered for submeter allocation profiles.",
+            )
+        apt = building_repo.get_apartment_by_uuid(payload.apartment_uuid.strip(), organization_id=org.id)
+        if apt is None or apt.id is None or apt.building_id != bld.id or not apt.is_active:
+            raise SiloAccessDeniedError("Target not found.")
+        participant_apt_ids = {pt.apartment_id for pt in prof.participants if pt.is_active}
+        if apt.id not in participant_apt_ids:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Apartment must be an active participant of the submeter profile.",
+            )
+        meter = building_repo.create_submeter(
+            SubmeterRecord(
+                organization_id=org.id,
+                building_id=bld.id,
+                profile_id=prof.id,
+                apartment_id=apt.id,
+                meter_code=payload.meter_code,
+                unit=payload.unit,
+                initial_reading=payload.initial_reading,
+                initial_reading_date=payload.initial_reading_date,
+                rollover_max=payload.rollover_max,
+                notes=payload.notes,
+            )
+        )
+        MeterService(building_repo=building_repo).record_initial_reading(
+            organization_id=org.id,
+            building_id=bld.id,
+            meter=meter,
+            reading_date=payload.initial_reading_date,
+            reading_value=payload.initial_reading,
+            reading_type="initial",
+            notes=payload.notes,
+        )
+    except HTTPException:
+        db.rollback()
+        raise
+    except (SiloAccessDeniedError, PropertyError, ExpenseError, ValueError) as exc:
+        db.rollback()
+        if isinstance(exc, ValueError):
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+        raise _handle_domain_error(exc) from exc
+    db.commit()
+    return _submeter_to_out(meter, profile_uuid=prof.public_uuid, apartment_uuid=apt.public_uuid)
 
 
 # ---------------------------------------------------------------------------
@@ -751,6 +962,7 @@ def create_oil_purchase(
             supplier_name=payload.supplier_name,
             invoice_number=payload.invoice_number,
             notes=payload.notes,
+            allocation_profile_uuid=payload.allocation_profile_uuid,
             ip_address=_client_ip(request),
         )
     except (SiloAccessDeniedError, OilError, EngineError, CountryPackError) as exc:
@@ -781,6 +993,7 @@ def update_oil_purchase(
             "supplier_name",
             "invoice_number",
             "notes",
+            "allocation_profile_uuid",
         )
         if field in payload.model_fields_set
     }

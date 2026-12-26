@@ -53,6 +53,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Preferred UI language (default: el).",
     )
     create_admin.add_argument(
+        "--property-country",
+        help="Installed country pack for the properties. Required when multiple packs are installed.",
+    )
+    create_admin.add_argument(
+        "--property-subdivision",
+        help="Property subdivision code from the country pack. Required when ambiguous.",
+    )
+    create_admin.add_argument(
+        "--property-time-zone",
+        help="IANA time zone from the country pack. Required when ambiguous.",
+    )
+    create_admin.add_argument(
         "--json",
         action="store_true",
         help="Emit JSON output to stdout.",
@@ -118,11 +130,17 @@ def _run_create_admin(
         password=password,
         enable_dual_role=not args.no_dual_role,
         ui_language=args.lang,
+        property_country_code=args.property_country,
+        property_subdivision=args.property_subdivision,
+        property_time_zone=args.property_time_zone,
     )
     payload = {
         "status": "ok",
         "organization_uuid": result.organization.public_uuid,
         "organization_name": result.organization.name,
+        "property_country_code": result.organization.property_country_code,
+        "property_subdivision": result.organization.property_subdivision,
+        "property_time_zone": result.organization.property_time_zone,
         "user_uuid": result.user.public_uuid,
         "email": result.user.email,
         "is_platform_admin": result.user.is_platform_admin,

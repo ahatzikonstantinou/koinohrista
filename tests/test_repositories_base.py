@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from datetime import date
 from typing import Protocol
 
 from sqlalchemy.orm import Session
@@ -41,8 +42,15 @@ def test_base_repository_crud_and_tenant_isolation(
 ) -> None:
     repo = BaseRepository(db_session, Building)
 
-    b1 = repo.add(Building(name="Ευδόξου 26", organization_id=default_org.id), flush=True)
-    b2 = repo.add(Building(name="Ποσειδώνος 65", organization_id=second_org.id), flush=True)
+    jurisdiction = {
+        "country_code": "GR",
+        "time_zone": "Europe/Athens",
+        "jurisdiction_source": "organization",
+        "jurisdiction_effective_from": date(2026, 1, 1),
+        "policy_version": "gr-residential-v1",
+    }
+    b1 = repo.add(Building(name="Ευδόξου 26", organization_id=default_org.id, **jurisdiction), flush=True)
+    b2 = repo.add(Building(name="Ποσειδώνος 65", organization_id=second_org.id, **jurisdiction), flush=True)
     db_session.commit()
 
     assert b1.id is not None

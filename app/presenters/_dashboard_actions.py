@@ -74,13 +74,16 @@ def evaluate_assessments(
         stmt = stmt_by_id.get(assess.statement_id)
         if stmt is None:
             continue
-        alloc_paid = verified_allocs_by_assessment.get(assess.id, _ZERO) if assess.id is not None else _ZERO
-        effective_paid = max(quantize_money(assess.amount_paid, decimals=2), alloc_paid)
-        balance = zero_if_dust(quantize_money(assess.amount_due, decimals=2) - effective_paid)
-        if balance <= _ZERO:
+        a_cur = assess.currency or currency
+        zero_c = quantize_money(Decimal("0"), currency=a_cur)
+        alloc_paid = verified_allocs_by_assessment.get(assess.id, zero_c) if assess.id is not None else zero_c
+        effective_paid = max(quantize_money(assess.amount_paid, currency=a_cur), alloc_paid)
+        balance = zero_if_dust(quantize_money(assess.amount_due, currency=a_cur) - effective_paid)
+        if balance <= zero_c:
             continue
 
-        unpaid_total = quantize_money(unpaid_total + balance, decimals=2)
+        if a_cur == currency:
+            unpaid_total = quantize_money(unpaid_total + balance, currency=currency)
         unpaid_count += 1
 
         due = assess.due_date or stmt.due_date
@@ -159,12 +162,12 @@ def _resolve_assessment_payer_name(
 def filter_visible_specific_bills(
     *, all_bills: list[ExpenseBillRecord], scope: BuildingSiloScope, year: int, month: int
 ) -> list[ExpenseBillRecord]:
-    """Filter tracked ``specific_bill`` rows up to ``(year, month)`` by actor Silo."""
+    """Filter issued ``standalone`` bills up to ``(year, month)`` by actor Silo."""
     candidates = [
         b
         for b in all_bills
-        if not b.include_in_monthly_sheet
-        and b.track_settlement
+        if b.collection_mode == "standalone"
+        and b.status == "issued"
         and (b.billing_year, b.billing_month) <= (year, month)
     ]
     if scope.effective_role == "tenant":
@@ -178,7 +181,8 @@ def filter_visible_specific_bills(
     return [
         b
         for b in candidates
-        if b.payer_responsibility != "owner"
+        if b.silo == "building"
+        and b.payer_responsibility != "owner"
         and (b.apartment_id is None or b.apartment_id in scope.visible_apartment_ids)
     ]
 
@@ -220,10 +224,13 @@ def evaluate_specific_bills(
             scope=scope,
             ledger_repo=ledger_repo,
         )
-        if outstanding <= _ZERO:
+        b_cur = bill.base_currency or currency
+        zero_c = quantize_money(Decimal("0"), currency=b_cur)
+        if outstanding <= zero_c:
             continue
 
-        unpaid_total = quantize_money(unpaid_total + outstanding, decimals=2)
+        if b_cur == currency:
+            unpaid_total = quantize_money(unpaid_total + outstanding, currency=currency)
         unpaid_count += 1
         apt = apt_by_id.get(bill.apartment_id) if bill.apartment_id is not None else None
         is_overdue = bill.due_date is not None and bill.due_date < ref_date
@@ -232,7 +239,7 @@ def evaluate_specific_bills(
         if scope.effective_role == "tenant":
             silo: SiloName = "TENANCY_SILO"
             is_ro, route = scope.is_read_only, "/portal/tenant"
-        elif bill.payer_responsibility == "owner" or "OWNERSHIP_SILO" in scope.allowed_silos:
+        elif bill.silo == "ownership" or bill.payer_responsibility == "owner" or "OWNERSHIP_SILO" in scope.allowed_silos:
             silo = "OWNERSHIP_SILO"
             is_ro = scope.is_read_only or (
                 bill.apartment_id is not None and bill.apartment_id not in scope.writable_apartment_ids
@@ -329,13 +336,13 @@ def build_upcoming_reminders(
         return []
     actions: list[PendingActionItem] = []
     for bill in all_bills:
-        if bill.reminder_start_date is None or bill.provider_paid_date is not None:
+        if bill.status == "void" or bill.reminder_start_date is None or bill.provider_paid_date is not None:
             continue
         if bill.reminder_start_date > ref_date or (bill.billing_year, bill.billing_month) < (year, month):
             continue
         if (
-            not bill.include_in_monthly_sheet
-            and bill.track_settlement
+            bill.collection_mode == "standalone"
+            and bill.status == "issued"
             and (bill.billing_year, bill.billing_month) <= (year, month)
         ):
             continue
@@ -348,7 +355,7 @@ def build_upcoming_reminders(
                 bill.apartment_id is not None and bill.apartment_id not in scope.writable_apartment_ids
             )
         else:
-            if not bill.include_in_monthly_sheet and bill.payer_responsibility == "owner":
+            if bill.silo != "building" or (bill.collection_mode == "standalone" and bill.payer_responsibility == "owner"):
                 continue
             silo, is_ro = "BUILDING_SILO", not scope.building_silo_write
 
@@ -409,27 +416,49 @@ def evaluate_pending_review_payments(
         if pmt.verification_status != "pending_review":
             continue
         p_allocs = allocs_by_payment.get(pmt.id, []) if pmt.id is not None else []
-        has_rent = any(a.target_type == "rent" for a in p_allocs)
+        has_combined = pmt.payment_domain == "combined"
+        has_rent = pmt.payment_domain == "rent" or any(
+            a.target_type == "rent" or a.payment_domain == "rent" for a in p_allocs
+        )
         spec_bills = [
             bill_by_id[a.expense_bill_id]
             for a in p_allocs
             if a.target_type == "specific_bill" and a.expense_bill_id in bill_by_id
         ]
-        has_owner_spec = any(not sb.include_in_monthly_sheet and sb.payer_responsibility == "owner" for sb in spec_bills)
-        has_non_owner_spec = any(sb.include_in_monthly_sheet or sb.payer_responsibility != "owner" for sb in spec_bills)
-        has_building_target = (not p_allocs) or any(a.target_type in _BUILDING_TREASURY_TARGETS for a in p_allocs)
+        has_owner_spec = any(
+            sb.silo == "ownership" or (sb.collection_mode == "standalone" and sb.payer_responsibility == "owner")
+            for sb in spec_bills
+        ) or (pmt.payment_domain == "private_bill" and not spec_bills and pmt.beneficiary_type == "unit_owner")
+        has_non_owner_spec = any(sb.silo == "building" and sb.payer_responsibility != "owner" for sb in spec_bills)
+        has_building_target = (
+            (not p_allocs and pmt.payment_domain == "common_charges")
+            or any(a.target_type in _BUILDING_TREASURY_TARGETS for a in p_allocs)
+        )
 
         included = False
         silo: SiloName = "BUILDING_SILO"
-        if is_building_reviewer and (has_building_target or has_non_owner_spec) and not has_rent and not has_owner_spec:
+        if (
+            is_building_reviewer
+            and not has_combined
+            and (has_building_target or has_non_owner_spec)
+            and not has_rent
+            and not has_owner_spec
+        ):
             included, silo = True, "BUILDING_SILO"
-        elif is_owner_reviewer and pmt.apartment_id in scope.writable_apartment_ids and (has_rent or has_owner_spec or bool(spec_bills)):
+        elif (
+            is_owner_reviewer
+            and not has_combined
+            and pmt.apartment_id in scope.writable_apartment_ids
+            and (has_rent or has_owner_spec or bool(spec_bills))
+        ):
             included, silo = True, "OWNERSHIP_SILO"
         if not included:
             continue
 
-        amt = quantize_money(pmt.amount_base, decimals=2)
-        total = quantize_money(total + amt, decimals=2)
+        p_cur = pmt.base_currency or currency
+        amt = quantize_money(pmt.amount_base, currency=p_cur)
+        if p_cur == currency:
+            total = quantize_money(total + amt, currency=currency)
         count += 1
         apt = apt_by_id.get(pmt.apartment_id)
         payer_name = (

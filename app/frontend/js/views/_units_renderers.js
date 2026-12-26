@@ -103,7 +103,11 @@ export function buildUnitBentoCard(item, idx, data, lang, { onOpenDrawer, onQuic
   }
 
   const actionButtons = [];
-  if (item.quick_action?.action_type === "record_payment" && !item.is_read_only) {
+  if (
+    item.quick_action?.action_type === "record_payment" &&
+    !item.is_read_only &&
+    item.capabilities?.can_record_payment !== false
+  ) {
     actionButtons.push(
       createEl("button", {
         type: "button",
@@ -187,7 +191,11 @@ export function buildUnitsCompactGrid(items, data, lang, { onOpenDrawer, onQuick
     }
 
     const rowActions = [];
-    if (item.quick_action?.action_type === "record_payment" && !item.is_read_only) {
+    if (
+      item.quick_action?.action_type === "record_payment" &&
+      !item.is_read_only &&
+      item.capabilities?.can_record_payment !== false
+    ) {
       rowActions.push(
         createEl("button", {
           type: "button",

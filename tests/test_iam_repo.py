@@ -91,7 +91,14 @@ def test_organization_and_user_crud_immutability_and_email_lookup(
     repo = SQLAlchemyIAMRepository(db_session)
 
     org_active = repo.create_organization(
-        IamOrganizationRecord(name="Ευδόξου Διαχείριση", subscription_tier="pro")
+        IamOrganizationRecord(
+            name="Ευδόξου Διαχείριση",
+            subscription_tier="pro",
+            property_country_code="CY",
+            property_subdivision="Nicosia",
+            property_time_zone="Asia/Nicosia",
+            allow_multi_country=True,
+        )
     )
     org_inactive = repo.create_organization(
         IamOrganizationRecord(name="Ανενεργός Οργανισμός", is_active=False)
@@ -133,10 +140,39 @@ def test_organization_and_user_crud_immutability_and_email_lookup(
     assert len(repo.list_organizations(active_only=False)) >= 2
     assert repo.get_organization_by_id(org_active.id) == org_active
     assert repo.get_organization_by_uuid(org_inactive.public_uuid) == org_inactive
+    assert org_active.property_country_code == "CY"
+    assert org_active.property_subdivision == "Nicosia"
+    assert org_active.property_time_zone == "Asia/Nicosia"
+    assert org_active.allow_multi_country is True
 
-    updated_org = repo.update_organization(replace(org_active, subscription_tier="enterprise"))
+    updated_org = repo.update_organization(
+        replace(
+            org_active,
+            subscription_tier="enterprise",
+            property_country_code="MT",
+            property_subdivision=None,
+            property_time_zone="Europe/Malta",
+            allow_multi_country=False,
+        )
+    )
     assert updated_org is not None
     assert updated_org.subscription_tier == "enterprise"
+    assert updated_org.property_country_code == "MT"
+    assert updated_org.property_subdivision is None
+    assert updated_org.property_time_zone == "Europe/Malta"
+    assert updated_org.allow_multi_country is False
+
+    # Organization jurisdiction is independent from user locale/currency preferences.
+    user_with_other_preferences = repo.create_user(
+        IamUserRecord(
+            email="cyprus.user@example.com",
+            locale_country_code="US",
+            reporting_currency="USD",
+        )
+    )
+    assert user_with_other_preferences.locale_country_code == "US"
+    assert user_with_other_preferences.reporting_currency == "USD"
+    assert repo.get_organization_by_id(org_active.id) == updated_org
 
     # User update & touch_last_active
     touched_at = datetime(2026, 6, 1, 12, 30, tzinfo=timezone.utc)

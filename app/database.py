@@ -125,7 +125,7 @@ def _run_alembic_upgrade_head(target_engine: Engine) -> None:
     cfg = Config(str(alembic_ini))
     cfg.set_main_option("script_location", (BASE_DIR / "alembic").as_posix())
     cfg.set_main_option("sqlalchemy.url", target_engine.url.render_as_string(hide_password=False))
-    with target_engine.begin() as connection:
+    with target_engine.connect() as connection:
         cfg.attributes["connection"] = connection
         command.upgrade(cfg, "head")
 

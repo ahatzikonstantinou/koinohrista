@@ -747,6 +747,260 @@ def test_allocate_metered_utility_zero_consumption_modes_and_errors() -> None:
         allocate_metered_utility(bad_type)
 
 
+def test_allocate_metered_utility_rollover_9998_to_5_and_combined_replacement() -> None:
+    """Verify wrap-around rollover: limit - previous + current (9998 -> 5 with limit 10000 = 7)."""
+    readings = [
+        MeteredUtilityReading(
+            bill_date=date(2025, 11, 1),
+            bill_type="Αρχική",
+            amount=Decimal("0.00"),
+            readings_by_unit={"A": Decimal("9990"), "B": Decimal("100")},
+        ),
+        # A: 9998 - 9990 = 8, B: 108 - 100 = 8
+        MeteredUtilityReading(
+            bill_date=date(2025, 12, 1),
+            bill_type="Έναντι",
+            amount=Decimal("16.00"),
+            readings_by_unit={"A": Decimal("9998"), "B": Decimal("108")},
+        ),
+        # A rolls over: 10000 - 9998 + 5 = 7, B: 121 - 108 = 13 -> total 20
+        MeteredUtilityReading(
+            bill_date=date(2026, 1, 1),
+            bill_type="Έναντι",
+            amount=Decimal("40.00"),
+            readings_by_unit={"A": Decimal("5"), "B": Decimal("121")},
+        ),
+        # Settlement vs baseline (k=0): A total = 8 + 7 + (15 - 5) = 25, B = 146 - 100 = 46
+        MeteredUtilityReading(
+            bill_date=date(2026, 2, 1),
+            bill_type="Εκκαθαριστικός",
+            amount=Decimal("71.00"),
+            readings_by_unit={"A": Decimal("15"), "B": Decimal("146")},
+        ),
+        # Jump near rollover limit and roll over a second time:
+        # A: 9990 - 15 = 9975, B: 171 - 146 = 25
+        MeteredUtilityReading(
+            bill_date=date(2026, 3, 1),
+            bill_type="Έναντι",
+            amount=Decimal("100.00"),
+            readings_by_unit={"A": Decimal("9990"), "B": Decimal("171")},
+        ),
+        # A rolls over a second time AND is replaced: old_final=2 (10000-9990+2=12), new_init=0, cur=5 (+5) -> 17
+        # B: 188 - 171 = 17 -> 50% / 50%
+        MeteredUtilityReading(
+            bill_date=date(2026, 4, 1),
+            bill_type="Εκκαθαριστικός",
+            amount=Decimal("68.00"),
+            readings_by_unit={"A": Decimal("5"), "B": Decimal("188")},
+            replacements_by_unit={"A": MeterReplacement(old_final_reading=Decimal("2"))},
+        ),
+    ]
+
+    results = allocate_metered_utility(
+        readings,
+        rollover_max_by_unit={"A": Decimal("10000"), "B": None},
+    )
+
+    assert results[0].normalized_bill_type == "initial"
+    assert results[0].reference_bill_date is None
+
+    # 9998 -> 5 with rollover_max=10000 yields delta=7
+    assert results[2].rolled_over_units == ("A",)
+    assert results[2].replaced_units == ()
+    assert results[2].deltas_by_unit == {"A": Decimal("7"), "B": Decimal("13")}
+    assert results[2].charges_by_unit == {"A": Decimal("14.00"), "B": Decimal("26.00")}
+
+    # Settlement bridges the rollover cleanly against baseline (k=0)
+    assert results[3].reference_bill_date == date(2025, 11, 1)
+    assert results[3].rolled_over_units == ()
+    assert results[3].deltas_by_unit == {"A": Decimal("25"), "B": Decimal("46")}
+    assert results[3].charges_by_unit == {"A": Decimal("25.00"), "B": Decimal("46.00")}
+
+    # Combined second rollover + replacement on settlement vs k=3 (A: 9975 + 17 = 9992, B: 42)
+    assert results[5].reference_bill_date == date(2026, 2, 1)
+    assert results[5].rolled_over_units == ("A",)
+    assert results[5].replaced_units == ("A",)
+    assert results[5].deltas_by_unit == {"A": Decimal("9992"), "B": Decimal("42")}
+    assert sum(results[5].charges_by_unit.values()) == Decimal("68.00")
+
+    # Simple 9998 -> 5 check without prior estimate
+    simple = allocate_metered_utility(
+        [
+            MeteredUtilityReading(date(2026, 1, 1), "initial", Decimal("0"), {"M": Decimal("9998")}),
+            MeteredUtilityReading(date(2026, 2, 1), "estimate", Decimal("21.00"), {"M": Decimal("5")}),
+        ],
+        rollover_max_by_unit={"M": Decimal("10000")},
+    )
+    assert simple[1].deltas_by_unit == {"M": Decimal("7")}
+    assert simple[1].charges_by_unit == {"M": Decimal("21.00")}
+    assert simple[1].rolled_over_units == ("M",)
+
+
+def test_allocate_metered_utility_missing_baseline_and_rollover_validation() -> None:
+    """Missing baseline, non-initial baseline placement, backwards step before base selection, and bad limits fail."""
+    # Missing baseline: first reading has non-zero amount (settlement or estimate)
+    with pytest.raises(EngineValidationError, match="baseline reading"):
+        allocate_metered_utility([
+            MeteredUtilityReading(
+                date(2026, 1, 18),
+                "Εκκαθαριστικός",
+                Decimal("132.45"),
+                {"4ος": Decimal("114.90"), "Γκαρσονιέρα": Decimal("156.51")},
+            )
+        ])
+
+    with pytest.raises(EngineValidationError, match="baseline reading"):
+        allocate_metered_utility([
+            MeteredUtilityReading(
+                date(2026, 3, 13),
+                "Έναντι",
+                Decimal("28.17"),
+                {"4ος": Decimal("149.30")},
+            )
+        ])
+
+    # 'initial' is only allowed as the first chronological reading
+    with pytest.raises(EngineValidationError, match="first chronological reading"):
+        allocate_metered_utility([
+            MeteredUtilityReading(date(2025, 11, 1), "initial", Decimal("0"), {"A": Decimal("10")}),
+            MeteredUtilityReading(date(2025, 12, 1), "initial", Decimal("0"), {"A": Decimal("20")}),
+        ])
+
+    # Backwards step between estimate (150) and settlement (140) must fail even though 140 >= baseline (100)
+    with pytest.raises(EngineValidationError, match="Negative consumption delta"):
+        allocate_metered_utility([
+            MeteredUtilityReading(date(2025, 11, 1), "initial", Decimal("0"), {"A": Decimal("100")}),
+            MeteredUtilityReading(date(2025, 12, 1), "Έναντι", Decimal("50.00"), {"A": Decimal("150")}),
+            MeteredUtilityReading(date(2026, 1, 1), "Εκκαθαριστικός", Decimal("40.00"), {"A": Decimal("140")}),
+        ])
+
+    # Invalid rollover_max_by_unit values / keys / out-of-range readings
+    base_seq = [
+        MeteredUtilityReading(date(2025, 11, 1), "initial", Decimal("0"), {"A": Decimal("100")}),
+        MeteredUtilityReading(date(2025, 12, 1), "estimate", Decimal("10.00"), {"A": Decimal("110")}),
+    ]
+    with pytest.raises(EngineValidationError, match="unknown units"):
+        allocate_metered_utility(base_seq, rollover_max_by_unit={"UNKNOWN": Decimal("10000")})
+
+    with pytest.raises(EngineValidationError, match="must be positive"):
+        allocate_metered_utility(base_seq, rollover_max_by_unit={"A": Decimal("0")})
+
+    with pytest.raises(EngineValidationError, match="exceeds rollover_max"):
+        allocate_metered_utility(
+            [
+                MeteredUtilityReading(date(2025, 11, 1), "initial", Decimal("0"), {"A": Decimal("100")}),
+                MeteredUtilityReading(date(2025, 12, 1), "estimate", Decimal("10.00"), {"A": Decimal("10001")}),
+            ],
+            rollover_max_by_unit={"A": Decimal("10000")},
+        )
+
+    with pytest.raises(EngineValidationError, match="old_final_reading .* exceeds rollover_max"):
+        allocate_metered_utility(
+            [
+                MeteredUtilityReading(date(2025, 11, 1), "initial", Decimal("0"), {"A": Decimal("9990")}),
+                MeteredUtilityReading(
+                    date(2025, 12, 1),
+                    "estimate",
+                    Decimal("10.00"),
+                    {"A": Decimal("5")},
+                    replacements_by_unit={"A": MeterReplacement(old_final_reading=Decimal("10001"))},
+                ),
+            ],
+            rollover_max_by_unit={"A": Decimal("10000")},
+        )
+
+
+def test_allocate_metered_utility_finance_manual_six_bills_and_currency_scale() -> None:
+    """Reproduce all six gas bill amounts & totals from docs/FINANCE_MANUAL.md §3 (506.70 = 184.14 + 322.56).
+
+    18/01 and 18/03 use the exact readings stated in §3 (114.90/156.51 and 231.09/383.66).
+    The remaining rows use consistent readings matching the manual ratios, including
+    September readings identical to June (referencing the March settlement baseline).
+    """
+    readings = [
+        MeteredUtilityReading(
+            date(2025, 11, 1), "Αρχική", Decimal("0.00"),
+            {"4ος": Decimal("0"), "Γκαρσονιέρα": Decimal("0")},
+        ),
+        MeteredUtilityReading(
+            date(2026, 1, 18), "Εκκαθαριστικός", Decimal("132.45"),
+            {"4ος": Decimal("114.90"), "Γκαρσονιέρα": Decimal("156.51")},
+        ),
+        MeteredUtilityReading(
+            date(2026, 3, 13), "Έναντι", Decimal("28.17"),
+            {"4ος": Decimal("149.30"), "Γκαρσονιέρα": Decimal("222.11")},
+        ),
+        MeteredUtilityReading(
+            date(2026, 3, 18), "Εκκαθαριστικός", Decimal("209.40"),
+            {"4ος": Decimal("231.09"), "Γκαρσονιέρα": Decimal("383.66")},
+        ),
+        MeteredUtilityReading(
+            date(2026, 6, 13), "Έναντι", Decimal("102.86"),
+            {"4ος": Decimal("263.41"), "Γκαρσονιέρα": Decimal("451.34")},
+        ),
+        MeteredUtilityReading(
+            date(2026, 9, 20), "Εκκαθαριστικός", Decimal("14.87"),
+            {"4ος": Decimal("263.41"), "Γκαρσονιέρα": Decimal("451.34")},
+        ),
+        MeteredUtilityReading(
+            date(2026, 11, 23), "Εκκαθαριστικός", Decimal("18.95"),
+            {"4ος": Decimal("273.40"), "Γκαρσονιέρα": Decimal("461.35")},
+        ),
+    ]
+
+    results = allocate_metered_utility(
+        readings,
+        zero_consumption_fallback="error",
+        currency="EUR",
+    )
+
+    assert len(results) == 7
+    assert results[0].charges_by_unit == {"4ος": Decimal("0.00"), "Γκαρσονιέρα": Decimal("0.00")}
+
+    expected = [
+        (date(2026, 1, 18), date(2025, 11, 1), Decimal("132.45"), Decimal("56.07"), Decimal("76.38")),
+        (date(2026, 3, 13), date(2026, 1, 18), Decimal("28.17"), Decimal("9.69"), Decimal("18.48")),
+        (date(2026, 3, 18), date(2026, 1, 18), Decimal("209.40"), Decimal("70.86"), Decimal("138.54")),
+        (date(2026, 6, 13), date(2026, 3, 18), Decimal("102.86"), Decimal("33.24"), Decimal("69.62")),
+        (date(2026, 9, 20), date(2026, 3, 18), Decimal("14.87"), Decimal("4.81"), Decimal("10.06")),
+        (date(2026, 11, 23), date(2026, 9, 20), Decimal("18.95"), Decimal("9.47"), Decimal("9.48")),
+    ]
+    for res, (bill_dt, ref_dt, total, fourth, studio) in zip(results[1:], expected):
+        assert res.bill_date == bill_dt
+        assert res.reference_bill_date == ref_dt
+        assert res.amount == total
+        assert res.charges_by_unit == {"4ος": fourth, "Γκαρσονιέρα": studio}
+
+    # Exact §3 consumption deltas for 18/03 settlement
+    assert results[3].deltas_by_unit == {"4ος": Decimal("116.19"), "Γκαρσονιέρα": Decimal("227.15")}
+    assert results[3].total_delta == Decimal("343.34")
+
+    # Exact totals across the six bills
+    assert sum(r.amount for r in results[1:]) == Decimal("506.70")
+    assert sum(r.charges_by_unit["4ος"] for r in results[1:]) == Decimal("184.14")
+    assert sum(r.charges_by_unit["Γκαρσονιέρα"] for r in results[1:]) == Decimal("322.56")
+
+    # Non-2-decimal ISO 4217 currency precision (JPY = 0 decimals, BHD = 3 decimals)
+    jpy_res = allocate_metered_utility(
+        [
+            MeteredUtilityReading(date(2026, 1, 1), "initial", Decimal("0"), {"A": Decimal("0"), "B": Decimal("0")}),
+            MeteredUtilityReading(date(2026, 2, 1), "estimate", Decimal("100"), {"A": Decimal("1"), "B": Decimal("2")}),
+        ],
+        currency="JPY",
+    )
+    assert jpy_res[0].charges_by_unit == {"A": Decimal("0"), "B": Decimal("0")}
+    assert jpy_res[1].charges_by_unit == {"A": Decimal("33"), "B": Decimal("67")}
+
+    bhd_res = allocate_metered_utility(
+        [
+            MeteredUtilityReading(date(2026, 1, 1), "initial", Decimal("0"), {"A": Decimal("0"), "B": Decimal("0")}),
+            MeteredUtilityReading(date(2026, 2, 1), "estimate", Decimal("1.000"), {"A": Decimal("1"), "B": Decimal("2")}),
+        ],
+        currency="BHD",
+    )
+    assert bhd_res[1].charges_by_unit == {"A": Decimal("0.333"), "B": Decimal("0.667")}
+
+
 # ---------------------------------------------------------------------------
 # 4. Purity check (zero framework / DB imports)
 # ---------------------------------------------------------------------------

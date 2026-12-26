@@ -13,6 +13,7 @@ from app.routers.leases import router as leases_router
 from app.routers.pages import router as pages_router
 from app.routers.payments import router as payments_router
 from app.routers.reports import router as reports_router
+from app.routers.rent import router as rent_router
 from app.routers.settings import router as settings_router
 from app.routers.ui import router as ui_router
 
@@ -28,6 +29,7 @@ __all__ = [
     "pages_router",
     "payments_router",
     "reports_router",
+    "rent_router",
     "settings_router",
     "ui_router",
 ]

@@ -10,10 +10,18 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 
-from app.domain.ledger import ExpenseBillRecord
+from app.domain.building import AllocationProfileRecord
+from app.domain.ledger import (
+    BENEFICIARY_TYPES,
+    COLLECTION_MODES,
+    EXPENSE_BILL_ORIGIN_TYPES,
+    EXPENSE_BILL_SILOS,
+    ExpenseBillRecord,
+)
 from app.engines._billing_rules import (
     VALID_PAYER_RESPONSIBILITIES,
     clamped_date,
+    index_profiles,
     validate_day_of_month,
     validate_expense_bill,
     validate_period_bounds,
@@ -49,10 +57,13 @@ class RecurringExpenseTemplate:
     windows: tuple[RecurringWindow, ...] = ()
     apartment_id: int | None = None
     allocation_profile_id: int | None = None
-    category: str = "general"
+    collection_mode: str = "common_charges"
+    silo: str = "building"
+    beneficiary_type: str = "building"
+    beneficiary_unit_owner_id: int | None = None
+    origin_type: str = "manual"
+    requires_meter_readings: bool = False
     payer_responsibility: str = "tenant"
-    include_in_monthly_sheet: bool = True
-    track_settlement: bool = False
     bill_day: int | None = None
     due_day: int | None = None
     reminder_day: int | None = None
@@ -78,6 +89,7 @@ def recurring_template_from_bill(
     reminder_day: int | None = None,
     reminder_days_before_due: int | None = None,
     omit_bill_date_for_future: bool = True,
+    requires_meter_readings: bool = False,
 ) -> RecurringExpenseTemplate:
     """Build a simplified recurring template directly from an ``ExpenseBillRecord`` without a separate rule title."""
     return RecurringExpenseTemplate(
@@ -93,10 +105,13 @@ def recurring_template_from_bill(
         windows=tuple(windows),
         apartment_id=bill.apartment_id,
         allocation_profile_id=bill.allocation_profile_id,
-        category=bill.category,
+        collection_mode=bill.collection_mode,
+        silo=bill.silo,
+        beneficiary_type=bill.beneficiary_type,
+        beneficiary_unit_owner_id=bill.beneficiary_unit_owner_id,
+        origin_type=bill.origin_type,
+        requires_meter_readings=requires_meter_readings,
         payer_responsibility=bill.payer_responsibility,
-        include_in_monthly_sheet=bill.include_in_monthly_sheet,
-        track_settlement=bill.track_settlement,
         bill_day=bill_day if bill_day is not None else (bill.bill_date.day if bill.bill_date else None),
         due_day=due_day if due_day is not None else (bill.due_date.day if bill.due_date else None),
         reminder_day=reminder_day,
@@ -126,8 +141,30 @@ def _validate_recurring_template(template: RecurringExpenseTemplate) -> tuple[in
         raise EngineValidationError(
             f"Unsupported payer_responsibility {template.payer_responsibility!r}"
         )
-    if template.include_in_monthly_sheet and template.track_settlement:
-        raise EngineValidationError("Monthly-sheet recurring expenses cannot enable track_settlement=True")
+    if template.collection_mode not in COLLECTION_MODES:
+        raise EngineValidationError(
+            f"Unsupported collection_mode {template.collection_mode!r}; expected one of {sorted(COLLECTION_MODES)}"
+        )
+    if template.silo not in EXPENSE_BILL_SILOS:
+        raise EngineValidationError(
+            f"Unsupported silo {template.silo!r}; expected one of {sorted(EXPENSE_BILL_SILOS)}"
+        )
+    if template.beneficiary_type not in BENEFICIARY_TYPES:
+        raise EngineValidationError(
+            f"Unsupported beneficiary_type {template.beneficiary_type!r}; expected one of {sorted(BENEFICIARY_TYPES)}"
+        )
+    if template.origin_type not in EXPENSE_BILL_ORIGIN_TYPES:
+        raise EngineValidationError(
+            f"Unsupported origin_type {template.origin_type!r}; expected one of {sorted(EXPENSE_BILL_ORIGIN_TYPES)}"
+        )
+    if template.silo == "ownership" and template.collection_mode != "standalone":
+        raise EngineValidationError("Ownership-silo recurring expenses must use collection_mode='standalone'")
+    if template.collection_mode == "common_charges" and template.beneficiary_type != "building":
+        raise EngineValidationError("common_charges recurring expenses must target beneficiary_type='building'")
+    if template.requires_meter_readings:
+        raise EngineValidationError(
+            "Metered recurring expenses require fresh meter readings for each occurrence and cannot be auto-generated"
+        )
     if to_decimal(template.amount_base, field_name="amount_base") < 0:
         raise EngineValidationError("Recurring expense amount_base must be non-negative")
     if to_decimal(template.exchange_rate_to_base, field_name="exchange_rate_to_base") <= 0:
@@ -182,6 +219,7 @@ def generate_recurring_expenses(
     to_month: int,
     reference_date: date | None = None,
     existing_bills: Sequence[ExpenseBillRecord] = (),
+    profiles: Sequence[AllocationProfileRecord] | None = None,
 ) -> tuple[ExpenseBillRecord, ...]:
     """Generate validated ``ExpenseBillRecord`` occurrences from a simplified recurring template."""
     ref = date.today() if reference_date is None else reference_date
@@ -189,6 +227,14 @@ def generate_recurring_expenses(
         raise EngineValidationError(f"reference_date must be a date, got {type(ref).__name__}")
 
     start_idx, template_end_idx = _validate_recurring_template(template)
+    if profiles is not None and template.allocation_profile_id is not None:
+        profiles_by_id, _ = index_profiles(profiles)
+        prof = profiles_by_id.get(template.allocation_profile_id)
+        if prof is not None and prof.allocation_method == "submeter":
+            raise EngineValidationError(
+                "Metered (submeter) recurring expenses require fresh meter readings for each occurrence "
+                "and cannot be auto-generated"
+            )
     validate_period_bounds(from_year, from_month, label="from")
     validate_period_bounds(to_year, to_month, label="to")
 
@@ -211,8 +257,10 @@ def generate_recurring_expenses(
             b.billing_year,
             b.billing_month,
             b.title.strip().lower(),
-            b.category.strip().lower(),
+            b.collection_mode,
+            b.silo,
             b.payer_responsibility,
+            b.allocation_profile_id,
             b.apartment_id,
         )
         for b in existing_bills
@@ -240,8 +288,10 @@ def generate_recurring_expenses(
             year,
             month,
             norm_title,
-            template.category.strip().lower(),
+            template.collection_mode,
+            template.silo,
             template.payer_responsibility,
+            template.allocation_profile_id,
             template.apartment_id,
         )
         if key in existing_keys:
@@ -269,10 +319,14 @@ def generate_recurring_expenses(
             apartment_id=template.apartment_id,
             allocation_profile_id=template.allocation_profile_id,
             title=template.title.strip(),
-            category=template.category,
             payer_responsibility=template.payer_responsibility,
-            include_in_monthly_sheet=template.include_in_monthly_sheet,
-            track_settlement=template.track_settlement,
+            collection_mode=template.collection_mode,
+            status="draft",
+            issued_at=None,
+            silo=template.silo,
+            beneficiary_type=template.beneficiary_type,
+            beneficiary_unit_owner_id=template.beneficiary_unit_owner_id,
+            origin_type=template.origin_type,
             billing_year=year,
             billing_month=month,
             bill_date=bill_date,

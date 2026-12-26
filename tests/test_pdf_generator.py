@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date
 from decimal import Decimal
 import subprocess
@@ -26,11 +27,15 @@ from app.pdf_generator import (
     DoorbellsDocumentData,
     NoticeDocumentData,
     OilSettlementItem,
+    OilTankChargeLayer,
     OilTankChargeItem,
+    PaymentTargetItem,
     PdfRenderError,
     ReceiptDocumentData,
+    RentReceiptAllocation,
     UtilitiesTableDocumentData,
     build_doorbells_context,
+    build_receipt_context,
     build_utilities_table_context,
     get_default_template_body,
     get_placeholder_catalog,
@@ -163,6 +168,114 @@ def test_pdf_generator_has_zero_db_or_framework_dependencies() -> None:
     )
     res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
     assert "CLEAN_PDF_GENERATOR" in res.stdout
+
+
+@pytest.mark.parametrize(
+    ("currency", "lang", "unit", "display", "label"),
+    [
+        ("JPY", "en", "1", "3 JPY", "as 1st installment towards rent"),
+        ("EUR", "el", "0.01", "0,03 €", "ως 1η δόση έναντι ενοικίου"),
+        ("KWD", "en", "0.001", "0.003 KWD", "as 1st installment towards rent"),
+    ],
+)
+def test_rent_receipt_uses_issued_cycles_and_minor_units(currency, lang, unit, display, label):
+    building, apartments, leases, statement = _sample_statement()
+    minor = Decimal(unit)
+    october = RentReceiptAllocation(date(2026, 10, 1), date(2026, 11, 1), 8 * minor, 3 * minor,
+                                    2 * minor, minor, currency, "october-share")
+    november = RentReceiptAllocation(date(2026, 11, 15), date(2026, 12, 15), 10 * minor, 5 * minor,
+                                     Decimal(0), 2 * minor, currency, "november-share")
+    data = ReceiptDocumentData(
+        building, apartments[0], 2026, 10, lease=leases[0], rent_allocations=(october, november),
+        apartment_breakdown=statement.by_apartment()[apartments[0].id], lang=lang,
+        custom_body="<p>Custom receipt {{rent_paid_amount}}</p>",
+    )
+    context = build_receipt_context(data)
+    html = render_receipt_html(data)
+    assert context["rent_paid_amount"] == display
+    assert context["rent_payment_kind_text"] == ""
+    assert html.count('class="utilities rent-allocations"') == 1
+    october_text, november_text = october.period_text(lang), november.period_text(lang)
+    table = html.split('class="utilities rent-allocations"', 1)[1].split("</table>", 1)[0]
+    assert table.index(october_text) < table.index(october.installment(lang).label) < table.index(november_text)
+    assert label in table.split(november_text, 1)[1]
+    assert context["rent_period_text"] == f"{october_text}, {november_text}"
+    assert not context["has_utilities"]
+    explicit_table = render_receipt_html(replace(data, custom_body="{{ rent_breakdown_table }}"))
+    assert explicit_table.count('class="utilities rent-allocations"') == 1
+    notice = render_notice_html(NoticeDocumentData(building, apartments[0], 2026, 10, lease=leases[0]))
+    assert "rent-allocations" not in notice
+
+
+def test_rent_receipt_totals_count_each_payer_share_once_even_with_shared_cycle_start():
+    building, apartments, leases, _ = _sample_statement()
+    start = date(2026, 10, 1)
+    first = RentReceiptAllocation(
+        start, date(2026, 11, 1), Decimal("130.000"), Decimal("100.000"),
+        Decimal("20.001"), Decimal("30.002"), "KWD", "first-share",
+    )
+    final = replace(first, previous_paid=Decimal("50.003"), current_payment=Decimal("49.997"))
+    other = RentReceiptAllocation(
+        start, date(2026, 10, 8), Decimal("70.000"), Decimal("60.000"),
+        Decimal("0"), Decimal("15.004"), "KWD", "other-share",
+    )
+    data = ReceiptDocumentData(
+        building, apartments[0], 2026, 10, lease=leases[0], lang="en",
+        rent_allocations=(first, final, other),
+        oil_settlements=(OilSettlementItem("Private oil settlement", Decimal("80")),),
+    )
+
+    context = build_receipt_context(data)
+    assert context["rent_monthly_amount"] == "160.000 KWD"
+    assert context["rent_previous_payments"] == "20.001 KWD"
+    assert context["rent_paid_amount"] == "95.003 KWD"
+    assert context["rent_remaining_balance"] == "44.996 KWD"
+    assert context["total_payable_amount"] == "95.003 KWD"
+    assert "first-share" not in render_receipt_html(data)
+    assert "Private oil settlement" not in render_receipt_html(data)
+    table = context["rent_breakdown_table"]
+    assert table.count('<th scope="row">') == 3
+    assert "49.997 KWD" in table
+    assert "for final settlement" in table
+    assert "as additional installment" in table
+    assert "as 1st installment" in table
+
+    with pytest.raises(ValueError, match="requires a single currency"):
+        build_receipt_context(replace(data, rent_allocations=(first, replace(other, currency="EUR"))))
+
+
+def test_oil_tank_pdf_renders_layered_move_out_and_offset_summary():
+    building, apartments, leases, _ = _sample_statement()
+    data = NoticeDocumentData(
+        building=building,
+        apartment=apartments[0],
+        year=2026,
+        month=11,
+        lease=leases[0],
+        lang="en",
+        oil_tank_charge=OilTankChargeItem(
+            measurement_date=date(2026, 11, 20),
+            level_cm=Decimal("24"),
+            liters=Decimal("900"),
+            unit_price=Decimal("1.20"),
+            share_pct=Decimal("50"),
+            charge_amount=Decimal("420"),
+            settlement_type="move_out",
+            gross_amount=Decimal("600"),
+            offset_amount=Decimal("180"),
+            layers=(
+                OilTankChargeLayer("N", date(2026, 11, 20), Decimal("500"), Decimal("1.25"), Decimal("50"), Decimal("312.50")),
+                OilTankChargeLayer("N-1", date(2026, 10, 4), Decimal("400"), Decimal("1.10"), Decimal("50"), Decimal("220.00")),
+            ),
+        ),
+    )
+    html = render_notice_html(data)
+    assert 'class="utilities oil-tank-layers"' in html
+    assert "N-1" in html
+    assert "500.00" in html
+    assert "600.00" in html
+    assert "180.00" in html
+    assert "420.00" in html
 
 
 def test_render_greek_receipt_with_engines_and_zero_percent_hiding() -> None:
@@ -816,3 +929,65 @@ def test_doorbells_nameplate_formatting_and_pdf_wrappers(monkeypatch: pytest.Mon
     assert len(captured) == 2
     assert "ΠΙΝΑΚΑΣ ΚΟΙΝΟΧΡΗΣΤΩΝ — Ευδόξου 26" in captured[0]
     assert "Σόνια Π." in captured[1]
+
+
+def test_separate_catalogs_credit_offset_notice_and_targets_receipt() -> None:
+    notice_keys = {item["key"] for item in get_placeholder_catalog("notice")}
+    receipt_keys = {item["key"] for item in get_placeholder_catalog("receipt")}
+    statement_keys = {item["key"] for item in get_placeholder_catalog("statement")}
+    assert "credit_applied_amount" in notice_keys
+    assert "rent_monthly_amount" not in notice_keys
+    assert "surplus_credit_amount" not in notice_keys
+    assert "payment_targets_table" in receipt_keys
+    assert "surplus_credit_amount" in receipt_keys
+    assert "utilities_current_charges" in statement_keys
+    assert "signatures_block" not in statement_keys
+
+    bldg, apts, leases, stmt = _sample_statement()
+    by_apt = stmt.by_apartment()
+
+    # Notice custom body hides disallowed rent/surplus placeholders and shows applied credit
+    notice_html = render_notice_html(
+        NoticeDocumentData(
+            building=bldg,
+            apartment=apts[0],
+            year=2026,
+            month=11,
+            lease=leases[0],
+            apartment_breakdown=by_apt[10],
+            credit_applied_amount=Decimal("10.00"),
+            custom_body="<p>Credit={{credit_applied_amount}}|Rent={{rent_monthly_amount}}|Surplus={{surplus_credit_amount}}</p>",
+            lang="el",
+        )
+    )
+    assert "Credit=10,00 €" in notice_html
+    assert "Rent=|" in notice_html
+    assert "Surplus=</p>" in notice_html
+    assert "60,00 €" in notice_html  # 70 - 10 net payable
+
+    # Receipt renders payment targets and surplus credit block
+    receipt_html = render_receipt_html(
+        ReceiptDocumentData(
+            building=bldg,
+            apartment=apts[0],
+            year=2026,
+            month=11,
+            lease=leases[0],
+            payment_targets=(
+                PaymentTargetItem(
+                    target_type="standalone",
+                    description="Υδραυλικές εργασίες",
+                    period_text="Νοέμβριος 2026",
+                    applied_amount=Decimal("80.00"),
+                    currency="EUR",
+                ),
+            ),
+            surplus_credit_amount=Decimal("20.00"),
+            lang="el",
+        )
+    )
+    assert "payment-targets" in receipt_html
+    assert "Υδραυλικές εργασίες" in receipt_html
+    assert "80,00 €" in receipt_html
+    assert "20,00 €" in receipt_html
+    assert "100,00 €" in receipt_html  # payment_amount_received = 80 + 20

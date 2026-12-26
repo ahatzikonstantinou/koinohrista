@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
 from app.database import get_db
+from app.iam._auth_helpers import utcnow
 from app.iam.dependencies import get_current_actor, get_platform_org_service
 from app.iam.interfaces import ActorContext
 from app.schemas.settings import (
@@ -29,6 +30,7 @@ from app.services import (
     PlatformOrgService,
     PlatformOrgView,
 )
+from app.services._setup_helpers import list_property_jurisdiction_options
 
 router = APIRouter(tags=["iam-admin-v2"])
 
@@ -58,6 +60,10 @@ def _platform_org_to_out(view: PlatformOrgView) -> PlatformOrganizationOut:
         current_period_ends_at=org.current_period_ends_at,
         max_buildings=org.max_buildings,
         max_units=org.max_units,
+        property_country_code=org.property_country_code,
+        property_subdivision=org.property_subdivision,
+        property_time_zone=org.property_time_zone,
+        allow_multi_country=org.allow_multi_country,
         user_count=view.user_count,
         building_count=view.building_count,
         created_at=org.created_at,
@@ -87,7 +93,8 @@ def list_platform_organizations(
     except Exception as exc:
         raise _handle_error(exc) from exc
     return PlatformOrganizationsListResponse(
-        organizations=[_platform_org_to_out(view) for view in views]
+        organizations=[_platform_org_to_out(view) for view in views],
+        property_jurisdiction_options=list_property_jurisdiction_options(utcnow().date()),
     )
 
 
@@ -118,6 +125,10 @@ def create_platform_organization(
             grace_ends_at=payload.grace_ends_at,
             current_period_ends_at=payload.current_period_ends_at,
             billing_customer_id=payload.billing_customer_id,
+            property_country_code=payload.property_country_code,
+            property_subdivision=payload.property_subdivision,
+            property_time_zone=payload.property_time_zone,
+            allow_multi_country=payload.allow_multi_country,
             ip_address=_client_ip(request),
         )
         view = _find_platform_org_view(svc, actor, result.organization.public_uuid)
@@ -155,7 +166,7 @@ def update_platform_organization(
     db: Annotated[Session, Depends(get_db)],
     svc: Annotated[PlatformOrgService, Depends(get_platform_org_service)],
 ) -> PlatformOrganizationOut:
-    """Update organization identity and SaaS-only fields."""
+    """Update organization identity, property defaults, and SaaS fields."""
     try:
         svc.update_organization(
             actor,

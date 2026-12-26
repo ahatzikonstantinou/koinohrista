@@ -168,7 +168,7 @@ export function renderSettingsTemplatesTab({ host, ctx, dialogHost = null, isRea
         const btn = createEl("button", {
           type: "button",
           role: "tab",
-          className: isCurrent ? "btn btn-primary" : "btn btn-secondary",
+          className: "page-tab",
           "aria-selected": String(isCurrent),
           text: t(key === "notice" ? "settings.template_notice" : "settings.template_receipt"),
         });

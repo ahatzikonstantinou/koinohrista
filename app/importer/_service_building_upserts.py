@@ -19,8 +19,11 @@ from app.domain.building import (
     BuildingRecord,
     LeasePayerRecord,
     LeaseRecord,
+    MeterReadingSnapshotRecord,
     OilPurchaseRecord,
     OilTankBalanceRecord,
+    SubmeterParticipantRecord,
+    SubmeterRecord,
     UnitOwnerRecord,
 )
 from app.iam.crypto import FieldCryptoService
@@ -167,6 +170,8 @@ def upsert_apartments(
         existing = (
             apt_by_uuid.get(row.public_uuid) if row.public_uuid else None
         ) or apt_by_key.get((row.building_address, row.name))
+        if existing is not None and existing.building_id != bld.id:
+            raise ImportValidationError(ZERO_ENUMERATION_ERROR_MSG)
 
         prev_ids = (
             existing.property_identifiers
@@ -235,11 +240,12 @@ def upsert_owners(
     preserved_user_ids: dict[str, int | None],
     crypto_service: FieldCryptoService | None,
     counts: dict[str, int],
-) -> dict[int, list[UnitOwnerRecord]]:
+) -> tuple[dict[int, list[UnitOwnerRecord]], tuple[UnitOwnerRecord, ...]]:
     """Upsert unit owners by `public_uuid` or `(apartment_id, owner_name, valid_from)`."""
     owners_by_apt: dict[int, list[UnitOwnerRecord]] = defaultdict(list)
     by_uuid: dict[str, UnitOwnerRecord] = {}
     by_nat: dict[tuple[int, str, date | None], UnitOwnerRecord] = {}
+    imported: dict[str, UnitOwnerRecord] = {}
 
     for apt in apt_by_key.values():
         assert apt.id is not None
@@ -258,6 +264,8 @@ def upsert_owners(
         existing = (by_uuid.get(row.public_uuid) if row.public_uuid else None) or by_nat.get(
             (apt.id, row.owner_name, row.valid_from)
         )
+        if existing is not None and existing.apartment_id != apt.id:
+            raise ImportValidationError(ZERO_ENUMERATION_ERROR_MSG)
         prev_enc, prev_hmac = (
             (existing.payout_iban_encrypted, existing.payout_iban_hmac)
             if existing is not None
@@ -300,6 +308,7 @@ def upsert_owners(
                 updated if o.id == updated.id else o for o in owners_by_apt[apt.id]
             ]
             counts["owners_updated"] += 1
+            imported[updated.public_uuid] = updated
         else:
             preserved_uid = preserved_user_ids.get(row.public_uuid or "")
             if preserved_uid is None:
@@ -328,8 +337,9 @@ def upsert_owners(
             by_uuid[created.public_uuid] = created
             by_nat[(apt.id, created.owner_name, created.valid_from)] = created
             counts["owners_created"] += 1
+            imported[created.public_uuid] = created
 
-    return owners_by_apt
+    return owners_by_apt, tuple(imported.values())
 
 
 def upsert_allocation_profiles(
@@ -371,6 +381,12 @@ def upsert_allocation_profiles(
                 AllocationProfileShareRecord(apartment_id=apt.id, share_value=sh.share_value)
             )
 
+        if first.allocation_method == "submeter":
+            if len(shared_apartment_ids) != len(set(shared_apartment_ids)):
+                raise ImportValidationError(
+                    f"Allocation profile '{prof_name}' must include each apartment at most once."
+                )
+
         if first.allocation_method == "per_mill":
             active_apartments = building_repo.list_apartments_for_building(
                 bld.id, organization_id=org_id, active_only=True
@@ -396,10 +412,30 @@ def upsert_allocation_profiles(
         ) or existing_by_key.get((b_addr, prof_name))
 
         if existing is not None and existing.id is not None:
+            if existing.building_id != bld.id:
+                raise ImportValidationError(ZERO_ENUMERATION_ERROR_MSG)
+            if (
+                existing.default_collection_mode != first.default_collection_mode
+                or existing.allocation_method != first.allocation_method
+                or existing.closed_unit_owner_pct != first.closed_unit_owner_pct
+                or existing.is_default != first.is_default
+            ):
+                existing = building_repo.update_allocation_profile(
+                    replace(
+                        existing,
+                        allocation_method=first.allocation_method,
+                        default_collection_mode=first.default_collection_mode,
+                        closed_unit_owner_pct=first.closed_unit_owner_pct,
+                        is_default=first.is_default,
+                    ),
+                    organization_id=org_id,
+                )
+                assert existing is not None and existing.id is not None
             updated = building_repo.replace_allocation_profile_shares(
                 existing.id, share_records, organization_id=org_id
             )
             assert updated is not None
+            profile_obj = updated
             existing_by_key[(b_addr, prof_name)] = updated
             existing_by_uuid[updated.public_uuid] = updated
         else:
@@ -413,14 +449,103 @@ def upsert_allocation_profiles(
                     name=prof_name,
                     code=first.profile_code,
                     allocation_method=first.allocation_method,
+                    default_collection_mode=first.default_collection_mode,
                     closed_unit_owner_pct=first.closed_unit_owner_pct,
                     is_default=first.is_default,
                     shares=tuple(share_records),
                     **kwargs,
                 )
             )
+            profile_obj = created
             existing_by_key[(b_addr, prof_name)] = created
             existing_by_uuid[created.public_uuid] = created
+
+        if first.allocation_method == "submeter" and profile_obj.id is not None:
+            has_explicit_submeter = any(
+                sh.is_submeter_participant is not None
+                or sh.submeter_uuid is not None
+                or sh.initial_reading is not None
+                for sh in share_rows
+            )
+            if has_explicit_submeter or existing is None:
+                initial_dates = {
+                    r.submeter_uuid: r.reading_date
+                    for r in bundle.meter_readings
+                    if r.reading_type == "initial"
+                }
+                existing_meters = building_repo.list_submeters_for_building(
+                    bld.id, organization_id=org_id, profile_id=profile_obj.id, active_only=False
+                )
+                meters_by_uuid = {m.public_uuid: m for m in existing_meters}
+                meters_by_apt = {m.apartment_id: m for m in existing_meters if m.is_active}
+                participants: list[SubmeterParticipantRecord] = []
+                for sh, apt_id in zip(share_rows, shared_apartment_ids, strict=True):
+                    if sh.is_submeter_participant is False:
+                        continue
+                    meter = (
+                        meters_by_uuid.get(sh.submeter_uuid)
+                        if sh.submeter_uuid
+                        else meters_by_apt.get(apt_id)
+                    )
+                    if meter is not None and meter.apartment_id != apt_id:
+                        raise ImportValidationError(ZERO_ENUMERATION_ERROR_MSG)
+                    if meter is None and (sh.submeter_uuid is not None or sh.initial_reading is not None):
+                        baseline = sh.initial_reading if sh.initial_reading is not None else Decimal("0.0000")
+                        if baseline < Decimal("0"):
+                            raise ImportValidationError("Η αρχική ένδειξη υπομετρητή δεν μπορεί να είναι αρνητική.")
+                        m_date = initial_dates.get(sh.submeter_uuid or "", date(2020, 1, 1))
+                        m_code = (sh.submeter_label or f"{prof_name}-{sh.apartment_name}").strip()[:80]
+                        m_kwargs: dict[str, Any] = {"public_uuid": sh.submeter_uuid} if sh.submeter_uuid else {}
+                        meter = building_repo.create_submeter(
+                            SubmeterRecord(
+                                organization_id=org_id,
+                                building_id=bld.id,
+                                apartment_id=apt_id,
+                                profile_id=profile_obj.id,
+                                meter_code=m_code,
+                                unit="unit",
+                                initial_reading=baseline,
+                                initial_reading_date=m_date,
+                                **m_kwargs,
+                            )
+                        )
+                        assert meter.id is not None
+                        has_reading_row = any(
+                            r.submeter_uuid == meter.public_uuid and r.reading_type == "initial"
+                            for r in bundle.meter_readings
+                        )
+                        if not has_reading_row:
+                            building_repo.create_meter_reading_snapshot(
+                                MeterReadingSnapshotRecord(
+                                    organization_id=org_id,
+                                    building_id=bld.id,
+                                    apartment_id=apt_id,
+                                    meter_id=meter.id,
+                                    reading_date=m_date,
+                                    current_reading=baseline,
+                                    reading_type="initial",
+                                    unit=meter.unit,
+                                    is_frozen=True,
+                                )
+                            )
+                        meters_by_uuid[meter.public_uuid] = meter
+                        meters_by_apt[apt_id] = meter
+                    elif meter is not None and sh.initial_reading is not None and meter.initial_reading != sh.initial_reading:
+                        raise ImportValidationError("Η αρχική ένδειξη υπομετρητή διαφέρει από την αποθηκευμένη βάση.")
+                    participants.append(
+                        SubmeterParticipantRecord(
+                            apartment_id=apt_id,
+                            profile_id=profile_obj.id,
+                            meter_id=meter.id if meter is not None else None,
+                            is_active=True,
+                        )
+                    )
+                updated_prof = building_repo.replace_submeter_participants(
+                    profile_obj.id, participants, organization_id=org_id, building_id=bld.id
+                )
+                if updated_prof is not None:
+                    existing_by_key[(b_addr, prof_name)] = updated_prof
+                    existing_by_uuid[updated_prof.public_uuid] = updated_prof
         counts["allocation_shares_written"] += len(share_records)
 
     return existing_by_key
@@ -432,6 +557,8 @@ def upsert_leases(
     org_id: int,
     apt_by_key: dict[tuple[str, str], ApartmentRecord],
     counts: dict[str, int],
+    *,
+    protected_lease_ids: set[int],
 ) -> dict[int, list[LeaseRecord]]:
     """Upsert leases by `public_uuid` or `(apartment_id, tenant_name, start_date)`."""
     leases_by_apt: dict[int, list[LeaseRecord]] = defaultdict(list)
@@ -445,6 +572,12 @@ def upsert_leases(
             by_uuid[ls.public_uuid] = ls
             by_nat[(apt.id, ls.tenant_name, ls.start_date)] = ls
 
+    ledger_leases = {
+        row.lease_uuid for rows in (
+            bundle.lease_rent_terms, bundle.lease_payers, bundle.rent_charges,
+            bundle.rent_payments, bundle.deposit_movements,
+        ) for row in rows
+    }
     for row in bundle.leases:
         apt = apt_by_key.get((row.building_address, row.apartment_name))
         if apt is None or apt.id is None:
@@ -453,6 +586,12 @@ def upsert_leases(
             (apt.id, row.tenant_name, row.start_date)
         )
         if existing is not None:
+            if existing.apartment_id != apt.id:
+                raise ImportValidationError(ZERO_ENUMERATION_ERROR_MSG)
+            if existing.id in protected_lease_ids:
+                fields = ("start_date", "end_date", "monthly_rent", "currency", "deposit_amount", "is_active")
+                if any(getattr(row, field) != getattr(existing, field) for field in fields):
+                    raise ImportValidationError("Οι οικονομικοί όροι υπάρχουσας μίσθωσης απαιτούν ξεχωριστή έγκριση.")
             updated = building_repo.update_lease(
                 replace(
                     existing,
@@ -505,7 +644,7 @@ def upsert_leases(
         by_uuid[lease_obj.public_uuid] = lease_obj
         by_nat[(apt.id, lease_obj.tenant_name, lease_obj.start_date)] = lease_obj
         assert lease_obj.id is not None
-        if not building_repo.list_lease_payers(
+        if lease_obj.public_uuid not in ledger_leases and not building_repo.list_lease_payers(
             lease_obj.id, organization_id=org_id, active_only=False
         ):
             building_repo.create_lease_payer(
@@ -543,7 +682,9 @@ def upsert_oil_purchases(
         if bld is None or bld.id is None:
             raise ImportValidationError(ZERO_ENUMERATION_ERROR_MSG)
         nat_key = (bld.id, row.purchase_date, row.liters, row.total_cost)
-        existing = (by_uuid.get(row.public_uuid) if row.public_uuid else None) or by_nat.get(nat_key)
+        existing = by_uuid.get(row.public_uuid) if row.public_uuid else None
+        if existing is None and (not row.public_uuid or not bundle.oil_ledger_row_count):
+            existing = by_nat.get(nat_key)
         if existing is not None:
             updated = building_repo.update_oil_purchase(
                 replace(
@@ -607,9 +748,13 @@ def upsert_oil_balances(
 ) -> None:
     """Idempotently record oil tank balance snapshots."""
     by_uuid: dict[str, OilTankBalanceRecord] = {}
+    purchases_by_uuid = {}
     by_nat: dict[tuple[int, datetime, str, int | None], OilTankBalanceRecord] = {}
     for bld in bld_by_key.values():
         assert bld.id is not None
+        purchases_by_uuid.update({op.public_uuid: op for op in building_repo.list_oil_purchases(
+            bld.id, organization_id=org_id,
+        )})
         for ot in building_repo.list_oil_tank_balances(bld.id, organization_id=org_id):
             by_uuid[ot.public_uuid] = ot
             by_nat[(bld.id, _as_utc_dt(ot.measured_at), ot.measurement_type, ot.apartment_id)] = ot
@@ -624,19 +769,29 @@ def upsert_oil_balances(
             apt = apt_by_key.get((row.building_address, row.apartment_name))
             if apt is not None and apt.id is not None:
                 apt_id = apt.id
-                if row.tenant_name:
+                if row.lease_uuid:
+                    lease = next((lease for lease in leases_by_apt.get(apt.id, ()) if lease.public_uuid == row.lease_uuid), None)
+                    if lease is None:
+                        raise ImportValidationError(ZERO_ENUMERATION_ERROR_MSG)
+                    lease_id = lease.id
+                elif row.tenant_name:
                     for ls in leases_by_apt.get(apt.id, ()):
                         if ls.tenant_name == row.tenant_name:
                             lease_id = ls.id
                             break
         ref_purchase_id: int | None = None
-        if row.reference_purchase_date:
+        if row.reference_purchase_uuid:
+            purchase = purchases_by_uuid.get(row.reference_purchase_uuid)
+            if purchase is not None and purchase.building_id != bld.id:
+                raise ImportValidationError(ZERO_ENUMERATION_ERROR_MSG)
+            ref_purchase_id = purchase.id if purchase is not None else None
+        elif row.reference_purchase_date:
             op = oil_purchases_by_date.get((bld.id, row.reference_purchase_date))
             ref_purchase_id = op.id if op is not None else None
 
         measured_dt = _as_utc_dt(row.measured_at)
         nat_key = (bld.id, measured_dt, row.measurement_type, apt_id)
-        if (row.public_uuid and row.public_uuid in by_uuid) or nat_key in by_nat:
+        if row.public_uuid in by_uuid or ((not row.public_uuid or not bundle.oil_ledger_row_count) and nat_key in by_nat):
             counts["oil_tank_balances_updated"] += 1
             continue
 

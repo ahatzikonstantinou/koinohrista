@@ -786,3 +786,783 @@ def test_common_charges_calculate_issue_recalculate_and_manual_adjustment(
 
     assert client.get(f"/api/v2/common-charges?building_uuid={building.public_uuid}", headers=tenant_headers).status_code == 404
     assert client.get(f"/api/v2/common-charges?building_uuid={building.public_uuid}", headers=other_org_headers).status_code == 404
+
+
+def test_expense_allocations_and_lease_uuid_api(client: TestClient, db_session: Session, default_org) -> None:
+    """Verify GET/POST/PATCH /expenses expose lease_uuid, origin/direction/override & per-payer allocations."""
+    org = default_org
+    assert org.id is not None
+    world = _seed_building_world(db_session, org_id=org.id, org_uuid=org.public_uuid)
+    building = world["building"]
+    apt_a = world["apt_a"]
+    lease_a = world["lease_a"]
+    assert isinstance(building, BuildingRecord)
+    assert isinstance(apt_a, ApartmentRecord)
+    assert isinstance(lease_a, LeaseRecord) and lease_a.id is not None
+
+    # Replace single payer with 2 roommates (60% / 40%)
+    bld_repo = SQLAlchemyBuildingRepository(db_session)
+    for lp in bld_repo.list_lease_payers(lease_a.id, organization_id=org.id):
+        if lp.id is not None:
+            bld_repo.delete_lease_payer(lp.public_uuid, organization_id=org.id)
+    payer_1 = bld_repo.create_lease_payer(
+        LeasePayerRecord(
+            organization_id=org.id,
+            lease_id=lease_a.id,
+            payer_name="Συγκάτοικος 1",
+            payer_role="primary_tenant",
+            charge_category="all",
+            split_type="percentage",
+            split_value=Decimal("60.00"),
+        )
+    )
+    payer_2 = bld_repo.create_lease_payer(
+        LeasePayerRecord(
+            organization_id=org.id,
+            lease_id=lease_a.id,
+            payer_name="Συγκάτοικος 2",
+            payer_role="co_tenant",
+            charge_category="all",
+            split_type="percentage",
+            split_value=Decimal("40.00"),
+        )
+    )
+    db_session.commit()
+
+    owner_headers = _bearer(str(world["owner_a_token"]))
+
+    # POST /expenses with explicit lease_uuid
+    create_resp = client.post(
+        "/api/v2/expenses",
+        headers=owner_headers,
+        json={
+            "building_uuid": building.public_uuid,
+            "apartment_uuid": apt_a.public_uuid,
+            "lease_uuid": lease_a.public_uuid,
+            "title": "Λογαριασμός Ρεύματος",
+            "category": "electricity",
+            "billing_year": 2026,
+            "billing_month": 5,
+            "bill_date": "2026-05-10",
+            "amount_base": "100.00",
+            "payer_responsibility": "tenant",
+            "bill_type": "specific_bill",
+            "include_in_monthly_sheet": False,
+        },
+    )
+    assert create_resp.status_code == 201, create_resp.text
+    created = create_resp.json()
+    assert created["lease_uuid"] == lease_a.public_uuid
+    assert created["entry_direction"] == "charge"
+    assert created["origin_type"] == "manual"
+    assert created["manual_override"] is False
+    assert created["desync_warning"] is None
+    assert len(created["allocations"]) == 2
+    by_payer = {a["lease_payer_uuid"]: a for a in created["allocations"]}
+    assert set(by_payer.keys()) == {payer_1.public_uuid, payer_2.public_uuid}
+    assert by_payer[payer_1.public_uuid]["payer_name"] == "Συγκάτοικος 1"
+    assert Decimal(by_payer[payer_1.public_uuid]["share_pct"]) == Decimal("60.00")
+    assert Decimal(by_payer[payer_1.public_uuid]["amount_due"]) == Decimal("60.00")
+    assert Decimal(by_payer[payer_1.public_uuid]["paid_amount"]) == Decimal("0.00")
+    assert Decimal(by_payer[payer_1.public_uuid]["balance_due"]) == Decimal("60.00")
+    assert Decimal(by_payer[payer_2.public_uuid]["amount_due"]) == Decimal("40.00")
+
+    # GET /expenses/{uuid}
+    get_resp = client.get(f"/api/v2/expenses/{created['public_uuid']}", headers=owner_headers)
+    assert get_resp.status_code == 200
+    assert get_resp.json()["lease_uuid"] == lease_a.public_uuid
+    assert len(get_resp.json()["allocations"]) == 2
+
+    # PATCH /expenses/{uuid} updates amount and recalculates allocations
+    patch_resp = client.patch(
+        f"/api/v2/expenses/{created['public_uuid']}",
+        headers=owner_headers,
+        json={"amount_base": "200.00"},
+    )
+    assert patch_resp.status_code == 200
+    patched = patch_resp.json()
+    by_payer_2 = {a["lease_payer_uuid"]: a for a in patched["allocations"]}
+    assert Decimal(by_payer_2[payer_1.public_uuid]["amount_due"]) == Decimal("120.00")
+    assert Decimal(by_payer_2[payer_2.public_uuid]["balance_due"]) == Decimal("80.00")
+
+    # Tenant cannot read /expenses/{uuid} (Zero Enumeration 404)
+    tenant_headers = _bearer(str(world["tenant_token"]))
+    assert client.get(f"/api/v2/expenses/{created['public_uuid']}", headers=tenant_headers).status_code == 404
+
+
+def test_oil_purchase_allocation_profile_selection_api(client: TestClient, db_session: Session, default_org) -> None:
+    """Verify POST/PATCH oil-purchases accept allocation_profile_uuid and update allocations."""
+    org = default_org
+    assert org.id is not None
+    world = _seed_building_world(db_session, org_id=org.id, org_uuid=org.public_uuid)
+    building = world["building"]
+    apt_a = world["apt_a"]
+    apt_b = world["apt_b"]
+    assert isinstance(building, BuildingRecord) and building.id is not None
+    assert isinstance(apt_a, ApartmentRecord) and apt_a.id is not None
+    assert isinstance(apt_b, ApartmentRecord) and apt_b.id is not None
+
+    bld_repo = SQLAlchemyBuildingRepository(db_session)
+    heating_profile = bld_repo.create_allocation_profile(
+        AllocationProfileRecord(
+            organization_id=org.id,
+            building_id=building.id,
+            name="Θέρμανση Ειδική",
+            code="heating",
+            allocation_method="per_mill",
+            closed_unit_owner_pct=Decimal("30.0000"),
+            is_default=False,
+            shares=(
+                AllocationProfileShareRecord(apartment_id=apt_a.id, share_value=Decimal("700.0000")),
+                AllocationProfileShareRecord(apartment_id=apt_b.id, share_value=Decimal("300.0000")),
+            ),
+        )
+    )
+    db_session.commit()
+
+    admin_headers = _bearer(str(world["admin_token"]))
+    enable_oil = client.patch(
+        f"/api/v2/buildings/{building.public_uuid}",
+        headers=admin_headers,
+        json={
+            "has_oil_tank": True,
+            "oil_tank_capacity_liters": "2000.00",
+            "oil_tank_height_cm": "100.00",
+        },
+    )
+    assert enable_oil.status_code == 200, enable_oil.text
+    create_resp = client.post(
+        f"/api/v2/buildings/{building.public_uuid}/oil-purchases",
+        headers=admin_headers,
+        json={
+            "purchase_date": "2026-05-15",
+            "liters": "100.00",
+            "price_per_liter": "1.50",
+            "allocation_profile_uuid": heating_profile.public_uuid,
+        },
+    )
+    assert create_resp.status_code == 201, create_resp.text
+    purchase_uuid = create_resp.json()["public_uuid"]
+
+    allocs = bld_repo.list_oil_purchase_allocations(
+        bld_repo.get_oil_purchase_by_uuid(purchase_uuid, organization_id=org.id).id,  # type: ignore[union-attr]
+        organization_id=org.id,
+    )
+    by_apt = {a.apartment_id: a for a in allocs}
+    assert by_apt[apt_a.id].allocation_profile_id == heating_profile.id
+    assert by_apt[apt_a.id].share_pct == Decimal("91.0000")
+    assert by_apt[apt_b.id].share_pct == Decimal("9.0000")
+
+    # Switch to default profile (50/50) via PATCH
+    default_profile = world["profile"]
+    assert isinstance(default_profile, AllocationProfileRecord)
+    patch_resp = client.patch(
+        f"/api/v2/buildings/{building.public_uuid}/oil-purchases/{purchase_uuid}",
+        headers=admin_headers,
+        json={"allocation_profile_uuid": default_profile.public_uuid},
+    )
+    assert patch_resp.status_code == 200, patch_resp.text
+    allocs_after = bld_repo.list_oil_purchase_allocations(
+        bld_repo.get_oil_purchase_by_uuid(purchase_uuid, organization_id=org.id).id,  # type: ignore[union-attr]
+        organization_id=org.id,
+    )
+    by_apt_after = {a.apartment_id: a for a in allocs_after}
+    assert by_apt_after[apt_a.id].allocation_profile_id == default_profile.id
+    assert by_apt_after[apt_a.id].share_pct == Decimal("85.0000")
+    assert by_apt_after[apt_b.id].share_pct == Decimal("15.0000")
+
+
+def test_finance_schemas_validate_exclusive_fields_and_bounds() -> None:
+    """§9 finance schemas enforce extra='forbid', positive amounts and mutually exclusive targets."""
+    from pydantic import ValidationError
+
+    from app.schemas.finance import (
+        AdvanceCollectionCreate,
+        AdvanceRequestCreate,
+        AdvanceSettlementPreviewRequest,
+        AdvanceSettlementRequest,
+        CreditApplyRequest,
+        CreditRefundRequest,
+        ExpenseCorrectionRequest,
+        InterSiloSettlementCreate,
+        LedgerReversalCreate,
+        MeterReadingInput,
+        ProviderPaymentCreate,
+    )
+
+    # Meter rollover requires rollover_max
+    with pytest.raises(ValidationError):
+        MeterReadingInput(
+            apartment_uuid="apt-1",
+            submeter_uuid="sm-1",
+            current_reading=Decimal("5"),
+            reading_date=date(2026, 6, 1),
+            is_rollover=True,
+        )
+
+    # ExpenseCorrectionRequest requires adjusted_amount_base or replacement_readings
+    with pytest.raises(ValidationError):
+        ExpenseCorrectionRequest(reason="fix")
+
+    # ProviderPaymentCreate enforces gt=0 and exclusive unit_owner/lease_payer
+    with pytest.raises(ValidationError):
+        ProviderPaymentCreate(amount_base=Decimal("0"), payment_date=date(2026, 6, 1))
+    with pytest.raises(ValidationError):
+        ProviderPaymentCreate(
+            amount_base=Decimal("70"),
+            payment_date=date(2026, 6, 1),
+            unit_owner_uuid="own-1",
+            lease_payer_uuid="lp-1",
+        )
+
+    # AdvanceRequestCreate requires exactly one of allocation_profile_uuid or apartment_uuids
+    with pytest.raises(ValidationError):
+        AdvanceRequestCreate(
+            building_uuid="bld-1",
+            title="Oil",
+            billing_year=2026,
+            billing_month=6,
+            amount_base=Decimal("1000"),
+        )
+    with pytest.raises(ValidationError):
+        AdvanceRequestCreate(
+            building_uuid="bld-1",
+            allocation_profile_uuid="prof-1",
+            apartment_uuids=["apt-1"],
+            title="Oil",
+            billing_year=2026,
+            billing_month=6,
+            amount_base=Decimal("1000"),
+        )
+
+    # AdvanceCollectionCreate requires exactly one payer
+    with pytest.raises(ValidationError):
+        AdvanceCollectionCreate(
+            apartment_uuid="apt-1",
+            amount_base=Decimal("100"),
+            payment_date=date(2026, 6, 1),
+        )
+
+    # AdvanceSettlementPreviewRequest / Request require exactly one source
+    with pytest.raises(ValidationError):
+        AdvanceSettlementPreviewRequest()
+    with pytest.raises(ValidationError):
+        AdvanceSettlementRequest(
+            expense_bill_uuid="bill-1",
+            oil_purchase_uuid="oil-1",
+            settlement_date=date(2026, 6, 2),
+        )
+
+    # Valid credit, inter-silo, refund, reversal & extra='forbid' check
+    CreditApplyRequest(
+        credit_source_uuid="cs-1",
+        target_type="common_charge_assessment",
+        target_uuid="cca-1",
+        amount_base=Decimal("12.00"),
+        entry_date=date(2026, 6, 2),
+    )
+    CreditRefundRequest(
+        credit_source_uuid="cs-1",
+        amount_base=Decimal("18.00"),
+        refund_date=date(2026, 6, 2),
+    )
+    InterSiloSettlementCreate(
+        credit_source_uuid="cs-1",
+        target_type="rent_charge_payer",
+        target_uuid="rcp-1",
+        amount_base=Decimal("15.00"),
+        settlement_date=date(2026, 6, 2),
+    )
+    rev = LedgerReversalCreate(
+        entity_type="provider_payment",
+        entity_uuid="pp-1",
+        reason="wrong amount",
+        reversal_date=date(2026, 6, 3),
+    )
+    assert rev.entity_type == "provider_payment"
+    with pytest.raises(ValidationError):
+        LedgerReversalCreate(
+            entity_type="provider_payment",
+            entity_uuid="pp-1",
+            reason="wrong amount",
+            reversal_date=date(2026, 6, 3),
+            extra_field="boom",  # type: ignore[call-arg]
+        )
+
+
+def test_expense_provider_payments_issue_and_correction_endpoints(
+    client: TestClient,
+    db_session: Session,
+    default_org,
+) -> None:
+    """Step 36: partial provider payments (70+30), reversal, idempotency, issue/correct & 404 isolation."""
+    # Unauthenticated guards
+    assert client.post("/api/v2/expenses/x/issue").status_code == 401
+    assert client.post("/api/v2/expenses/x/correct", json={}).status_code == 401
+    assert client.get("/api/v2/expenses/x/provider-payments").status_code == 401
+    assert client.post("/api/v2/expenses/x/provider-payments", json={}).status_code == 401
+    assert client.post("/api/v2/expenses/x/provider-payments/y/reverse", json={}).status_code == 401
+
+    world = _seed_building_world(db_session, org_id=default_org.id, org_uuid=default_org.public_uuid)
+    building = world["building"]
+    profile = world["profile"]
+    admin_headers = _bearer(world["admin_token"])
+    owner_b_headers = _bearer(world["owner_b_token"])
+
+    create_resp = client.post(
+        "/api/v2/expenses",
+        headers=admin_headers,
+        json={
+            "building_uuid": building.public_uuid,
+            "allocation_profile_uuid": profile.public_uuid,
+            "title": "Συντήρηση Ανελκυστήρα",
+            "category": "elevator",
+            "billing_year": 2026,
+            "billing_month": 12,
+            "amount_base": "100.00",
+            "currency": "EUR",
+            "payer_responsibility": "tenant",
+            "bill_type": "common_charge",
+            "include_in_monthly_sheet": True,
+            "bill_date": "2026-12-01",
+        },
+    )
+    assert create_resp.status_code == 201, create_resp.text
+    expense_uuid = create_resp.json()["public_uuid"]
+
+    # Already issued -> 409
+    assert client.post(f"/api/v2/expenses/{expense_uuid}/issue", headers=admin_headers).status_code == 409
+
+    # Non-metered bill cannot use metered correction -> 422
+    bad_corr = client.post(
+        f"/api/v2/expenses/{expense_uuid}/correct",
+        headers=admin_headers,
+        json={
+            "reason": "test correction",
+            "reading_bill_type": "settlement",
+            "reading_date": "2026-12-05",
+            "amount_base": "110.00",
+            "readings_by_apartment_uuid": {world["apt_a"].public_uuid: "10.00"},
+        },
+    )
+    assert bad_corr.status_code == 422, bad_corr.text
+
+    # Initial summary: 0 paid / 100 outstanding
+    s0 = client.get(f"/api/v2/expenses/{expense_uuid}/provider-payments", headers=admin_headers)
+    assert s0.status_code == 200, s0.text
+    assert Decimal(s0.json()["bill_amount"]) == Decimal("100.00")
+    assert Decimal(s0.json()["paid_amount"]) == Decimal("0.00")
+    assert Decimal(s0.json()["outstanding_amount"]) == Decimal("100.00")
+    assert s0.json()["status"] == "unpaid"
+
+    # Partial payment 1: 70.00 (with idempotency key)
+    p1 = client.post(
+        f"/api/v2/expenses/{expense_uuid}/provider-payments",
+        headers={**admin_headers, "Idempotency-Key": "pp-70-key"},
+        json={
+            "payment_date": "2026-12-02",
+            "amount": "70.00",
+            "funding_source": "building_bank",
+            "payment_method": "bank_transfer",
+        },
+    )
+    assert p1.status_code == 201, p1.text
+    p1_uuid = p1.json()["public_uuid"]
+
+    # Idempotent replay returns same UUID
+    p1_replay = client.post(
+        f"/api/v2/expenses/{expense_uuid}/provider-payments",
+        headers={**admin_headers, "Idempotency-Key": "pp-70-key"},
+        json={
+            "payment_date": "2026-12-02",
+            "amount": "70.00",
+            "funding_source": "building_bank",
+            "payment_method": "bank_transfer",
+        },
+    )
+    assert p1_replay.status_code == 201, p1_replay.text
+    assert p1_replay.json()["public_uuid"] == p1_uuid
+
+    # Partial payment 2: 30.00 (manager_personal) -> fully paid
+    p2 = client.post(
+        f"/api/v2/expenses/{expense_uuid}/provider-payments",
+        headers=admin_headers,
+        json={
+            "payment_date": "2026-12-03",
+            "amount": "30.00",
+            "funding_source": "manager_personal",
+            "payment_method": "cash",
+        },
+    )
+    assert p2.status_code == 201, p2.text
+    p2_uuid = p2.json()["public_uuid"]
+
+    s1 = client.get(f"/api/v2/expenses/{expense_uuid}/provider-payments", headers=admin_headers)
+    assert s1.status_code == 200
+    assert Decimal(s1.json()["paid_amount"]) == Decimal("100.00")
+    assert Decimal(s1.json()["outstanding_amount"]) == Decimal("0.00")
+    assert s1.json()["status"] == "paid"
+
+    # Overpayment rejected -> 422
+    over = client.post(
+        f"/api/v2/expenses/{expense_uuid}/provider-payments",
+        headers=admin_headers,
+        json={
+            "payment_date": "2026-12-04",
+            "amount": "1.00",
+            "funding_source": "building_cash",
+        },
+    )
+    assert over.status_code == 422, over.text
+
+    # Reverse the 30.00 payment -> outstanding becomes 30.00
+    rev = client.post(
+        f"/api/v2/expenses/{expense_uuid}/provider-payments/{p2_uuid}/reverse",
+        headers=admin_headers,
+        json={"reason": "Λάθος καταχώρηση", "payment_date": "2026-12-04"},
+    )
+    assert rev.status_code == 201, rev.text
+    assert rev.json()["is_reversal"] is True
+    assert rev.json()["reverses_payment_uuid"] == p2_uuid
+
+    s2 = client.get(f"/api/v2/expenses/{expense_uuid}/provider-payments", headers=admin_headers)
+    assert s2.status_code == 200
+    assert Decimal(s2.json()["paid_amount"]) == Decimal("70.00")
+    assert Decimal(s2.json()["outstanding_amount"]) == Decimal("30.00")
+    assert s2.json()["status"] == "unpaid"
+
+    # Unauthorized actors get 404 (Zero Enumeration)
+    # unit_owner has read-only BUILDING_SILO transparency on common-charge expenses,
+    # cannot write (404), while tenant is completely denied (404).
+    tenant_headers = _bearer(world["tenant_token"])
+    assert client.post(f"/api/v2/expenses/{expense_uuid}/issue", headers=owner_b_headers).status_code == 404
+    assert client.post(
+        f"/api/v2/expenses/{expense_uuid}/provider-payments",
+        headers=owner_b_headers,
+        json={"payment_date": "2026-12-04", "amount": "10.00", "funding_source": "building_bank"},
+    ).status_code == 404
+    assert client.get(
+        f"/api/v2/expenses/{expense_uuid}/provider-payments",
+        headers=owner_b_headers,
+    ).status_code == 200
+    assert client.get(
+        f"/api/v2/expenses/{expense_uuid}/provider-payments",
+        headers=tenant_headers,
+    ).status_code == 404
+
+
+def test_metered_expense_preview_issue_rollover_and_correct_api(
+    client: TestClient,
+    db_session: Session,
+    default_org,
+    second_org,
+) -> None:
+    """Step 35: metered preview/issue (rollover 9998->5), stale fingerprint 409, correction & 404 isolation."""
+    world = _seed_building_world(db_session, org_id=default_org.id, org_uuid=default_org.public_uuid)
+    building = world["building"]
+    apt_a = world["apt_a"]
+    apt_b = world["apt_b"]
+    admin_headers = _bearer(world["admin_token"])
+    owner_a_headers = _bearer(world["owner_a_token"])
+    tenant_headers = _bearer(world["tenant_token"])
+    _, other_org_token = _create_user_with_session(
+        db_session,
+        org_id=second_org.id,
+        org_uuid=second_org.public_uuid,
+        email="org2-metered@example.com",
+        role="org_admin",
+    )
+    other_org_headers = _bearer(other_org_token)
+
+    prof = client.post(
+        f"/api/v2/buildings/{building.public_uuid}/allocation-profiles",
+        headers=admin_headers,
+        json={
+            "name": "Ωρομετρητές Αερίου",
+            "allocation_method": "submeter",
+            "default_collection_mode": "standalone",
+            "closed_unit_owner_pct": None,
+            "participants": [
+                {"apartment_uuid": apt_a.public_uuid, "is_active": True},
+                {"apartment_uuid": apt_b.public_uuid, "is_active": True},
+            ],
+        },
+    )
+    assert prof.status_code == 201, prof.text
+    prof_uuid = prof.json()["public_uuid"]
+
+    submeters_url = f"/api/v2/buildings/{building.public_uuid}/allocation-profiles/{prof_uuid}/submeters"
+    assert (
+        client.post(
+            submeters_url,
+            headers=admin_headers,
+            json={
+                "apartment_uuid": apt_a.public_uuid,
+                "meter_code": "M-A",
+                "unit": "hours",
+                "initial_reading": "9998",
+                "initial_reading_date": "2026-01-01",
+                "rollover_max": "9999",
+            },
+        ).status_code
+        == 201
+    )
+    assert (
+        client.post(
+            submeters_url,
+            headers=admin_headers,
+            json={
+                "apartment_uuid": apt_b.public_uuid,
+                "meter_code": "M-B",
+                "unit": "hours",
+                "initial_reading": "100",
+                "initial_reading_date": "2026-01-01",
+            },
+        ).status_code
+        == 201
+    )
+
+    preview_payload = {
+        "building_uuid": building.public_uuid,
+        "allocation_profile_uuid": prof_uuid,
+        "bill_type": "settlement",
+        "reading_date": "2026-02-01",
+        "amount_base": "100.00",
+        "readings_by_apartment_uuid": {
+            apt_a.public_uuid: "5",
+            apt_b.public_uuid: "103",
+        },
+        "currency": "EUR",
+    }
+    prev = client.post("/api/v2/expenses/metered/preview", headers=admin_headers, json=preview_payload)
+    assert prev.status_code == 200, prev.text
+    pv = prev.json()
+    # (9999 - 9998) + 5 = 6 (66.67%), 103 - 100 = 3 (33.33%), total = 9
+    assert Decimal(pv["total_delta"]) == Decimal("9")
+    by_apt = {ln["apartment_uuid"]: ln for ln in pv["lines"]}
+    assert Decimal(by_apt[apt_a.public_uuid]["consumption_delta"]) == Decimal("6")
+    assert by_apt[apt_a.public_uuid]["rolled_over"] is True
+    assert Decimal(by_apt[apt_a.public_uuid]["allocated_amount"]) == Decimal("66.67")
+    assert Decimal(by_apt[apt_b.public_uuid]["consumption_delta"]) == Decimal("3")
+    assert Decimal(by_apt[apt_b.public_uuid]["allocated_amount"]) == Decimal("33.33")
+
+    issue_payload = {
+        "building_uuid": building.public_uuid,
+        "allocation_profile_uuid": prof_uuid,
+        "title": "Αέριο Φεβρουαρίου",
+        "billing_year": 2026,
+        "billing_month": 2,
+        "amount_base": "100.00",
+        "reading_bill_type": "settlement",
+        "reading_date": "2026-02-01",
+        "readings_by_apartment_uuid": {
+            apt_a.public_uuid: "5",
+            apt_b.public_uuid: "103",
+        },
+        "preview_fingerprint": "stale-fingerprint",
+    }
+    # Stale preview fingerprint rejected with 409
+    assert (
+        client.post("/api/v2/expenses/metered/issue", headers=admin_headers, json=issue_payload).status_code
+        == 409
+    )
+
+    # Valid fingerprint issues standalone expense + frozen allocations
+    issue_payload["preview_fingerprint"] = pv["preview_fingerprint"]
+    issued = client.post("/api/v2/expenses/metered/issue", headers=admin_headers, json=issue_payload)
+    assert issued.status_code == 201, issued.text
+    exp = issued.json()["expense"]
+    exp_uuid = exp["public_uuid"]
+    from app.repositories import SQLAlchemyLedgerRepository
+
+    exp_rec = SQLAlchemyLedgerRepository(db_session).get_expense_bill_by_uuid(exp_uuid, organization_id=default_org.id)
+    assert exp_rec is not None
+    assert exp_rec.collection_mode == "standalone"
+    assert exp_rec.status == "issued"
+    assert exp["bill_type"] == "specific_bill"
+    assert exp["include_in_monthly_sheet"] is False
+    assert len(exp["allocations"]) == 2
+    assert sum(Decimal(a["amount_due"]) for a in exp["allocations"]) == Decimal("100.00")
+
+    # Explicit correction creates a linked correction bill without mutating the original
+    corr = client.post(
+        f"/api/v2/expenses/{exp_uuid}/correct",
+        headers=admin_headers,
+        json={
+            "reason": "Διόρθωση ένδειξης Μ-Β",
+            "reading_bill_type": "settlement",
+            "reading_date": "2026-02-02",
+            "amount_base": "120.00",
+            "readings_by_apartment_uuid": {
+                apt_a.public_uuid: "5",
+                apt_b.public_uuid: "105",
+            },
+        },
+    )
+    assert corr.status_code == 201, corr.text
+    assert corr.json()["expense"]["public_uuid"] != exp_uuid
+    assert corr.json()["expense"]["origin_type"] == "correction"
+
+    # Zero Enumeration 404 for unauthorized roles
+    assert client.post("/api/v2/expenses/metered/preview", headers=tenant_headers, json=preview_payload).status_code == 404
+    assert client.post("/api/v2/expenses/metered/preview", headers=other_org_headers, json=preview_payload).status_code == 404
+    assert client.post("/api/v2/expenses/metered/issue", headers=owner_a_headers, json=issue_payload).status_code == 404
+
+
+def test_advances_full_lifecycle_and_cancellation_api(
+    client: TestClient,
+    db_session: Session,
+    default_org,
+    second_org,
+) -> None:
+    """Step 39: static /advances routes, draft->issue->collect->purchase->settle & cancel->free credit."""
+    world = _seed_building_world(db_session, org_id=default_org.id, org_uuid=default_org.public_uuid)
+    building = world["building"]
+    profile = world["profile"]
+    admin_headers = _bearer(world["admin_token"])
+    owner_a_headers = _bearer(world["owner_a_token"])
+    tenant_headers = _bearer(world["tenant_token"])
+    _, other_org_token = _create_user_with_session(
+        db_session,
+        org_id=second_org.id,
+        org_uuid=second_org.public_uuid,
+        email="org2-adv@example.com",
+        role="org_admin",
+    )
+    other_org_headers = _bearer(other_org_token)
+
+    # 1. Create draft advance (1000.00 EUR across 50/50 profile -> 500 each)
+    draft = client.post(
+        "/api/v2/expenses/advances",
+        headers=admin_headers,
+        json={
+            "building_uuid": building.public_uuid,
+            "allocation_profile_uuid": profile.public_uuid,
+            "title": "Προκαταβολή Πετρελαίου",
+            "purpose_type": "repair",
+            "payer_responsibility": "tenant",
+            "total_requested": "1000.00",
+        },
+    )
+    assert draft.status_code == 201, draft.text
+    adv_uuid = draft.json()["public_uuid"]
+    assert draft.json()["status"] == "draft"
+
+    # Draft hidden from read-only unit_owner; tenant & other org get 404
+    ro_list = client.get(f"/api/v2/expenses/advances?building_uuid={building.public_uuid}", headers=owner_a_headers)
+    assert ro_list.status_code == 200
+    assert ro_list.json() == []
+    assert client.get(f"/api/v2/expenses/advances/{adv_uuid}", headers=owner_a_headers).status_code == 404
+    assert client.get(f"/api/v2/expenses/advances?building_uuid={building.public_uuid}", headers=tenant_headers).status_code == 404
+    assert client.get(f"/api/v2/expenses/advances?building_uuid={building.public_uuid}", headers=other_org_headers).status_code == 404
+
+    # 2. Update draft then issue
+    upd = client.patch(
+        f"/api/v2/expenses/advances/{adv_uuid}",
+        headers=admin_headers,
+        json={"title": "Προκαταβολή Επισκευής"},
+    )
+    assert upd.status_code == 200, upd.text
+    assert upd.json()["title"] == "Προκαταβολή Επισκευής"
+
+    issued = client.post(f"/api/v2/expenses/advances/{adv_uuid}/issue", headers=admin_headers, json={})
+    assert issued.status_code == 200, issued.text
+    assert issued.json()["status"] == "issued"
+    assert len(issued.json()["commitments"]) == 2
+    by_apt = {c["apartment_uuid"]: c for c in issued.json()["commitments"]}
+    c_a = by_apt[world["apt_a"].public_uuid]
+
+    # 3. Record partial collection on apartment A (500.00)
+    col = client.post(
+        f"/api/v2/expenses/advances/{adv_uuid}/collections",
+        headers={**admin_headers, "Idempotency-Key": "adv-col-a"},
+        json={
+            "commitment_uuid": c_a["public_uuid"],
+            "amount": "400.00",
+            "payment_date": "2026-06-05",
+            "payment_method": "bank_transfer",
+        },
+    )
+    assert col.status_code == 201, col.text
+    assert Decimal(col.json()["advance"]["total_collected"]) == Decimal("400.00")
+
+    # 4. Record purchase (auto_settle=False) -> preview -> settle
+    purch = client.post(
+        f"/api/v2/expenses/advances/{adv_uuid}/purchase",
+        headers=admin_headers,
+        json={
+            "purchase_kind": "expense_bill",
+            "purchase_date": "2026-06-10",
+            "title": "Πραγματική Επισκευή",
+            "total_cost": "700.00",
+            "auto_settle": False,
+        },
+    )
+    assert purch.status_code == 201, purch.text
+    bill_uuid = purch.json()["expense_bill_uuid"]
+    assert bill_uuid is not None
+
+    prev = client.post(
+        f"/api/v2/expenses/advances/{adv_uuid}/settle/preview",
+        headers=admin_headers,
+        json={"expense_bill_uuid": bill_uuid, "settlement_date": "2026-06-10"},
+    )
+    assert prev.status_code == 200, prev.text
+    assert Decimal(prev.json()["actual_total_amount"]) == Decimal("700.00")
+    assert Decimal(prev.json()["total_collected"]) == Decimal("400.00")
+
+    settled = client.post(
+        f"/api/v2/expenses/advances/{adv_uuid}/settle",
+        headers=admin_headers,
+        json={"expense_bill_uuid": bill_uuid, "settlement_date": "2026-06-10"},
+    )
+    assert settled.status_code == 200, settled.text
+    assert settled.json()["advance"]["status"] == "settled"
+
+    # Double settle rejected with 409
+    assert (
+        client.post(
+            f"/api/v2/expenses/advances/{adv_uuid}/settle",
+            headers=admin_headers,
+            json={"expense_bill_uuid": bill_uuid, "settlement_date": "2026-06-11"},
+        ).status_code
+        == 409
+    )
+
+    # 5. Second advance: issue, collect partially, cancel -> releases funds as free credit
+    draft2 = client.post(
+        "/api/v2/expenses/advances",
+        headers=admin_headers,
+        json={
+            "building_uuid": building.public_uuid,
+            "allocation_profile_uuid": profile.public_uuid,
+            "title": "Προκαταβολή προς Ακύρωση",
+            "purpose_type": "equipment",
+            "payer_responsibility": "tenant",
+            "total_requested": "200.00",
+        },
+    ).json()
+    issued2 = client.post(f"/api/v2/expenses/advances/{draft2['public_uuid']}/issue", headers=admin_headers, json={}).json()
+    first_c = issued2["commitments"][0]
+    assert (
+        client.post(
+            f"/api/v2/expenses/advances/{draft2['public_uuid']}/collections",
+            headers=admin_headers,
+            json={
+                "commitment_uuid": first_c["public_uuid"],
+                "amount": "50.00",
+                "payment_date": "2026-06-12",
+            },
+        ).status_code
+        == 201
+    )
+    cancelled = client.post(
+        f"/api/v2/expenses/advances/{draft2['public_uuid']}/cancel",
+        headers=admin_headers,
+        json={"reason": "Ακυρώθηκε η εργασία", "cancel_date": "2026-06-13"},
+    )
+    assert cancelled.status_code == 200, cancelled.text
+    assert cancelled.json()["advance"]["status"] == "cancelled"
+    assert len(cancelled.json()["released_credit_source_uuids"]) == 1
+    assert Decimal(cancelled.json()["total_released_credit"]) == Decimal("50.00")
+

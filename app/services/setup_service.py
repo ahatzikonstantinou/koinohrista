@@ -34,6 +34,7 @@ from app.services._setup_helpers import (
     MAX_GRACE_DAYS,
     MIN_PASSWORD_LENGTH,
     GrantGraceResult,
+    PropertyCountryOptions,
     SelfRegistrationDisabledError,
     SetupAlreadyCompletedError,
     SetupConflictError,
@@ -46,9 +47,11 @@ from app.services._setup_helpers import (
     _validate_email,
     _validate_org_name,
     _validate_password,
+    _validate_property_jurisdiction,
     _validate_ui_language,
     _validate_uuid,
     get_self_registration_enabled,
+    list_property_jurisdiction_options,
 )
 
 
@@ -119,6 +122,10 @@ class FirstRunSetupService:
             return self._explicit_self_reg
         return get_self_registration_enabled(deployment_mode=self.deployment_mode)
 
+    def get_property_jurisdiction_options(self) -> list[PropertyCountryOptions]:
+        """Return the active public choices for organization creation."""
+        return list_property_jurisdiction_options(ensure_utc(self._now_fn()).date())
+
     def complete_first_run_setup(
         self,
         org_name: str,
@@ -130,6 +137,9 @@ class FirstRunSetupService:
         locale_country_code: str = "GR",
         reporting_currency: str = "EUR",
         tax_residence_country: str = "GR",
+        property_country_code: str | None = None,
+        property_subdivision: str | None = None,
+        property_time_zone: str | None = None,
         ip_address: str | None = None,
         as_of: datetime | None = None,
     ) -> SetupResult:
@@ -144,6 +154,10 @@ class FirstRunSetupService:
         clean_country = _validate_country(locale_country_code, field_name="locale_country_code")
         clean_currency = _validate_currency(reporting_currency)
         clean_tax_country = _validate_country(tax_residence_country, field_name="tax_residence_country")
+        jurisdiction = _validate_property_jurisdiction(
+            property_country_code, property_subdivision, property_time_zone,
+            ensure_utc(as_of or self._now_fn()).date(),
+        )
 
         mode = self.deployment_mode
         org = self._iam_repo.create_organization(
@@ -152,6 +166,7 @@ class FirstRunSetupService:
                 subscription_tier="self_hosted" if mode == "self_hosted" else "free",
                 is_active=True,
                 subscription_status="active",
+                **jurisdiction,
             )
         )
         assert org.id is not None
@@ -196,6 +211,7 @@ class FirstRunSetupService:
                     "enable_dual_role": bool(enable_dual_role),
                     "roles": [r.role for r in roles],
                     "deployment_mode": mode,
+                    **jurisdiction,
                 },
             )
         )
@@ -217,6 +233,9 @@ class FirstRunSetupService:
         locale_country_code: str = "GR",
         reporting_currency: str = "EUR",
         tax_residence_country: str = "GR",
+        property_country_code: str | None = None,
+        property_subdivision: str | None = None,
+        property_time_zone: str | None = None,
         ip_address: str | None = None,
         as_of: datetime | None = None,
     ) -> SetupResult:
@@ -239,6 +258,9 @@ class FirstRunSetupService:
             )
 
         now = ensure_utc(as_of or self._now_fn())
+        jurisdiction = _validate_property_jurisdiction(
+            property_country_code, property_subdivision, property_time_zone, now.date(),
+        )
         mode = self.deployment_mode
         is_saas = mode == "saas"
         trial_ends_at = now + timedelta(days=self._default_trial_days) if is_saas else None
@@ -250,6 +272,7 @@ class FirstRunSetupService:
                 is_active=True,
                 subscription_status="trialing" if is_saas else "active",
                 trial_ends_at=trial_ends_at,
+                **jurisdiction,
             )
         )
         assert org.id is not None
@@ -293,6 +316,7 @@ class FirstRunSetupService:
                     "subscription_status": org.subscription_status,
                     "trial_ends_at": trial_ends_at.isoformat() if trial_ends_at else None,
                     "deployment_mode": mode,
+                    **jurisdiction,
                 },
             )
         )

@@ -8,11 +8,8 @@ import { formatLocalizedMonth, t } from "../core/i18n.js";
 import { createEl } from "../core/ui_primitives.js";
 import { formatCurrency, formatDecimalDisplay, parseDecimalInput } from "../utils.js";
 
-export const BILL_CATEGORIES = [
-  "general", "electricity", "water", "natural_gas", "heating",
-  "elevator", "cleaning", "maintenance", "insurance", "management",
-  "garbage", "internet", "other",
-];
+export const COLLECTION_MODES = ["common_charges", "standalone"];
+export const BENEFICIARY_TYPES = ["building", "unit_owner"];
 export const PAYER_RESPONSIBILITIES = ["tenant", "owner", "shared"];
 
 export function decimalStrToCents(raw) {
@@ -73,20 +70,19 @@ export function createInitialLine(job, context, lang, prefillAmount = null) {
   const payload = job?.extracted_payload || {};
   const isAptScope = job?.scope_type === "apartment";
   const apartments = Array.isArray(context?.split_apartments) ? context.split_apartments : [];
-  const rawCategory = String(payload.supply_category || "general").toLowerCase();
-  const category = BILL_CATEGORIES.includes(rawCategory) ? rawCategory : "general";
+  const defaultProf = isAptScope ? "" : defaultProfileUuid(context);
   const amountSeed = prefillAmount ?? payload.amount ?? payload.total_amount ?? "";
   return {
     title: payload.title || payload.provider_name || "",
     amountRaw: amountSeed !== "" && amountSeed !== null && amountSeed !== undefined
       ? formatDecimalDisplay(amountSeed, lang, { decimals: 2 })
       : "",
-    category,
     billing_year: Number(payload.billing_year || context?.year || new Date().getFullYear()),
     billing_month: Number(payload.billing_month || context?.month || new Date().getMonth() + 1),
-    mode: isAptScope ? "specific_bill" : "monthly_sheet",
+    collection_mode: isAptScope ? "standalone" : "common_charges",
+    beneficiary_type: "building",
     payer_responsibility: "tenant",
-    allocation_profile_uuid: isAptScope ? "" : defaultProfileUuid(context),
+    allocation_profile_uuid: defaultProf,
     apartment_uuid: isAptScope ? (job?.scope_uuid || "") : (apartments[0]?.apartment_uuid || ""),
   };
 }
@@ -188,14 +184,14 @@ export function buildSplitLineCard({
     },
   });
 
-  const catSelect = /** @type {HTMLSelectElement} */ (
+  const beneficiarySelect = /** @type {HTMLSelectElement} */ (
     createEl(
       "select",
-      { id: `split-cat-${index}`, onChange: (ev) => { line.category = ev.target.value; } },
-      BILL_CATEGORIES.map((c) => createEl("option", { value: c, text: t(`ingestion.category_${c}`) })),
+      { id: `split-beneficiary-${index}`, onChange: (ev) => { line.beneficiary_type = ev.target.value; } },
+      BENEFICIARY_TYPES.map((b) => createEl("option", { value: b, text: t(`ingestion.beneficiary_${b}`) })),
     )
   );
-  catSelect.value = line.category;
+  beneficiarySelect.value = line.beneficiary_type || "building";
 
   const payerSelect = /** @type {HTMLSelectElement} */ (
     createEl(
@@ -223,24 +219,24 @@ export function buildSplitLineCard({
         id: `split-mode-${index}`,
         disabled: isAptScope,
         onChange: (ev) => {
-          line.mode = ev.target.value;
+          line.collection_mode = ev.target.value;
           onModeChange();
         },
       },
       [
-        isAptScope ? null : createEl("option", { value: "monthly_sheet", text: t("ingestion.mode_monthly_sheet") }),
+        isAptScope ? null : createEl("option", { value: "common_charges", text: t("ingestion.mode_common_charges") }),
         createEl("option", {
-          value: "specific_bill",
-          disabled: !isAptScope && apartments.length === 0,
-          text: t("ingestion.mode_specific_bill"),
+          value: "standalone",
+          disabled: !isAptScope && apartments.length === 0 && profiles.length === 0,
+          text: t("ingestion.mode_standalone"),
         }),
       ],
     )
   );
-  modeSelect.value = isAptScope ? "specific_bill" : line.mode;
+  modeSelect.value = isAptScope ? "standalone" : (line.collection_mode || "common_charges");
 
   const targetFields = [];
-  if (!isAptScope && line.mode === "monthly_sheet") {
+  if (!isAptScope && line.collection_mode === "common_charges") {
     const profSelect = /** @type {HTMLSelectElement} */ (
       createEl(
         "select",
@@ -256,7 +252,7 @@ export function buildSplitLineCard({
       createEl("label", { for: `split-profile-${index}`, text: t("ingestion.line_profile_label") }),
       profSelect,
     ]));
-  } else if (!isAptScope && line.mode === "specific_bill") {
+  } else if (!isAptScope && line.collection_mode === "standalone") {
     const aptSelect = /** @type {HTMLSelectElement} */ (
       createEl(
         "select",
@@ -298,7 +294,7 @@ export function buildSplitLineCard({
     createEl("div", { className: "ingestion-split-grid" }, [
       createEl("div", { className: "field" }, [createEl("label", { for: `split-title-${index}`, text: t("ingestion.line_title_label") }), titleIn]),
       createEl("div", { className: "field" }, [createEl("label", { for: `split-amount-${index}`, text: t("ingestion.line_amount_label") }), amountIn]),
-      createEl("div", { className: "field" }, [createEl("label", { for: `split-cat-${index}`, text: t("ingestion.line_category_label") }), catSelect]),
+      createEl("div", { className: "field" }, [createEl("label", { for: `split-beneficiary-${index}`, text: t("ingestion.line_beneficiary_label") }), beneficiarySelect]),
       createEl("div", { className: "field" }, [createEl("label", { for: `split-payer-${index}`, text: t("ingestion.line_payer_label") }), payerSelect]),
       createEl("div", { className: "field" }, [createEl("label", { for: `split-month-${index}`, text: t("ingestion.line_period_month_label") }), monthSelect]),
       createEl("div", { className: "field" }, [createEl("label", { for: `split-year-${index}`, text: t("ingestion.line_period_year_label") }), yearSelect]),
@@ -327,22 +323,22 @@ export function validateAndBuildConfirmPayload({ job, totalAmountRaw, lines, inv
     if (lineCents === null || lineCents <= 0) {
       return { ok: false, errorMessage: t("ingestion.error_line_amount_invalid", { num: i + 1 }) };
     }
-    if (!isAptScope && line.mode === "specific_bill" && !line.apartment_uuid) {
+    const mode = isAptScope ? "standalone" : (line.collection_mode || "common_charges");
+    if (!isAptScope && mode === "standalone" && !line.apartment_uuid && !line.allocation_profile_uuid) {
       return { ok: false, errorMessage: t("ingestion.error_line_apartment_required", { num: i + 1 }) };
     }
     sumCents += lineCents;
-    const includeInSheet = !isAptScope && line.mode === "monthly_sheet";
     builtLines.push({
       title: line.title.trim(),
       amount_base: centsToCanonicalStr(lineCents),
       billing_year: Number(line.billing_year),
       billing_month: Number(line.billing_month),
-      category: line.category || "general",
       payer_responsibility: line.payer_responsibility || "tenant",
-      include_in_monthly_sheet: includeInSheet,
-      track_settlement: !includeInSheet,
-      apartment_uuid: !includeInSheet && !isAptScope ? line.apartment_uuid : null,
-      allocation_profile_uuid: includeInSheet && !isAptScope && line.allocation_profile_uuid ? line.allocation_profile_uuid : null,
+      collection_mode: mode,
+      silo: line.beneficiary_type === "unit_owner" ? "ownership" : "building",
+      beneficiary_type: line.beneficiary_type || "building",
+      apartment_uuid: mode === "standalone" && !isAptScope && line.apartment_uuid ? line.apartment_uuid : null,
+      allocation_profile_uuid: mode === "common_charges" && !isAptScope && line.allocation_profile_uuid ? line.allocation_profile_uuid : null,
       bill_date: invoiceMeta.bill_date || null,
       due_date: invoiceMeta.due_date || null,
       provider_name: invoiceMeta.provider_name.trim() || null,

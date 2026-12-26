@@ -22,7 +22,7 @@ from app.domain.building import (
     UnitOwnerRecord,
 )
 from app.domain.iam import IamUserRecord, IamUserRoleRecord
-from app.domain.ledger import ExpenseBillRecord
+from app.domain.ledger import ExpenseBillRecord, PaymentAllocationRecord, PaymentRecord
 from app.iam._auth_helpers import (
     TEST_ARGON2_MEMORY_COST,
     TEST_ARGON2_PARALLELISM,
@@ -213,6 +213,12 @@ def test_calculate_and_issue_statement_with_future_recurring_and_409_guard(
     cc_svc, exp_svc, ledger_repo, b_repo, iam_repo, pwd_svc = _make_services(db_session, data_dir=tmp_path)
     bld, apt1, apt2, prof_gen, _, payer1, owner2 = _seed_two_unit_building(b_repo, org_id=default_org.id)
     assert bld.id is not None and apt1.id is not None and apt2.id is not None
+    change_date = date(2027, 2, 1)
+    b_repo.update_lease_payer(replace(payer1, valid_to=change_date, is_active=False), organization_id=default_org.id)
+    b_repo.create_lease_payer(LeasePayerRecord(
+        organization_id=default_org.id, lease_id=payer1.lease_id,
+        payer_name="Next payer", valid_from=change_date,
+    ))
     _, admin = _create_actor(
         iam_repo, pwd_svc, org=default_org, email="admin@cc.gr",
         role="building_admin", scope_type="building", scope_id=bld.id,
@@ -230,9 +236,14 @@ def test_calculate_and_issue_statement_with_future_recurring_and_409_guard(
         amount_base=Decimal("100.00"),
         bill_date=date(2026, 12, 1),
     )
-    exp_svc.generate_recurring(admin, source_expense_uuid=src_bill.bill.public_uuid, interval_months=1, end_year=2027, end_month=1)
+    recurring = exp_svc.generate_recurring(
+        admin, source_expense_uuid=src_bill.bill.public_uuid, interval_months=1, end_year=2027, end_month=1
+    )
+    for rec_view in recurring:
+        if rec_view.bill.status == "draft":
+            exp_svc.issue_expense(admin, rec_view.bill.public_uuid)
 
-    # Add a tracked specific_bill in 2027-01 — must NOT enter the monthly common-charge sheet
+    # Add a standalone bill in 2027-01 — must NOT enter the monthly common-charge sheet
     ledger_repo.create_expense_bill(
         ExpenseBillRecord(
             organization_id=default_org.id,
@@ -243,8 +254,29 @@ def test_calculate_and_issue_statement_with_future_recurring_and_409_guard(
             billing_month=1,
             amount_base=Decimal("50.00"),
             amount_original=Decimal("50.00"),
-            include_in_monthly_sheet=False,
-            track_settlement=True,
+            collection_mode="standalone",
+            status="issued",
+            issued_at=FIXED_NOW,
+            silo="building",
+            beneficiary_type="building",
+            bill_date=None,
+        )
+    )
+    # Add a draft common_charges bill in 2027-01 — drafts must NOT create receivables
+    ledger_repo.create_expense_bill(
+        ExpenseBillRecord(
+            organization_id=default_org.id,
+            building_id=bld.id,
+            allocation_profile_id=prof_gen.id,
+            title="Πρόχειρη δαπάνη",
+            billing_year=2027,
+            billing_month=1,
+            amount_base=Decimal("99.00"),
+            amount_original=Decimal("99.00"),
+            collection_mode="common_charges",
+            status="draft",
+            silo="building",
+            beneficiary_type="building",
             bill_date=None,
         )
     )
@@ -288,11 +320,26 @@ def test_calculate_and_issue_statement_with_future_recurring_and_409_guard(
     assert issued.statement.status == "issued"
     assert issued.statement.issued_at == FIXED_NOW
 
-    # Issuing again or recalculating issued statement raises 409 Conflict
+    # Cost-breakdown ExpenseAllocations must be linked to persisted CommonChargeAssessments with zero direct payment
+    linked_cost_lines = ledger_repo.list_expense_allocations(
+        organization_id=default_org.id,
+        common_charge_assessment_ids=[a.assessment.id for a in issued.assessments if a.assessment.id is not None],
+    )
+    assert len(linked_cost_lines) == 4  # 2 issued bills x 2 apartments
+    for line in linked_cost_lines:
+        assert line.collection_mode == "common_charges"
+        assert line.beneficiary_type == "building"
+        assert line.amount_paid == Decimal("0.0000")
+        assert line.status == "unpaid"
+        assert line.common_charge_assessment_id is not None
+
+    # Issuing again or recalculating issued statement raises 409 Conflict without altering issued_at or links
     with pytest.raises(CommonChargesConflictError):
         cc_svc.issue_statement(admin, statement_uuid=calc2.statement.public_uuid)
     with pytest.raises(CommonChargesConflictError):
         cc_svc.calculate_statement(admin, building_uuid=bld.public_uuid, year=2027, month=1)
+    reloaded_stmt = ledger_repo.get_statement_by_uuid(issued.statement.public_uuid, organization_id=default_org.id)
+    assert reloaded_stmt is not None and reloaded_stmt.issued_at == FIXED_NOW
 
     logs = iam_repo.list_audit_logs(default_org.id)
     actions = {log.action for log in logs}
@@ -370,9 +417,12 @@ def test_recalculate_adjustment_transfers_debit_and_credit_without_mutating_issu
         (apt2.id, Decimal("15.0000"), "paid"),
     }
 
-    # Verify 2026-12 bills now include the two adjustment_debit lines -> calculate 2026-12 reflects A1=170.00, B1=30.00
+    # Verify 2026-12 bills now include the two correction lines -> calculate 2026-12 reflects A1=170.00, B1=30.00
     dec_bills = ledger_repo.list_expense_bills(bld.id, billing_year=2026, billing_month=12, organization_id=default_org.id)
-    adj_debit_bills = [b for b in dec_bills if b.category == "adjustment_debit"]
+    adj_debit_bills = [
+        b for b in dec_bills
+        if b.origin_type == "correction" and b.collection_mode == "common_charges" and b.status == "issued"
+    ]
     assert len(adj_debit_bills) == 2
     dec_calc = cc_svc.calculate_statement(admin, building_uuid=bld.public_uuid, year=2026, month=12)
     dec_by_apt = {a.apartment_uuid: a.assessment for a in dec_calc.assessments}
@@ -383,7 +433,9 @@ def test_recalculate_adjustment_transfers_debit_and_credit_without_mutating_issu
     oct_bill = ledger_repo.create_expense_bill(
         ExpenseBillRecord(
             organization_id=default_org.id, building_id=bld.id, allocation_profile_id=prof_gen.id,
-            title="Περιττή δαπάνη Οκτωβρίου", category="general", billing_year=2026, billing_month=10,
+            title="Περιττή δαπάνη Οκτωβρίου", billing_year=2026, billing_month=10,
+            collection_mode="common_charges", status="issued", issued_at=FIXED_NOW,
+            silo="building", beneficiary_type="building",
             bill_date=date(2026, 10, 5), amount_base=Decimal("100.00"), amount_original=Decimal("100.00"),
         )
     )
@@ -424,6 +476,11 @@ def test_recalculate_adjustment_transfers_debit_and_credit_without_mutating_issu
     recalc_by_apt = {a.apartment_uuid: a.assessment for a in dec_recalc.assessments}
     assert recalc_by_apt[apt1.public_uuid].amount_paid == Decimal("34.0000")
     assert recalc_by_apt[apt1.public_uuid].status == "partially_paid"
+    for payment in adj_pmts:
+        allocations = ledger_repo.list_allocations_for_payment(payment.id, organization_id=default_org.id)
+        assert [allocation.common_charge_assessment_id for allocation in allocations] == [
+            dec_assess_after[payment.apartment_id].id
+        ]
 
     # Audit log check
     transfer_logs = [
@@ -500,6 +557,11 @@ def test_manual_adjustment_debit_credit_and_validations(
     )
     assert neg.transfer_kind == "credit_payment"
     assert neg.amount == Decimal("-5.00")
+    credit = ledger_repo.get_payment_by_uuid(neg.created_record_uuid, organization_id=default_org.id)
+    assert credit is not None and credit.id is not None
+    credit_targets = ledger_repo.list_allocations_for_payment(credit.id, organization_id=default_org.id)
+    assert len(credit_targets) == 1
+    assert credit_targets[0].common_charge_assessment_id is not None
 
     # Now calculate 2026-12: A1 = 85.00 + 12.50 = 97.50, B1 = 15.00 due with 5.00 paid
     calc = cc_svc.calculate_statement(admin, building_uuid=bld.public_uuid, year=2026, month=12)
@@ -508,6 +570,7 @@ def test_manual_adjustment_debit_credit_and_validations(
     assert by_apt[apt2.public_uuid].amount_due == Decimal("15.00")
     assert by_apt[apt2.public_uuid].amount_paid == Decimal("5.0000")
     assert by_apt[apt2.public_uuid].status == "partially_paid"
+    assert by_apt[apt2.public_uuid].id == credit_targets[0].common_charge_assessment_id
 
     # Validation guards: zero amount, blank reason, tenant adjustment on closed unit B1
     with pytest.raises(CommonChargesValidationError):
@@ -578,3 +641,78 @@ def test_common_charges_3_silo_rbac_and_zero_enumeration(
                 denied, building_uuid=bld1.public_uuid, apartment_uuid=apt1.public_uuid,
                 year=2026, month=12, payer_responsibility="tenant", amount=Decimal("10.00"), reason="Nope",
             )
+
+
+def test_partial_payment_8_of_20_and_prior_period_balance_preserved(
+    db_session: Session, default_org: IamOrganization, tmp_path: Path
+) -> None:
+    """Manual scenario §4: paying 8 EUR against a 20 EUR monthly charge leaves 12 EUR open; next month keeps prior balance."""
+    cc_svc, exp_svc, ledger_repo, b_repo, iam_repo, pwd_svc = _make_services(db_session, data_dir=tmp_path)
+    bld, apt1, _, prof_gen, lease1, payer1, _ = _seed_two_unit_building(b_repo, org_id=default_org.id)
+    assert bld.id is not None and apt1.id is not None and lease1.id is not None and payer1.id is not None
+    _, admin = _create_actor(iam_repo, pwd_svc, org=default_org, email="org@partial.gr", role="org_admin")
+
+    # January: create bill so A1's 85% share equals exactly 20.00 EUR (20.00 / 0.85 ≈ not exact; use manual adjustment on 0 base)
+    exp_svc.create_expense(
+        admin, building_uuid=bld.public_uuid, apartment_uuid=apt1.public_uuid,
+        title="Κοινόχρηστα Ιανουαρίου Α1", collection_mode="common_charges", status="issued",
+        billing_year=2027, billing_month=1, amount_base=Decimal("20.00"), bill_date=date(2027, 1, 5),
+    )
+    jan_calc = cc_svc.calculate_statement(admin, building_uuid=bld.public_uuid, year=2027, month=1)
+    jan_issued = cc_svc.issue_statement(admin, statement_uuid=jan_calc.statement.public_uuid)
+    jan_a1 = next(a.assessment for a in jan_issued.assessments if a.apartment_uuid == apt1.public_uuid)
+    assert jan_a1.amount_due == Decimal("20.00")
+    assert jan_a1.id is not None
+
+    # Record 8.00 EUR payment against the consolidated January assessment (NOT against cost-breakdown line)
+    pmt = ledger_repo.create_payment(
+        PaymentRecord(
+            organization_id=default_org.id, building_id=bld.id, apartment_id=apt1.id,
+            lease_id=lease1.id, lease_payer_id=payer1.id, payer_type="tenant",
+            payment_domain="common_charges", beneficiary_type="building",
+            payment_date=date(2027, 1, 10), payment_method="bank_transfer",
+            currency_original="EUR", amount_original=Decimal("8.00"),
+            base_currency="EUR", amount_base=Decimal("8.00"), verification_status="verified",
+        )
+    )
+    assert pmt.id is not None
+    ledger_repo.create_payment_allocation(
+        PaymentAllocationRecord(
+            organization_id=default_org.id, payment_id=pmt.id, payment_domain="common_charges",
+            target_type="common_charge_assessment", common_charge_assessment_id=jan_a1.id,
+            lease_payer_id=payer1.id, billing_year=2027, billing_month=1, allocated_amount=Decimal("8.00"),
+        )
+    )
+    ledger_repo.update_assessment_settlement(
+        jan_a1.public_uuid, amount_paid=Decimal("8.00"), status="partially_paid", organization_id=default_org.id
+    )
+
+    # Calculate and issue February; January's 12.00 EUR balance and unpaid cost-breakdown line must remain intact
+    exp_svc.create_expense(
+        admin, building_uuid=bld.public_uuid, allocation_profile_uuid=prof_gen.public_uuid,
+        title="Καθαρισμός Φεβρουαρίου", collection_mode="common_charges", status="issued",
+        billing_year=2027, billing_month=2, amount_base=Decimal("100.00"), bill_date=date(2027, 2, 1),
+    )
+    feb_calc = cc_svc.calculate_statement(admin, building_uuid=bld.public_uuid, year=2027, month=2)
+    feb_issued = cc_svc.issue_statement(admin, statement_uuid=feb_calc.statement.public_uuid)
+    feb_a1 = next(a.assessment for a in feb_issued.assessments if a.apartment_uuid == apt1.public_uuid)
+    assert feb_a1.amount_due == Decimal("85.00")
+
+    jan_after = ledger_repo.get_assessment_by_uuid(jan_a1.public_uuid, organization_id=default_org.id)
+    assert jan_after is not None
+    assert jan_after.amount_due == Decimal("20.0000")
+    assert jan_after.amount_paid == Decimal("8.0000")
+    assert jan_after.amount_due - jan_after.amount_paid == Decimal("12.0000")
+    assert jan_after.status == "partially_paid"
+
+    jan_cost_lines = ledger_repo.list_expense_allocations(
+        organization_id=default_org.id, common_charge_assessment_id=jan_a1.id
+    )
+    assert len(jan_cost_lines) == 1
+    assert jan_cost_lines[0].amount_paid == Decimal("0.0000")
+    assert jan_cost_lines[0].status == "unpaid"
+
+    open_for_payer = ledger_repo.list_assessments_for_payer(
+        lease_payer_id=payer1.id, unpaid_only=True, organization_id=default_org.id
+    )
+    assert {a.public_uuid for a in open_for_payer} == {jan_a1.public_uuid, feb_a1.public_uuid}

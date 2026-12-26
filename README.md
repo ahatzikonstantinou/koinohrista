@@ -39,14 +39,54 @@ When developing inside a OneDrive-synced folder on Windows, store the SQLite DB 
 [Environment]::SetEnvironmentVariable("KOINOHRISTA_DATA_DIR", "C:\temp\koinohrista", "User")
 py -3.10 -m pip install -r requirements.txt
 py -3.10 -m uvicorn app.main:app --reload
+or
+python3.10.exe -m uvicorn app.main:app --port 8001 --reload --reload-dir app
 ```
 Open `http://127.0.0.1:8000` in your browser.
+
+### Time Zone Data (`PYTHONTZPATH`) on Windows
+Property jurisdiction, rent billing cutoffs, DST transitions, and schedulers resolve IANA time zones (such as `Europe/Athens` and `UTC`) through Python's standard-library `zoneinfo` module. Because Windows does not ship system TZif files and `tzdata` is not pinned in `requirements.txt`, starting the app or running tests on Windows without local IANA data fails with `EngineValidationError: IANA time zone '...' is unavailable`.
+
+Provide compiled TZif files using **one** of the following methods:
+
+1. **Dedicated TZif directory via `PYTHONTZPATH` (recommended for isolated/shared TZif data):**
+   Extract the open-source IANA `tzdata` package into a standalone folder outside OneDrive (e.g., `C:\temp\koinohrista_tzdata`):
+   * **Standard Windows Python:**
+     ```powershell
+     python -m pip install --upgrade tzdata --target C:\temp\koinohrista_tzdata
+     ```
+   * **Windows Store Python (`python3.10.exe`):** Windows Store Python enables `install.user='yes'` in its default `pip` configuration, which causes `ERROR: Can not combine '--user' and '--target'`. Override `PIP_USER=0` for that command:
+     ```powershell
+     $env:PIP_USER = "0"; python3.10.exe -m pip install --upgrade tzdata --target C:\temp\koinohrista_tzdata; Remove-Item Env:PIP_USER
+     ```
+   Point `PYTHONTZPATH` to the `tzdata\zoneinfo` subdirectory inside the target folder (which directly contains `UTC`, `Europe\Athens`, etc. — e.g. if `--target C:\temp\koinohrista\tzdata` was used, the path is `C:\temp\koinohrista\tzdata\tzdata\zoneinfo`):
+   * **Current PowerShell session only:**
+     ```powershell
+     $env:PYTHONTZPATH = "C:\temp\koinohrista_tzdata\tzdata\zoneinfo"
+     ```
+   * **Persistent user environment variable (restart terminals/IDE afterwards):**
+     ```powershell
+     [Environment]::SetEnvironmentVariable("PYTHONTZPATH", "C:\temp\koinohrista_tzdata\tzdata\zoneinfo", "User")
+     ```
+   *(Alternatively, you may point `PYTHONTZPATH` to any directory of compiled TZif files copied from a Linux/WSL `/usr/share/zoneinfo` tree. `PYTHONTZPATH` must always be an **absolute** path — relative paths are ignored by `zoneinfo` — and multiple directories can be separated with `;` on Windows or `:` on POSIX.)*
+
+2. **Inside user site-packages (Windows Store Python without `--target`) or a local `.venv`:**
+   If you install `tzdata` directly without `--target`:
+   ```powershell
+   python3.10.exe -m pip install --upgrade tzdata
+   ```
+   (or `pip install tzdata` inside a `.venv`), Python's `zoneinfo` finds the installed `tzdata` package automatically without setting `PYTHONTZPATH`.
+
+Verify that `zoneinfo` resolves both `UTC` and `Europe/Athens` before running the server or tests:
+```powershell
+python3.10.exe -c "from zoneinfo import ZoneInfo; print(ZoneInfo('UTC'), ZoneInfo('Europe/Athens'))"
+```
 
 ### Running Tests
 ```bash
 pytest -v
-# Windows Store Python:
-py -3.10 -m pytest -v
+# Windows Store Python (with PYTHONTZPATH configured as above):
+python3.10.exe -m pytest -v
 ```
 
 ---
@@ -57,10 +97,11 @@ py -3.10 -m pytest -v
 WeasyPrint requires native Pango, Cairo, and GDK-PixBuf libraries on ARM64 Linux:
 ```bash
 sudo apt update
-sudo apt install -y python3 python3-venv python3-pip \
+sudo apt install -y python3 python3-venv python3-pip tzdata \
   libpango-1.0-0 libpangocairo-1.0-0 libgdk-pixbuf-2.0-0 \
   libffi-dev shared-mime-info fonts-dejavu-core
 ```
+*(The `tzdata` OS package provides `/usr/share/zoneinfo`, so `PYTHONTZPATH` does not need to be set on Raspberry Pi OS unless overriding with a custom TZif directory via `Environment="PYTHONTZPATH=/path/to/zoneinfo"` in the `systemd` unit.)*
 
 ### 2. Application & Persistent Data Setup
 Keep the application code in `/opt/koinohrista` and persistent data (`koinohrista.db`, `logs/`) in `/var/lib/koinohrista`:

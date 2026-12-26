@@ -58,9 +58,9 @@ export async function mount({ root, store }) {
   const quickPaymentCtrl = createQuickPaymentController({
     hostContainer: dialogHost,
     store,
-    onPaymentCommitted: () => {
+    onPaymentCommitted: (apartmentUuid) => {
       loadUnits();
-      drawerCtrl.refreshIfOpen();
+      drawerCtrl.refreshIfOpen(apartmentUuid);
     },
   });
 
@@ -78,6 +78,7 @@ export async function mount({ root, store }) {
   const drawerCtrl = createUnitDrawerController({
     hostContainer: dialogHost,
     store,
+    getPaymentTargetTypes: quickPaymentCtrl.getTargetTypes,
     onRecordPayment: (prefill, triggerBtn) => {
       quickPaymentCtrl.open(prefill, triggerBtn);
     },
@@ -223,13 +224,13 @@ export async function mount({ root, store }) {
 
     const headerActions = [];
     if (canCreateApartmentForData(data)) {
-      headerActions.push(makeAddApartmentButton(data, false));
+      headerActions.push(makeAddApartmentButton(data, true));
     }
     if (hasWritableUnit) {
       headerActions.push(
         createEl("button", {
           type: "button",
-          className: "btn btn-primary",
+          className: "btn btn-secondary",
           "data-guide-id": "units-quick-payment-btn",
           text: t("actions.record_payment"),
           onClick: (ev) => quickPaymentCtrl.open({}, ev.currentTarget),
@@ -321,12 +322,12 @@ export async function mount({ root, store }) {
       );
     }
 
-    const headerBar = createEl("section", { className: "view-toolbar", "data-guide-id": "units-header" }, [
-      createEl("div", {}, [
+    const headerBar = createEl("section", { className: "page-header", "data-guide-id": "units-header" }, [
+      createEl("div", { className: "page-header-main" }, [
         createEl("h1", { text: t("units.list_title") }),
         createEl("div", { className: "cluster text-sm text-secondary" }, subtitleChips),
       ]),
-      headerActions.length > 0 ? createEl("div", { className: "cluster" }, headerActions) : null,
+      headerActions.length > 0 ? createEl("div", { className: "page-header-actions" }, headerActions) : null,
     ]);
 
     const controlsBar = createEl("section", { className: "view-toolbar", "data-guide-id": "units-toolbar" }, [

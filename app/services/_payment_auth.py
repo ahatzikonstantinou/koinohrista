@@ -5,8 +5,6 @@ Zero SQLAlchemy, zero FastAPI, zero Starlette, and zero Pydantic imports.
 
 from __future__ import annotations
 
-import hashlib
-import json
 import re
 from calendar import monthrange
 from collections.abc import Mapping, Sequence
@@ -14,20 +12,21 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app.domain.building import ApartmentRecord, BuildingRecord, LeaseRecord
-from app.domain.iam import IamOrganizationRecord, IamUserRecord
 from app.domain.ledger import (
     CommonChargeAssessmentRecord,
+    ExpenseBillRecord,
     PaymentAllocationRecord,
     PaymentRecord,
 )
 from app.engines._common import EngineValidationError, quantize_money, to_decimal
+from app.engines.split_ledger_engine import build_specific_bill_liabilities
 from app.iam.interfaces import ActorContext, SiloAccessDeniedError
-from app.iam.policy_engine import AccessMode, DataSilo, PolicyDecision, PolicyTarget, SiloPolicyEngine
-from app.repositories.iam_interfaces import IAMRepositoryPort
-from app.repositories.interfaces import LedgerRepositoryPort
-from app.services._property_auth import authorize_silo
+from app.iam.policy_engine import AccessMode, DataSilo, PolicyTarget, SiloPolicyEngine
+from app.repositories.interfaces import BuildingRepositoryPort, LedgerRepositoryPort
+from app.repositories.rent_interfaces import RentRepositoryPort
 
 _ZERO = Decimal("0.00")
 _CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
@@ -42,7 +41,12 @@ ALLOWED_TARGET_TYPES: frozenset[str] = frozenset(
     {"common_charge_assessment", "specific_bill", "rent", "mixed"}
 )
 ALLOWED_PAYER_TYPES: frozenset[str] = frozenset({"tenant", "co_tenant", "third_party", "owner"})
-_NON_FINANCIAL_ROLES: frozenset[str] = frozenset({"field_staff", "agent", "accountant", "magic_link"})
+TENANT_PAYMENT_ROLES = frozenset({"tenant", "co_tenant"})
+_PROPERTY_PAYMENT_ROLES = frozenset({"unit_owner", "co_owner", "property_manager"})
+_OWNER_ROLES = frozenset({"unit_owner", "co_owner"})
+_ACTIVE_OWNERSHIP_TYPES = frozenset({"full_ownership", "usufruct"})
+_SINGLE_PAYMENT_DOMAINS = frozenset({"common_charges", "private_bill", "rent"})
+_SUPPORTED_PAYMENT_DOMAINS = _SINGLE_PAYMENT_DOMAINS | {"combined"}
 
 
 class PaymentError(Exception):
@@ -86,6 +90,7 @@ class PaymentAllocationView:
     target_uuid: str | None = None
     assessment_uuid: str | None = None
     expense_bill_uuid: str | None = None
+    expense_allocation_uuid: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,6 +117,8 @@ class PaymentActorScope:
     is_tenant: bool
     accessible_leases: tuple[LeaseRecord, ...]
     accessible_lease_ids: frozenset[int]
+    is_org_admin: bool = False
+    accessible_payer_ids: frozenset[int] = frozenset()
 
 
 def normalize_idempotency_key(raw_key: str | None) -> str | None:
@@ -208,242 +215,387 @@ def resolve_period_bounds(*, year: int | None, month: int | None, reference_date
     )
 
 
-def compute_request_fingerprint(
-    *, apartment_uuid: str, amount: Decimal, effective_date: date, payment_method: str,
-    target_type: str, target_uuid: str | None, year: int | None, month: int | None,
-    payer_type: str | None, lease_payer_uuid: str | None, unit_owner_uuid: str | None,
-    reference_code: str | None, notes: str | None,
-) -> str:
-    """Compute canonical SHA-256 fingerprint for ``Idempotency-Key`` payload mismatch checks."""
-    canonical = {
-        "apartment_uuid": apartment_uuid,
-        "amount": str(amount),
-        "payment_date": effective_date.isoformat(),
-        "payment_method": payment_method,
-        "target_type": target_type,
-        "target_uuid": target_uuid,
-        "year": year,
-        "month": month,
-        "payer_type": payer_type,
-        "lease_payer_uuid": lease_payer_uuid,
-        "unit_owner_uuid": unit_owner_uuid,
-        "reference_code": reference_code,
-        "notes": notes,
-    }
-    return hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
-
-
-def serialize_payment_view(view: PaymentView) -> dict[str, Any]:
-    """Serialize ``PaymentView`` into JSON-safe dict for audit snapshot replay."""
-    return {
-        "building_uuid": view.building_uuid,
-        "apartment_uuid": view.apartment_uuid,
-        "lease_uuid": view.lease_uuid,
-        "lease_payer_uuid": view.lease_payer_uuid,
-        "unit_owner_uuid": view.unit_owner_uuid,
-        "idempotency_key": view.idempotency_key,
-        "allocations": [
-            {
-                "public_uuid": a.allocation.public_uuid,
-                "target_type": a.allocation.target_type,
-                "target_uuid": a.target_uuid,
-                "assessment_uuid": a.assessment_uuid,
-                "expense_bill_uuid": a.expense_bill_uuid,
-                "billing_year": a.allocation.billing_year,
-                "billing_month": a.allocation.billing_month,
-                "allocated_amount": str(quantize_money(a.allocation.allocated_amount, decimals=2)),
-            }
-            for a in view.allocations
-        ],
-    }
-
-
-def deserialize_replay_view(*, payment: PaymentRecord, snapshot: Mapping[str, Any], idempotency_key: str) -> PaymentView:
-    """Reconstruct an idempotent-replay ``PaymentView`` from an audit snapshot."""
-    raw_allocs = snapshot.get("allocations")
-    alloc_views: list[PaymentAllocationView] = []
-    if isinstance(raw_allocs, list):
-        for item in raw_allocs:
-            if not isinstance(item, Mapping):
-                continue
-            rec = PaymentAllocationRecord(
-                organization_id=payment.organization_id,
-                payment_id=payment.id or 0,
-                public_uuid=str(item.get("public_uuid") or ""),
-                target_type=str(item.get("target_type") or "common_charge_assessment"),
-                billing_year=item.get("billing_year"),
-                billing_month=item.get("billing_month"),
-                allocated_amount=Decimal(str(item.get("allocated_amount") or "0.00")),
-            )
-            alloc_views.append(
-                PaymentAllocationView(
-                    allocation=rec,
-                    target_uuid=item.get("target_uuid"),
-                    assessment_uuid=item.get("assessment_uuid"),
-                    expense_bill_uuid=item.get("expense_bill_uuid"),
-                )
-            )
-    return PaymentView(
-        payment=payment,
-        building_uuid=str(snapshot.get("building_uuid") or ""),
-        apartment_uuid=str(snapshot.get("apartment_uuid") or ""),
-        lease_uuid=snapshot.get("lease_uuid"),
-        lease_payer_uuid=snapshot.get("lease_payer_uuid"),
-        unit_owner_uuid=snapshot.get("unit_owner_uuid"),
-        idempotency_key=idempotency_key,
-        idempotent_replay=True,
-        allocations=tuple(alloc_views),
-    )
-
-
-def _eval_optional_write(
-    policy_engine: SiloPolicyEngine,
-    actor: ActorContext,
-    silo: DataSilo,
-    target: PolicyTarget,
-    as_of: datetime,
-    ip_address: str | None,
-) -> PolicyDecision | None:
-    try:
-        dec = policy_engine.evaluate(actor, silo, target, AccessMode.WRITE, as_of=as_of, ip_address=ip_address)
-    except SiloAccessDeniedError:
-        return None
-    return None if dec.is_read_only else dec
-
-
 def resolve_payment_actor_scope(
-    *, actor: ActorContext, org: IamOrganizationRecord, user: IamUserRecord, role: str,
-    building: BuildingRecord, apartment: ApartmentRecord, apt_leases: Sequence[LeaseRecord],
-    iam_repo: IAMRepositoryPort, policy_engine: SiloPolicyEngine, now: datetime, ip_address: str | None,
+    *, actor: ActorContext, building: BuildingRecord, apartment: ApartmentRecord,
+    apt_leases: Sequence[LeaseRecord], target_type: PaymentTargetType,
+    policy_engine: SiloPolicyEngine, building_repo: BuildingRepositoryPort, user_id: int,
+    now: datetime, ip_address: str | None,
 ) -> PaymentActorScope:
-    """Authorize payment write access across the 3 Silos with Zero Enumeration."""
-    if actor.is_magic_link or role in _NON_FINANCIAL_ROLES:
+    """Limit allocation candidates before checking the individual payment targets."""
+    role = actor.active_role
+    if actor.is_magic_link:
         raise SiloAccessDeniedError("Target not found.")
-
-    if role in ("org_admin", "building_admin"):
-        dec = authorize_silo(
-            actor=actor, org=org, user=user, normalized_role=role,
-            silo=DataSilo.BUILDING_SILO, target=PolicyTarget(building_uuid=building.public_uuid),
-            mode=AccessMode.WRITE, iam_repo=iam_repo, policy_engine=policy_engine, now=now, ip_address=ip_address,
-        )
-        if dec.is_read_only:
-            raise SiloAccessDeniedError("Target not found.")
-        return PaymentActorScope(True, False, False, (), frozenset())
-
-    if role in ("unit_owner", "co_owner", "property_manager"):
-        dec = policy_engine.evaluate(
-            actor, DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=apartment.public_uuid),
-            AccessMode.WRITE, as_of=now, ip_address=ip_address,
-        )
-        if dec.is_read_only:
-            raise SiloAccessDeniedError("Target not found.")
-        return PaymentActorScope(False, True, False, tuple(apt_leases), frozenset())
-
-    if role in ("tenant", "co_tenant", "emergency_delegate"):
-        if role == "emergency_delegate":
-            dec_bld = _eval_optional_write(
-                policy_engine, actor, DataSilo.BUILDING_SILO, PolicyTarget(building_uuid=building.public_uuid), now, ip_address
-            )
-            if dec_bld is not None and dec_bld.effective_role == "building_admin":
-                return PaymentActorScope(True, False, False, (), frozenset())
-            dec_own = _eval_optional_write(
-                policy_engine, actor, DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=apartment.public_uuid), now, ip_address
-            )
-            if dec_own is not None and dec_own.effective_role in ("unit_owner", "co_owner", "property_manager"):
-                return PaymentActorScope(False, True, False, tuple(apt_leases), frozenset())
-
+    target = PolicyTarget(building_uuid=building.public_uuid, apartment_uuid=apartment.public_uuid)
+    if role in TENANT_PAYMENT_ROLES:
         matched: list[LeaseRecord] = []
+        payer_ids: set[int] = set()
         for lease in apt_leases:
-            if not lease.is_active or lease.id is None:
+            if lease.id is None:
                 continue
-            dec_t = _eval_optional_write(
-                policy_engine, actor, DataSilo.TENANCY_SILO, PolicyTarget(lease_uuid=lease.public_uuid), now, ip_address
-            )
-            if dec_t is not None and dec_t.effective_role in ("tenant", "co_tenant"):
-                matched.append(lease)
+            own_payers = {
+                p.id for p in building_repo.list_lease_payers(
+                    lease.id, organization_id=apartment.organization_id, active_only=False,
+                )
+                if p.id is not None and p.user_id == user_id
+            }
+            if not own_payers:
+                continue
+            try:
+                policy_engine.evaluate(
+                    actor, DataSilo.TENANCY_SILO,
+                    PolicyTarget(building.public_uuid, apartment.public_uuid, lease.public_uuid, min(own_payers)),
+                    AccessMode.WRITE, as_of=now, ip_address=ip_address,
+                )
+            except SiloAccessDeniedError:
+                continue
+            matched.append(lease)
+            payer_ids.update(own_payers)
         if matched:
             return PaymentActorScope(
-                False, False, True, tuple(matched), frozenset(ls.id for ls in matched if ls.id is not None)
+                False, False, True, tuple(matched), frozenset(ls.id for ls in matched if ls.id is not None),
+                accessible_payer_ids=frozenset(payer_ids),
             )
-
-    raise SiloAccessDeniedError("Target not found.")
-
-
-def authorize_payment_review(
-    *, actor: ActorContext, org: IamOrganizationRecord, user: IamUserRecord, role: str,
-    payment: PaymentRecord, allocations: Sequence[PaymentAllocationRecord], building: BuildingRecord,
-    apartment: ApartmentRecord, ledger_repo: LedgerRepositoryPort, iam_repo: IAMRepositoryPort,
-    policy_engine: SiloPolicyEngine, now: datetime, ip_address: str | None,
-) -> None:
-    """Authorize ``verify_payment`` / ``reject_payment`` strictly within 3-Silo boundaries."""
-    if actor.is_magic_link or role in _NON_FINANCIAL_ROLES or role in ("tenant", "co_tenant"):
         raise SiloAccessDeniedError("Target not found.")
 
-    assert org.id is not None and building.id is not None
-    touches_rent = any(a.target_type == "rent" for a in allocations) or (
-        payment.lease_id is not None and not allocations
+    silos = (
+        (DataSilo.OWNERSHIP_SILO,)
+        if target_type == "rent"
+        else (DataSilo.OWNERSHIP_SILO, DataSilo.BUILDING_SILO)
+        if target_type == "specific_bill"
+        else (DataSilo.BUILDING_SILO, DataSilo.OWNERSHIP_SILO)
     )
-    touches_owner_item = payment.payer_type == "owner"
-    touches_tenant_assessment = False
-    touches_specific_bill = False
-
-    assess_by_id: dict[int, CommonChargeAssessmentRecord] = {}
-    if any(a.common_charge_assessment_id is not None for a in allocations):
-        for stmt in ledger_repo.list_statements_for_building(building.id, organization_id=org.id):
-            if stmt.id is not None:
-                for assess in ledger_repo.list_assessments_for_statement(stmt.id, organization_id=org.id):
-                    if assess.id is not None:
-                        assess_by_id[assess.id] = assess
-
-    for alloc in allocations:
-        if alloc.common_charge_assessment_id is not None:
-            assess = assess_by_id.get(alloc.common_charge_assessment_id)
-            if assess is not None and assess.payer_responsibility == "owner":
-                touches_owner_item = True
-            else:
-                touches_tenant_assessment = True
-        elif alloc.expense_bill_id is not None:
-            touches_specific_bill = True
-            bill = ledger_repo.get_expense_bill_by_id(alloc.expense_bill_id, organization_id=org.id)
-            if bill is not None and bill.payer_responsibility == "owner":
-                touches_owner_item = True
-
-    if role == "org_admin":
-        authorize_silo(
-            actor=actor, org=org, user=user, normalized_role=role,
-            silo=DataSilo.BUILDING_SILO, target=PolicyTarget(building_uuid=building.public_uuid),
-            mode=AccessMode.WRITE, iam_repo=iam_repo, policy_engine=policy_engine, now=now, ip_address=ip_address,
+    for silo in silos:
+        try:
+            decision = policy_engine.evaluate_payment_write(actor, silo, target, as_of=now, ip_address=ip_address)
+        except SiloAccessDeniedError:
+            continue
+        return PaymentActorScope(
+            decision.effective_role == "building_admin", decision.effective_role in _PROPERTY_PAYMENT_ROLES,
+            False, tuple(apt_leases), frozenset(), is_org_admin=decision.effective_role == "org_admin",
         )
-        return
-
-    can_building = False
-    can_owner = False
-    if role == "building_admin":
-        can_building = _eval_optional_write(
-            policy_engine, actor, DataSilo.BUILDING_SILO, PolicyTarget(building_uuid=building.public_uuid), now, ip_address
-        ) is not None
-    elif role in ("unit_owner", "co_owner", "property_manager"):
-        can_owner = _eval_optional_write(
-            policy_engine, actor, DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=apartment.public_uuid), now, ip_address
-        ) is not None
-    elif role == "emergency_delegate":
-        dec_bld = _eval_optional_write(
-            policy_engine, actor, DataSilo.BUILDING_SILO, PolicyTarget(building_uuid=building.public_uuid), now, ip_address
-        )
-        can_building = dec_bld is not None and dec_bld.effective_role == "building_admin"
-        dec_own = _eval_optional_write(
-            policy_engine, actor, DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=apartment.public_uuid), now, ip_address
-        )
-        can_owner = dec_own is not None and dec_own.effective_role in ("unit_owner", "co_owner", "property_manager")
-
-    if touches_rent or touches_owner_item:
-        if not can_owner or (touches_tenant_assessment and not can_building):
-            raise SiloAccessDeniedError("Target not found.")
-        return
-    if touches_tenant_assessment:
-        if not can_building:
-            raise SiloAccessDeniedError("Target not found.")
-        return
-    if (touches_specific_bill or not allocations) and (can_building or can_owner):
-        return
     raise SiloAccessDeniedError("Target not found.")
+
+
+def _building_local_date(building: BuildingRecord, now: datetime) -> date:
+    try:
+        return now.astimezone(ZoneInfo(building.time_zone)).date()
+    except ZoneInfoNotFoundError as exc:
+        raise SiloAccessDeniedError("Target not found.") from exc
+
+
+def _validate_actual_payer(
+    *,
+    payment: PaymentRecord,
+    apartment: ApartmentRecord,
+    leases: Mapping[int, LeaseRecord],
+    building_repo: BuildingRepositoryPort,
+) -> None:
+    """Validate distinct actual payer references stay within the target apartment."""
+    ap = payment.actual_payer
+    if ap is None:
+        return
+    org_id = payment.organization_id
+    assert apartment.id is not None
+    if ap.lease_payer_id is not None:
+        apt_payer_ids: set[int] = set()
+        for lid in leases:
+            for lp in building_repo.list_lease_payers(lid, organization_id=org_id, active_only=False):
+                if lp.id is not None:
+                    apt_payer_ids.add(lp.id)
+        if ap.lease_payer_id not in apt_payer_ids:
+            raise SiloAccessDeniedError("Target not found.")
+        if ap.party_kind == "obligor" and ap.lease_payer_id != payment.lease_payer_id:
+            raise SiloAccessDeniedError("Target not found.")
+    if ap.unit_owner_id is not None:
+        apt_owner_ids = {
+            o.id
+            for o in building_repo.list_unit_owners_for_apartment(
+                apartment.id, organization_id=org_id, active_only=False,
+            )
+            if o.id is not None
+        }
+        if ap.unit_owner_id not in apt_owner_ids:
+            raise SiloAccessDeniedError("Target not found.")
+        if ap.party_kind == "obligor" and ap.unit_owner_id != payment.unit_owner_id:
+            raise SiloAccessDeniedError("Target not found.")
+
+
+def _bill_has_tenant_share(
+    bill: ExpenseBillRecord,
+    lease: LeaseRecord | None,
+    payer_id: int | None,
+    building_repo: BuildingRepositoryPort,
+    ledger_repo: LedgerRepositoryPort,
+) -> bool:
+    if bill.payer_responsibility not in {"tenant", "shared"} or lease is None or lease.id is None or payer_id is None:
+        return False
+    if bill.id is not None:
+        stored_eas = ledger_repo.list_expense_allocations(
+            organization_id=bill.organization_id, expense_bill_id=bill.id,
+        )
+        if stored_eas:
+            return any(
+                ea.apartment_id == lease.apartment_id
+                and ea.collection_mode == "standalone"
+                and ea.payer_responsibility == "tenant"
+                and ea.lease_payer_id == payer_id
+                and ea.amount_due > _ZERO
+                for ea in stored_eas
+            )
+    if bill.apartment_id is None:
+        return False
+    on_date = bill.bill_date or date(bill.billing_year, bill.billing_month, 1)
+    if lease.is_owner_occupied or lease.start_date > on_date or (lease.end_date is not None and lease.end_date < on_date):
+        return False
+    owners = building_repo.list_unit_owners_for_apartment(
+        bill.apartment_id, organization_id=bill.organization_id, on_date=on_date,
+    ) if bill.payer_responsibility == "shared" else ()
+    try:
+        shares = build_specific_bill_liabilities(
+            bill, unit_owners=owners, lease=lease, on_date=on_date,
+            lease_payers=building_repo.list_lease_payers(lease.id, organization_id=bill.organization_id, active_only=False),
+        )
+    except EngineValidationError:
+        return False
+    return any(s.lease_payer_id == payer_id and s.amount_due > _ZERO for s in shares)
+
+
+def authorize_payment_targets(
+    *, actor: ActorContext, payment: PaymentRecord, allocations: Sequence[PaymentAllocationRecord],
+    building: BuildingRecord, apartment: ApartmentRecord, policy_engine: SiloPolicyEngine,
+    ledger_repo: LedgerRepositoryPort, building_repo: BuildingRepositoryPort, rent_repo: RentRepositoryPort | None,
+    now: datetime, ip_address: str | None, submitting: bool = False, actor_user_id: int | None = None,
+) -> None:
+    """Re-verify every allocation target, apartment boundary, silo, and beneficiary."""
+    org_id = payment.organization_id
+    domain = payment.payment_domain
+    combined = domain == "combined"
+    tenant = actor.active_role in TENANT_PAYMENT_ROLES
+    if (
+        actor.is_magic_link or domain not in _SUPPORTED_PAYMENT_DOMAINS
+        or building.organization_id != org_id or apartment.organization_id != org_id
+        or building.id != payment.building_id or apartment.id != payment.apartment_id
+        or apartment.building_id != building.id
+        or (combined and not allocations)
+        or (tenant and (not submitting or not allocations or payment.payer_type not in TENANT_PAYMENT_ROLES))
+    ):
+        raise SiloAccessDeniedError("Target not found.")
+
+    local_date = _building_local_date(building, now)
+    leases = {
+        lease.id: lease
+        for lease in building_repo.list_leases_for_apartment(payment.apartment_id, organization_id=org_id)
+        if lease.id is not None
+    }
+    payment_lease = leases.get(payment.lease_id) if payment.lease_id is not None else None
+    if (payment.lease_id is not None or domain == "rent") and payment_lease is None:
+        raise SiloAccessDeniedError("Target not found.")
+    _validate_actual_payer(
+        payment=payment, apartment=apartment, leases=leases, building_repo=building_repo,
+    )
+
+    apt_owners_all = (
+        {
+            o.id: o
+            for o in building_repo.list_unit_owners_for_apartment(
+                apartment.id, organization_id=org_id, active_only=False,
+            )
+            if o.id is not None
+        }
+        if (payment.beneficiary_type == "unit_owner" or domain in {"rent", "private_bill", "combined"})
+        else {}
+    )
+    if payment.beneficiary_type == "unit_owner":
+        if payment.beneficiary_unit_owner_id not in apt_owners_all:
+            raise SiloAccessDeniedError("Target not found.")
+
+    assessment_ids = {a.common_charge_assessment_id for a in allocations if a.common_charge_assessment_id is not None}
+    assessments: dict[int, CommonChargeAssessmentRecord] = {}
+    if assessment_ids:
+        for stmt in ledger_repo.list_statements_for_building(payment.building_id, organization_id=org_id):
+            if stmt.id is not None:
+                assessments.update({
+                    a.id: a for a in ledger_repo.list_assessments_for_statement(stmt.id, organization_id=org_id)
+                    if a.id in assessment_ids and a.apartment_id == payment.apartment_id
+                })
+
+    rent_payer_ids = {a.rent_charge_payer_id for a in allocations if a.rent_charge_payer_id is not None}
+    rent_payers: dict[int, tuple[int, int, int]] = {}
+    rent_beneficiaries: dict[int, set[int]] = {}
+    if domain in {"rent", "combined"} and rent_payer_ids and rent_repo is not None:
+        rent_lease_ids = (payment.lease_id,) if payment.lease_id is not None else tuple(leases)
+        for lease_id in rent_lease_ids:
+            for charge in rent_repo.list_rent_charges(org_id, lease_id=lease_id):
+                if charge.id is None:
+                    continue
+                matched_shares = [
+                    share for share in rent_repo.list_charge_payers(charge.id, organization_id=org_id)
+                    if share.id in rent_payer_ids
+                ]
+                if not matched_shares:
+                    continue
+                for share in matched_shares:
+                    assert share.id is not None
+                    rent_payers[share.id] = (share.payer_id, charge.lease_id, charge.id)
+                rent_beneficiaries[charge.id] = {
+                    b.beneficiary_id for b in rent_repo.list_charge_beneficiaries(charge.id, organization_id=org_id)
+                }
+
+    targets: set[tuple[DataSilo, PolicyTarget]] = set()
+    required_owner_ben_ids: set[int] = set()
+    rent_target_ben_sets: list[set[int]] = []
+    for allocation in allocations:
+        eff_domain = allocation.payment_domain
+        if (
+            allocation.organization_id != org_id or allocation.payment_id != (payment.id or 0)
+            or (eff_domain != domain if not combined else eff_domain not in _SINGLE_PAYMENT_DOMAINS)
+        ):
+            raise SiloAccessDeniedError("Target not found.")
+        silo = DataSilo.OWNERSHIP_SILO
+        lease = payment_lease
+        payer_id = None
+        if eff_domain == "rent" and allocation.target_type == "rent":
+            rent_info = rent_payers.get(allocation.rent_charge_payer_id)
+            if rent_info is None:
+                raise SiloAccessDeniedError("Target not found.")
+            payer_id, charge_lease_id, charge_id = rent_info
+            lease = leases.get(charge_lease_id)
+            if (
+                lease is None
+                or payment.lease_id not in {None, charge_lease_id}
+                or payment.lease_payer_id not in {None, payer_id}
+                or allocation.lease_payer_id not in {None, payer_id}
+            ):
+                raise SiloAccessDeniedError("Target not found.")
+            charge_bens = rent_beneficiaries.get(charge_id, set())
+            if payment.beneficiary_type == "unit_owner":
+                assert payment.beneficiary_unit_owner_id is not None
+                if payment.beneficiary_unit_owner_id not in charge_bens:
+                    raise SiloAccessDeniedError("Target not found.")
+                required_owner_ben_ids.add(payment.beneficiary_unit_owner_id)
+            elif charge_bens:
+                rent_target_ben_sets.append(charge_bens)
+        elif eff_domain == "private_bill" and allocation.target_type == "specific_bill":
+            bill_id = allocation.expense_bill_id
+            bill = ledger_repo.get_expense_bill_by_id(bill_id, organization_id=org_id) if bill_id is not None else None
+            if (
+                bill is None or bill.building_id != building.id
+                or bill.collection_mode != "standalone" or bill.status != "issued"
+                or bill.entry_direction == "refund"
+                or (bill.apartment_id is not None and bill.apartment_id != apartment.id)
+                or (bill.apartment_id is None and allocation.expense_allocation_id is None)
+            ):
+                raise SiloAccessDeniedError("Target not found.")
+            if allocation.expense_allocation_id is not None:
+                ea = ledger_repo.get_expense_allocation_by_id(
+                    allocation.expense_allocation_id, organization_id=org_id,
+                )
+                if (
+                    ea is None or ea.expense_bill_id != bill.id or ea.apartment_id != apartment.id
+                    or ea.collection_mode != "standalone" or ea.building_id not in (None, building.id)
+                    or ea.beneficiary_type != bill.beneficiary_type
+                    or ea.beneficiary_unit_owner_id != bill.beneficiary_unit_owner_id
+                ):
+                    raise SiloAccessDeniedError("Target not found.")
+                if ea.lease_id is not None and lease is None:
+                    lease = leases.get(ea.lease_id)
+                if tenant and (ea.payer_responsibility != "tenant" or ea.lease_payer_id != allocation.lease_payer_id):
+                    raise SiloAccessDeniedError("Target not found.")
+            if payment.beneficiary_type == "unit_owner":
+                if not combined and bill.beneficiary_type != "unit_owner":
+                    raise SiloAccessDeniedError("Target not found.")
+                if bill.beneficiary_type == "unit_owner" and bill.beneficiary_unit_owner_id != payment.beneficiary_unit_owner_id:
+                    raise SiloAccessDeniedError("Target not found.")
+            if bill.beneficiary_type == "unit_owner" and bill.beneficiary_unit_owner_id is not None:
+                required_owner_ben_ids.add(bill.beneficiary_unit_owner_id)
+            if (
+                bill.silo == "ownership" or bill.beneficiary_type == "unit_owner"
+                or bill.payer_responsibility == "owner"
+            ):
+                silo = DataSilo.OWNERSHIP_SILO
+            elif (
+                bill.silo == "building" and bill.beneficiary_type == "building"
+                and bill.payer_responsibility == "tenant" and allocation.unit_owner_id is None
+            ):
+                silo = DataSilo.BUILDING_SILO
+                if bill.lease_id is not None and lease is None:
+                    lease = leases.get(bill.lease_id)
+            if tenant:
+                payer_id = allocation.lease_payer_id
+                if not _bill_has_tenant_share(bill, lease, payer_id, building_repo, ledger_repo):
+                    raise SiloAccessDeniedError("Target not found.")
+        elif eff_domain == "common_charges" and allocation.target_type == "common_charge_assessment":
+            if not combined and payment.beneficiary_type == "unit_owner":
+                raise SiloAccessDeniedError("Target not found.")
+            assessment = assessments.get(allocation.common_charge_assessment_id)
+            if assessment is None:
+                raise SiloAccessDeniedError("Target not found.")
+            if assessment.payer_responsibility == "tenant":
+                silo = DataSilo.BUILDING_SILO
+                lease = leases.get(assessment.lease_id)
+                payer_id = assessment.lease_payer_id
+                if assessment.lease_id is not None and lease is None:
+                    raise SiloAccessDeniedError("Target not found.")
+            elif assessment.payer_responsibility != "owner":
+                raise SiloAccessDeniedError("Target not found.")
+        elif eff_domain == "common_charges" and allocation.target_type in {"oil", "oil_buy_in", "reserve_fund", "opening_balance"}:
+            if not combined and payment.beneficiary_type == "unit_owner":
+                raise SiloAccessDeniedError("Target not found.")
+            silo = DataSilo.BUILDING_SILO
+        else:
+            raise SiloAccessDeniedError("Target not found.")
+
+        if tenant and (
+            payer_id is None or payer_id != payment.lease_payer_id or payer_id != allocation.lease_payer_id
+            or lease is None or lease.id != payment.lease_id
+        ):
+            raise SiloAccessDeniedError("Target not found.")
+        targets.add((silo, PolicyTarget(
+            building.public_uuid, apartment.public_uuid, lease.public_uuid if lease else None,
+            payer_id if tenant else None,
+        )))
+
+    if not targets:
+        silo = (
+            DataSilo.BUILDING_SILO if domain == "common_charges" and payment.unit_owner_id is None
+            else DataSilo.OWNERSHIP_SILO
+        )
+        targets.add((silo, PolicyTarget(building.public_uuid, apartment.public_uuid)))
+
+    if payment.beneficiary_type == "unit_owner" and allocations and payment.beneficiary_unit_owner_id not in required_owner_ben_ids:
+        raise SiloAccessDeniedError("Target not found.")
+
+    silos_used = {silo for silo, _ in targets}
+    if combined and {DataSilo.BUILDING_SILO, DataSilo.OWNERSHIP_SILO} <= silos_used and not tenant:
+        dual_target = PolicyTarget(building.public_uuid, apartment.public_uuid)
+        beneficiaries_to_check: list[str] = [building.public_uuid]
+        for owner_id in sorted(required_owner_ben_ids):
+            owner_rec = apt_owners_all.get(owner_id)
+            if owner_rec is None:
+                raise SiloAccessDeniedError("Target not found.")
+            beneficiaries_to_check.append(owner_rec.public_uuid)
+        for ben_uuid in beneficiaries_to_check:
+            policy_engine.evaluate_dual_silo(
+                actor, dual_target, AccessMode.WRITE, beneficiary_uuid=ben_uuid, as_of=now,
+            )
+    else:
+        for silo, target in targets:
+            policy_engine.evaluate_payment_write(
+                actor, silo, target, tenant_submission=submitting, as_of=now, ip_address=ip_address,
+            )
+
+    if actor.active_role in _OWNER_ROLES and not tenant and (required_owner_ben_ids or rent_target_ben_sets):
+        if actor_user_id is None:
+            raise SiloAccessDeniedError("Target not found.")
+        actor_owner_ids = {
+            o.id
+            for o in building_repo.list_unit_owners_for_apartment(
+                apartment.id, organization_id=org_id, active_only=True, on_date=local_date,
+            )
+            if o.id is not None and o.user_id == actor_user_id and o.ownership_type in _ACTIVE_OWNERSHIP_TYPES
+        }
+        if not required_owner_ben_ids <= actor_owner_ids:
+            raise SiloAccessDeniedError("Target not found.")
+        for ben_set in rent_target_ben_sets:
+            if not (actor_owner_ids & ben_set):
+                raise SiloAccessDeniedError("Target not found.")

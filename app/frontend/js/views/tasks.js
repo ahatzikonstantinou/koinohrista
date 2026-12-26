@@ -12,6 +12,7 @@ import {
 } from "../core/api.js";
 import { getLanguage, t } from "../core/i18n.js";
 import { closeDialog, createEl, openDialog, renderSkeleton, setChildren, setupDialog, showToast } from "../core/ui_primitives.js";
+import { applyTableCardsMode, createViewModeToggle, getStoredViewMode } from "../core/view_mode_toggle.js";
 import { formatCurrency, formatDecimalDisplay, parseDecimalInput } from "../utils.js";
 
 const CATEGORIES = ["maintenance", "repair", "inspection", "cleaning", "legal", "other"];
@@ -158,6 +159,7 @@ function createTaskModalController({ dialogHost, buildingUuid, onSaved }) {
         descInput,
       ]),
     ]);
+    applyTableCardsMode(root, getStoredViewMode("tasks") === "bento_cards");
   }
 
   formEl.addEventListener("submit", async (event) => {
@@ -251,7 +253,8 @@ export async function mount({ root, store }) {
     const filterButtons = ["all", ...STATUSES].map((filterKey) =>
       createEl("button", {
         type: "button",
-        className: activeFilter === filterKey ? "btn btn-primary btn-sm" : "btn btn-secondary btn-sm",
+        className: "filter-pill",
+        "aria-pressed": String(activeFilter === filterKey),
         text: filterKey === "all" ? t("tasks.filter_all") : t(`tasks.status_${filterKey}`),
         onClick: () => {
           activeFilter = filterKey;
@@ -320,6 +323,13 @@ export async function mount({ root, store }) {
       ]),
     );
 
+    const viewToggle = createViewModeToggle({
+      pageKey: "tasks",
+      mode: getStoredViewMode("tasks"),
+      guideId: "tasks-density-toggle",
+      onChange: () => render(),
+    });
+
     const headerActions = canEdit
       ? createEl("button", {
         type: "button",
@@ -330,37 +340,45 @@ export async function mount({ root, store }) {
       })
       : createEl("span", { className: "badge", text: t("status.read_only") });
 
+    const pageHeader = createEl("section", { className: "page-header" }, [
+      createEl("div", { className: "page-header-main" }, [
+        createEl("h1", { text: t("tasks.title") }),
+        createEl("p", { className: "text-secondary", text: t("tasks.subtitle") }),
+      ]),
+      createEl("div", { className: "page-header-actions" }, [headerActions]),
+    ]);
+
     setChildren(root, [
-      createEl("section", { className: "card stack", "data-guide-id": "building-tasks-view" }, [
-        createEl("div", { className: "card-header" }, [
-          createEl("div", { className: "stack-xs" }, [
-            createEl("h1", { text: t("tasks.title") }),
-            createEl("p", { className: "text-secondary", text: t("tasks.subtitle") }),
+      createEl("div", { className: "stack", "data-guide-id": "building-tasks-view" }, [
+        pageHeader,
+        createEl("section", { className: "card stack" }, [
+          createEl("div", { className: "view-toolbar" }, [
+            createEl("div", { className: "filter-pills" }, filterButtons),
+            viewToggle,
           ]),
-          headerActions,
-        ]),
-        createEl("div", { className: "cluster" }, filterButtons),
-        filtered.length === 0
-          ? createEl("p", { className: "text-secondary", text: t("tasks.empty_state") })
-          : createEl("div", { className: "data-table-wrap" }, [
-            createEl("table", { className: "data-table" }, [
-              createEl("thead", {}, [
-                createEl("tr", {}, [
-                  createEl("th", { scope: "col", text: t("tasks.field_title") }),
-                  createEl("th", { scope: "col", text: t("tasks.field_category") }),
-                  createEl("th", { scope: "col", text: t("tasks.field_priority") }),
-                  createEl("th", { scope: "col", text: t("tasks.field_status") }),
-                  createEl("th", { scope: "col", text: t("tasks.field_due_date") }),
-                  createEl("th", { scope: "col", text: t("tasks.field_assignee") }),
-                  createEl("th", { scope: "col", text: t("tasks.field_estimated_cost") }),
-                  canEdit ? createEl("th", { scope: "col", text: t("actions.edit") }) : null,
+          filtered.length === 0
+            ? createEl("p", { className: "text-secondary", text: t("tasks.empty_state") })
+            : createEl("div", { className: "data-table-wrap" }, [
+              createEl("table", { className: "data-table" }, [
+                createEl("thead", {}, [
+                  createEl("tr", {}, [
+                    createEl("th", { scope: "col", text: t("tasks.field_title") }),
+                    createEl("th", { scope: "col", text: t("tasks.field_category") }),
+                    createEl("th", { scope: "col", text: t("tasks.field_priority") }),
+                    createEl("th", { scope: "col", text: t("tasks.field_status") }),
+                    createEl("th", { scope: "col", text: t("tasks.field_due_date") }),
+                    createEl("th", { scope: "col", text: t("tasks.field_assignee") }),
+                    createEl("th", { scope: "col", text: t("tasks.field_estimated_cost") }),
+                    canEdit ? createEl("th", { scope: "col", text: t("actions.edit") }) : null,
+                  ]),
                 ]),
+                createEl("tbody", {}, rows),
               ]),
-              createEl("tbody", {}, rows),
             ]),
-          ]),
+        ]),
       ]),
     ]);
+    applyTableCardsMode(root, getStoredViewMode("tasks") === "bento_cards");
   }
 
   async function loadTasks() {

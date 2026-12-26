@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 from app.repositories.iam_interfaces import IAMRepositoryPort
 from app.repositories.ingestion_interfaces import IngestionRepositoryPort
 from app.repositories.interfaces import BuildingRepositoryPort, LedgerRepositoryPort
+from app.repositories.rent_interfaces import RentRepositoryPort
 
 if TYPE_CHECKING:
     from app.repositories.base import BaseRepository
@@ -14,6 +15,7 @@ if TYPE_CHECKING:
     from app.repositories.iam_repo import SQLAlchemyIAMRepository
     from app.repositories.ingestion_repo import SQLAlchemyIngestionRepository
     from app.repositories.ledger_repo import SQLAlchemyLedgerRepository
+    from app.repositories.rent_repo import SQLAlchemyRentRepository
 
 __all__ = [
     "BaseRepository",
@@ -21,10 +23,12 @@ __all__ = [
     "IAMRepositoryPort",
     "IngestionRepositoryPort",
     "LedgerRepositoryPort",
+    "RentRepositoryPort",
     "SQLAlchemyBuildingRepository",
     "SQLAlchemyIAMRepository",
     "SQLAlchemyIngestionRepository",
     "SQLAlchemyLedgerRepository",
+    "SQLAlchemyRentRepository",
 ]
 
 
@@ -50,4 +54,8 @@ def __getattr__(name: str) -> Any:
         from app.repositories.ledger_repo import SQLAlchemyLedgerRepository
 
         return SQLAlchemyLedgerRepository
+    if name == "SQLAlchemyRentRepository":
+        from app.repositories.rent_repo import SQLAlchemyRentRepository
+
+        return SQLAlchemyRentRepository
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

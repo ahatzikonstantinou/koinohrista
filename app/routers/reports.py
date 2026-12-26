@@ -17,6 +17,7 @@ from app.iam.dependencies import (
     get_building_repository,
     get_current_actor,
     get_iam_repository,
+    get_rent_repository,
     get_silo_policy_engine,
 )
 from app.iam.interfaces import ActorContext, SiloAccessDeniedError
@@ -24,6 +25,7 @@ from app.iam.policy_engine import SiloPolicyEngine
 from app.presenters import ReportsPresenter, ReportsViewModel
 from app.repositories.iam_interfaces import IAMRepositoryPort
 from app.repositories.interfaces import BuildingRepositoryPort, LedgerRepositoryPort
+from app.repositories.rent_interfaces import RentRepositoryPort
 from app.routers._ingestion_deps import get_ledger_repository
 
 router = APIRouter(prefix="/api/v2/reports", tags=["reports-v2"])
@@ -35,6 +37,7 @@ def get_reports_summary(
     iam_repo: Annotated[IAMRepositoryPort, Depends(get_iam_repository)],
     building_repo: Annotated[BuildingRepositoryPort, Depends(get_building_repository)],
     ledger_repo: Annotated[LedgerRepositoryPort, Depends(get_ledger_repository)],
+    rent_repo: Annotated[RentRepositoryPort, Depends(get_rent_repository)],
     policy_engine: Annotated[SiloPolicyEngine, Depends(get_silo_policy_engine)],
     building_uuid: str = Query(...),
     year: int | None = Query(default=None, ge=2000, le=2100),
@@ -47,6 +50,7 @@ def get_reports_summary(
         iam_repo=iam_repo,
         building_repo=building_repo,
         ledger_repo=ledger_repo,
+        rent_repo=rent_repo,
         policy_engine=policy_engine,
     )
     try:

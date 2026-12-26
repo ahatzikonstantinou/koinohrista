@@ -23,7 +23,7 @@ from app.domain.ingestion import (
     BillIngestionJobRecord,
     OcrQuotaStatus,
 )
-from app.domain.ledger import CommonChargeStatementRecord, ExpenseBillRecord
+from app.domain.ledger import ExpenseBillRecord
 from app.ingestion._service_helpers import (
     ConfirmBillLine,
     ConfirmIngestionResult,
@@ -501,6 +501,24 @@ class IngestionService:
             )
             valid_profile_ids = {prof.id for prof in profiles if prof.id is not None}
 
+        valid_owner_ids: set[int] | None = None
+        if any(line.beneficiary_unit_owner_id is not None for line in lines):
+            valid_owner_ids = set()
+            for apt in self._building_repo.list_apartments_for_building(
+                building_id,
+                organization_id=organization_id,
+                active_only=False,
+            ):
+                if apt.id is None:
+                    continue
+                for owner in self._building_repo.list_unit_owners_for_apartment(
+                    apt.id,
+                    organization_id=organization_id,
+                    active_only=True,
+                ):
+                    if owner.id is not None:
+                        valid_owner_ids.add(owner.id)
+
         checked_apartments: set[int] = set()
         for line in lines:
             if job.scope_type == "building" and line.apartment_id is not None:
@@ -521,6 +539,14 @@ class IngestionService:
             ):
                 raise IngestionNotFoundError(
                     "Allocation profile does not belong to this building Silo."
+                )
+            if (
+                line.beneficiary_unit_owner_id is not None
+                and valid_owner_ids is not None
+                and line.beneficiary_unit_owner_id not in valid_owner_ids
+            ):
+                raise IngestionNotFoundError(
+                    "Beneficiary unit owner does not belong to this building Silo."
                 )
 
     def upload_and_extract(
@@ -739,30 +765,14 @@ class IngestionService:
         )
 
         try:
-            statement_cache: dict[tuple[int, int], CommonChargeStatementRecord] = {}
             created_bills: list[ExpenseBillRecord] = []
 
             for line in prepared_lines:
-                stmt_id: int | None = None
-                if line.include_in_monthly_sheet:
-                    period_key = (line.billing_year, line.billing_month)
-                    stmt = statement_cache.get(period_key)
-                    if stmt is None:
-                        stmt = self._ledger_repo.get_or_create_statement(
-                            building_id,
-                            line.billing_year,
-                            line.billing_month,
-                            organization_id=organization_id,
-                            currency=line.base_currency,
-                        )
-                        statement_cache[period_key] = stmt
-                    stmt_id = stmt.id
-
                 bill_record = build_expense_bill_record(
                     job=job,
                     building_id=building_id,
                     line=line,
-                    common_charge_statement_id=stmt_id,
+                    common_charge_statement_id=None,
                     receipt_document_path=receipt_rel_path,
                 )
                 created_bills.append(self._ledger_repo.create_expense_bill(bill_record))
@@ -808,9 +818,13 @@ class IngestionService:
                             {
                                 "expense_bill_uuid": bill.public_uuid,
                                 "apartment_id": bill.apartment_id,
+                                "allocation_profile_id": bill.allocation_profile_id,
                                 "amount_base": f"{bill.amount_base:.2f}",
-                                "include_in_monthly_sheet": bill.include_in_monthly_sheet,
-                                "track_settlement": bill.track_settlement,
+                                "collection_mode": bill.collection_mode,
+                                "status": bill.status,
+                                "silo": bill.silo,
+                                "beneficiary_type": bill.beneficiary_type,
+                                "beneficiary_unit_owner_id": bill.beneficiary_unit_owner_id,
                             }
                             for bill in created_bills
                         ],

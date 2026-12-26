@@ -13,7 +13,9 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
+
+from app.services._setup_helpers import PropertyCountryOptions
 
 
 # ---------------------------------------------------------------------------
@@ -431,6 +433,10 @@ class PlatformOrganizationCreateRequest(BaseModel):
     grace_ends_at: datetime | None = None
     current_period_ends_at: datetime | None = None
     billing_customer_id: str | None = Field(default=None, max_length=255)
+    property_country_code: str | None = Field(default=None, min_length=2, max_length=4)
+    property_subdivision: str | None = Field(default=None, min_length=1, max_length=64)
+    property_time_zone: str | None = Field(default=None, min_length=1, max_length=128)
+    allow_multi_country: StrictBool = False
 
 
 class PlatformOrganizationUpdateRequest(BaseModel):
@@ -447,6 +453,10 @@ class PlatformOrganizationUpdateRequest(BaseModel):
     grace_ends_at: datetime | None = None
     current_period_ends_at: datetime | None = None
     billing_customer_id: str | None = Field(default=None, max_length=255)
+    property_country_code: str | None = Field(default=None, min_length=2, max_length=4)
+    property_subdivision: str | None = Field(default=None, min_length=1, max_length=64)
+    property_time_zone: str | None = Field(default=None, min_length=1, max_length=128)
+    allow_multi_country: StrictBool = False
 
 
 class PlatformOrganizationDeleteRequest(BaseModel):
@@ -474,6 +484,10 @@ class PlatformOrganizationOut(BaseModel):
     current_period_ends_at: datetime | None = None
     max_buildings: int | None = None
     max_units: int | None = None
+    property_country_code: str
+    property_subdivision: str | None
+    property_time_zone: str
+    allow_multi_country: bool
     user_count: int
     building_count: int
     created_at: datetime | None = None
@@ -486,6 +500,7 @@ class PlatformOrganizationsListResponse(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     organizations: list[PlatformOrganizationOut] = Field(default_factory=list)
+    property_jurisdiction_options: list[PropertyCountryOptions]
 
 
 class PlatformOrganizationInviteOut(BaseModel):

@@ -5,31 +5,32 @@
   <title>{{ doc_title or title }}</title>
   <style>
     @page { size: A4; margin: 16mm 15mm 15mm; }
-    body { font-family: 'DejaVu Sans', 'Liberation Sans', sans-serif; font-size: 10.5pt; color: #111; margin: 0; }
+    body { font-family: 'DejaVu Sans', 'Liberation Sans', sans-serif; font-size: 10pt; color: #000; background: #fff; margin: 0; }
     .document { min-height: 245mm; }
-    .header { border-bottom: 1.5pt solid #222; padding-bottom: 4.5mm; margin-bottom: 6mm; }
-    .header-top { display: flex; justify-content: space-between; font-size: 9.5pt; color: #333; margin-bottom: 2.5mm; }
-    h1 { margin: 0; font-size: 15.5pt; text-align: center; letter-spacing: 0.2pt; }
-    .meta { width: 100%; margin-top: 4mm; border-collapse: collapse; }
-    .meta td { padding: 1.5mm 1mm; vertical-align: top; }
-    .meta .label { width: 42mm; font-weight: bold; color: #222; }
-    .amount-banner { margin: 4mm 0 5mm; padding: 2.5mm 4mm; border-top: 1pt dashed #666; border-bottom: 1pt dashed #666; text-align: center; }
-    .amount-banner .words { font-style: italic; font-size: 10pt; margin-top: 1mm; }
-    .body { line-height: 1.55; white-space: normal; }
+    .header { border-bottom: 1.5pt solid #000; padding-bottom: 4mm; margin-bottom: 5mm; }
+    .header-top { display: flex; justify-content: space-between; font-size: 9pt; color: #222; margin-bottom: 2mm; }
+    h1 { margin: 0; font-size: 15pt; text-align: center; letter-spacing: 0.2pt; }
+    .meta { width: 100%; margin-top: 3.5mm; border-collapse: collapse; }
+    .meta td { padding: 1.2mm 1mm; vertical-align: top; }
+    .meta .label { width: 44mm; font-weight: bold; color: #000; }
+    .amount-banner { margin: 3.5mm 0 4.5mm; padding: 2.5mm 4mm; border-top: 1pt dashed #000; border-bottom: 1pt dashed #000; text-align: center; break-inside: avoid; }
+    .amount-banner .words { font-style: italic; font-size: 9.5pt; margin-top: 1mm; }
+    .body { line-height: 1.5; white-space: normal; }
     .body p { margin: 0 0 3mm; }
-    .payer-share-note { margin: 3mm 0; padding: 2mm 3mm; background: #f4f6f8; border-left: 2.5pt solid #2f4f6f; font-size: 9.5pt; }
-    .block { margin: 4.5mm 0; }
-    .block h3 { margin: 0 0 2mm; font-size: 10.5pt; border-bottom: 0.5pt solid #888; padding-bottom: 1mm; }
+    .payer-share-note, .summary-note { margin: 3mm 0; padding: 2mm 3mm; background: #f5f5f5; border-left: 2.5pt solid #000; font-size: 9.5pt; break-inside: avoid; }
+    .block { margin: 4mm 0; break-inside: avoid; }
+    .block h3 { margin: 0 0 2mm; font-size: 10pt; border-bottom: 0.8pt solid #000; padding-bottom: 1mm; }
     table.utilities, table.summary-grid { width: 100%; border-collapse: collapse; margin-top: 2mm; font-size: 9.5pt; }
-    table.utilities th, table.utilities td, table.summary-grid td { border: 0.6pt solid #666; padding: 1.5mm 2mm; }
+    table.utilities th, table.utilities td, table.summary-grid td { border: 0.6pt solid #333; padding: 1.5mm 2mm; }
+    table.rent-allocations tr, table.payment-targets tr { break-inside: avoid; }
     table.utilities th { background: #efefef; text-align: left; }
     table.utilities th.numeric, table.utilities td.numeric, table.summary-grid td.numeric { text-align: right; }
     table.summary-grid td.label { font-weight: 600; width: 65%; }
     .payable { font-weight: bold; }
-    .amount-box { margin: 6mm 0; border: 1pt solid #333; padding: 3.5mm 4mm; display: flex; justify-content: space-between; align-items: center; }
-    .amount { font-size: 13.5pt; font-weight: bold; }
-    .signatures { margin-top: 14mm; display: flex; justify-content: space-between; gap: 12mm; }
-    .sig-box { width: 45%; text-align: center; border-top: 0.6pt solid #444; padding-top: 2mm; }
+    .amount-box { margin: 5mm 0; border: 1.2pt solid #000; padding: 3mm 4mm; display: flex; justify-content: space-between; align-items: center; break-inside: avoid; }
+    .amount { font-size: 13pt; font-weight: bold; }
+    .signatures { margin-top: 12mm; display: flex; justify-content: space-between; gap: 12mm; break-inside: avoid; }
+    .sig-box { width: 45%; text-align: center; border-top: 0.8pt solid #000; padding-top: 2mm; }
     .sig-title { font-weight: bold; font-size: 9.5pt; }
     .sig-name { margin-top: 10mm; font-size: 9.5pt; }
     {% if custom_css %}{{ custom_css | safe }}{% endif %}
@@ -60,6 +61,7 @@
 
     {% if template_body %}
       <section class="body">{{ template_body }}</section>
+      {% if append_rent_breakdown %}{{ rent_breakdown_table }}{% endif %}
     {% else %}
       <section class="body">
         {% if has_rent %}
@@ -80,16 +82,18 @@
           </p>
         {% endif %}
         {{ payer_share_block }}
+        {{ payment_targets_table }}
         {{ rent_breakdown_table }}
         {{ utilities_bills_table }}
+        {{ surplus_credit_block }}
         {{ oil_settlement_table }}
         {{ oil_tank_balance_table }}
       </section>
     {% endif %}
 
     <div class="amount-box">
-      <span>{{ labels.payable_amount }}:</span>
-      <span class="amount">{{ total_payable_amount }}</span>
+      <span>{{ labels.payment_amount_received if has_payment_targets else labels.payable_amount }}:</span>
+      <span class="amount">{{ payment_amount_received if has_payment_targets else total_payable_amount }}</span>
     </div>
 
     {% if not template_body %}

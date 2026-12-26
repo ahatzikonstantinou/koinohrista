@@ -18,7 +18,7 @@ from app.domain.iam import IamUserRecord
 from app.iam.crypto import CryptoError, FieldCryptoService, get_field_crypto_service, mask_iban
 from app.iam.interfaces import ActorContext, SiloAccessDeniedError
 from app.iam.policy_engine import SiloPolicyEngine
-from app.presenters._dashboard_kpis import build_oil_summary_card
+from app.presenters._dashboard_kpis import build_oil_summary_card, build_reserve_fund_summary
 from app.presenters._dashboard_models import OilSummaryCard
 from app.presenters._helpers import (
     BuildingSiloScope,
@@ -45,7 +45,9 @@ __all__ = [
     "BuildingOilDataViewModel",
     "BuildingOilPurchaseItem",
     "BuildingPresenter",
+    "BuildingReserveFundSummary",
     "BuildingShareItem",
+    "BuildingSubmeterParticipantItem",
 ]
 
 
@@ -62,30 +64,39 @@ class BuildingApartmentOption(BaseModel):
 
 
 class BuildingShareItem(BaseModel):
-    """Single apartment share inside an allocation profile."""
+    """Single apartment share inside a non-submeter allocation profile."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     apartment_uuid: str
     apartment_name: str | None = None
     share_value: Decimal
-    previous_reading: Decimal | None = None
-    current_reading: Decimal | None = None
-    rollover_max: Decimal | None = None
+
+
+class BuildingSubmeterParticipantItem(BaseModel):
+    """Single participating apartment inside a ``submeter`` allocation profile."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    apartment_uuid: str
+    apartment_name: str | None = None
+    is_active: bool = True
 
 
 class BuildingAllocationProfileItem(BaseModel):
-    """Allocation profile with Silo-scoped apartment shares."""
+    """Allocation profile with Silo-scoped apartment shares or submeter participants."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     public_uuid: str
     name: str
     allocation_method: str
+    default_collection_mode: str = "common_charges"
     closed_unit_owner_pct: Decimal
     is_default: bool
     total_shares: Decimal = _ZERO
     shares: tuple[BuildingShareItem, ...] = ()
+    participants: tuple[BuildingSubmeterParticipantItem, ...] = ()
 
 
 class BuildingOilPurchaseItem(BaseModel):
@@ -128,6 +139,24 @@ class BuildingOilDataViewModel(BaseModel):
     balances: tuple[BuildingOilBalanceItem, ...] = ()
 
 
+class BuildingReserveFundSummary(BaseModel):
+    """Live building reserve-fund balance computed via ``calculate_reserve_fund_balance``."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    currency: str = "EUR"
+    initial_reserve_fund: Decimal = _ZERO
+    total_contributions: Decimal = _ZERO
+    total_withdrawals: Decimal = _ZERO
+    closing_balance: Decimal = _ZERO
+    owner_portion_balance: Decimal = _ZERO
+    tenant_portion_balance: Decimal = _ZERO
+    building_portion_balance: Decimal = _ZERO
+    target_minimum_balance: Decimal | None = None
+    replenishment_needed: Decimal = _ZERO
+    entries_processed: int = 0
+
+
 class BuildingDetailViewModel(BaseModel):
     """Unified Building ViewModel supporting both active buildings and empty-DB bootstrap."""
 
@@ -146,8 +175,11 @@ class BuildingDetailViewModel(BaseModel):
     address: str | None = None
     city: str | None = None
     postal_code: str | None = None
-    country_code: str = "GR"
-    base_currency: str = "EUR"
+    country_code: str | None = None
+    base_currency: str | None = None
+    subdivision: str | None = None
+    locality: str | None = None
+    time_zone: str | None = None
     billing_model: str = "monthly_actual"
     has_oil_tank: bool = False
     reserve_fund_target: Decimal | None = None
@@ -157,10 +189,11 @@ class BuildingDetailViewModel(BaseModel):
     oil_tank_height_cm: Decimal | None = None
     iban_masked: str | None = None
     has_iban: bool = False
-    supported_allocation_methods: tuple[str, ...] = ("per_mill", "per_occupant", "per_sqm", "equal", "metered")
+    supported_allocation_methods: tuple[str, ...] = ("per_mill", "per_occupant", "per_sqm", "equal", "submeter")
     apartments: tuple[BuildingApartmentOption, ...] = ()
     allocation_profiles: tuple[BuildingAllocationProfileItem, ...] = ()
     oil: BuildingOilDataViewModel | None = None
+    reserve_fund: BuildingReserveFundSummary | None = None
 
 
 class BuildingPresenter:
@@ -271,6 +304,28 @@ class BuildingPresenter:
                 balances=self._build_oil_balances(balances),
             )
 
+        reserve_entries = self._building_repo.list_reserve_fund_entries(
+            organization_id=org.id, building_id=building.id
+        )
+        rf_res = build_reserve_fund_summary(
+            building=building,
+            entries=reserve_entries,
+            as_of_date=now.date(),
+        )
+        reserve_fund = BuildingReserveFundSummary(
+            currency=effective_config.base_currency,
+            initial_reserve_fund=rf_res.initial_reserve_fund,
+            total_contributions=rf_res.total_contributions,
+            total_withdrawals=rf_res.total_withdrawals,
+            closing_balance=rf_res.closing_balance,
+            owner_portion_balance=rf_res.owner_portion_balance,
+            tenant_portion_balance=rf_res.tenant_portion_balance,
+            building_portion_balance=rf_res.building_portion_balance,
+            target_minimum_balance=rf_res.target_minimum_balance,
+            replenishment_needed=rf_res.replenishment_needed,
+            entries_processed=rf_res.entries_processed,
+        )
+
         postal_raw = building.module_overrides.get("postal_code")
         postal_code = str(postal_raw).strip() if isinstance(postal_raw, str) and postal_raw.strip() else None
         tank_capacity = self._resolve_tank_capacity(building)
@@ -289,8 +344,11 @@ class BuildingPresenter:
             address=building.address or None,
             city=building.city or None,
             postal_code=postal_code,
-            country_code=effective_config.country_code,
-            base_currency=effective_config.base_currency,
+            country_code=building.country_code,
+            base_currency=building.base_currency,
+            subdivision=building.subdivision,
+            locality=building.locality,
+            time_zone=building.time_zone,
             billing_model=effective_config.billing_model,
             has_oil_tank=has_oil_tank,
             reserve_fund_target=building.initial_reserve_fund,
@@ -303,7 +361,8 @@ class BuildingPresenter:
             apartments=apartments,
             allocation_profiles=profiles,
             oil=oil_data,
-            supported_allocation_methods=tuple(effective_config.allocation_methods),
+            reserve_fund=reserve_fund,
+            supported_allocation_methods=self._normalize_allocation_methods(effective_config.allocation_methods),
         )
 
     def _can_create_building(
@@ -377,6 +436,17 @@ class BuildingPresenter:
             for apt in visible_apartments
         )
 
+    @staticmethod
+    def _normalize_allocation_methods(methods: tuple[str, ...] | list[str]) -> tuple[str, ...]:
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for raw in methods:
+            method = "submeter" if raw == "metered" else raw
+            if method and method not in seen:
+                seen.add(method)
+                normalized.append(method)
+        return tuple(normalized)
+
     def _build_allocation_profiles(
         self,
         *,
@@ -390,6 +460,35 @@ class BuildingPresenter:
         )
         items: list[BuildingAllocationProfileItem] = []
         for prof in profiles:
+            method = "submeter" if prof.allocation_method == "metered" else prof.allocation_method
+            if method == "submeter":
+                participant_items: list[BuildingSubmeterParticipantItem] = []
+                for p in prof.participants:
+                    apt = apt_by_id.get(p.apartment_id)
+                    if apt is None:
+                        continue
+                    participant_items.append(
+                        BuildingSubmeterParticipantItem(
+                            apartment_uuid=apt.public_uuid,
+                            apartment_name=apt.name,
+                            is_active=p.is_active,
+                        )
+                    )
+                items.append(
+                    BuildingAllocationProfileItem(
+                        public_uuid=prof.public_uuid,
+                        name=prof.name,
+                        allocation_method="submeter",
+                        default_collection_mode=prof.default_collection_mode,
+                        closed_unit_owner_pct=_ZERO,
+                        is_default=prof.is_default,
+                        total_shares=_ZERO,
+                        shares=(),
+                        participants=tuple(participant_items),
+                    )
+                )
+                continue
+
             share_items: list[BuildingShareItem] = []
             for s in prof.shares:
                 apt = apt_by_id.get(s.apartment_id)
@@ -400,21 +499,20 @@ class BuildingPresenter:
                         apartment_uuid=apt.public_uuid,
                         apartment_name=apt.name,
                         share_value=s.share_value,
-                        previous_reading=s.previous_reading,
-                        current_reading=s.current_reading,
-                        rollover_max=s.rollover_max,
                     )
                 )
-            total_shares = sum((s.share_value for s in prof.shares), _ZERO)
+            total_shares = sum((s.share_value for s in share_items), _ZERO)
             items.append(
                 BuildingAllocationProfileItem(
                     public_uuid=prof.public_uuid,
                     name=prof.name,
-                    allocation_method=prof.allocation_method,
+                    allocation_method=method,
+                    default_collection_mode=prof.default_collection_mode,
                     closed_unit_owner_pct=prof.closed_unit_owner_pct,
                     is_default=prof.is_default,
                     total_shares=total_shares,
                     shares=tuple(share_items),
+                    participants=(),
                 )
             )
         return tuple(items)

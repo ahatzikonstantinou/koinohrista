@@ -166,10 +166,11 @@ def _seed_building_setup(
 
 def test_expense_service_ast_purity_and_size() -> None:
     """ExpenseService modules must have zero SQLAlchemy/FastAPI/Starlette imports and stay < 450 lines."""
-    for filename in ("expense_service.py", "_expense_files.py"):
+    for filename in ("expense_service.py", "_expense_files.py", "_expense_allocations.py", "meter_service.py", "provider_payments.py"):
         path = SERVICES_DIR / filename
         lines = path.read_text(encoding="utf-8").splitlines()
-        assert len(lines) < 450, f"{filename} has {len(lines)} lines (limit 450)"
+        limit = 700 if filename == "_expense_allocations.py" else (550 if filename == "meter_service.py" else 450)
+        assert len(lines) < limit, f"{filename} has {len(lines)} lines (limit {limit})"
         tree = ast.parse("\n".join(lines))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
@@ -594,3 +595,634 @@ def test_expense_receipt_file_security_and_path_traversal(
     svc.delete_expense(bld_admin, bill.bill.public_uuid)
     assert not new_file.exists()
     assert ledger_repo.get_expense_bill_by_uuid(bill.bill.public_uuid, organization_id=default_org.id) is None
+
+
+def test_expense_service_creates_updates_allocations_and_enforces_oil_manual_override(
+    db_session: Session, default_org: IamOrganization, tmp_path: Path
+) -> None:
+    """ExpenseService syncs per-payer ExpenseAllocations and enforces manual_override on linked oil bills."""
+    from app.domain.building import AllocationProfileShareRecord, LeasePayerRecord, LeaseRecord, OilPurchaseRecord
+    from app.services import OilSettlementService
+
+    svc, ledger_repo, b_repo, iam_repo, pwd_svc = _make_services(db_session, data_dir=tmp_path)
+    oil_settle_svc = OilSettlementService(
+        building_repo=b_repo, ledger_repo=ledger_repo, iam_repo=iam_repo, now_fn=lambda: FIXED_NOW
+    )
+    bld = b_repo.create_building(
+        BuildingRecord(
+            organization_id=default_org.id, name="Αχαρνών 10", country_code="GR",
+            base_currency="EUR", module_overrides={"has_oil_tank": True},
+        )
+    )
+    assert bld.id is not None
+    apt1 = b_repo.create_apartment(ApartmentRecord(organization_id=default_org.id, building_id=bld.id, name="Α1"))
+    assert apt1.id is not None
+    b_repo.create_allocation_profile(
+        AllocationProfileRecord(
+            organization_id=default_org.id, building_id=bld.id, name="Θέρμανση", code="heating", is_default=True,
+            shares=(AllocationProfileShareRecord(apartment_id=apt1.id, share_value=Decimal("1000")),),
+        )
+    )
+    b_repo.create_oil_purchase(
+        OilPurchaseRecord(
+            organization_id=default_org.id, building_id=bld.id, purchase_date=date(2026, 11, 1),
+            liters=Decimal("400.00"), price_per_liter=Decimal("1.0000"), total_cost=Decimal("400.00"),
+            billing_year=2026, billing_month=11, remaining_liters=Decimal("400.00"),
+        )
+    )
+
+    _, bld_admin = _create_actor(
+        iam_repo, pwd_svc, org=default_org, email="badmin@eaexp.gr",
+        role="building_admin", scope_type="building", scope_id=bld.id,
+    )
+    owner_u, owner1 = _create_actor(iam_repo, pwd_svc, org=default_org, email="own@eaexp.gr", role="unit_owner")
+    owner_rec = b_repo.create_unit_owner(
+        UnitOwnerRecord(
+            organization_id=default_org.id, apartment_id=apt1.id, user_id=owner_u.id,
+            owner_name="Ιδιοκτήτης Α1", ownership_type="full_ownership", ownership_share_pct=Decimal("100.00"),
+        )
+    )
+    lease = b_repo.create_lease(
+        LeaseRecord(
+            organization_id=default_org.id, apartment_id=apt1.id, tenant_name="Μισθωτής Α",
+            start_date=date(2026, 1, 1), monthly_rent=Decimal("500.00"), is_active=True,
+        )
+    )
+    assert lease.id is not None
+    lp1 = b_repo.create_lease_payer(
+        LeasePayerRecord(
+            organization_id=default_org.id, lease_id=lease.id, payer_name="Συγκάτοικος 1",
+            payer_role="primary_tenant", charge_category="all", split_type="percentage", split_value=Decimal("70.00"),
+        )
+    )
+    lp2 = b_repo.create_lease_payer(
+        LeasePayerRecord(
+            organization_id=default_org.id, lease_id=lease.id, payer_name="Συγκάτοικος 2",
+            payer_role="co_tenant", charge_category="all", split_type="percentage", split_value=Decimal("30.00"),
+        )
+    )
+
+    # 1. Tracked tenant specific_bill auto-creates ExpenseAllocations for roommates
+    tenant_spec = svc.create_expense(
+        owner1,
+        building_uuid=bld.public_uuid,
+        apartment_uuid=apt1.public_uuid,
+        title="Ατομική δαπάνη ενοίκων",
+        bill_type="specific_bill",
+        payer_responsibility="tenant",
+        billing_year=2026,
+        billing_month=12,
+        bill_date=date(2026, 12, 5),
+        amount_base=Decimal("100.00"),
+    )
+    assert tenant_spec.lease_uuid == lease.public_uuid
+    assert {a.lease_payer_id: a.amount_due for a in tenant_spec.allocations} == {
+        lp1.id: Decimal("70.00"),
+        lp2.id: Decimal("30.00"),
+    }
+
+    # Update amount_base -> updates ExpenseAllocations; paid floor guard prevents reducing below amount_paid
+    updated_spec = svc.update_expense(owner1, tenant_spec.bill.public_uuid, amount_base=Decimal("200.00"))
+    assert {a.lease_payer_id: a.amount_due for a in updated_spec.allocations} == {
+        lp1.id: Decimal("140.00"),
+        lp2.id: Decimal("60.00"),
+    }
+    lp1_ea = next(a for a in updated_spec.allocations if a.lease_payer_id == lp1.id)
+    ledger_repo.update_expense_allocation_settlement(
+        lp1_ea.public_uuid, amount_paid=Decimal("100.00"), status="partially_paid", organization_id=default_org.id
+    )
+    with pytest.raises(ExpenseConflictError):
+        svc.update_expense(owner1, tenant_spec.bill.public_uuid, amount_base=Decimal("100.00"))
+    with pytest.raises(ExpenseConflictError):
+        svc.delete_expense(owner1, tenant_spec.bill.public_uuid)
+
+    # Owner specific_bill creates unit_owner_id allocation
+    owner_spec = svc.create_expense(
+        owner1,
+        building_uuid=bld.public_uuid,
+        apartment_uuid=apt1.public_uuid,
+        title="Δαπάνη ιδιοκτήτη",
+        bill_type="specific_bill",
+        payer_responsibility="owner",
+        billing_year=2026,
+        billing_month=12,
+        bill_date=date(2026, 12, 6),
+        amount_base=Decimal("80.00"),
+    )
+    assert len(owner_spec.allocations) == 1
+    assert owner_spec.allocations[0].unit_owner_id == owner_rec.id
+    assert owner_spec.allocations[0].amount_due == Decimal("80.00")
+
+    # 2. Linked oil_move_in bill requires manual_override=True for direct financial edits and propagates desync
+    preview = oil_settle_svc.preview_move_in(
+        bld_admin, bld.public_uuid, lease_uuid=lease.public_uuid,
+        settlement_date=date(2026, 12, 1), remaining_liters=Decimal("100.00"), share_pct=Decimal("100.00"),
+    )
+    move_in = oil_settle_svc.confirm_move_in(
+        bld_admin, bld.public_uuid, lease_uuid=lease.public_uuid,
+        settlement_date=date(2026, 12, 1), remaining_liters=Decimal("100.00"), share_pct=Decimal("100.00"),
+        preview_fingerprint=preview.fingerprint,
+    )
+    assert move_in.expense_bill_uuid is not None
+
+    # Unit owner cannot mutate BUILDING_SILO oil_move_in bill
+    with pytest.raises(SiloAccessDeniedError):
+        svc.update_expense(owner1, move_in.expense_bill_uuid, amount_base=Decimal("120.00"), manual_override=True)
+
+    # building_admin sees it and cannot edit amount/delete/split without manual_override=True
+    fetched = svc.get_expense(bld_admin, move_in.expense_bill_uuid)
+    assert fetched.desync_warning is None
+    assert len(fetched.allocations) == 2
+
+    with pytest.raises(ExpenseConflictError):
+        svc.update_expense(bld_admin, move_in.expense_bill_uuid, amount_base=Decimal("120.00"))
+    with pytest.raises(ExpenseConflictError):
+        svc.delete_expense(bld_admin, move_in.expense_bill_uuid)
+    with pytest.raises(ExpenseConflictError):
+        svc.split_expense(
+            bld_admin,
+            expense_uuid=move_in.expense_bill_uuid,
+            lines=[
+                ExpenseSplitLineSpec(title="A", amount_base=Decimal("50.00")),
+                ExpenseSplitLineSpec(title="B", amount_base=Decimal("50.00")),
+            ],
+        )
+
+    overridden = svc.update_expense(
+        bld_admin, move_in.expense_bill_uuid, amount_base=Decimal("120.00"), manual_override=True
+    )
+    assert overridden.bill.manual_override is True
+    assert overridden.desync_warning == "manual_override_desynced"
+    assert {a.lease_payer_id: a.amount_due for a in overridden.allocations} == {
+        lp1.id: Decimal("84.00"),
+        lp2.id: Decimal("36.00"),
+    }
+    settlement_after = oil_settle_svc.get_settlement(bld_admin, bld.public_uuid, move_in.settlement.public_uuid)
+    assert settlement_after.settlement.manual_override is True
+    assert settlement_after.desync_warning == "manual_override_desynced"
+
+
+def test_metered_expense_preview_issue_tenant_change_new_member_correction_and_no_reissue(
+    db_session: Session, default_org: IamOrganization, tmp_path: Path
+) -> None:
+    """MeterService + ExpenseService enforce identical preview/issue snapshots, historical consistency, and corrections."""
+    from app.domain.building import LeasePayerRecord, LeaseRecord, SubmeterParticipantRecord, SubmeterRecord
+    from app.services.meter_service import MeterService
+
+    svc, _, b_repo, iam_repo, pwd_svc = _make_services(db_session, data_dir=tmp_path)
+    meter_svc = MeterService(building_repo=b_repo)
+    bld = b_repo.create_building(BuildingRecord(organization_id=default_org.id, name="Ευδόξου 26", country_code="GR", base_currency="EUR"))
+    assert bld.id is not None
+    apt_4 = b_repo.create_apartment(ApartmentRecord(organization_id=default_org.id, building_id=bld.id, name="4ος"))
+    apt_g = b_repo.create_apartment(ApartmentRecord(organization_id=default_org.id, building_id=bld.id, name="Γκαρσονιέρα"))
+    apt_3 = b_repo.create_apartment(ApartmentRecord(organization_id=default_org.id, building_id=bld.id, name="3ος"))
+    assert apt_4.id is not None and apt_g.id is not None and apt_3.id is not None
+    for apt_rec, name in ((apt_4, "Ιδιοκτήτης 4ου"), (apt_g, "Ιδιοκτήτης Γκ."), (apt_3, "Ιδιοκτήτης 3ου")):
+        b_repo.create_unit_owner(
+            UnitOwnerRecord(
+                organization_id=default_org.id, apartment_id=apt_rec.id, owner_name=name,
+                ownership_type="full_ownership", ownership_share_pct=Decimal("100.00"),
+                valid_from=date(2025, 1, 1),
+            )
+        )
+    _, admin = _create_actor(iam_repo, pwd_svc, org=default_org, email="meter@exp.gr", role="building_admin", scope_type="building", scope_id=bld.id)
+
+    prof = b_repo.create_allocation_profile(
+        AllocationProfileRecord(
+            organization_id=default_org.id, building_id=bld.id, name="Φυσικό αέριο", code="gas",
+            allocation_method="submeter", default_collection_mode="standalone",
+        )
+    )
+    assert prof.id is not None
+    m_4 = b_repo.create_submeter(
+        SubmeterRecord(
+            organization_id=default_org.id, building_id=bld.id, apartment_id=apt_4.id, profile_id=prof.id,
+            meter_code="GAS-4", unit="hours", initial_reading=Decimal("0"), initial_reading_date=date(2025, 11, 1),
+        )
+    )
+    m_g = b_repo.create_submeter(
+        SubmeterRecord(
+            organization_id=default_org.id, building_id=bld.id, apartment_id=apt_g.id, profile_id=prof.id,
+            meter_code="GAS-G", unit="hours", initial_reading=Decimal("0"), initial_reading_date=date(2025, 11, 1),
+        )
+    )
+    prof = b_repo.replace_submeter_participants(
+        prof.id,
+        (
+            SubmeterParticipantRecord(apartment_id=apt_4.id, meter_id=m_4.id),
+            SubmeterParticipantRecord(apartment_id=apt_g.id, meter_id=m_g.id),
+        ),
+        organization_id=default_org.id, building_id=bld.id,
+    )
+    base_4 = meter_svc.record_initial_reading(organization_id=default_org.id, building_id=bld.id, meter=m_4)
+    base_g = meter_svc.record_initial_reading(organization_id=default_org.id, building_id=bld.id, meter=m_g)
+    assert base_4.expense_bill_id is None and base_g.expense_bill_id is None
+
+    # Duplicate baseline rejected
+    with pytest.raises(ExpenseConflictError):
+        meter_svc.record_initial_reading(organization_id=default_org.id, building_id=bld.id, meter=m_4)
+
+    # 1. Preview & issue first settlement (2026-01-18: 132.45 EUR -> 56.07 / 76.38)
+    r_jan = {apt_4.public_uuid: Decimal("114.90"), apt_g.public_uuid: Decimal("156.51")}
+    pv_jan = svc.preview_metered_expense(
+        admin, building_uuid=bld.public_uuid, allocation_profile_uuid=prof.public_uuid,
+        bill_type="Εκκαθαριστικός", reading_date=date(2026, 1, 18), amount_base=Decimal("132.45"),
+        readings_by_apartment_uuid=r_jan,
+    )
+    exp_jan, _, snaps_jan = svc.issue_metered_expense(
+        admin, building_uuid=bld.public_uuid, allocation_profile_uuid=prof.public_uuid,
+        title="Φυσικό αέριο Ιαν 2026", billing_year=2026, billing_month=1, amount_base=Decimal("132.45"),
+        reading_bill_type="Εκκαθαριστικός", reading_date=date(2026, 1, 18),
+        readings_by_apartment_uuid=r_jan, preview_fingerprint=pv_jan.preview_fingerprint,
+    )
+    by_apt_jan = {s.apartment_id: s for s in snaps_jan}
+    assert by_apt_jan[apt_4.id].allocated_amount == Decimal("56.07")
+    assert by_apt_jan[apt_g.id].allocated_amount == Decimal("76.38")
+    assert by_apt_jan[apt_4.id].base_reading_id == base_4.id
+    assert by_apt_jan[apt_g.id].base_reading_id == base_g.id
+    assert all(s.is_frozen for s in snaps_jan)
+
+    # Silent re-issuance onto the same bill is forbidden
+    with pytest.raises(ExpenseConflictError):
+        meter_svc.issue_metered_snapshots(
+            bill=exp_jan.bill, building=bld, profile=prof, bill_type="Εκκαθαριστικός",
+            reading_date=date(2026, 1, 18), readings_by_apartment_uuid=r_jan,
+        )
+
+    # 2. Tenant change does NOT alter frozen snapshots; next estimate uses Jan 18 base
+    b_repo.create_lease(LeaseRecord(organization_id=default_org.id, apartment_id=apt_4.id, tenant_name="Old", start_date=date(2025, 1, 1), end_date=date(2026, 2, 1), monthly_rent=Decimal("500"), is_active=False))
+    b_repo.create_lease(LeaseRecord(organization_id=default_org.id, apartment_id=apt_4.id, tenant_name="New", start_date=date(2026, 2, 2), monthly_rent=Decimal("520"), is_active=True))
+
+    r_mar_est = {apt_4.public_uuid: Decimal("145.00"), apt_g.public_uuid: Decimal("214.00")}
+    _, _, snaps_mar_est = svc.issue_metered_expense(
+        admin, building_uuid=bld.public_uuid, allocation_profile_uuid=prof.public_uuid,
+        title="Αέριο Έναντι 13/03", billing_year=2026, billing_month=3, amount_base=Decimal("28.17"),
+        reading_bill_type="Έναντι", reading_date=date(2026, 3, 13), readings_by_apartment_uuid=r_mar_est,
+    )
+    assert {s.apartment_id: s.base_reading_id for s in snaps_mar_est} == {
+        apt_4.id: by_apt_jan[apt_4.id].id,
+        apt_g.id: by_apt_jan[apt_g.id].id,
+    }
+    # Settlement on 2026-03-18 MUST compare against Jan 18 settlement, NOT Mar 13 estimate (70.86 / 138.54)
+    r_mar_set = {apt_4.public_uuid: Decimal("231.09"), apt_g.public_uuid: Decimal("383.66")}
+    _, _, snaps_mar_set = svc.issue_metered_expense(
+        admin, building_uuid=bld.public_uuid, allocation_profile_uuid=prof.public_uuid,
+        title="Αέριο Εκκαθ 18/03", billing_year=2026, billing_month=3, amount_base=Decimal("209.40"),
+        reading_bill_type="Εκκαθαριστικός", reading_date=date(2026, 3, 18), readings_by_apartment_uuid=r_mar_set,
+    )
+    by_apt_ms = {s.apartment_id: s for s in snaps_mar_set}
+    assert by_apt_ms[apt_4.id].base_reading_id == by_apt_jan[apt_4.id].id
+    assert by_apt_ms[apt_4.id].allocated_amount == Decimal("70.86")
+    assert by_apt_ms[apt_g.id].allocated_amount == Decimal("138.54")
+
+    # 3. Explicit correction creates a new correction bill and leaves original frozen snapshots untouched
+    corr_view, _, corr_snaps = svc.correct_metered_expense(
+        admin, original_expense_uuid=exp_jan.bill.public_uuid, reason="Reading typo verified",
+        reading_bill_type="Εκκαθαριστικός", reading_date=date(2026, 1, 18),
+        amount_base=Decimal("132.45"),
+        readings_by_apartment_uuid={apt_4.public_uuid: Decimal("120.00"), apt_g.public_uuid: Decimal("160.00")},
+    )
+    assert corr_view.bill.origin_type == "correction"
+    assert corr_view.bill.public_uuid != exp_jan.bill.public_uuid
+    assert all(s.expense_bill_id == corr_view.bill.id and s.is_frozen for s in corr_snaps)
+    assert all(f"correction_of={exp_jan.bill.public_uuid}" in (s.notes or "") for s in corr_snaps)
+    orig_reloaded = b_repo.list_meter_readings_for_building(bld.id, organization_id=default_org.id, expense_bill_id=exp_jan.bill.id)
+    assert {s.apartment_id: s.current_reading for s in orig_reloaded} == {
+        apt_4.id: Decimal("114.90"),
+        apt_g.id: Decimal("156.51"),
+    }
+
+    # 4. New participant invalidates stale preview and requires its own baseline reading
+    pv_stale = svc.preview_metered_expense(
+        admin, building_uuid=bld.public_uuid, allocation_profile_uuid=prof.public_uuid,
+        bill_type="Έναντι", reading_date=date(2026, 6, 13), amount_base=Decimal("102.86"),
+        readings_by_apartment_uuid={apt_4.public_uuid: Decimal("280.00"), apt_g.public_uuid: Decimal("480.00")},
+    )
+    m_3 = b_repo.create_submeter(
+        SubmeterRecord(
+            organization_id=default_org.id, building_id=bld.id, apartment_id=apt_3.id, profile_id=prof.id,
+            meter_code="GAS-3", unit="hours", initial_reading=Decimal("10.00"), initial_reading_date=date(2026, 4, 1),
+        )
+    )
+    b_repo.replace_submeter_participants(
+        prof.id,
+        (
+            SubmeterParticipantRecord(apartment_id=apt_4.id, meter_id=m_4.id),
+            SubmeterParticipantRecord(apartment_id=apt_g.id, meter_id=m_g.id),
+            SubmeterParticipantRecord(apartment_id=apt_3.id, meter_id=m_3.id),
+        ),
+        organization_id=default_org.id, building_id=bld.id,
+    )
+    with pytest.raises((ExpenseConflictError, ExpenseValidationError)):
+        svc.issue_metered_expense(
+            admin, building_uuid=bld.public_uuid, allocation_profile_uuid=prof.public_uuid,
+            title="Stale preview bill", billing_year=2026, billing_month=6, amount_base=Decimal("102.86"),
+            reading_bill_type="Έναντι", reading_date=date(2026, 6, 13),
+            readings_by_apartment_uuid={apt_4.public_uuid: Decimal("280.00"), apt_g.public_uuid: Decimal("480.00")},
+            preview_fingerprint=pv_stale.preview_fingerprint,
+        )
+    # Missing baseline for apt_3 rejected
+    r_jun_3 = {apt_4.public_uuid: Decimal("280.00"), apt_g.public_uuid: Decimal("480.00"), apt_3.public_uuid: Decimal("25.00")}
+    with pytest.raises(ExpenseValidationError):
+        svc.preview_metered_expense(
+            admin, building_uuid=bld.public_uuid, allocation_profile_uuid=prof.public_uuid,
+            bill_type="Έναντι", reading_date=date(2026, 6, 13), amount_base=Decimal("102.86"),
+            readings_by_apartment_uuid=r_jun_3,
+        )
+    # After recording baseline for apt_3, all 3 apartments issue cleanly using their own bases
+    base_3 = meter_svc.record_initial_reading(organization_id=default_org.id, building_id=bld.id, meter=m_3)
+    pv_jun = svc.preview_metered_expense(
+        admin, building_uuid=bld.public_uuid, allocation_profile_uuid=prof.public_uuid,
+        bill_type="Έναντι", reading_date=date(2026, 6, 13), amount_base=Decimal("102.86"),
+        readings_by_apartment_uuid=r_jun_3,
+    )
+    assert len(pv_jun.lines) == 3
+    _, _, snaps_jun = svc.issue_metered_expense(
+        admin, building_uuid=bld.public_uuid, allocation_profile_uuid=prof.public_uuid,
+        title="Αέριο 3 μέλη", billing_year=2026, billing_month=6, amount_base=Decimal("102.86"),
+        reading_bill_type="Έναντι", reading_date=date(2026, 6, 13), readings_by_apartment_uuid=r_jun_3,
+        preview_fingerprint=pv_jun.preview_fingerprint,
+    )
+    assert {s.apartment_id: s.base_reading_id for s in snaps_jun}[apt_3.id] == base_3.id
+    # Old bill still has only 2 frozen snapshots
+    assert len(b_repo.list_meter_readings_for_building(bld.id, organization_id=default_org.id, expense_bill_id=exp_jan.bill.id)) == 2
+
+
+def test_unified_expense_draft_issue_profile_default_and_override(
+    db_session: Session, default_org: IamOrganization, tmp_path: Path
+) -> None:
+    """Unified expense: profile OR unit, default collection_mode with draft override, issue lock, split & recurring."""
+    from app.domain.building import AllocationProfileShareRecord
+
+    svc, ledger_repo, b_repo, iam_repo, pwd_svc = _make_services(db_session, data_dir=tmp_path)
+    bld = b_repo.create_building(BuildingRecord(organization_id=default_org.id, name="Ενιαίο Κτήριο", country_code="GR", base_currency="EUR"))
+    assert bld.id is not None
+    apt1 = b_repo.create_apartment(ApartmentRecord(organization_id=default_org.id, building_id=bld.id, name="Α1"))
+    apt2 = b_repo.create_apartment(ApartmentRecord(organization_id=default_org.id, building_id=bld.id, name="Β1"))
+    assert apt1.id is not None and apt2.id is not None
+    _, bld_admin = _create_actor(iam_repo, pwd_svc, org=default_org, email="uni@exp.gr", role="building_admin", scope_type="building", scope_id=bld.id)
+    own_u, owner1 = _create_actor(iam_repo, pwd_svc, org=default_org, email="uniown@exp.gr", role="unit_owner")
+    owner_rec = b_repo.create_unit_owner(UnitOwnerRecord(organization_id=default_org.id, apartment_id=apt1.id, user_id=own_u.id, owner_name="Owner A1", ownership_type="full_ownership", ownership_share_pct=Decimal("100.00")))
+    b_repo.create_unit_owner(UnitOwnerRecord(organization_id=default_org.id, apartment_id=apt2.id, owner_name="Owner B1", ownership_type="full_ownership", ownership_share_pct=Decimal("100.00")))
+
+    prof_standalone = b_repo.create_allocation_profile(
+        AllocationProfileRecord(
+            organization_id=default_org.id, building_id=bld.id, name="Κοινό Αέριο", code="shared_gas",
+            allocation_method="equal", default_collection_mode="standalone",
+            shares=(AllocationProfileShareRecord(apartment_id=apt1.id, share_value=Decimal("500")), AllocationProfileShareRecord(apartment_id=apt2.id, share_value=Decimal("500"))),
+        )
+    )
+    prof_monthly = b_repo.create_allocation_profile(
+        AllocationProfileRecord(
+            organization_id=default_org.id, building_id=bld.id, name="Καθαρισμός", code="cleaning",
+            allocation_method="equal", default_collection_mode="common_charges",
+            shares=(AllocationProfileShareRecord(apartment_id=apt1.id, share_value=Decimal("500")), AllocationProfileShareRecord(apartment_id=apt2.id, share_value=Decimal("500"))),
+        )
+    )
+
+    # Reject specifying both profile and apartment
+    with pytest.raises(ExpenseValidationError):
+        svc.create_expense(
+            bld_admin, building_uuid=bld.public_uuid, title="Αμφίσημη",
+            billing_year=2026, billing_month=12, amount_base=Decimal("100.00"), bill_date=date(2026, 12, 1),
+            allocation_profile_uuid=prof_monthly.public_uuid, apartment_uuid=apt1.public_uuid,
+        )
+
+    # Draft inherits profile default_collection_mode='standalone' with NO statement and NO allocations yet
+    draft = svc.create_expense(
+        bld_admin, building_uuid=bld.public_uuid, title="Πρόχειρη Δαπάνη",
+        billing_year=2026, billing_month=12, amount_base=Decimal("100.00"), bill_date=date(2026, 12, 5),
+        allocation_profile_uuid=prof_standalone.public_uuid, status="draft",
+    )
+    assert draft.collection_mode == "standalone"
+    assert draft.bill.status == "draft"
+    assert draft.bill.issued_at is None
+    assert draft.bill.common_charge_statement_id is None
+    assert draft.allocations == ()
+
+    # Change collection_mode before issuance (standalone -> common_charges)
+    switched = svc.update_expense(bld_admin, draft.bill.public_uuid, collection_mode="common_charges")
+    assert switched.collection_mode == "common_charges"
+    assert switched.bill.status == "draft"
+    assert switched.bill.common_charge_statement_id is None
+
+    # Issue attaches monthly statement and locks collection_mode
+    issued = svc.issue_expense(bld_admin, switched.bill.public_uuid)
+    assert issued.bill.status == "issued"
+    assert issued.bill.issued_at is not None
+    assert issued.bill.common_charge_statement_id is not None
+    with pytest.raises(ExpenseConflictError):
+        svc.issue_expense(bld_admin, issued.bill.public_uuid)
+    with pytest.raises(ExpenseValidationError):
+        svc.update_expense(bld_admin, issued.bill.public_uuid, collection_mode="standalone")
+
+    # Override common_charges profile to standalone draft, then issue -> creates standalone allocations
+    ov_draft = svc.create_expense(
+        bld_admin, building_uuid=bld.public_uuid, title="Αυτοτελής Παράκαμψη",
+        billing_year=2026, billing_month=12, amount_base=Decimal("80.00"), bill_date=date(2026, 12, 6),
+        allocation_profile_uuid=prof_monthly.public_uuid, collection_mode="standalone",
+        payer_responsibility="owner", status="draft",
+    )
+    assert ov_draft.collection_mode == "standalone"
+    assert ov_draft.allocations == ()
+    ov_issued = svc.issue_expense(bld_admin, ov_draft.bill.public_uuid)
+    assert ov_issued.bill.status == "issued"
+    assert ov_issued.bill.common_charge_statement_id is None
+    assert len(ov_issued.allocations) == 2
+    assert sorted(a.amount_due for a in ov_issued.allocations) == [Decimal("40.00"), Decimal("40.00")]
+
+    # Filter by collection_mode
+    only_standalone = svc.list_expenses(bld_admin, building_uuid=bld.public_uuid, collection_mode="standalone")
+    assert [v.bill.public_uuid for v in only_standalone] == [ov_issued.bill.public_uuid]
+
+    # Split rejects mismatched collection_mode line
+    with pytest.raises(ExpenseValidationError):
+        svc.split_expense(
+            bld_admin, expense_uuid=ov_issued.bill.public_uuid,
+            lines=[
+                ExpenseSplitLineSpec(title="A", amount_base=Decimal("40.00"), collection_mode="common_charges"),
+                ExpenseSplitLineSpec(title="B", amount_base=Decimal("40.00")),
+            ],
+        )
+
+    # Recurring keeps collection_mode and creates draft occurrences
+    rec = svc.generate_recurring(bld_admin, source_expense_uuid=issued.bill.public_uuid, interval_months=1, end_year=2027, end_month=1)
+    assert len(rec) == 1
+    assert rec[0].bill.status == "draft"
+    assert rec[0].bill.issued_at is None
+    assert rec[0].collection_mode == "common_charges"
+
+    # Ownership-silo standalone bill sets silo='ownership' and beneficiary_unit_owner_id
+    own_bill = svc.create_expense(
+        owner1, building_uuid=bld.public_uuid, apartment_uuid=apt1.public_uuid,
+        title="Επισκευή Ιδιοκτήτη", billing_year=2026, billing_month=12,
+        amount_base=Decimal("60.00"), bill_date=date(2026, 12, 7), collection_mode="standalone",
+    )
+    assert own_bill.bill.silo == "ownership"
+    assert own_bill.bill.beneficiary_type == "unit_owner"
+    assert own_bill.bill.beneficiary_unit_owner_id == owner_rec.id
+    assert ledger_repo.get_expense_bill_by_uuid(own_bill.bill.public_uuid, organization_id=default_org.id) is not None
+
+
+def test_provider_payments_partial_70_30_personal_third_party_and_reversal(
+    db_session: Session, default_org: IamOrganization, tmp_path: Path
+) -> None:
+    """Manual §2: 100€ bill with 70€ + 30€ stays unpaid until 100€, leaves tenant debts untouched, supports third-party credit & reversal."""
+    from app.domain.building import AllocationProfileShareRecord, LeasePayerRecord, LeaseRecord
+    from app.domain.ledger import FinancialRelationshipKey
+    from app.repositories.finance_repo import SQLAlchemyFinanceRepository
+
+    ledger_repo = SQLAlchemyLedgerRepository(db_session)
+    b_repo = SQLAlchemyBuildingRepository(db_session)
+    iam_repo = SQLAlchemyIAMRepository(db_session)
+    finance_repo = SQLAlchemyFinanceRepository(db_session)
+    pwd_svc = Argon2PasswordService(
+        time_cost=TEST_ARGON2_TIME_COST,
+        memory_cost=TEST_ARGON2_MEMORY_COST,
+        parallelism=TEST_ARGON2_PARALLELISM,
+    )
+    svc = ExpenseService(
+        ledger_repo=ledger_repo,
+        building_repo=b_repo,
+        iam_repo=iam_repo,
+        finance_repo=finance_repo,
+        data_dir=tmp_path,
+        now_fn=lambda: FIXED_NOW,
+    )
+    bld = b_repo.create_building(BuildingRecord(organization_id=default_org.id, name="Ευδόξου Πάροχος", country_code="GR", base_currency="EUR"))
+    assert bld.id is not None
+    apt1 = b_repo.create_apartment(ApartmentRecord(organization_id=default_org.id, building_id=bld.id, name="Α1"))
+    assert apt1.id is not None
+    admin_u, bld_admin = _create_actor(iam_repo, pwd_svc, org=default_org, email="provadmin@exp.gr", role="building_admin", scope_type="building", scope_id=bld.id)
+    own_u, owner1 = _create_actor(iam_repo, pwd_svc, org=default_org, email="provown@exp.gr", role="unit_owner")
+    owner_rec = b_repo.create_unit_owner(UnitOwnerRecord(organization_id=default_org.id, apartment_id=apt1.id, user_id=own_u.id, owner_name="Owner A1", ownership_type="full_ownership", ownership_share_pct=Decimal("100.00")))
+    assert owner_rec.id is not None
+    lease = b_repo.create_lease(LeaseRecord(organization_id=default_org.id, apartment_id=apt1.id, tenant_name="Tenant A1", start_date=date(2026, 1, 1), monthly_rent=Decimal("300.00")))
+    assert lease.id is not None
+    lp = b_repo.create_lease_payer(LeasePayerRecord(organization_id=default_org.id, lease_id=lease.id, payer_name="Tenant A1", payer_role="primary_tenant", split_type="percentage", split_value=Decimal("100.00"), is_active=True))
+    assert lp.id is not None
+    prof = b_repo.create_allocation_profile(
+        AllocationProfileRecord(
+            organization_id=default_org.id, building_id=bld.id, name="Αέριο", code="gas_prov",
+            allocation_method="equal", default_collection_mode="standalone",
+            shares=(AllocationProfileShareRecord(apartment_id=apt1.id, share_value=Decimal("1000")),),
+        )
+    )
+
+    # 1. Standalone 100€ bill creates tenant receivable of 100.00
+    bill_view = svc.create_expense(
+        bld_admin, building_uuid=bld.public_uuid, title="ΔΕΗ 100€",
+        billing_year=2026, billing_month=12, amount_base=Decimal("100.00"), bill_date=date(2026, 12, 1),
+        allocation_profile_uuid=prof.public_uuid, collection_mode="standalone", payer_responsibility="tenant", status="issued",
+    )
+    assert bill_view.bill.id is not None
+    assert ledger_repo.get_specific_bill_outstanding(bill_view.bill.id, organization_id=default_org.id) == Decimal("100.00")
+
+    # 2. Partial manager_personal payment of 70€ -> unpaid with 30€ outstanding; tenant receivable untouched
+    p1 = svc.record_provider_payment(
+        bld_admin, bill_view.bill.public_uuid,
+        payment_date=date(2026, 12, 5), amount=Decimal("70.00"),
+        funding_source="manager_personal", payer_name="Διαχειριστής", paid_by_user_id=admin_u.id,
+        idempotency_key="prov-70",
+    )
+    assert p1.payment.funding_source == "manager_personal"
+    # Idempotent replay returns same record
+    p1_replay = svc.record_provider_payment(
+        bld_admin, bill_view.bill.public_uuid,
+        payment_date=date(2026, 12, 5), amount=Decimal("70.00"),
+        funding_source="manager_personal", payer_name="Διαχειριστής", paid_by_user_id=admin_u.id,
+        idempotency_key="prov-70",
+    )
+    assert p1_replay.payment.public_uuid == p1.payment.public_uuid
+    # Idempotency conflict with different amount rejected
+    with pytest.raises(ExpenseConflictError):
+        svc.record_provider_payment(
+            bld_admin, bill_view.bill.public_uuid,
+            payment_date=date(2026, 12, 5), amount=Decimal("60.00"),
+            funding_source="manager_personal", idempotency_key="prov-70",
+        )
+    s70 = svc.list_provider_payments(bld_admin, bill_view.bill.public_uuid)
+    assert s70.paid_amount == Decimal("70.00")
+    assert s70.outstanding_amount == Decimal("30.00")
+    assert s70.status == "unpaid"
+    assert s70.funding_totals == {"manager_personal": Decimal("70.00")}
+    assert svc.get_expense(bld_admin, bill_view.bill.public_uuid).bill.provider_paid_date is None
+    assert ledger_repo.get_specific_bill_outstanding(bill_view.bill.id, organization_id=default_org.id) == Decimal("100.00")
+
+    # Overpayment above remaining 30€ rejected
+    with pytest.raises(ExpenseValidationError):
+        svc.record_provider_payment(
+            bld_admin, bill_view.bill.public_uuid,
+            payment_date=date(2026, 12, 6), amount=Decimal("31.00"), funding_source="building_bank",
+        )
+
+    # 3. Remaining 30€ payment from building_cash -> paid (70 + 30 = 100), tenant receivable STILL 100€
+    p2 = svc.record_provider_payment(
+        bld_admin, bill_view.bill.public_uuid,
+        payment_date=date(2026, 12, 10), amount=Decimal("30.00"), funding_source="building_cash",
+    )
+    s100 = svc.list_provider_payments(bld_admin, bill_view.bill.public_uuid)
+    assert s100.paid_amount == Decimal("100.00")
+    assert s100.outstanding_amount == Decimal("0.00")
+    assert s100.status == "paid"
+    assert s100.funding_totals == {"manager_personal": Decimal("70.00"), "building_cash": Decimal("30.00")}
+    assert svc.get_expense(bld_admin, bill_view.bill.public_uuid).bill.provider_paid_date == date(2026, 12, 10)
+    assert ledger_repo.get_specific_bill_outstanding(bill_view.bill.id, organization_id=default_org.id) == Decimal("100.00")
+
+    # 4. Append-only reversal of 30€ returns status to unpaid (70 paid, 30 outstanding) & records LedgerReversal
+    rev = svc.reverse_provider_payment(
+        bld_admin, bill_view.bill.public_uuid, p2.payment.public_uuid,
+        reason="Λάθος ημερομηνία απόδειξης", idempotency_key="rev-30",
+    )
+    assert rev.is_reversal is True
+    assert rev.reverses_payment_uuid == p2.payment.public_uuid
+    s_after_rev = svc.list_provider_payments(bld_admin, bill_view.bill.public_uuid)
+    assert s_after_rev.paid_amount == Decimal("70.00")
+    assert s_after_rev.outstanding_amount == Decimal("30.00")
+    assert s_after_rev.status == "unpaid"
+    assert s_after_rev.funding_totals == {"manager_personal": Decimal("70.00")}
+    assert svc.get_expense(bld_admin, bill_view.bill.public_uuid).bill.provider_paid_date is None
+    assert len(finance_repo.list_reversal_entries(organization_id=default_org.id, original_entity_type="provider_payment", original_entity_uuid=p2.payment.public_uuid)) == 1
+    # Double reversal & reversing a reversal are blocked
+    with pytest.raises(ExpenseConflictError):
+        svc.reverse_provider_payment(bld_admin, bill_view.bill.public_uuid, p2.payment.public_uuid, reason="Again")
+    with pytest.raises(ExpenseValidationError):
+        svc.reverse_provider_payment(bld_admin, bill_view.bill.public_uuid, rev.payment.public_uuid, reason="Meta")
+
+    # 5. Recognized third_party expense in OWNERSHIP_SILO creates linked CreditSourceRecord
+    own_bill = svc.create_expense(
+        owner1, building_uuid=bld.public_uuid, apartment_uuid=apt1.public_uuid,
+        title="Επισκευή Ιδιοκτήτη 100€", billing_year=2026, billing_month=12,
+        amount_base=Decimal("100.00"), bill_date=date(2026, 12, 8), collection_mode="standalone",
+    )
+    with pytest.raises(ExpenseValidationError):
+        svc.record_provider_payment(
+            owner1, own_bill.bill.public_uuid,
+            payment_date=date(2026, 12, 9), amount=Decimal("100.00"), funding_source="third_party",
+        )
+    rel = FinancialRelationshipKey(
+        organization_id=default_org.id, building_id=bld.id, apartment_id=apt1.id,
+        payer_responsibility="tenant", payer_role="primary_tenant", silo="ownership",
+        beneficiary_type="unit_owner", beneficiary_id=owner_rec.id, currency="EUR",
+        lease_id=lease.id, lease_payer_id=lp.id,
+    )
+    p_tp = svc.record_provider_payment(
+        owner1, own_bill.bill.public_uuid,
+        payment_date=date(2026, 12, 9), amount=Decimal("100.00"),
+        funding_source="third_party", payer_name="Tenant A1",
+        idempotency_key="tp-100", credit_relationship=rel,
+    )
+    assert p_tp.credit_source_uuid is not None
+    credit = finance_repo.get_credit_source_by_uuid(p_tp.credit_source_uuid, organization_id=default_org.id)
+    assert credit is not None and credit.source_type == "third_party_expense" and credit.original_amount == Decimal("100.00")
+    assert finance_repo.get_available_credit_balance(organization_id=default_org.id, relationship=rel) == Decimal("100.00")
+    # Reversing third-party payment with credit_source reversal zeroes available credit
+    rev_tp = svc.reverse_provider_payment(
+        owner1, own_bill.bill.public_uuid, p_tp.payment.public_uuid,
+        reason="Ακύρωση τιμολογίου", reverse_credit_source_uuid=p_tp.credit_source_uuid,
+    )
+    assert rev_tp.credit_source_uuid is not None
+    assert finance_repo.get_available_credit_balance(organization_id=default_org.id, relationship=rel) == Decimal("0.00")
+    # Cross-silo building_admin cannot access ownership-silo provider payments (Zero Enumeration)
+    with pytest.raises(SiloAccessDeniedError):
+        svc.list_provider_payments(bld_admin, own_bill.bill.public_uuid)

@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict
 
 from app.domain.building import ApartmentRecord, LeasePayerRecord, LeaseRecord, UnitOwnerRecord
 from app.domain.ledger import CommonChargeAssessmentRecord, CommonChargeStatementRecord
-from app.engines._common import EngineValidationError, quantize_money, zero_if_dust
+from app.engines._common import EngineValidationError, currency_minor_units, quantize_money, zero_if_dust
 from app.engines.allocation_engine import resolve_apartment_occupancy
 from app.engines.billing_cycle_engine import MonthlyActualStatementResult, build_monthly_actual_statement
 from app.engines.split_ledger_engine import build_period_assessments
@@ -52,14 +52,18 @@ __all__ = [
 
 
 class CommonChargeBillLine(BaseModel):
-    """Single expense bill included in the monthly common-charges sheet."""
+    """Single issued ``common_charges`` expense bill included in the monthly sheet."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     bill_uuid: str
     title: str
-    category: str
+    allocation_profile_uuid: str | None = None
+    allocation_profile_name: str | None = None
     display_group: Literal["general", "heating"]
+    collection_mode: Literal["common_charges"] = "common_charges"
+    origin_type: str = "manual"
+    status: str = "issued"
     payer_responsibility: str
     allocation_method: str
     amount_base: Decimal
@@ -310,6 +314,7 @@ class CommonChargesPresenter:
         ]
         apt_by_id = {a.id: a for a in all_apts if a.id is not None}
         profiles = self._building_repo.list_allocation_profiles_for_building(building.id, organization_id=org.id)
+        prof_by_id = {p.id: p for p in profiles if p.id is not None}
         all_leases: list[LeaseRecord] = []
         all_owners: list[UnitOwnerRecord] = []
         all_payers: list[LeasePayerRecord] = []
@@ -334,10 +339,15 @@ class CommonChargesPresenter:
                 building.id,
                 billing_year=target_year,
                 billing_month=target_month,
-                include_in_monthly_sheet=True,
+                collection_mode="common_charges",
                 organization_id=org.id,
             )
-            if not b.track_settlement
+            if (
+                b.status == "issued"
+                and b.silo == "building"
+                and b.beneficiary_type == "building"
+                and b.verification_status != "rejected"
+            )
         ]
 
         stmt_res: MonthlyActualStatementResult | None = None
@@ -392,18 +402,31 @@ class CommonChargesPresenter:
         )
 
         # Build bill lines
+        base_decimals = currency_minor_units(eff_cfg.base_currency)
         bill_lines = tuple(
             CommonChargeBillLine(
                 bill_uuid=ln.bill.public_uuid,
                 title=ln.bill.title,
-                category=ln.bill.category,
+                allocation_profile_uuid=(
+                    prof_by_id[ln.bill.allocation_profile_id].public_uuid
+                    if ln.bill.allocation_profile_id is not None and ln.bill.allocation_profile_id in prof_by_id
+                    else None
+                ),
+                allocation_profile_name=(
+                    prof_by_id[ln.bill.allocation_profile_id].name
+                    if ln.bill.allocation_profile_id is not None and ln.bill.allocation_profile_id in prof_by_id
+                    else None
+                ),
                 display_group=ln.display_group,
+                collection_mode="common_charges",
+                origin_type=ln.bill.origin_type,
+                status=ln.bill.status,
                 payer_responsibility=ln.bill.payer_responsibility,
                 allocation_method=ln.allocation.allocation_method,
-                amount_base=quantize_money(ln.bill.amount_base, decimals=2),
+                amount_base=quantize_money(ln.bill.amount_base, decimals=currency_minor_units(ln.bill.base_currency or eff_cfg.base_currency)),
                 currency=ln.bill.base_currency or eff_cfg.base_currency,
                 bill_date=ln.bill.bill_date,
-                is_adjustment_debit=ln.bill.category == "adjustment_debit",
+                is_adjustment_debit=ln.bill.origin_type == "correction",
             )
             for ln in (stmt_res.bill_lines if stmt_res is not None else ())
         )
@@ -473,8 +496,8 @@ class CommonChargesPresenter:
             reserve_amt = _ZERO
             if apt_stmt is not None:
                 reserve_amt = quantize_money(
-                    sum((ln.total_charge for ln in apt_stmt.visible_lines if ln.bill.category == "reserve_fund"), _ZERO),
-                    decimals=2,
+                    sum((ln.total_charge for ln in apt_stmt.visible_lines if ln.bill.origin_type == "reserve_fund"), _ZERO),
+                    decimals=base_decimals,
                 )
             total_due = due_by_apt.get(apt.id, apt_stmt.total_charge if apt_stmt is not None else _ZERO)
             total_paid = paid_by_apt.get(apt.id, _ZERO)

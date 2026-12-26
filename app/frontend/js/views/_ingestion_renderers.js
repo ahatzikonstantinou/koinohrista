@@ -5,6 +5,7 @@
 
 import { formatLocalizedDate, formatLocalizedMonth, getLanguage, t } from "../core/i18n.js";
 import { createEl, setChildren } from "../core/ui_primitives.js";
+import { createTableWithViewToggle } from "../core/view_mode_toggle.js";
 import { formatCurrency } from "../utils.js";
 
 const QUOTA_BADGE_CLASSES = {
@@ -234,12 +235,16 @@ export function renderPendingJobsList(hostEl, jobs, { baseCurrency = "EUR", lang
   );
 
   setChildren(hostEl, [
-    createEl("div", { className: "data-table-wrap" }, [
-      createEl("table", { className: "data-table" }, [
-        createEl("thead", {}, [createEl("tr", {}, headers)]),
-        createEl("tbody", {}, rows),
+    createTableWithViewToggle({
+      tableKey: "ingestion_pending",
+      guideId: "ingestion-pending-density-toggle",
+      tableEl: createEl("div", { className: "data-table-wrap" }, [
+        createEl("table", { className: "data-table" }, [
+          createEl("thead", {}, [createEl("tr", {}, headers)]),
+          createEl("tbody", {}, rows),
+        ]),
       ]),
-    ]),
+    }),
   ]);
 }
 

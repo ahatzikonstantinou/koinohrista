@@ -25,15 +25,33 @@ from app.domain.building import (
     AllocationProfileRecord,
     ApartmentRecord,
     BuildingRecord,
+    LeasePayerRecord,
     LeaseRecord,
+    OilPurchaseAllocationRecord,
     OilPurchaseRecord,
 )
 from app.engines._common import (
     EngineValidationError,
     ModuleDisabledError,
+    money_calculation_context,
     quantize_money,
     to_decimal,
     zero_if_dust,
+)
+from app.engines._oil_tank_settlements import (
+    OIL_ORIGIN_TYPES,
+    VALID_OIL_OFFSET_TARGET_TYPES,
+    BuildingSiloDebtItem,
+    OilDebtOffsetApplication,
+    OilSettlementPayerPlan,
+    OilSettlementPlanResult,
+    PlannedReserveFundMovement,
+    TenantOilLayerValuationResult,
+    TenantOilValuationLayer,
+    _resolve_currency,
+    _validate_share_pct,
+    plan_oil_settlement_payers_and_offsets,
+    valuate_oil_layers_for_tenant,
 )
 from app.engines.allocation_engine import (
     ExpenseAllocationResult,
@@ -743,3 +761,357 @@ def apply_unused_oil_advances(
         apartment_summaries=tuple(summaries),
         applications=tuple(all_apps),
     )
+
+
+def _calculate_oil_settlement_plan(
+    *,
+    settlement_type: Literal["move_in", "move_out"],
+    lease: LeaseRecord,
+    lease_payers: Sequence[LeasePayerRecord],
+    settlement_date: date,
+    level_cm: Decimal | int | str | float | None = None,
+    remaining_liters: Decimal | int | str | float | None = None,
+    purchases: Sequence[OilPurchaseRecord] | None = None,
+    purchase_allocations: Sequence[OilPurchaseAllocationRecord] = (),
+    move_in_share_pct: Decimal | int | str | float | None = None,
+    move_in_date: date | None = None,
+    default_share_pct: Decimal | int | str | float | None = None,
+    unit_price: Decimal | int | str | float | None = None,
+    fallback_unit_price: Decimal | int | str | float | None = None,
+    valuation_method: Literal["fifo_layers", "weighted_average", "manual"] = "fifo_layers",
+    override_gross_amount: Decimal | int | str | float | None = None,
+    currency: str | None = None,
+    building: BuildingRecord | None = None,
+    config: EffectiveConfig | None = None,
+    cm_to_liters_override: Decimal | int | str | float | None = None,
+    measured_at: datetime | None = None,
+    reference_purchase_id: int | None = None,
+    charge_category: str = "oil",
+    base_due_date: date | None = None,
+    open_debts: Sequence[BuildingSiloDebtItem] = (),
+    allow_offset: bool = True,
+    prioritize_oil_debts: bool = True,
+    selected_offsets: Mapping[tuple[str, int], Decimal | int | str | float] | None = None,
+) -> OilSettlementPlanResult:
+    require_oil_tank_enabled(config=config, building=building)
+    if lease.id is None:
+        raise EngineValidationError("lease.id must be set to calculate an oil tank settlement plan")
+
+    eff_currency, decimals = _resolve_currency(currency, building=building, lease=lease)
+    zero_money = quantize_money(0, decimals=decimals)
+
+    resolved_cm: Decimal | None = None
+    if remaining_liters is not None:
+        liters = quantize_money(to_decimal(remaining_liters, field_name="remaining_liters"), decimals=2)
+        if liters < 0:
+            raise EngineValidationError(f"remaining_liters must be non-negative, got {liters}")
+        if level_cm is not None:
+            resolved_cm = quantize_money(to_decimal(level_cm, field_name="level_cm"), decimals=2)
+    elif level_cm is not None:
+        conv = convert_tank_cm_to_liters(
+            level_cm,
+            building=building,
+            config=config,
+            cm_to_liters_override=cm_to_liters_override,
+        )
+        resolved_cm = conv.level_cm
+        liters = conv.liters
+    else:
+        raise EngineValidationError("Either 'level_cm' or 'remaining_liters' must be provided")
+
+    resolved_method: Literal["fifo_layers", "weighted_average", "manual"]
+    layers: tuple[TenantOilValuationLayer, ...]
+    resolved_ref_id = reference_purchase_id
+
+    if unit_price is not None or valuation_method == "manual":
+        if unit_price is None:
+            raise EngineValidationError("Manual valuation requires 'unit_price'")
+        u_price = quantize_money(to_decimal(unit_price, field_name="unit_price"), decimals=4)
+        if u_price < 0:
+            raise EngineValidationError(f"unit_price must be non-negative, got {u_price}")
+        share_source_pct = move_in_share_pct if move_in_share_pct is not None else default_share_pct
+        if share_source_pct is None:
+            raise EngineValidationError("Manual valuation requires move_in_share_pct or default_share_pct")
+        pct = _validate_share_pct(share_source_pct, "share_pct")
+        with money_calculation_context():
+            tank_total_value = quantize_money(liters * u_price, decimals=decimals)
+            gross_amount = quantize_money(tank_total_value * (pct / _HUNDRED), decimals=decimals)
+        effective_unit_price = u_price
+        effective_share_pct = quantize_money(pct, decimals=4)
+        resolved_method = "manual"
+        layers = (
+            (
+                TenantOilValuationLayer(
+                    purchase_id=resolved_ref_id,
+                    purchase_date=settlement_date,
+                    liters_used=liters,
+                    unit_price=u_price,
+                    layer_tank_value=tank_total_value,
+                    share_pct=effective_share_pct,
+                    share_source="move_in_share" if settlement_type == "move_in" else "default_fallback",
+                    tenant_liters=quantize_money(liters * (pct / _HUNDRED), decimals=2),
+                    tenant_amount=gross_amount,
+                    purchase_allocation_id=None,
+                ),
+            )
+            if liters > 0
+            else ()
+        )
+    elif valuation_method == "weighted_average":
+        if purchases is None:
+            raise EngineValidationError("weighted_average valuation requires 'purchases'")
+        eligible = [p for p in purchases if p.purchase_date <= settlement_date]
+        share_source_pct = move_in_share_pct if move_in_share_pct is not None else default_share_pct
+        if share_source_pct is None:
+            raise EngineValidationError("weighted_average valuation requires move_in_share_pct or default_share_pct")
+        pct = _validate_share_pct(share_source_pct, "share_pct")
+        inv = valuate_oil_inventory(
+            liters, eligible, method="weighted_average", building=building, config=config
+        )
+        effective_unit_price = inv.effective_unit_price
+        tank_total_value = quantize_money(inv.estimated_value, decimals=decimals)
+        effective_share_pct = quantize_money(pct, decimals=4)
+        gross_amount = quantize_money(tank_total_value * (pct / _HUNDRED), decimals=decimals)
+        if resolved_ref_id is None:
+            resolved_ref_id = inv.reference_purchase_id
+        resolved_method = "weighted_average"
+        layers = (
+            (
+                TenantOilValuationLayer(
+                    purchase_id=resolved_ref_id,
+                    purchase_date=inv.layers[0].purchase_date if inv.layers else settlement_date,
+                    liters_used=liters,
+                    unit_price=effective_unit_price,
+                    layer_tank_value=tank_total_value,
+                    share_pct=effective_share_pct,
+                    share_source="move_in_share" if settlement_type == "move_in" else "default_fallback",
+                    tenant_liters=quantize_money(liters * (pct / _HUNDRED), decimals=2),
+                    tenant_amount=gross_amount,
+                    purchase_allocation_id=None,
+                ),
+            )
+            if liters > 0
+            else ()
+        )
+    else:
+        if purchases is None:
+            raise EngineValidationError("fifo_layers valuation requires 'purchases'")
+        layered = valuate_oil_layers_for_tenant(
+            liters,
+            purchases,
+            apartment_id=lease.apartment_id,
+            settlement_type=settlement_type,
+            lease_id=lease.id,
+            lease_start_date=lease.start_date,
+            settlement_date=settlement_date,
+            purchase_allocations=purchase_allocations,
+            move_in_share_pct=move_in_share_pct,
+            move_in_date=move_in_date,
+            default_share_pct=default_share_pct,
+            fallback_unit_price=fallback_unit_price,
+            currency=eff_currency,
+            building=building,
+            config=config,
+        )
+        effective_unit_price = layered.effective_unit_price
+        tank_total_value = layered.tank_total_value
+        effective_share_pct = layered.effective_share_pct
+        gross_amount = layered.gross_amount
+        if resolved_ref_id is None:
+            resolved_ref_id = layered.reference_purchase_id
+        resolved_method = "fifo_layers"
+        layers = layered.layers
+
+    if override_gross_amount is not None:
+        gross_amount = quantize_money(
+            to_decimal(override_gross_amount, field_name="override_gross_amount"),
+            decimals=decimals,
+        )
+        if gross_amount < zero_money:
+            raise EngineValidationError(f"override_gross_amount must be non-negative, got {gross_amount}")
+
+    payers, reserve_movements = plan_oil_settlement_payers_and_offsets(
+        settlement_type=settlement_type,
+        gross_amount=gross_amount,
+        lease=lease,
+        lease_payers=lease_payers,
+        settlement_date=settlement_date,
+        currency=eff_currency,
+        charge_category=charge_category,
+        base_due_date=base_due_date,
+        open_debts=open_debts,
+        allow_offset=allow_offset,
+        prioritize_oil_debts=prioritize_oil_debts,
+        selected_offsets=selected_offsets,
+    )
+
+    total_offset = sum((p.offset_amount for p in payers), zero_money)
+    total_net = sum((p.net_amount for p in payers), zero_money)
+
+    return OilSettlementPlanResult(
+        settlement_type=settlement_type,
+        direction="charge" if settlement_type == "move_in" else "refund",
+        apartment_id=lease.apartment_id,
+        lease_id=lease.id,
+        settlement_date=settlement_date,
+        measured_at=measured_at,
+        currency=eff_currency,
+        level_cm=resolved_cm,
+        remaining_liters=liters,
+        valuation_method=resolved_method,
+        effective_unit_price=effective_unit_price,
+        tank_total_value=tank_total_value,
+        effective_share_pct=effective_share_pct,
+        gross_amount=gross_amount,
+        offset_amount=total_offset,
+        net_amount=total_net,
+        reference_purchase_id=resolved_ref_id,
+        layers=layers,
+        payers=payers,
+        reserve_movements=reserve_movements,
+    )
+
+
+def calculate_move_in_oil_settlement_plan(
+    *,
+    lease: LeaseRecord,
+    lease_payers: Sequence[LeasePayerRecord],
+    settlement_date: date,
+    share_pct: Decimal | int | str | float,
+    level_cm: Decimal | int | str | float | None = None,
+    remaining_liters: Decimal | int | str | float | None = None,
+    purchases: Sequence[OilPurchaseRecord] | None = None,
+    unit_price: Decimal | int | str | float | None = None,
+    fallback_unit_price: Decimal | int | str | float | None = None,
+    valuation_method: Literal["fifo_layers", "weighted_average", "manual"] = "fifo_layers",
+    override_gross_amount: Decimal | int | str | float | None = None,
+    currency: str | None = None,
+    building: BuildingRecord | None = None,
+    config: EffectiveConfig | None = None,
+    cm_to_liters_override: Decimal | int | str | float | None = None,
+    measured_at: datetime | None = None,
+    reference_purchase_id: int | None = None,
+    charge_category: str = "oil",
+    base_due_date: date | None = None,
+) -> OilSettlementPlanResult:
+    """Calculate Move-In oil tank valuation and per-lease-payer charge split."""
+    return _calculate_oil_settlement_plan(
+        settlement_type="move_in",
+        lease=lease,
+        lease_payers=lease_payers,
+        settlement_date=settlement_date,
+        level_cm=level_cm,
+        remaining_liters=remaining_liters,
+        purchases=purchases,
+        move_in_share_pct=share_pct,
+        unit_price=unit_price,
+        fallback_unit_price=fallback_unit_price,
+        valuation_method=valuation_method,
+        override_gross_amount=override_gross_amount,
+        currency=currency,
+        building=building,
+        config=config,
+        cm_to_liters_override=cm_to_liters_override,
+        measured_at=measured_at,
+        reference_purchase_id=reference_purchase_id,
+        charge_category=charge_category,
+        base_due_date=base_due_date,
+    )
+
+
+def calculate_move_out_oil_settlement_plan(
+    *,
+    lease: LeaseRecord,
+    lease_payers: Sequence[LeasePayerRecord],
+    settlement_date: date,
+    level_cm: Decimal | int | str | float | None = None,
+    remaining_liters: Decimal | int | str | float | None = None,
+    purchases: Sequence[OilPurchaseRecord] | None = None,
+    purchase_allocations: Sequence[OilPurchaseAllocationRecord] = (),
+    move_in_share_pct: Decimal | int | str | float | None = None,
+    move_in_date: date | None = None,
+    default_share_pct: Decimal | int | str | float | None = None,
+    unit_price: Decimal | int | str | float | None = None,
+    fallback_unit_price: Decimal | int | str | float | None = None,
+    valuation_method: Literal["fifo_layers", "weighted_average", "manual"] = "fifo_layers",
+    override_gross_amount: Decimal | int | str | float | None = None,
+    currency: str | None = None,
+    building: BuildingRecord | None = None,
+    config: EffectiveConfig | None = None,
+    cm_to_liters_override: Decimal | int | str | float | None = None,
+    measured_at: datetime | None = None,
+    reference_purchase_id: int | None = None,
+    charge_category: str = "oil",
+    base_due_date: date | None = None,
+    open_debts: Sequence[BuildingSiloDebtItem] = (),
+    allow_offset: bool = True,
+    prioritize_oil_debts: bool = True,
+    selected_offsets: Mapping[tuple[str, int], Decimal | int | str | float] | None = None,
+) -> OilSettlementPlanResult:
+    """Calculate Move-Out N -> N-1 layered valuation, per-payer split, BUILDING_SILO offsets & reserve entries."""
+    return _calculate_oil_settlement_plan(
+        settlement_type="move_out",
+        lease=lease,
+        lease_payers=lease_payers,
+        settlement_date=settlement_date,
+        level_cm=level_cm,
+        remaining_liters=remaining_liters,
+        purchases=purchases,
+        purchase_allocations=purchase_allocations,
+        move_in_share_pct=move_in_share_pct,
+        move_in_date=move_in_date,
+        default_share_pct=default_share_pct,
+        unit_price=unit_price,
+        fallback_unit_price=fallback_unit_price,
+        valuation_method=valuation_method,
+        override_gross_amount=override_gross_amount,
+        currency=currency,
+        building=building,
+        config=config,
+        cm_to_liters_override=cm_to_liters_override,
+        measured_at=measured_at,
+        reference_purchase_id=reference_purchase_id,
+        charge_category=charge_category,
+        base_due_date=base_due_date,
+        open_debts=open_debts,
+        allow_offset=allow_offset,
+        prioritize_oil_debts=prioritize_oil_debts,
+        selected_offsets=selected_offsets,
+    )
+
+
+__all__ = [
+    "DEFAULT_OIL_CM_TO_LITERS",
+    "OIL_ORIGIN_TYPES",
+    "SUPPORTED_VALUATION_METHODS",
+    "VALID_OIL_OFFSET_TARGET_TYPES",
+    "ApartmentOilAdvanceSummary",
+    "BuildingSiloDebtItem",
+    "OilAdvanceApplication",
+    "OilAdvanceMatchingResult",
+    "OilAdvanceRecord",
+    "OilDebtOffsetApplication",
+    "OilInventoryValuationResult",
+    "OilPurchaseCalculation",
+    "OilPurchasePreviewResult",
+    "OilSettlementPayerPlan",
+    "OilSettlementPlanResult",
+    "OilTankSettlementResult",
+    "OilValuationLayer",
+    "PlannedReserveFundMovement",
+    "TankLevelConversionResult",
+    "TenantOilLayerValuationResult",
+    "TenantOilValuationLayer",
+    "apply_unused_oil_advances",
+    "calculate_move_in_oil_settlement",
+    "calculate_move_in_oil_settlement_plan",
+    "calculate_move_out_oil_settlement",
+    "calculate_move_out_oil_settlement_plan",
+    "calculate_oil_purchase_fields",
+    "convert_tank_cm_to_liters",
+    "plan_oil_settlement_payers_and_offsets",
+    "preview_oil_purchase_allocation",
+    "require_oil_tank_enabled",
+    "valuate_oil_inventory",
+    "valuate_oil_layers_for_tenant",
+]

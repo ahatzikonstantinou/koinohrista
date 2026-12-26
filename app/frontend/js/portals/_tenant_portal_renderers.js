@@ -6,17 +6,17 @@
  */
 
 import { formatLocalizedDate, formatLocalizedMonth, t } from "../core/i18n.js";
-import { bindCopyHelper, createEl } from "../core/ui_primitives.js";
+import { createEl } from "../core/ui_primitives.js";
 import { formatCurrency, formatDecimalDisplay } from "../utils.js";
 
-const STATUS_BADGE_MAP = {
+export const STATUS_BADGE_MAP = {
   paid: "badge badge-success",
   partially_paid: "badge badge-warning",
   unpaid: "badge badge-danger",
   not_applicable: "badge badge-neutral",
 };
 
-function buildMetric(label, valueText) {
+export function buildMetric(label, valueText) {
   return createEl("div", { className: "portal-metric" }, [
     createEl("span", { className: "text-xs text-secondary", text: label }),
     createEl("strong", { className: "num", text: valueText }),
@@ -78,9 +78,11 @@ export function renderTrustBanner(vm, lang) {
       : t("tenant_portal.first_payment_notice");
 
   const metaMetrics = [
-    buildMetric(t("tenant_portal.beneficiary_label"), trust?.beneficiary_name || vm.building_name),
     buildMetric(t("tenant_portal.building_label"), trust?.building_name || vm.building_name),
   ];
+  if (trust?.beneficiary_name) {
+    metaMetrics.unshift(buildMetric(t("tenant_portal.beneficiary_label"), trust.beneficiary_name));
+  }
   if (trust?.iban_masked) {
     metaMetrics.push(buildMetric(t("tenant_portal.iban_label"), trust.iban_masked));
   }
@@ -117,101 +119,6 @@ export function renderTrustBanner(vm, lang) {
       ]),
     ],
   );
-}
-
-function buildCopyHelperButton({ kind, fieldLabel, displayValue, copyValue, actionLabel, enabled }) {
-  const statusEl = createEl("span", { className: "copy-helper-status", text: actionLabel });
-  const btn = createEl(
-    "button",
-    {
-      type: "button",
-      className: "copy-helper-btn",
-      "data-copy-kind": kind,
-      disabled: !enabled,
-    },
-    [
-      createEl("span", { className: "stack", style: { gap: "var(--space-1)" } }, [
-        createEl("span", { className: "copy-helper-label", text: fieldLabel }),
-        createEl("span", { className: "copy-helper-value", text: displayValue }),
-      ]),
-      statusEl,
-    ],
-  );
-  if (enabled && copyValue) {
-    bindCopyHelper(btn, copyValue, { statusEl });
-  }
-  return btn;
-}
-
-export function renderCopyHelpersCard(vm, lang) {
-  const helpers = vm.copy_helpers;
-  const currency = helpers?.currency || vm.base_currency;
-  const totalDueNum = Number(vm.total_balance_due || 0);
-  const formattedTotal = formatCurrency(vm.total_balance_due, currency, lang);
-
-  const heroBadges = [];
-  if (totalDueNum <= 0) {
-    heroBadges.push(createEl("span", { className: "badge badge-success", text: t("status.paid") }));
-  } else if (vm.has_overdue) {
-    heroBadges.push(createEl("span", { className: "badge badge-danger", text: t("status.overdue") }));
-  }
-  if (Number(vm.pending_review_amount || 0) > 0) {
-    heroBadges.push(
-      createEl("span", {
-        className: "badge badge-info",
-        text: `${t("status.pending_review")}: ${formatCurrency(vm.pending_review_amount, currency, lang)}`,
-      }),
-    );
-  }
-
-  const canCopyIban = Boolean(helpers?.can_copy_iban && helpers?.iban_display);
-  const canCopyAmount = Boolean(helpers?.can_copy_amount && Number(helpers?.amount_due || 0) > 0);
-  const plainAmountCopy = formatDecimalDisplay(helpers?.amount_due ?? 0, lang, {
-    decimals: 2,
-    useGrouping: false,
-  });
-
-  const ibanBtn = buildCopyHelperButton({
-    kind: "iban",
-    fieldLabel: t("tenant_portal.iban_label"),
-    displayValue: canCopyIban ? helpers.iban_display : t("tenant_portal.iban_unavailable"),
-    copyValue: canCopyIban ? helpers.iban_display : "",
-    actionLabel: t("actions.copy_iban"),
-    enabled: canCopyIban,
-  });
-
-  const amountBtn = buildCopyHelperButton({
-    kind: "amount",
-    fieldLabel: t("tenant_portal.amount_due_title"),
-    displayValue: canCopyAmount
-      ? formatCurrency(helpers.amount_due, currency, lang)
-      : t("tenant_portal.no_balance_to_copy"),
-    copyValue: canCopyAmount ? plainAmountCopy : "",
-    actionLabel: t("actions.copy_amount"),
-    enabled: canCopyAmount,
-  });
-
-  const referenceValue = helpers?.payment_reference || "";
-  const referenceBtn = buildCopyHelperButton({
-    kind: "reference",
-    fieldLabel: t("tenant_portal.reference_label"),
-    displayValue: referenceValue,
-    copyValue: referenceValue,
-    actionLabel: t("actions.copy_reference"),
-    enabled: Boolean(referenceValue),
-  });
-
-  return createEl("section", { className: "card stack", "data-portal-section": "copy-helpers" }, [
-    createEl("div", { className: "portal-balance-hero" }, [
-      createEl("div", { className: "stack", style: { gap: "var(--space-1)" } }, [
-        createEl("span", { className: "text-sm text-secondary", text: t("tenant_portal.amount_due_title") }),
-        createEl("strong", { className: "portal-balance-amount", text: formattedTotal }),
-      ]),
-      heroBadges.length > 0 ? createEl("div", { className: "cluster" }, heroBadges) : null,
-    ]),
-    createEl("h2", { style: { marginBlockEnd: "0" }, text: t("tenant_portal.payment_details_title") }),
-    createEl("div", { className: "copy-helpers-grid" }, [ibanBtn, amountBtn, referenceBtn]),
-  ]);
 }
 
 function buildExpenseBreakdownDisclosure(lines, fallbackCurrency, lang) {
@@ -362,6 +269,71 @@ export function renderChargesBreakdown(vm, lang) {
   );
 }
 
+export function renderCreditsAndAdvancesCard(vm, lang) {
+  const credits = Array.isArray(vm?.credit_summaries) ? vm.credit_summaries : [];
+  const advances = Array.isArray(vm?.earmarked_advances) ? vm.earmarked_advances : [];
+  if (credits.length === 0 && advances.length === 0) return null;
+
+  const sections = [];
+  if (credits.length > 0) {
+    const creditRows = credits.map((item) => {
+      const cur = item.currency || vm.base_currency;
+      const metrics = [
+        buildMetric(t("tenant_portal.free_credit_label"), formatCurrency(item.free_credit_available, cur, lang)),
+      ];
+      if (Number(item.restricted_credit_amount || 0) > 0) {
+        metrics.push(buildMetric(t("tenant_portal.restricted_credit_label"), formatCurrency(item.restricted_credit_amount, cur, lang)));
+      }
+      if (item.has_open_receivables) {
+        metrics.push(buildMetric(t("tenant_portal.open_receivables_label"), formatCurrency(item.open_receivables, cur, lang)));
+      }
+      return createEl("article", {
+        className: "card stack",
+        "data-credit-beneficiary": item.beneficiary_uuid,
+      }, [
+        createEl("div", { className: "card-header", style: { marginBlockEnd: "0" } }, [
+          createEl("h3", { style: { marginBlockEnd: "0" }, text: item.beneficiary_name }),
+          createEl("span", { className: "badge badge-info", text: cur }),
+        ]),
+        createEl("div", { className: "portal-metrics-grid" }, metrics),
+      ]);
+    });
+    sections.push(createEl("div", { className: "stack" }, creditRows));
+  }
+
+  if (advances.length > 0) {
+    const advRows = advances.map((adv) => {
+      const cur = adv.currency || vm.base_currency;
+      const statusCls = adv.status === "settled"
+        ? "badge badge-success"
+        : adv.status === "cancelled" ? "badge badge-neutral" : "badge badge-warning";
+      return createEl("article", {
+        className: "card stack",
+        "data-advance-commitment": adv.advance_commitment_uuid,
+      }, [
+        createEl("div", { className: "card-header", style: { marginBlockEnd: "0" } }, [
+          createEl("h3", { style: { marginBlockEnd: "0" }, text: adv.title }),
+          createEl("span", { className: statusCls, text: t(`finance_v2.advance_status_${adv.status}`) }),
+        ]),
+        createEl("div", { className: "portal-metrics-grid" }, [
+          buildMetric(t("tenant_portal.advance_requested_label"), formatCurrency(adv.requested_amount, cur, lang)),
+          buildMetric(t("tenant_portal.advance_collected_label"), formatCurrency(adv.collected_amount, cur, lang)),
+          buildMetric(t("tenant_portal.advance_remaining_label"), formatCurrency(adv.remaining_requested, cur, lang)),
+        ]),
+      ]);
+    });
+    sections.push(createEl("div", { className: "stack" }, [
+      createEl("h3", { style: { marginBlockEnd: "0" }, text: t("tenant_portal.earmarked_advances_title") }),
+      ...advRows,
+    ]));
+  }
+
+  return createEl("section", { className: "card stack", "data-portal-section": "credits-advances" }, [
+    createEl("h2", { style: { marginBlockEnd: "0" }, text: t("tenant_portal.credits_title") }),
+    ...sections,
+  ]);
+}
+
 export function renderOilAnchorCard(vm) {
   if (!vm?.has_oil_tank) return null;
   return createEl("section", { id: "tenant-oil-anchor", className: "card stack", "data-portal-section": "oil-anchor" }, [
@@ -384,10 +356,17 @@ export function renderOilAnchorCard(vm) {
   ]);
 }
 
-export function renderDocumentsCard(vm) {
+export function renderDocumentsCard(vm, lang) {
   const links = [];
-  if (vm.receipt_pdf_url) {
-    links.push(createEl("a", { href: vm.receipt_pdf_url, className: "btn btn-secondary", target: "_blank", rel: "noopener noreferrer", "data-pdf-kind": "receipt", text: t("tenant_portal.receipt_pdf") }));
+  for (const receipt of vm.payment_receipts || []) {
+    links.push(createEl("a", {
+      href: receipt.receipt_pdf_url, className: "btn btn-secondary", target: "_blank",
+      rel: "noopener noreferrer", "data-pdf-kind": "receipt",
+      text: t("tenant_portal.receipt_for_payment", {
+        date: formatLocalizedDate(receipt.payment_date, lang),
+        amount: formatCurrency(receipt.amount, receipt.currency, lang),
+      }),
+    }));
   }
   if (vm.notice_pdf_url) {
     links.push(createEl("a", { href: vm.notice_pdf_url, className: "btn btn-secondary", target: "_blank", rel: "noopener noreferrer", "data-pdf-kind": "notice", text: t("tenant_portal.notice_pdf") }));

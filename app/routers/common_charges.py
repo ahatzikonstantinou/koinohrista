@@ -24,8 +24,9 @@ from app.iam.interfaces import ActorContext, SiloAccessDeniedError
 from app.iam.policy_engine import SiloPolicyEngine
 from app.presenters import CommonChargesPresenter, CommonChargesViewModel
 from app.repositories.iam_interfaces import IAMRepositoryPort
-from app.repositories.interfaces import BuildingRepositoryPort, LedgerRepositoryPort
+from app.repositories.interfaces import BuildingRepositoryPort, FinanceLedgerRepositoryPort, LedgerRepositoryPort
 from app.routers._ingestion_deps import get_ledger_repository
+from app.routers._payments_credits_routes import get_finance_repository
 from app.schemas.ledger import (
     CommonChargeAssessmentOut,
     CommonChargeCalculateRequest,
@@ -70,12 +71,14 @@ def _get_common_charges_service(
     ledger_repo: Annotated[LedgerRepositoryPort, Depends(get_ledger_repository)],
     building_repo: Annotated[BuildingRepositoryPort, Depends(get_building_repository)],
     iam_repo: Annotated[IAMRepositoryPort, Depends(get_iam_repository)],
+    finance_repo: Annotated[FinanceLedgerRepositoryPort, Depends(get_finance_repository)],
     policy_engine: Annotated[SiloPolicyEngine, Depends(get_silo_policy_engine)],
 ) -> CommonChargesService:
     return CommonChargesService(
         ledger_repo=ledger_repo,
         building_repo=building_repo,
         iam_repo=iam_repo,
+        finance_repo=finance_repo,
         policy_engine=policy_engine,
     )
 

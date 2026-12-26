@@ -10,13 +10,21 @@ import { getLanguage, t } from "../core/i18n.js";
 import { closeDialog, createEl, openDialog, renderSkeleton, setChildren, setupDialog } from "../core/ui_primitives.js";
 import { formatCurrency, formatDecimalDisplay } from "../utils.js";
 import { createOwnerCrudDialog } from "./_unit_crud_modals.js";
+import { createPaymentProfilesDialog } from "./_payment_profiles.js";
 import {
   buildAssessmentCard,
   buildMetricCell,
   buildOwnersSection,
+  buildPayerBalancesSection,
   buildRentSection,
   buildSpecificBillCard,
 } from "./_unit_drawer_sections.js";
+
+const PAYMENT_LABELS = {
+  rent: "quick_payment.target_rent",
+  common_charge_assessment: "quick_payment.target_common_charges",
+  specific_bill: "quick_payment.target_specific_bill",
+};
 
 /**
  * Create a Unit Card Side Drawer controller mounted inside `hostContainer`.
@@ -24,12 +32,15 @@ import {
  * @param {{
  *   hostContainer: HTMLElement,
  *   store: any,
- *   onRecordPayment: (prefill: Record<string, any>) => void,
+ *   getPaymentTargetTypes: (card: Record<string, any>) => Set<string>,
+ *   onRecordPayment: (prefill: Record<string, any>, triggerBtn: HTMLElement) => void,
  *   onEditApartment?: (card: Record<string, any>, perms: { canEditBuildingFields: boolean, canEditOwnershipFields: boolean }, triggerBtn?: HTMLElement) => void,
  *   onUnitsChanged?: () => void,
  * }} opts
  */
-export function createUnitDrawerController({ hostContainer, store, onRecordPayment, onEditApartment, onUnitsChanged }) {
+export function createUnitDrawerController({
+  hostContainer, store, getPaymentTargetTypes, onRecordPayment, onEditApartment, onUnitsChanged,
+}) {
   const titleEl = createEl("h2", { id: "unit-drawer-title", text: t("nav.units") });
   const closeBtn = createEl("button", {
     type: "button",
@@ -63,13 +74,30 @@ export function createUnitDrawerController({ hostContainer, store, onRecordPayme
       onUnitsChanged?.();
     },
   });
+  const paymentProfiles = createPaymentProfilesDialog({ hostContainer });
 
   const teardownDialog = setupDialog(dialogEl, {
     closeOnBackdrop: true,
     onClose: () => {
-      activeController?.abort();
+      if (!dialogEl.open) {
+        activeController?.abort();
+        paymentProfiles.close();
+      }
     },
   });
+
+  function replaceCardBody(nodes) {
+    const focused = dialogEl.ownerDocument.activeElement;
+    const restoreFocus = bodyEl.contains(focused);
+    const focusKey = focused?.dataset?.drawerFocus;
+    setChildren(bodyEl, nodes);
+    if (restoreFocus) {
+      const replacement = focusKey
+        ? bodyEl.querySelector(`[data-drawer-focus="${CSS.escape(focusKey)}"]`)
+        : null;
+      (replacement || bodyEl.querySelector('[role="tab"][aria-selected="true"]') || closeBtn).focus();
+    }
+  }
 
   function renderCardContent(card) {
     lastCard = card;
@@ -129,7 +157,7 @@ export function createUnitDrawerController({ hostContainer, store, onRecordPayme
         );
       }
       nodes.push(createEl("div", { className: "alert alert-info", text: t("units.non_financial_notice") }));
-      setChildren(bodyEl, nodes);
+      replaceCardBody(nodes);
       return;
     }
 
@@ -146,31 +174,6 @@ export function createUnitDrawerController({ hostContainer, store, onRecordPayme
       summaryMetrics.push(buildMetricCell(t("units.col_rent"), formatCurrency(card.rent_balance_due, cur, lang)));
     }
     nodes.push(createEl("div", { className: "summary-metrics" }, summaryMetrics));
-
-    if (card.quick_action?.action_type === "record_payment" && !card.is_read_only) {
-      nodes.push(
-        createEl("div", { className: "cluster" }, [
-          createEl("button", {
-            type: "button",
-            className: "btn btn-primary btn-block",
-            text: t(card.quick_action.label_key || "actions.record_payment"),
-            onClick: () =>
-              onRecordPayment({
-                apartment_uuid: card.apartment_uuid,
-                amount: card.quick_action.smart_prefill_amount,
-                currency: card.quick_action.smart_prefill_currency || cur,
-                payment_date: card.quick_action.smart_prefill_date,
-                payment_method: card.quick_action.smart_prefill_method,
-                target_type: card.quick_action.smart_prefill_target_type || "mixed",
-                target_uuid: card.quick_action.smart_prefill_target_uuid,
-                year: card.year,
-                month: card.month,
-                unit_card: card,
-              }),
-          }),
-        ]),
-      );
-    }
 
     const ownersList = card.owners || [];
     const isCoOwner = ownersList.length > 0;
@@ -189,8 +192,10 @@ export function createUnitDrawerController({ hostContainer, store, onRecordPayme
             ),
         }
       : null;
-    const ownersSection = buildOwnersSection(card, lang, ownerActions);
-    const rentSection = buildRentSection(card, lang, onRecordPayment);
+    const ownersSection = buildOwnersSection(card, lang, {
+      ...ownerActions,
+      onPaymentProfiles: (owner, trigger) => paymentProfiles.open(owner.unit_owner_uuid, trigger),
+    });
 
     const tabs = [
       { id: "debts", label: t("unit_card.tab_debts") },
@@ -213,6 +218,7 @@ export function createUnitDrawerController({ hostContainer, store, onRecordPayme
             role: "tab",
             "aria-selected": String(activeTab === tb.id),
             "aria-pressed": String(activeTab === tb.id),
+            "data-drawer-focus": tb.id,
             text: tb.label,
             onClick: () => {
               activeTab = tb.id;
@@ -282,7 +288,7 @@ export function createUnitDrawerController({ hostContainer, store, onRecordPayme
         const leaseMetrics = [
           buildMetricCell(t("unit_card.tenant_label"), rs.tenant_name || "—"),
           buildMetricCell(t("unit_card.monthly_rent"), formatCurrency(rs.monthly_rent, cur, lang)),
-          buildMetricCell(t("leases.col_dates"), periodRangeText),
+          buildMetricCell(t("leases.period_label"), periodRangeText),
         ];
         leaseWrap.appendChild(createEl("div", { className: "summary-metrics" }, leaseMetrics));
         leaseInfoChildren.push(leaseWrap);
@@ -302,12 +308,44 @@ export function createUnitDrawerController({ hostContainer, store, onRecordPayme
       }
       nodes.push(createEl("section", { className: "unit-card-section stack" }, leaseInfoChildren));
     } else {
+      const paymentTypes = !card.is_read_only && card.capabilities?.can_record_payment
+        ? getPaymentTargetTypes(card)
+        : new Set();
+      const paymentAction = (targetType) => paymentTypes.has(targetType) ? createEl("button", {
+        type: "button",
+        className: "btn btn-primary",
+        "aria-controls": "quick-payment-dialog",
+        "aria-label": `${t("actions.record_payment")} · ${t(PAYMENT_LABELS[targetType])}`,
+        "data-drawer-focus": targetType,
+        text: t("actions.record_payment"),
+        onClick: (event) => onRecordPayment({
+          apartment_uuid: card.apartment_uuid,
+          year: card.year,
+          month: card.month,
+          target_type: targetType,
+          unit_card: card,
+        }, event.currentTarget),
+      }) : null;
+      const payerBalancesSection = buildPayerBalancesSection(card, lang);
+      if (payerBalancesSection) nodes.push(payerBalancesSection);
+      const rentSection = buildRentSection(card, lang, createEl("div", { className: "cluster" }, [
+        paymentAction("rent"),
+        createEl("a", {
+          href: `#leases?apartment=${encodeURIComponent(card.apartment_uuid)}&tab=rent`,
+          className: "btn btn-secondary",
+          "data-drawer-focus": "rent-lease-link",
+          text: t("nav.leases"),
+        }),
+      ]));
       if (rentSection) {
         nodes.push(rentSection);
       }
-      const unpaidCards = (card.unpaid_period_assessments || []).map((a) => buildAssessmentCard(a, card, lang, onRecordPayment));
+      const unpaidCards = (card.unpaid_period_assessments || []).map((a) => buildAssessmentCard(a, card, lang));
       const periodChildren = [
-        createEl("h3", { text: t("unit_card.section_period_assessments") }),
+        createEl("div", { className: "cluster" }, [
+          createEl("h3", { text: t("unit_card.section_period_assessments") }),
+          paymentAction("common_charge_assessment"),
+        ]),
         createEl("p", { className: "text-sm text-secondary", text: t("unit_card.section_period_assessments_desc") }),
         ...(unpaidCards.length > 0 ? unpaidCards : [createEl("p", { className: "text-secondary", text: t("unit_card.no_unpaid_assessments") })]),
       ];
@@ -317,26 +355,29 @@ export function createUnitDrawerController({ hostContainer, store, onRecordPayme
             createEl("summary", {}, [
               createEl("span", { text: t("unit_card.settled_assessments_title", { count: card.settled_period_assessments.length }) }),
             ]),
-            createEl("div", { className: "stack" }, card.settled_period_assessments.map((a) => buildAssessmentCard(a, card, lang, onRecordPayment))),
+            createEl("div", { className: "stack" }, card.settled_period_assessments.map((a) => buildAssessmentCard(a, card, lang))),
           ]),
         );
       }
       nodes.push(createEl("section", { className: "unit-card-section stack" }, periodChildren));
 
-      const billCards = (card.specific_bills || []).map((b) => buildSpecificBillCard(b, card, lang, onRecordPayment));
+      const billCards = (card.specific_bills || []).map((b) => buildSpecificBillCard(b, card, lang));
       nodes.push(
         createEl("section", { className: "unit-card-section stack" }, [
-          createEl("h3", { text: t("unit_card.section_specific_bills") }),
+          createEl("div", { className: "cluster" }, [
+            createEl("h3", { text: t("unit_card.section_specific_bills") }),
+            paymentAction("specific_bill"),
+          ]),
           createEl("p", { className: "text-sm text-secondary", text: t("unit_card.section_specific_bills_desc") }),
           ...(billCards.length > 0 ? billCards : [createEl("p", { className: "text-secondary", text: t("unit_card.no_specific_bills") })]),
         ]),
       );
     }
 
-    setChildren(bodyEl, nodes);
+    replaceCardBody(nodes);
   }
 
-  async function loadCard(apartmentUuid) {
+  async function loadCard(apartmentUuid, { keepContent = false } = {}) {
     if (destroyed || !apartmentUuid) {
       return;
     }
@@ -345,19 +386,23 @@ export function createUnitDrawerController({ hostContainer, store, onRecordPayme
     activeController?.abort();
     const controller = new AbortController();
     activeController = controller;
-    renderSkeleton(bodyEl, 3, "card");
+    if (!keepContent) {
+      lastCard = null;
+      renderSkeleton(bodyEl, 3, "card");
+    }
 
     try {
       const card = await fetchUnitCard(apartmentUuid, { year, month }, { signal: controller.signal });
-      if (destroyed || controller.signal.aborted) {
+      if (destroyed || !dialogEl.open || controller.signal.aborted) {
         return;
       }
       renderCardContent(card);
     } catch (err) {
-      if (destroyed || (err instanceof ApiError && (err.isAborted || err.isAuthError))) {
+      if (destroyed || !dialogEl.open || controller.signal.aborted || (err instanceof ApiError && (err.isAborted || err.isAuthError))) {
         return;
       }
-      setChildren(bodyEl, [
+      lastCard = null;
+      replaceCardBody([
         createEl("div", {
           className: "alert alert-danger",
           role: "alert",
@@ -373,12 +418,14 @@ export function createUnitDrawerController({ hostContainer, store, onRecordPayme
       if (destroyed || !apartmentUuid) {
         return;
       }
+      if (currentApartmentUuid !== apartmentUuid) activeTab = "debts";
       openDialog(dialogEl, { closeOnBackdrop: true, returnFocusTo });
       loadCard(apartmentUuid);
     },
-    refreshIfOpen() {
-      if (!destroyed && dialogEl.open && currentApartmentUuid) {
-        loadCard(currentApartmentUuid);
+    refreshIfOpen(paidApartmentUuid) {
+      if (!destroyed && dialogEl.open && currentApartmentUuid &&
+          (!paidApartmentUuid || paidApartmentUuid === currentApartmentUuid)) {
+        loadCard(currentApartmentUuid, { keepContent: Boolean(paidApartmentUuid) });
       }
     },
     rerenderLocale() {
@@ -394,6 +441,7 @@ export function createUnitDrawerController({ hostContainer, store, onRecordPayme
       destroyed = true;
       activeController?.abort();
       ownerCrudCtrl.destroy();
+      paymentProfiles.destroy();
       closeDialog(dialogEl, "destroy");
       teardownDialog();
       dialogEl.remove();

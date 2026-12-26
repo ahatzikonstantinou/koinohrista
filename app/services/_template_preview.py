@@ -10,7 +10,8 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
-from app._pdf_i18n import PLACEHOLDER_CATALOG, base_lang
+from app._pdf_blocks import PaymentTargetItem
+from app._pdf_i18n import PLACEHOLDER_CATALOG, base_lang, format_period_text
 from app.domain.building import (
     AllocationProfileRecord,
     AllocationProfileShareRecord,
@@ -253,7 +254,9 @@ def load_preview_sample(
                 bld.id,
                 billing_year=year,
                 billing_month=month,
-                include_in_monthly_sheet=True,
+                collection_mode="common_charges",
+                status="issued",
+                silo="building",
                 organization_id=org_id,
             )
             breakdown: ApartmentMonthlyBreakdown | None = None
@@ -303,6 +306,7 @@ def load_preview_sample(
                 current_period_charges=cur_charges,
                 verified_payments=Decimal("0.00"),
             )
+            used_demo = active_lease is None or not bills
             return {
                 "building": bld,
                 "apartment": apt,
@@ -312,7 +316,14 @@ def load_preview_sample(
                 "period_balance": balance,
                 "year": year,
                 "month": month,
-                "used_demo_data": active_lease is None or not bills,
+                "used_demo_data": used_demo,
+                "credit_applied_amount": Decimal("10.00") if used_demo else Decimal("0.00"),
+                "surplus_credit_amount": Decimal("15.00") if used_demo else Decimal("0.00"),
+                "payment_targets": (
+                    _demo_payment_targets(bld, year, month, lang, cur_charges, combined_mode)
+                    if used_demo
+                    else ()
+                ),
             }
 
     return _build_full_demo_sample(org_id=org_id, lang=lang)
@@ -330,6 +341,38 @@ def _demo_lease(org_id: int, apartment_id: int, lang: str) -> LeaseRecord:
         salutation_gender="κυρία" if is_el else "ms",
         is_active=True,
     )
+
+
+def _demo_payment_targets(
+    bld: BuildingRecord,
+    year: int,
+    month: int,
+    lang: str,
+    charges_amount: Decimal,
+    combined_mode: bool,
+) -> tuple[PaymentTargetItem, ...]:
+    is_el = lang == "el"
+    period_label = format_period_text(year, month, bld.rent_period_type, lang)
+    targets = [
+        PaymentTargetItem(
+            target_type="rent",
+            description="Μηνιαίο ενοίκιο" if is_el else "Monthly rent",
+            period_text=period_label,
+            applied_amount=Decimal("550.00"),
+            currency=bld.base_currency,
+        ),
+    ]
+    if combined_mode and charges_amount > Decimal("0.00"):
+        targets.append(
+            PaymentTargetItem(
+                target_type="common_charges",
+                description="Κοινόχρηστα περιόδου" if is_el else "Common charges",
+                period_text=period_label,
+                applied_amount=charges_amount,
+                currency=bld.base_currency,
+            )
+        )
+    return tuple(targets)
 
 
 def _demo_statement_breakdown(
@@ -350,7 +393,9 @@ def _demo_statement_breakdown(
             billing_year=year,
             billing_month=month,
             amount_base=Decimal("120.00"),
-            category="general",
+            collection_mode="common_charges",
+            status="issued",
+            silo="building",
         ),
         ExpenseBillRecord(
             id=2,
@@ -360,7 +405,9 @@ def _demo_statement_breakdown(
             billing_year=year,
             billing_month=month,
             amount_base=Decimal("80.00"),
-            category="general",
+            collection_mode="common_charges",
+            status="issued",
+            silo="building",
         ),
     ]
     stmt = build_monthly_actual_statement(
@@ -438,4 +485,9 @@ def _build_full_demo_sample(*, org_id: int, lang: str) -> dict[str, Any]:
         "year": today.year,
         "month": today.month,
         "used_demo_data": True,
+        "credit_applied_amount": Decimal("10.00"),
+        "surplus_credit_amount": Decimal("15.00"),
+        "payment_targets": _demo_payment_targets(
+            bld, today.year, today.month, lang, breakdown.total_tenant_charge, True
+        ),
     }

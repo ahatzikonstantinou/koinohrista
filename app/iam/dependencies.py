@@ -29,6 +29,8 @@ from app.repositories.building_repo import SQLAlchemyBuildingRepository
 from app.repositories.iam_interfaces import IAMRepositoryPort
 from app.repositories.iam_repo import SQLAlchemyIAMRepository
 from app.repositories.interfaces import BuildingRepositoryPort
+from app.repositories.rent_interfaces import RentRepositoryPort
+from app.repositories.rent_repo import SQLAlchemyRentRepository
 from app.services.platform_org_service import PlatformOrgService
 
 SESSION_COOKIE_NAME = "koinohrista_session"
@@ -45,6 +47,11 @@ def get_iam_repository(db: Session = Depends(get_db)) -> IAMRepositoryPort:
 def get_building_repository(db: Session = Depends(get_db)) -> BuildingRepositoryPort:
     """Provide a request-scoped ``BuildingRepositoryPort`` backed by SQLAlchemy."""
     return SQLAlchemyBuildingRepository(db)
+
+
+def get_rent_repository(db: Session = Depends(get_db)) -> RentRepositoryPort:
+    """Provide the organization-scoped rent ledger port."""
+    return SQLAlchemyRentRepository(db)
 
 
 def get_auth_provider(

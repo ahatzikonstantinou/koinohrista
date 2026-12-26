@@ -1,6 +1,6 @@
 /**
  * Koinohrista v2 — Native `<dialog>` Modal for Lease Payers (Roommates / Third-Party Payers).
- * Supports listing, adding, editing, and deleting LeasePayer records with `inputmode="decimal"`.
+ * Schedules payer responsibility changes and shows their validity history.
  * Keeps `data-guide-id` strictly outside `<dialog>`.
  */
 
@@ -11,9 +11,9 @@ import {
   updateLeasePayer,
   withButtonLock,
 } from "../core/api.js";
-import { getLanguage, t } from "../core/i18n.js";
+import { formatLocalizedDate, getLanguage, t } from "../core/i18n.js";
 import { closeDialog, createEl, openDialog, setChildren, setupDialog, showToast } from "../core/ui_primitives.js";
-import { formatDecimalDisplay, parseDecimalInput } from "../utils.js";
+import { currencyNumberFormat, formatCurrency, formatDecimalDisplay, parseDecimalInput } from "../utils.js";
 
 const PAYER_ROLES = ["primary_tenant", "roommate", "guarantor", "third_party"];
 const CHARGE_CATEGORIES = ["all", "rent", "common_charges", "heating", "utilities"];
@@ -30,7 +30,7 @@ function makeDecimalInput(id, initialVal, { decimals = 2, placeholder = "" } = {
   const lang = getLanguage();
   const val =
     initialVal !== null && initialVal !== undefined && initialVal !== ""
-      ? formatDecimalDisplay(initialVal, lang, { decimals, useGrouping: false })
+      ? formatDecimalDisplay(initialVal, lang, { maximumFractionDigits: decimals, useGrouping: false })
       : "";
   return createEl("input", {
     type: "text",
@@ -89,54 +89,106 @@ export function createLeasePayersDialog({ hostContainer, onSaved }) {
   const teardown = setupDialog(dialogEl, { closeOnBackdrop: true });
 
   let currentLease = null;
+  let propertyToday = "";
   let editingPayer = null;
+  let closing = false;
   let refs = null;
 
   function render() {
     const lang = getLanguage();
     errorEl.hidden = true;
     const payers = Array.isArray(currentLease?.payers) ? currentLease.payers : [];
+    const lease = currentLease;
+    const writable = lease.is_active && (!lease.end_date || propertyToday <= lease.end_date);
+    const canChange = (p) => writable && p.is_active && (!p.valid_to || propertyToday < p.valid_to);
+    saveBtn.hidden = !writable;
+    saveBtn.textContent = t(closing ? "leases.payer_close" : "actions.save");
 
-    const payerRows = payers.map((p) =>
-      createEl("div", { className: "card row", style: { justifyContent: "space-between", alignItems: "center" } }, [
+    function choose(payer, close = false) {
+      editingPayer = payer;
+      closing = close;
+      render();
+      (close ? refs?.startInput : refs?.nameInput)?.focus();
+    }
+
+    const payerRows = payers.map((p) => {
+      const state = !p.is_active && !p.valid_to ? "cancelled"
+        : p.valid_from && propertyToday < p.valid_from ? "scheduled"
+        : p.valid_to && propertyToday >= p.valid_to ? "ended" : "current";
+      const split = p.split_type === "percentage"
+        ? formatDecimalDisplay(p.split_value, lang) + "%"
+        : formatCurrency(p.split_value, p.preferred_currency || lease.currency, lang);
+      return createEl("div", { className: "card row", style: { justifyContent: "space-between", alignItems: "center" } }, [
         createEl("div", {}, [
           createEl("strong", { text: p.payer_name }),
           createEl("div", {
             className: "text-xs text-secondary",
-            text: `${t(`leases.payer_role_${p.payer_role}`)} · ${t(`leases.charge_${p.charge_category}`)} · ${formatDecimalDisplay(p.split_value, lang, { decimals: 2 })}${p.split_type === "percentage" ? "%" : ""} · ${t("leases.grace_days_short", { days: p.grace_days })}`,
+            text: `${t(`leases.payer_role_${p.payer_role}`)} · ${t(`leases.charge_${p.charge_category}`)} · ${split} · ${t("leases.grace_days_short", { days: p.grace_days })}`,
+          }),
+          createEl("div", {
+            className: "text-xs text-secondary",
+            text: t("leases.payer_validity_summary", {
+              start: formatLocalizedDate(p.valid_from || lease.start_date, lang),
+              end: p.valid_to ? formatLocalizedDate(p.valid_to, lang) : t("leases.open_ended"),
+              state: t(`leases.payer_state_${state}`),
+            }),
           }),
         ]),
-        createEl("div", { className: "cluster" }, [
+        canChange(p) ? createEl("div", { className: "cluster" }, [
           createEl("button", {
             type: "button",
             className: "btn btn-secondary btn-sm",
             text: t("actions.edit"),
-            onClick: () => {
-              editingPayer = p;
-              render();
-            },
+            onClick: () => choose(p),
           }),
           createEl("button", {
             type: "button",
             className: "btn btn-danger btn-sm",
-            text: t("actions.delete"),
-            onClick: async () => {
-              try {
-                await deleteLeasePayer(currentLease.public_uuid, p.public_uuid);
-                currentLease = { ...currentLease, payers: payers.filter((x) => x.public_uuid !== p.public_uuid) };
-                if (editingPayer?.public_uuid === p.public_uuid) editingPayer = null;
-                showToast(t("leases.payer_deleted_toast"), { variant: "success" });
-                render();
-                await onSaved?.();
-              } catch (err) {
-                errorEl.textContent = err instanceof ApiError ? err.userMessage : t("errors.unknown_error");
-                errorEl.hidden = false;
-              }
-            },
+            text: t("leases.payer_close"),
+            onClick: () => choose(p, true),
           }),
-        ]),
-      ]),
+        ]) : null,
+      ]);
+    });
+
+    const header = [
+      errorEl,
+      createEl("p", { className: "text-sm text-secondary", text: lease.apartment_name }),
+      ...(payerRows.length ? payerRows : [createEl("p", { text: t("leases.no_payers") })]),
+    ];
+    refs = null;
+    if (!writable) {
+      setChildren(bodyHost, header);
+      return;
+    }
+
+    const earliest = editingPayer?.valid_from || lease.start_date;
+    const startInput = createEl("input", {
+      type: "date", id: "payer-valid-from", min: earliest, max: lease.end_date, required: true,
+      value: propertyToday > earliest ? propertyToday : earliest,
+    });
+    const endInput = createEl("input", {
+      type: "date", id: "payer-valid-to", value: editingPayer?.valid_to || "",
+      "aria-describedby": "payer-valid-to-help",
+    });
+    const formHeading = createEl("h3", {
+      text: closing ? t("leases.payer_close_title", { name: editingPayer.payer_name })
+        : t(editingPayer ? "leases.edit_payer_title" : "leases.add_payer_title"),
+    });
+    const resetButton = editingPayer ? createEl("button", {
+      type: "button", className: "btn btn-secondary btn-sm", text: t("leases.add_payer_title"),
+      onClick: () => choose(null),
+    }) : null;
+    const startField = makeField(
+      startInput.id, t(editingPayer ? "leases.effective_from" : "leases.payer_valid_from"), startInput,
     );
+    if (closing) {
+      refs = { startInput };
+      setChildren(bodyHost, [
+        ...header, formHeading, startField, createEl("p", { text: t("leases.payer_close_help") }), resetButton,
+      ]);
+      return;
+    }
 
     const nameInput = createEl("input", {
       type: "text",
@@ -166,18 +218,13 @@ export function createLeasePayersDialog({ hostContainer, onSaved }) {
         createEl("option", { value: s, selected: (editingPayer?.split_type || "percentage") === s, text: t(`leases.split_${s}`) }),
       ),
     );
-    const splitValInput = makeDecimalInput("payer-split-value", editingPayer?.split_value ?? "50");
+    const decimals = editingPayer?.split_type === "fixed_amount"
+      ? currencyNumberFormat(lease.currency).resolvedOptions().maximumFractionDigits : 2;
+    const splitValInput = makeDecimalInput("payer-split-value", editingPayer?.split_value ?? "50", { decimals });
     const graceInput = makeDecimalInput("payer-grace-days", editingPayer?.grace_days ?? 0, { decimals: 0 });
-    refs = { nameInput, roleSelect, catSelect, splitTypeSelect, splitValInput, graceInput };
-
-    const formHeading = createEl("h3", {
-      style: { marginBlockEnd: "0" },
-      text: editingPayer ? t("leases.edit_payer_title") : t("leases.add_payer_title"),
-    });
+    refs = { nameInput, roleSelect, catSelect, splitTypeSelect, splitValInput, graceInput, startInput, endInput };
     setChildren(bodyHost, [
-      errorEl,
-      createEl("p", { className: "text-sm text-secondary", text: `${currentLease.apartment_name} — ${currentLease.tenant_name}` }),
-      ...(payerRows.length > 0 ? payerRows : [createEl("p", { className: "text-sm text-secondary", text: t("leases.no_payers") })]),
+      ...header,
       formHeading,
       makeField("payer-full-name", t("leases.payer_name_label"), nameInput),
       createEl("div", { className: "form-grid-2" }, [
@@ -189,6 +236,11 @@ export function createLeasePayersDialog({ hostContainer, onSaved }) {
         makeField("payer-split-value", t("leases.split_value_label"), splitValInput),
       ]),
       makeField("payer-grace-days", t("leases.grace_days_label"), graceInput),
+      createEl("div", { className: "form-grid-2" }, [
+        startField, makeField(endInput.id, t("leases.payer_valid_to"), endInput),
+      ]),
+      createEl("p", { id: "payer-valid-to-help", className: "text-sm", text: t("leases.payer_valid_to_help") }),
+      resetButton,
     ]);
   }
 
@@ -196,47 +248,74 @@ export function createLeasePayersDialog({ hostContainer, onSaved }) {
     e.preventDefault();
     if (!currentLease || !refs) return;
     errorEl.hidden = true;
-    const fullName = refs.nameInput.value.trim();
-    const splitVal = parseNonNegDecimal(refs.splitValInput.value, { required: true });
-    const grace = parseNonNegDecimal(refs.graceInput.value, { required: false, integer: true });
-    const graceDays = grace.value ?? 0;
-    if (!fullName || splitVal.error || grace.error || graceDays > 90) {
+    const leaseUuid = currentLease.public_uuid;
+    const payerUuid = editingPayer?.public_uuid;
+    const date = refs.startInput.value;
+    const isClosing = closing;
+    if (!refs.startInput.checkValidity() || (editingPayer?.valid_to && date >= editingPayer.valid_to)) {
       errorEl.textContent = t("leases.validation_error");
       errorEl.hidden = false;
       return;
     }
 
-    const payload = {
-      full_name: fullName,
-      payer_role: refs.roleSelect.value,
-      charge_category: refs.catSelect.value,
-      split_type: refs.splitTypeSelect.value,
-      split_value: splitVal.value,
-      grace_days: graceDays,
-    };
+    let payload;
+    if (!isClosing) {
+      const fullName = refs.nameInput.value.trim();
+      const splitVal = parseNonNegDecimal(refs.splitValInput.value, { required: true });
+      const grace = parseNonNegDecimal(refs.graceInput.value, { required: false, integer: true });
+      const graceDays = grace.value ?? 0;
+      const end = refs.endInput.value || null;
+      const exceedsPercentage = refs.splitTypeSelect.value === "percentage" && Number(splitVal.value) > 100;
+      if (!fullName || splitVal.error || exceedsPercentage || grace.error || graceDays > 90 || (end && end <= date)) {
+        errorEl.textContent = t("leases.validation_error");
+        errorEl.hidden = false;
+        return;
+      }
+
+      payload = {
+        full_name: fullName,
+        payer_role: refs.roleSelect.value,
+        charge_category: refs.catSelect.value,
+        split_type: refs.splitTypeSelect.value,
+        split_value: splitVal.value,
+        grace_days: graceDays,
+        valid_to: end,
+        ...(payerUuid ? { effective_from: date } : { valid_from: date }),
+      };
+    }
 
     await withButtonLock(saveBtn, async () => {
       try {
-        if (editingPayer) {
-          await updateLeasePayer(currentLease.public_uuid, editingPayer.public_uuid, payload);
+        if (isClosing) {
+          await deleteLeasePayer(leaseUuid, payerUuid, { params: { effective_from: date } });
+          showToast(t("leases.payer_deleted_toast"), { variant: "success" });
+        } else if (payerUuid) {
+          await updateLeasePayer(leaseUuid, payerUuid, payload);
           showToast(t("leases.payer_updated_toast"), { variant: "success" });
         } else {
-          await createLeasePayer(currentLease.public_uuid, payload);
+          await createLeasePayer(leaseUuid, payload);
           showToast(t("leases.payer_added_toast"), { variant: "success" });
         }
         closeDialog(dialogEl);
         await onSaved?.();
       } catch (err) {
-        errorEl.textContent = err instanceof ApiError ? err.userMessage : t("errors.unknown_error");
+        const code = err instanceof ApiError && err.detail?.code;
+        if (code === "leases.payer_overlapping" || code === "leases.payer_issued_conflict") {
+          errorEl.textContent = t(code);
+        } else {
+          errorEl.textContent = err instanceof ApiError ? err.userMessage : t("errors.unknown_error");
+        }
         errorEl.hidden = false;
       }
     });
   });
 
   return {
-    open(lease) {
+    open(lease, today) {
       currentLease = lease;
+      propertyToday = today;
       editingPayer = null;
+      closing = false;
       render();
       openDialog(dialogEl);
     },

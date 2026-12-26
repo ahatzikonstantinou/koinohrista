@@ -18,12 +18,27 @@ from jinja2 import FileSystemLoader, select_autoescape
 from jinja2.sandbox import SandboxedEnvironment
 
 from app import greek_utils
-from app._pdf_blocks import OilSettlementItem, OilTankChargeItem, build_common_context
+from app._pdf_blocks import (
+    OilSettlementItem,
+    OilTankChargeLayer,
+    OilTankChargeItem,
+    PaymentTargetItem,
+    RentReceiptAllocation,
+    build_common_context,
+    build_rent_allocation_table,
+    summarize_rent_allocations,
+)
 from app._pdf_building_docs import build_doorbell_labels, build_utilities_table_data
 from app._pdf_i18n import (
     EN_MONTHS,
+    NOTICE_ALLOWED_KEYS,
+    NOTICE_PLACEHOLDER_CATALOG,
     PDF_LABELS,
     PLACEHOLDER_CATALOG,
+    RECEIPT_ALLOWED_KEYS,
+    RECEIPT_PLACEHOLDER_CATALOG,
+    RECEIPT_UTILITY_KEYS,
+    STATEMENT_PLACEHOLDER_CATALOG,
     base_lang,
     currency_symbol,
     format_date,
@@ -50,7 +65,6 @@ from app.engines.split_ledger_engine import (
     AssessmentReconciliationResult,
     PeriodAssessmentsResult,
     PeriodBalanceResult,
-    RentInstallmentResult,
     resolve_rent_installment_label,
 )
 
@@ -80,7 +94,7 @@ class ReceiptDocumentData:
     period_balance: PeriodBalanceResult | None = None
     rent_paid_amount: Decimal | None = None
     previous_rent_paid: Decimal = _ZERO
-    rent_installment: RentInstallmentResult | None = None
+    rent_allocations: tuple[RentReceiptAllocation, ...] = ()
     issue_date: date | None = None
     lang: str = "el"
     currency: str | None = None
@@ -90,6 +104,9 @@ class ReceiptDocumentData:
     include_utilities_on_first_month: bool = False
     oil_settlements: Sequence[OilSettlementItem] = ()
     oil_tank_charge: OilTankChargeItem | None = None
+    credit_applied_amount: Decimal = _ZERO
+    surplus_credit_amount: Decimal = _ZERO
+    payment_targets: tuple[PaymentTargetItem, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,6 +133,7 @@ class NoticeDocumentData:
     custom_css: str | None = None
     oil_settlements: Sequence[OilSettlementItem] = ()
     oil_tank_charge: OilTankChargeItem | None = None
+    credit_applied_amount: Decimal = _ZERO
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,13 +195,24 @@ def _resolved_currency_symbol(
 def build_receipt_context(data: ReceiptDocumentData) -> dict[str, Any]:
     """Build complete template context for a v2 payment receipt."""
     base = base_lang(data.lang)
-    rent_inst = data.rent_installment
-    if rent_inst is None:
-        monthly_rent = quantize_money(data.lease.monthly_rent, decimals=2) if data.lease is not None else _ZERO
+    if len({line.currency for line in data.rent_allocations}) > 1:
+        raise ValueError("A rent receipt requires a single currency.")
+    rows = [(line, line.installment(base)) for line in data.rent_allocations]
+    currency = rows[0][0].currency if rows else (
+        data.currency
+        or (data.assessment.currency if data.assessment is not None else None)
+        or (data.lease.currency if data.lease is not None else None)
+        or data.building.base_currency
+    )
+    rent_inst = None
+    if rows:
+        rent_inst = summarize_rent_allocations(rows)
+    else:
+        monthly_rent = quantize_money(data.lease.monthly_rent, currency=currency) if data.lease is not None else _ZERO
         paid_rent = (
-            quantize_money(data.rent_paid_amount, decimals=2)
+            quantize_money(data.rent_paid_amount, currency=currency)
             if data.rent_paid_amount is not None
-            else monthly_rent
+            else (_ZERO if data.payment_targets else monthly_rent)
         )
         if paid_rent > _ZERO:
             rent_inst = resolve_rent_installment_label(
@@ -191,6 +220,7 @@ def build_receipt_context(data: ReceiptDocumentData) -> dict[str, Any]:
                 data.previous_rent_paid,
                 paid_rent,
                 lang=base,
+                currency=currency,
             )
 
     is_first_month = (
@@ -198,7 +228,7 @@ def build_receipt_context(data: ReceiptDocumentData) -> dict[str, Any]:
         and data.apartment_breakdown.occupancy.is_first_month
     )
     hide_utilities = (
-        not data.building.includes_utilities
+        bool(rows) or not data.building.includes_utilities
         or (is_first_month and not data.include_utilities_on_first_month and data.assessment is None)
     )
     ctx = build_common_context(
@@ -209,25 +239,44 @@ def build_receipt_context(data: ReceiptDocumentData) -> dict[str, Any]:
         lease=data.lease,
         lease_payer=data.lease_payer,
         unit_owner=data.unit_owner,
-        payer_share=data.payer_share,
-        apartment_breakdown=data.apartment_breakdown,
-        assessment=data.assessment,
-        period_balance=data.period_balance,
+        payer_share=None if rows else data.payer_share,
+        apartment_breakdown=None if rows else data.apartment_breakdown,
+        assessment=None if rows else data.assessment,
+        period_balance=None if rows else data.period_balance,
         issue_date=data.issue_date,
-        due_date=data.assessment.due_date if data.assessment is not None else None,
+        due_date=data.assessment.due_date if not rows and data.assessment is not None else None,
         base=base,
         labels=PDF_LABELS[base],
-        currency_sym=_resolved_currency_symbol(data.currency, data.assessment, data.lease, data.building),
-        currency_override=data.currency,
+        currency_sym=currency_symbol(currency),
+        currency_override=currency,
         rent_installment=rent_inst,
         hide_utilities=hide_utilities,
         oil_settlements=data.oil_settlements,
         oil_tank_charge=data.oil_tank_charge,
+        credit_applied_amount=data.credit_applied_amount,
+        surplus_credit_amount=data.surplus_credit_amount,
+        payment_targets=data.payment_targets,
     )
-    ctx["title"] = data.custom_title or ctx["labels"]["receipt_heading"]
+    if rows:
+        periods = dict.fromkeys(line.period_text(base) for line, _ in rows)
+        ctx["period_text"] = ctx["rent_period_text"] = ", ".join(periods)
+        ctx["rent_breakdown_table"] = build_rent_allocation_table(rows, ctx["labels"], base)
+    heading = "rent_receipt_heading" if rows else "receipt_heading"
+    ctx["title"] = data.custom_title or ctx["labels"][heading]
     ctx["doc_title"] = data.custom_title or ctx["labels"]["receipt_doc_title"]
     ctx["custom_css"] = sanitize_css(data.custom_css)
-    ctx["template_body"] = render_placeholder_template(data.custom_body, ctx) if data.custom_body else None
+    receipt_placeholder_ctx = {
+        k: v for k, v in ctx.items()
+        if k in RECEIPT_ALLOWED_KEYS and not (hide_utilities and k in RECEIPT_UTILITY_KEYS)
+    }
+    ctx["template_body"] = (
+        render_placeholder_template(data.custom_body, receipt_placeholder_ctx)
+        if data.custom_body
+        else None
+    )
+    ctx["append_rent_breakdown"] = bool(
+        rows and ctx["template_body"] and ctx["rent_breakdown_table"] not in ctx["template_body"]
+    )
     return ctx
 
 
@@ -256,11 +305,17 @@ def build_notice_context(data: NoticeDocumentData) -> dict[str, Any]:
         hide_utilities=not data.building.includes_utilities,
         oil_settlements=data.oil_settlements,
         oil_tank_charge=data.oil_tank_charge,
+        credit_applied_amount=data.credit_applied_amount,
     )
     ctx["title"] = data.custom_title or ctx["labels"]["notice_heading"]
     ctx["doc_title"] = data.custom_title or ctx["labels"]["notice_doc_title"]
     ctx["custom_css"] = sanitize_css(data.custom_css)
-    ctx["template_body"] = render_placeholder_template(data.custom_body, ctx) if data.custom_body else None
+    notice_placeholder_ctx = {k: v for k, v in ctx.items() if k in NOTICE_ALLOWED_KEYS}
+    ctx["template_body"] = (
+        render_placeholder_template(data.custom_body, notice_placeholder_ctx)
+        if data.custom_body
+        else None
+    )
     return ctx
 
 
@@ -388,12 +443,18 @@ def render_doorbells_pdf(data: DoorbellsDocumentData) -> bytes:
 
 __all__ = [
     "DoorbellsDocumentData",
+    "NOTICE_PLACEHOLDER_CATALOG",
     "NoticeDocumentData",
     "OilSettlementItem",
     "OilTankChargeItem",
+    "OilTankChargeLayer",
     "PLACEHOLDER_CATALOG",
+    "PaymentTargetItem",
     "PdfRenderError",
+    "RECEIPT_PLACEHOLDER_CATALOG",
     "ReceiptDocumentData",
+    "RentReceiptAllocation",
+    "STATEMENT_PLACEHOLDER_CATALOG",
     "TEMPLATES_DIR",
     "UtilitiesTableDocumentData",
     "build_doorbells_context",

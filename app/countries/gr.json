@@ -15,6 +15,88 @@
     "calendar_month",
     "mid_month_15"
   ],
+  "indicator_source_profiles": [
+    {
+      "source_code": "ELSTAT",
+      "series_code": "ELSTAT_DKT87",
+      "official_url": "https://www.statistics.gr/el/statistics/-/publication/DKT87",
+      "allowed_hosts": ["www.statistics.gr"],
+      "schedule": {
+        "publication_month_offset": 1,
+        "poll_interval_hours": 24,
+        "time_zone": "Europe/Athens"
+      },
+      "discovery": {
+        "kind": "monthly_link",
+        "publication_path_template": "/el/statistics/-/publication/DKT87/{year}-M{month}",
+        "link_text": "ΔΤΚ - Ανακοίνωση Αναπροσαρμογής Μισθωμάτων"
+      },
+      "format": "pdf",
+      "parser": "pdf_text",
+      "mapping": {
+        "locale": "el-GR",
+        "decimal_separator": ",",
+        "reference_period": "δωδεκάμηνη περίοδο {start_month} - {month}",
+        "published_on": "Πειραιάς, {date}",
+        "application_period": "αναπροσαρμογή μισθωμάτων, μηνός {month}{note}",
+        "metrics": [
+          {
+            "series_code": "ELSTAT_DKT87",
+            "value_kind": "index_change",
+            "unit": "percent",
+            "source_field": "παρουσίασε αύξηση (απλή δωδεκάμηνη μεταβολή) κατά {value}"
+          },
+          {
+            "series_code": "ELSTAT_DKT87_PUBLISHED_RATE",
+            "value_kind": "published_rate",
+            "unit": "percent",
+            "source_field": "στο 75% της μεταβολής του ΔΤΚ, όπως αυτός υπολογίζεται από την ΕΛΣΤΑΤ, το ποσοστό αύξησης του μισθώματος για τον μήνα {month} διαμορφώθηκε σε {value}"
+          }
+        ]
+      }
+    }
+  ],
+  "rental_policies": [
+    {
+      "policy_version": "gr-residential-v1",
+      "effective_from": "2025-01-01",
+      "contract_category": "residential",
+      "sources": [
+        "Application defaults: docs/RENT_MANAGEMENT.md §2 and §5",
+        "https://data.iana.org/time-zones/tzdb/zone.tab",
+        "https://www.statistics.gr/documents/20181/c73e236e-ba88-561e-6803-80790be5fef2"
+      ],
+      "rent": {
+        "time_zone": "Europe/Athens",
+        "cycle": {
+          "mode": "restricted",
+          "default": {"unit": "month", "interval": 1, "anchor_day": 1},
+          "allowed": [
+            {"unit": "month", "interval": 1, "anchor_day": 1},
+            {"unit": "month", "interval": 1, "anchor_day": 15}
+          ],
+          "override_at": ["organization", "building", "unit", "lease"]
+        },
+        "issue": {
+          "default": {"relative_to": "period_start", "offset_days": 0},
+          "override_at": ["lease"]
+        },
+        "due": {
+          "default": {"billing_day": 1, "short_month": "last_day"},
+          "override_at": ["lease"]
+        },
+        "grace_days": {"default": 0, "override_at": ["lease"]},
+        "proration": {
+          "mode": "restricted",
+          "default": "actual_days",
+          "allowed": ["actual_days", "full_period"],
+          "override_at": ["lease"]
+        },
+        "review": {"mode": "reminder", "approval": "explicit"},
+        "payment_methods": ["bank_copy"]
+      }
+    }
+  ],
   "tax_year": {
     "start_month": 1,
     "start_day": 1,

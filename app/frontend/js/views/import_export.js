@@ -7,170 +7,167 @@
  * - Doorbells PDF card (`GET /api/v2/buildings/{uuid}/pdf/doorbells`).
  */
 
-import { buildDoorbellsPdfUrl, buildExportXlsxUrl, commitImportWorkbook, previewImportWorkbook, withButtonLock } from "../core/api.js";
+import { buildDoorbellsPdfUrl, buildExportXlsxUrl, commitImportWorkbook, fetchWorkbookOptions, previewImportWorkbook, withButtonLock } from "../core/api.js";
 import { getLanguage, onLanguageChange, t } from "../core/i18n.js";
 import { createEl, setChildren, showToast } from "../core/ui_primitives.js";
 import {
-  EXPORT_SECTIONS,
-  EXPORT_THEMES,
   buildCountsSummary,
-  buildField,
+  buildDoorbellsControls,
+  buildExportControls,
+  buildImportForm,
   buildIssuesPanel,
   buildMappingEditor,
-  buildSelect,
-  countErrors,
+  downloadAuthenticatedBlob,
   formatCountdown,
   openStepUpDialog,
 } from "./_import_export_renderers.js";
-
-const _i18nTitles = [];
-
-function _i18nEl(tag, className, key) {
-  const node = createEl(tag, { className, text: t(key) });
-  _i18nTitles.push([node, key]);
-  return node;
-}
-
-function _card(guideId, titleKey, children) {
-  return createEl("section", { className: "card stack-md", "data-guide-id": guideId }, [
-    _i18nEl("h2", "section-title", titleKey),
-    ...children,
-  ]);
-}
 
 function _errMessage(err) {
   return err?.message || t("errors.unknown_error");
 }
 
 export async function mount({ root, store }) {
-  _i18nTitles.length = 0;
+  const i18nTitles = [];
+  function translatedTitle(tag, className, key) {
+    const node = createEl(tag, { className, text: t(key) });
+    i18nTitles.push([node, key]);
+    return node;
+  }
+  function card(guideId, titleKey, children) {
+    return createEl("section", { className: "card stack-md", "data-guide-id": guideId }, [
+      translatedTitle("h2", "section-title", titleKey), ...children,
+    ]);
+  }
   const state = {
     activeTab: "export",
-    scope: "organization",
+    exportScope: "organization",
+    importScope: null,
+    createOwnerUsers: false,
+    options: null,
     theme: "",
-    sections: new Set(),
+    sections: new Map(),
     usePeriod: false,
     file: null,
     mode: "standard",
     strategy: "append_upsert",
     defaultAddress: "",
     preview: null,
-    overrides: { sheets: {} },
-    deadline: 0,
-    expired: false,
+    overrides: { sheets: Object.create(null) },
+    mappingDirty: false,
   };
   let unmounted = false;
   let timerId = null;
   const dialogHost = createEl("div", {});
+  const exchangeStatus = createEl("div", { role: "status" });
+  let contextKey = null;
+  let importIdentityKey = null;
+  let optionsRequest = null;
+  let optionsFailed = false;
+  let previewRequest = null;
+  let committing = false;
+
+  function scopesFor(field) {
+    return Object.keys(state.options || {}).filter((scope) => state.options[scope][field].length);
+  }
 
   /* ---------------- Export card ---------------- */
   const exportCard = createEl("div", { className: "stack-md" });
-  const exportHost = _card("import-export-export", "import_export.export_title", [exportCard]);
+  const exportHost = card("import-export-export", "import_export.export_title", [exportCard]);
 
   function renderExport() {
+    if (!state.options) {
+      setChildren(exportCard, []);
+      return;
+    }
+    const scopes = scopesFor("export_sections");
+    if (!scopes.includes(state.exportScope)) state.exportScope = scopes[0];
+    if (!state.exportScope) {
+      setChildren(exportCard, [createEl("p", { text: t("import_export.export_unavailable") })]);
+      return;
+    }
+
     const s = store.getState();
-    const hasBuilding = Boolean(s.buildingUuid);
-    if (!hasBuilding) state.scope = "organization";
-
-    const themeSelect = buildSelect(
-      EXPORT_THEMES.map((v) => ({
-        value: v,
-        label: t(`import_export.export_theme_${v || "default"}`),
-      })),
-      { value: state.theme, onChange: (v) => { state.theme = v; renderExport(); } },
-    );
-    const scopeSelect = buildSelect(
-      [
-        { value: "organization", label: t("import_export.export_scope_organization") },
-        ...(hasBuilding ? [{ value: "building", label: t("import_export.export_scope_building") }] : []),
-      ],
-      { value: state.scope, onChange: (v) => { state.scope = v; renderExport(); } },
-    );
-    const sectionChecks = EXPORT_SECTIONS.map((sec) => {
-      const box = createEl("input", { type: "checkbox", value: sec.value });
-      box.checked = state.sections.has(sec.value);
-      box.addEventListener("change", () => {
-        if (box.checked) state.sections.add(sec.value);
-        else state.sections.delete(sec.value);
+    const scope = state.exportScope;
+    const sections = state.options[scope].export_sections;
+    const selected = state.sections.get(scope) ?? new Set(sections);
+    setChildren(exportCard, buildExportControls({
+      scopes, scope, theme: state.theme, sections, selected,
+      period: { enabled: state.usePeriod, label: String(s.month).padStart(2, "0") + "/" + s.year },
+      onScope: (value) => {
+        state.exportScope = value;
         renderExport();
-      });
-      return createEl("label", { className: "checkbox-row" }, [
-        box,
-        createEl("span", { text: t(`import_export.entity_${sec.key}`) }),
-      ]);
-    });
-    const periodBox = createEl("input", { type: "checkbox" });
-    periodBox.checked = state.usePeriod;
-    periodBox.addEventListener("change", () => { state.usePeriod = periodBox.checked; renderExport(); });
-
-    const href = buildExportXlsxUrl({
-      theme: state.theme || null,
-      buildingUuid: state.scope === "building" ? s.buildingUuid : null,
-      sections: state.sections.size ? [...state.sections] : null,
-      year: state.usePeriod ? s.year : null,
-      month: state.usePeriod ? s.month : null,
-    });
-
-    setChildren(exportCard, [
-      createEl("p", { className: "muted", text: t("import_export.export_always_available") }),
-      createEl("div", { className: "form-grid-2" }, [
-        buildField(t("import_export.export_theme_label"), themeSelect),
-        buildField(t("import_export.export_scope_label"), scopeSelect),
-      ]),
-      createEl("fieldset", { className: "stack-sm" }, [
-        createEl("legend", { text: t("import_export.export_sections_label") }),
-        ...sectionChecks,
-      ]),
-      createEl("label", { className: "checkbox-row" }, [
-        periodBox,
-        createEl("span", {
-          text: t("import_export.export_period_label") + " (" + String(s.month).padStart(2, "0") + "/" + s.year + ")",
-        }),
-      ]),
-      createEl("div", { className: "cluster" }, [
-        createEl("a", {
-          className: "btn btn-primary",
-          href,
-          download: "",
-          "data-guide-id": "import-export-download",
-          text: t("import_export.export_download"),
-        }),
-      ]),
-    ]);
+        exportCard.querySelector("[data-export-scope]")?.focus();
+      },
+      onTheme: (value) => { state.theme = value; },
+      onPeriod: (checked) => { state.usePeriod = checked; },
+      onSections: (selection) => state.sections.set(scope, selection),
+      onDownload: async (button) => {
+        const current = store.getState();
+        const selection = () => state.sections.get(scope) ?? selected;
+        if (!selection().size) return;
+        const href = buildExportXlsxUrl({
+          theme: state.theme,
+          buildingUuid: scope === "building" ? current.buildingUuid : null,
+          sections: [...selection()],
+          year: state.usePeriod ? current.year : null,
+          month: state.usePeriod ? current.month : null,
+          lang: getLanguage(),
+        });
+        try {
+          await withButtonLock(button, () => downloadAuthenticatedBlob(href, "koinohrista_export.xlsx"));
+        } catch (err) {
+          if (!unmounted) showToast(_errMessage(err), { variant: "error" });
+        } finally {
+          button.disabled = !selection().size;
+        }
+      },
+    }));
   }
 
   /* ---------------- Import card ---------------- */
   const importForm = createEl("div", { className: "stack-md" });
   const previewHost = createEl("div", { className: "stack-md" });
-  const importHost = _card("import-export-import", "import_export.import_title", [importForm, previewHost]);
+  const importHost = card("import-export-import", "import_export.import_title", [importForm, previewHost]);
+  const fileInput = createEl("input", {
+    type: "file", className: "form-control", accept: ".xlsx,.ods,.xls", "data-guide-id": "import-export-file",
+  });
+  fileInput.addEventListener("change", () => {
+    state.file = fileInput.files?.[0] || null;
+    clearPreview();
+  });
+
+  function clearPreview() {
+    previewRequest?.abort();
+    previewRequest = null;
+    state.preview = null;
+    state.mappingDirty = false;
+    state.overrides = { sheets: Object.create(null) };
+    stopTimer();
+    renderPreview();
+  }
+
+  function canCreateOwnerUsers() {
+    return state.mode === "standard" && state.strategy === "append_upsert"
+      && state.options?.[state.importScope]?.can_create_owner_users === true;
+  }
 
   function renderImportForm() {
-    const fileInput = createEl("input", {
-      type: "file",
-      className: "form-control",
-      accept: ".xlsx,.ods,.xls",
-      "data-guide-id": "import-export-file",
-    });
-    fileInput.addEventListener("change", () => { state.file = fileInput.files?.[0] || null; });
-
-    const modeSelect = buildSelect(
-      [
-        { value: "standard", label: t("import_export.import_mode_standard") },
-        { value: "smart", label: t("import_export.import_mode_smart") },
-      ],
-      { value: state.mode, onChange: (v) => { state.mode = v; } },
-    );
-    const strategySelect = buildSelect(
-      [
-        { value: "append_upsert", label: t("import_export.import_strategy_merge") },
-        { value: "replace_scope", label: t("import_export.import_strategy_replace") },
-      ],
-      { value: state.strategy, onChange: (v) => { state.strategy = v; } },
-    );
-    const addressInput = createEl("input", { type: "text", className: "form-control", maxlength: "255" });
-    addressInput.value = state.defaultAddress;
-    addressInput.addEventListener("input", () => { state.defaultAddress = addressInput.value; });
-
+    if (!state.options) {
+      setChildren(importForm, []);
+      return;
+    }
+    const scopes = scopesFor("import_strategies");
+    if (!scopes.includes(state.importScope)) {
+      const preferred = store.getState().activeRole === "org_admin" ? "organization" : "building";
+      state.importScope = scopes.includes(preferred) ? preferred : scopes[0];
+    }
+    if (!state.importScope) {
+      setChildren(importForm, [createEl("p", { text: t("import_export.import_unavailable") })]);
+      return;
+    }
+    const strategies = state.options[state.importScope].import_strategies;
+    if (!strategies.includes(state.strategy)) state.strategy = strategies[0];
+    if (!canCreateOwnerUsers()) state.createOwnerUsers = false;
     const previewBtn = createEl("button", {
       type: "button",
       className: "btn btn-primary",
@@ -178,20 +175,17 @@ export async function mount({ root, store }) {
       text: t("import_export.import_preview_btn"),
     });
     previewBtn.addEventListener("click", () => {
-      state.overrides = { sheets: {} };
+      clearPreview();
       void withButtonLock(previewBtn, runPreview);
     });
-
-    setChildren(importForm, [
-      buildField(t("import_export.import_file_label"), fileInput),
-      createEl("div", { className: "form-grid-2" }, [
-        buildField(t("import_export.import_mode_label"), modeSelect),
-        buildField(t("import_export.import_strategy_label"), strategySelect),
-      ]),
-      buildField(t("import_export.import_default_address_label"), addressInput),
-      createEl("div", { className: "cluster" }, [previewBtn]),
-    ]);
-
+    setChildren(importForm, buildImportForm({
+      state, scopes, strategies, fileInput, previewBtn, showOwnerUsers: canCreateOwnerUsers(),
+      onChange: (field, value) => {
+        state[field] = value;
+        clearPreview();
+        if (field !== "defaultAddress" && field !== "createOwnerUsers") renderImportForm();
+      },
+    }));
   }
 
   async function runPreview() {
@@ -199,80 +193,81 @@ export async function mount({ root, store }) {
       showToast(t("import_export.import_no_file"), { variant: "warning" });
       return;
     }
+    previewRequest?.abort();
+    const request = new AbortController();
+    previewRequest = request;
+    const settings = {
+      mode: state.mode,
+      importStrategy: state.strategy,
+      buildingUuid: state.importScope === "building" ? store.getState().buildingUuid : null,
+      createOwnerUsers: canCreateOwnerUsers() && state.createOwnerUsers,
+      defaultBuildingAddress: state.mode === "smart" ? state.defaultAddress.trim() : null,
+    };
     const fd = new FormData();
     fd.append("file", state.file);
-    fd.append("mode", state.mode);
-    fd.append("import_strategy", state.strategy);
-    const buildingUuid = store.getState().buildingUuid;
-    if (buildingUuid) fd.append("building_uuid", buildingUuid);
-    if (state.defaultAddress.trim()) fd.append("default_building_address", state.defaultAddress.trim());
-    const hasOverrides = state.mode === "smart" && Object.keys(state.overrides.sheets || {}).length > 0;
+    fd.append("mode", settings.mode);
+    fd.append("import_strategy", settings.importStrategy);
+    if (settings.buildingUuid) fd.append("building_uuid", settings.buildingUuid);
+    if (settings.createOwnerUsers) fd.append("create_owner_users", "true");
+    if (settings.defaultBuildingAddress) fd.append("default_building_address", settings.defaultBuildingAddress);
+    const hasOverrides = settings.mode === "smart" && Object.keys(state.overrides.sheets).length > 0;
     if (hasOverrides) fd.append("mapping_overrides", JSON.stringify(state.overrides));
     try {
-      const preview = await previewImportWorkbook(fd);
-      if (unmounted) return;
-      state.preview = preview;
-      state.expired = false;
-      const expires = Date.parse(preview?.expires_at || "");
-      state.deadline = Number.isFinite(expires) ? expires : Date.now() + 10 * 60 * 1000;
+      const result = await previewImportWorkbook(fd, { signal: request.signal });
+      if (unmounted || previewRequest !== request) return;
+      state.preview = { result, settings };
+      state.mappingDirty = false;
       renderPreview();
-      startTimer();
     } catch (err) {
-      if (!unmounted) showToast(_errMessage(err), { variant: "error" });
+      if (!unmounted && previewRequest === request) showToast(_errMessage(err), { variant: "error" });
+    } finally {
+      if (previewRequest === request) previewRequest = null;
     }
   }
 
   /* ---------------- Preview + commit ---------------- */
-  let countdownEl = null;
-  let commitBtn = null;
-
-  function tick() {
-    if (!countdownEl) return;
-    const remaining = state.deadline - Date.now();
-    if (remaining <= 0) {
-      state.expired = true;
-      countdownEl.textContent = t("import_export.ttl_expired");
-      countdownEl.className = "alert alert-warning";
-      if (commitBtn) commitBtn.disabled = true;
-      stopTimer();
-      return;
-    }
-    countdownEl.textContent = t("import_export.ttl_countdown", { time: formatCountdown(remaining) });
-  }
-  function startTimer() {
-    stopTimer();
-    tick();
-    timerId = globalThis.setInterval(tick, 1000);
-  }
   function stopTimer() {
     if (timerId !== null) globalThis.clearInterval(timerId);
     timerId = null;
   }
 
   function renderPreview() {
-    const preview = state.preview;
+    stopTimer();
+    const preview = state.preview?.result;
     if (!preview) {
       setChildren(previewHost, []);
       return;
     }
-    const blocked = countErrors(preview) > 0;
-    countdownEl = createEl("p", { className: "badge badge-info", "data-guide-id": "import-export-ttl" });
+    const countdown = createEl("p", { className: "badge badge-info", "data-guide-id": "import-export-ttl" });
+    const mappingStatus = createEl("p", { className: "muted", role: "status" });
+    const expires = Date.parse(preview.expires_at);
 
-    commitBtn = createEl("button", {
+    const commitBtn = createEl("button", {
       type: "button",
       className: "btn btn-primary",
       "data-guide-id": "import-export-commit-btn",
       text: t("import_export.commit_btn"),
-      disabled: blocked,
+      disabled: committing,
     });
     commitBtn.addEventListener("click", () => void withButtonLock(commitBtn, runCommit));
+    const tick = () => {
+      const remaining = expires - Date.now();
+      const expired = !(remaining > 0);
+      if (expired) stopTimer();
+      countdown.className = expired ? "alert alert-warning" : "badge badge-info";
+      countdown.textContent = expired ? t("import_export.ttl_expired")
+        : t("import_export.ttl_countdown", { time: formatCountdown(remaining) });
+      if (expired || state.mappingDirty || !preview.can_commit) commitBtn.disabled = true;
+    };
 
     const children = [
       createEl("h3", { className: "section-title", text: t("import_export.preview_title") }),
-      countdownEl,
+      countdown,
       buildCountsSummary(preview),
+      state.preview.settings.createOwnerUsers
+        ? createEl("p", { text: t("import_export.create_owner_users_review") }) : null,
       commitBtn,
-      ...(blocked ? [createEl("p", { className: "muted", text: t("import_export.commit_blocked") })] : []),
+      ...(!preview.can_commit ? [createEl("p", { className: "muted", text: t("import_export.commit_blocked") })] : []),
       buildIssuesPanel(preview),
     ];
 
@@ -287,32 +282,40 @@ export async function mount({ root, store }) {
       children.push(
         createEl("div", { "data-guide-id": "import-export-mapping" }, [
           createEl("h3", { className: "section-title", text: t("import_export.mapping_title") }),
-          buildMappingEditor(preview, state.overrides),
+          buildMappingEditor(preview, state.overrides, state.options[state.importScope].smart_entities, () => {
+            previewRequest?.abort();
+            previewRequest = null;
+            state.mappingDirty = true;
+            mappingStatus.textContent = t("import_export.mapping_dirty");
+            commitBtn.disabled = true;
+          }),
           recomputeBtn,
+          mappingStatus,
         ]),
       );
     }
 
     setChildren(previewHost, children);
+    if (state.mappingDirty) mappingStatus.textContent = t("import_export.mapping_dirty");
+    timerId = globalThis.setInterval(tick, 1000);
+    tick();
   }
 
   async function runCommit() {
     const preview = state.preview;
-    if (!preview || state.expired || countErrors(preview) > 0) return;
-    let stepUp = { totpCode: null, currentPassword: null };
-    if (preview.iban_change_detected) {
-      stepUp = await openStepUpDialog(dialogHost, { requiresTotp: Boolean(preview.requires_totp) });
-      if (!stepUp) return;
-    }
+    const canCommit = () => preview?.result.can_commit && state.preview === preview
+      && !state.mappingDirty && Date.parse(preview.result.expires_at) > Date.now();
+    if (committing || !canCommit()) return;
+    committing = true;
     try {
-      await commitImportWorkbook({
-        previewToken: preview.preview_token,
-        mode: state.mode,
-        importStrategy: state.strategy,
-        buildingUuid: store.getState().buildingUuid || null,
-        defaultBuildingAddress: state.defaultAddress.trim() || null,
-        totpCode: stepUp.totpCode,
-        currentPassword: stepUp.currentPassword,
+      const stepUp = preview.result.iban_change_detected
+        ? await openStepUpDialog(dialogHost, { requiresTotp: preview.result.requires_totp })
+        : {};
+      if (!stepUp || unmounted || !canCommit()) return;
+      const result = await commitImportWorkbook({
+        ...preview.settings,
+        previewToken: preview.result.preview_token,
+        ...stepUp,
       });
       globalThis.window?.dispatchEvent(
         new CustomEvent("buildingContextRefreshRequested", {
@@ -320,36 +323,43 @@ export async function mount({ root, store }) {
         }),
       );
       if (unmounted) return;
-      showToast(t("import_export.commit_success"), { variant: "success" });
-      state.preview = null;
-      state.file = null;
-      stopTimer();
-      renderImportForm();
-      renderPreview();
+      const count = Object.values(result?.oil_ledger_created ?? {}).reduce((total, value) => total + value, 0);
+      const message = t(count ? "import_export.commit_oil_success" : "import_export.commit_success", { count });
+      const accounts = result.owner_users_created;
+      showToast(accounts ? `${message} ${t("import_export.owner_users_created", { count: accounts })}` : message,
+        { variant: "success" });
+      if (state.preview === preview) {
+        state.file = null;
+        state.createOwnerUsers = false;
+        fileInput.value = "";
+        clearPreview();
+        renderImportForm();
+      }
     } catch (err) {
       if (!unmounted) showToast(_errMessage(err), { variant: "error" });
+    } finally {
+      committing = false;
+      if (!unmounted && state.preview === preview) renderPreview();
     }
   }
 
   /* ---------------- Doorbells card ---------------- */
   const doorbellsBody = createEl("div", { className: "stack-sm" });
-  const doorbellsHost = _card("import-export-doorbells", "import_export.doorbells_title", [doorbellsBody]);
+  const doorbellsHost = card("import-export-doorbells", "import_export.doorbells_title", [doorbellsBody]);
 
   function renderDoorbells() {
     const buildingUuid = store.getState().buildingUuid;
-    setChildren(doorbellsBody, [
-      createEl("p", { className: "muted", text: t("import_export.doorbells_desc") }),
-      buildingUuid
-        ? createEl("a", {
-          className: "btn btn-secondary",
-          href: buildDoorbellsPdfUrl(buildingUuid, { lang: getLanguage() }),
-          target: "_blank",
-          rel: "noopener",
-          "data-guide-id": "import-export-doorbells-btn",
-          text: t("import_export.doorbells_download"),
-        })
-        : createEl("p", { className: "muted", text: t("import_export.doorbells_empty") }),
-    ]);
+    const pdfUrl = buildingUuid ? buildDoorbellsPdfUrl(buildingUuid, { lang: getLanguage() }) : null;
+
+    async function download(button) {
+      try {
+        await withButtonLock(button, () => downloadAuthenticatedBlob(pdfUrl, "doorbells.pdf", { openInTab: true }));
+      } catch (err) {
+        if (!unmounted) showToast(_errMessage(err), { variant: "error" });
+      }
+    }
+
+    setChildren(doorbellsBody, buildDoorbellsControls(pdfUrl ? download : null));
   }
 
   /* ---------------- Assemble ---------------- */
@@ -379,9 +389,9 @@ export async function mount({ root, store }) {
 
   const tabBar = createEl(
     "div",
-    { className: "density-toggle", role: "tablist", "data-guide-id": "import-export-tabs" },
+    { className: "page-tabs", role: "tablist", "data-guide-id": "import-export-tabs" },
     tabSpecs.map((spec) => {
-      const btn = _i18nEl("button", "", spec.labelKey);
+      const btn = translatedTitle("button", "page-tab", spec.labelKey);
       btn.type = "button";
       btn.setAttribute("role", "tab");
       btn.addEventListener("click", () => activateTab(spec.id));
@@ -390,35 +400,75 @@ export async function mount({ root, store }) {
     }),
   );
 
-  const header = createEl("header", { className: "view-header", "data-guide-id": "import-export-header" }, [
-    createEl("div", {}, [
-      _i18nEl("h1", "view-title", "import_export.title"),
-      _i18nEl("p", "view-subtitle muted", "import_export.subtitle"),
+  const header = createEl("header", { className: "page-header", "data-guide-id": "import-export-header" }, [
+    createEl("div", { className: "page-header-main" }, [
+      translatedTitle("h1", "view-title", "import_export.title"),
+      translatedTitle("p", "view-subtitle muted", "import_export.subtitle"),
     ]),
   ]);
   setChildren(root, [
-    createEl("div", { className: "view-stack" }, [header, tabBar, tabHost]),
+    createEl("div", { className: "view-stack" }, [header, tabBar, exchangeStatus, tabHost]),
     dialogHost,
   ]);
 
-  const rerender = () => {
+  function renderOptions() {
+    setChildren(exchangeStatus, [
+      optionsRequest ? createEl("p", { text: t("import_export.options_loading") }) : null,
+      optionsFailed ? createEl("button", {
+        type: "button", className: "btn btn-secondary", text: t("import_export.options_retry"),
+        onClick: () => void loadOptions({ retry: true }),
+      }) : null,
+    ]);
     renderExport();
-    renderDoorbells();
-  };
-  renderExport();
-  renderImportForm();
-  renderPreview();
-  if (state.preview) startTimer();
-  renderDoorbells();
-  activateTab(state.activeTab);
-
-  const offBuilding = store.on("buildingChanged", rerender);
-  const offLang = onLanguageChange(() => {
-    for (const [node, key] of _i18nTitles) node.textContent = t(key);
-    rerender();
     renderImportForm();
+    renderDoorbells();
+  }
+
+  async function loadOptions({ retry = false } = {}) {
+    const { organizationUuid, activeRole, buildingUuid } = store.getState();
+    const key = JSON.stringify([organizationUuid, activeRole, buildingUuid]);
+    if (key === contextKey && !retry) return;
+    contextKey = key;
+    const identityKey = JSON.stringify([organizationUuid, activeRole]);
+    if (importIdentityKey !== identityKey) {
+      state.importScope = null;
+      importIdentityKey = identityKey;
+    }
+    optionsRequest?.abort();
+    const request = new AbortController();
+    optionsRequest = request;
+    optionsFailed = false;
+    state.options = null;
+    state.sections.clear();
+    state.file = null;
+    state.createOwnerUsers = false;
+    fileInput.value = "";
+    clearPreview();
+    renderOptions();
+    try {
+      const options = await fetchWorkbookOptions(buildingUuid, { signal: request.signal });
+      if (optionsRequest === request) state.options = options;
+    } catch (err) {
+      if (optionsRequest === request) {
+        optionsFailed = true;
+        showToast(_errMessage(err), { variant: "error" });
+      }
+    } finally {
+      if (optionsRequest === request) {
+        optionsRequest = null;
+        renderOptions();
+      }
+    }
+  }
+  activateTab(state.activeTab);
+  void loadOptions();
+
+  const scopeChanged = () => void loadOptions();
+  const unsubscribers = ["buildingChanged", "roleChanged", "contextUpdated"].map((event) => store.on(event, scopeChanged));
+  const offLang = onLanguageChange(() => {
+    for (const [node, key] of i18nTitles) node.textContent = t(key);
+    renderOptions();
     renderPreview();
-    if (state.preview) startTimer();
   });
 
   const onPeriod = () => renderExport();
@@ -426,9 +476,13 @@ export async function mount({ root, store }) {
 
   return () => {
     unmounted = true;
+    optionsRequest?.abort();
+    optionsRequest = null;
+    previewRequest?.abort();
+    previewRequest = null;
     stopTimer();
     globalThis.removeEventListener("periodChanged", onPeriod);
-    if (typeof offBuilding === "function") offBuilding();
+    for (const unsubscribe of unsubscribers) unsubscribe();
     if (typeof offLang === "function") offLang();
   };
 }

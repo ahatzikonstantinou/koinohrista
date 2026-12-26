@@ -6,8 +6,10 @@ import io
 import json
 import struct
 import sys
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
 from types import ModuleType
 
 import openpyxl
@@ -31,26 +33,72 @@ from app.domain.ledger import (
     PaymentAllocationRecord,
     PaymentRecord,
 )
+from app.domain.rent import RentChargeBeneficiaryRecord, RentChargePayerRecord, RentChargeRecord, RentSettlementRecord
 from app.iam import (
     MAGIC_LINK_HEADER_NAME,
     SESSION_COOKIE_NAME,
     LocalBuiltInAuthProvider,
 )
 from app.iam.crypto import FieldCryptoService
+from app.exporter import ExcelExporter
 from app.importer.readers import MAX_UPLOAD_BYTES
 from app.importer.schema import (
+    ApartmentRow,
+    BuildingRow,
+    CANONICAL_SHEETS,
     META_SHEET_NAME,
+    OwnerRow,
+    RENT_LEDGER_SHEETS,
     SHEET_APARTMENTS_OWNERS,
     SHEET_BUILDINGS,
     SHEET_LEASES,
-    SHEET_OIL,
+    SHEET_OIL_PURCHASES,
+    WorkbookBundle,
 )
 from app.repositories import (
     SQLAlchemyBuildingRepository,
     SQLAlchemyIAMRepository,
     SQLAlchemyLedgerRepository,
 )
+from app.repositories.rent_repo import SQLAlchemyRentRepository
 from app.routers import data_io as data_io_mod
+
+
+def _seed_rent_share(
+    db_session: Session, payer: LeasePayerRecord, month: int, amount: str,
+) -> RentChargePayerRecord:
+    rent_repo = SQLAlchemyRentRepository(db_session)
+    charge = rent_repo.create_rent_charge(RentChargeRecord(
+        organization_id=payer.organization_id, lease_id=payer.lease_id,
+        period_start=date(2026, month, 1), period_end=date(2026, month + 1, 1),
+        contractual_amount=Decimal(amount), amount_due=Decimal(amount),
+    ))
+    assert charge.id is not None and payer.id is not None
+    return rent_repo.create_charge_payer(RentChargePayerRecord(
+        organization_id=payer.organization_id, rent_charge_id=charge.id, payer_id=payer.id,
+        amount_responsible=Decimal(amount),
+    ))
+
+
+def _record_rent_payment(
+    db_session: Session, building: BuildingRecord, lease: LeaseRecord, payer: LeasePayerRecord,
+    share: RentChargePayerRecord, amount: str, *, billing_month: int = 11,
+    received_on: date = date(2026, 11, 4), state: str = "verified",
+) -> PaymentRecord:
+    assert building.id is not None
+    ledger_repo = SQLAlchemyLedgerRepository(db_session)
+    payment = ledger_repo.create_payment(PaymentRecord(
+        organization_id=lease.organization_id, building_id=building.id, apartment_id=lease.apartment_id,
+        lease_id=lease.id, lease_payer_id=payer.id, payment_domain="rent",
+        payment_date=received_on, amount_base=Decimal(amount), verification_status=state,
+    ))
+    assert payment.id is not None
+    ledger_repo.create_payment_allocation(PaymentAllocationRecord(
+        organization_id=lease.organization_id, payment_id=payment.id, payment_domain="rent",
+        target_type="rent", lease_payer_id=payer.id, rent_charge_payer_id=share.id,
+        billing_year=2026, billing_month=billing_month, allocated_amount=Decimal(amount),
+    ))
+    return payment
 
 
 def _seed_api_world(db_session: Session, default_org, second_org, monkeypatch: pytest.MonkeyPatch) -> dict:
@@ -184,7 +232,8 @@ def _seed_api_world(db_session: Session, default_org, second_org, monkeypatch: p
         session = auth.authenticate_with_password(email=email, password="Pass123!", preferred_role=role)
         return user, session.raw_token
 
-    org_admin_user, org_admin_tok = _mk_user("orgadmin@example.com", "building_admin", "organization", None)
+    org_admin_user, org_admin_tok = _mk_user("orgadmin@example.com", "org_admin", "organization", None)
+    _, org_building_admin_tok = _mk_user("orgbuildings@example.com", "building_admin", "organization", None)
     bld_admin_user, bld_admin_tok = _mk_user("b1admin@example.com", "building_admin", "building", b1.id)
     owner1_user, owner1_tok = _mk_user("owner1@example.com", "unit_owner", "unit", apt1.id)
     owner2_user, owner2_tok = _mk_user("owner2@example.com", "unit_owner", "unit", apt2.id)
@@ -297,7 +346,7 @@ def _seed_api_world(db_session: Session, default_org, second_org, monkeypatch: p
         ttl_seconds=3600,
     )
 
-    # Bills, Statement, Assessment & Rent Payment for 2026-11
+    # Bills, statement and assessment for 2026-11
     l_repo.create_expense_bill(
         ExpenseBillRecord(
             organization_id=org1_id,
@@ -308,6 +357,7 @@ def _seed_api_world(db_session: Session, default_org, second_org, monkeypatch: p
             billing_month=11,
             amount_base=Decimal("80.00"),
             bill_date=date(2026, 11, 5),
+            status="issued",
         )
     )
     l_repo.create_expense_bill(
@@ -320,6 +370,7 @@ def _seed_api_world(db_session: Session, default_org, second_org, monkeypatch: p
             billing_month=11,
             amount_base=Decimal("40.00"),
             bill_date=date(2026, 11, 10),
+            status="issued",
         )
     )
     stmt = l_repo.get_or_create_statement(b1.id, 2026, 11, organization_id=org1_id)
@@ -337,32 +388,6 @@ def _seed_api_world(db_session: Session, default_org, second_org, monkeypatch: p
             status="partially_paid",
         )
     )
-    rent_pmt = l_repo.create_payment(
-        PaymentRecord(
-            organization_id=org1_id,
-            building_id=b1.id,
-            apartment_id=apt1.id,
-            lease_id=lease1.id,
-            lease_payer_id=lp1.id,
-            payer_type="tenant",
-            payment_date=date(2026, 11, 4),
-            amount_base=Decimal("600.00"),
-            verification_status="verified",
-            reference_code="RENT-2026-11",
-        )
-    )
-    assert rent_pmt.id is not None
-    l_repo.create_payment_allocation(
-        PaymentAllocationRecord(
-            organization_id=org1_id,
-            payment_id=rent_pmt.id,
-            target_type="rent",
-            lease_payer_id=lp1.id,
-            billing_year=2026,
-            billing_month=11,
-            allocated_amount=Decimal("600.00"),
-        )
-    )
     db_session.commit()
 
     return {
@@ -374,7 +399,9 @@ def _seed_api_world(db_session: Session, default_org, second_org, monkeypatch: p
         "lease1": lease1,
         "lease2": lease2,
         "lease_other": lease_other,
+        "payer1": lp1,
         "org_admin_tok": org_admin_tok,
+        "org_building_admin_tok": org_building_admin_tok,
         "bld_admin_tok": bld_admin_tok,
         "owner1_tok": owner1_tok,
         "tenant1_tok": tenant1_tok,
@@ -383,6 +410,15 @@ def _seed_api_world(db_session: Session, default_org, second_org, monkeypatch: p
         "magic_tok": magic_link.raw_token,
         "crypto": crypto,
     }
+
+
+@pytest.fixture
+def receipt_world(db_session: Session, default_org, second_org, monkeypatch: pytest.MonkeyPatch) -> dict:
+    world = _seed_api_world(db_session, default_org, second_org, monkeypatch)
+    share = _seed_rent_share(db_session, world["payer1"], 11, "600.00")
+    _record_rent_payment(db_session, world["b1"], world["lease1"], world["payer1"], share, "600.00")
+    db_session.commit()
+    return world | {"rent_share": share}
 
 
 def _bearer(tok: str) -> dict[str, str]:
@@ -506,10 +542,10 @@ def test_silo_filtered_export_xlsx_per_persona(
     wb_org = openpyxl.load_workbook(io.BytesIO(resp_org.content))
     assert META_SHEET_NAME in wb_org.sheetnames
     assert SHEET_LEASES in wb_org.sheetnames
-    assert SHEET_OIL in wb_org.sheetnames
+    assert SHEET_OIL_PURCHASES in wb_org.sheetnames
     assert wb_org[SHEET_BUILDINGS].max_row == 3  # header + b1 + b2
-    assert "GR16" in str(wb_org[SHEET_BUILDINGS].cell(2, 16).value)
-    assert "*" in str(wb_org[SHEET_BUILDINGS].cell(2, 16).value)
+    assert "GR45" in str(wb_org[SHEET_APARTMENTS_OWNERS].cell(2, 20).value)
+    assert "*" in str(wb_org[SHEET_APARTMENTS_OWNERS].cell(2, 20).value)
     wb_org.close()
 
     # 2. Building_Admin (scoped to b1) -> BUILDING_SILO (no Leases, no Owners, only b1)
@@ -542,7 +578,7 @@ def test_silo_filtered_export_xlsx_per_persona(
     )
     assert resp_ml.status_code == 200
     wb_ml = openpyxl.load_workbook(io.BytesIO(resp_ml.content))
-    assert SHEET_OIL not in wb_ml.sheetnames
+    assert SHEET_OIL_PURCHASES not in wb_ml.sheetnames
     assert wb_ml[SHEET_LEASES].max_row == 2  # header + lease1
     assert wb_ml[SHEET_LEASES].cell(2, 3).value == "Γιάννης Παπαδόπουλος"
     wb_ml.close()
@@ -558,13 +594,238 @@ def test_silo_filtered_export_xlsx_per_persona(
     )
 
 
+def test_workbook_options_match_scoped_downloads_and_import_permissions(client, receipt_world, monkeypatch) -> None:
+    monkeypatch.setattr("app.iam.policy_engine.ZoneInfo", lambda _: timezone.utc)
+    world = receipt_world
+    building = world["b1"].public_uuid
+    options_url = "/api/v2/data-exchange/options"
+    localedir = Path(__file__).resolve().parents[1] / "app" / "frontend" / "locales"
+    translations = {
+        lang: json.loads((localedir / f"{lang}.json").read_text(encoding="utf-8"))["import_export"]
+        for lang in ("el", "en")
+    }
+    assert translations["el"].keys() == translations["en"].keys()
+    assert client.get(options_url).status_code == 401
+
+    both = ["append_upsert", "replace_scope"]
+    cases = (
+        (_bearer(world["org_admin_tok"]), both, both, "rent_charges"),
+        (_bearer(world["bld_admin_tok"]), ["append_upsert"], both, None),
+        (_bearer(world["owner1_tok"]), ["append_upsert"], ["append_upsert"], "rent_charges"),
+        (_bearer(world["tenant1_tok"]), [], [], "rent_payments"),
+        ({MAGIC_LINK_HEADER_NAME: world["magic_tok"]}, [], [], "rent_payments"),
+    )
+    for headers, org_strategies, building_strategies, rent_section in cases:
+        response = client.get(options_url, params={"building_uuid": building}, headers=headers)
+        assert response.status_code == 200, response.text
+        assert response.headers["cache-control"] == "no-store"
+        options = response.json()
+        assert options["organization"]["import_strategies"] == org_strategies
+        assert options["building"]["import_strategies"] == building_strategies
+        assert options["organization"]["can_create_owner_users"] == (headers == _bearer(world["org_admin_tok"]))
+        assert options["building"]["can_create_owner_users"] is False
+        sections = options["building"]["export_sections"]
+        if rent_section:
+            assert rent_section in sections
+        else:
+            assert "leases" not in sections
+            assert "rent_payments" not in sections
+        if building_strategies:
+            assert "leases" in options["building"]["smart_entities"]
+        else:
+            assert options["building"]["smart_entities"] == []
+        if building_strategies == ["append_upsert"]:
+            assert "buildings" not in options["building"]["smart_entities"]
+
+        for lang, labels in translations.items():
+            download = client.get(
+                "/api/v2/export/xlsx",
+                params={"lang": lang, "building_uuid": building, "sections": sections},
+                headers=headers,
+            )
+            assert download.status_code == 200, download.text
+            workbook = openpyxl.load_workbook(io.BytesIO(download.content), read_only=True)
+            try:
+                assert META_SHEET_NAME in workbook.sheetnames
+                assert [name for name in workbook.sheetnames if name != META_SHEET_NAME] == [
+                    labels[f"entity_{key}"] for key in sections
+                ]
+            finally:
+                workbook.close()
+
+    outside = client.get(
+        options_url,
+        params={"building_uuid": world["b_other"].public_uuid},
+        headers=_bearer(world["bld_admin_tok"]),
+    )
+    assert outside.status_code == 200
+    assert outside.json()["building"] == {
+        "export_sections": [], "import_strategies": [], "smart_entities": [], "can_create_owner_users": False,
+    }
+
+
+def _owner_import_file(*buildings: str, owner_name: str) -> dict:
+    bundle = WorkbookBundle(
+        buildings=tuple(BuildingRow(name=address, address=address) for address in buildings),
+        apartments=tuple(ApartmentRow(building_address=address, name="A1") for address in buildings),
+        owners=tuple(OwnerRow(building_address=address, apartment_name="A1", owner_name=owner_name)
+                     for address in buildings),
+    )
+    return {"file": ("owners.xlsx", ExcelExporter().export_bundle_to_xlsx(bundle))}
+
+
+def test_multi_building_import_owner_creation_permissions_and_replay(
+    client, db_session, default_org, receipt_world,
+) -> None:
+    world = receipt_world
+    headers = _bearer(world["org_admin_tok"])
+    preview_url, commit_url = "/api/v2/import/preview", "/api/v2/import/commit"
+    files = _owner_import_file("Import Street 10", "Import Street 20", owner_name="Unique Imported Owner")
+    iam = SQLAlchemyIAMRepository(db_session)
+    buildings = SQLAlchemyBuildingRepository(db_session)
+    count_before = iam.count_users()
+
+    limited = client.post(preview_url, files=files, headers=headers,
+                          data={"building_uuid": world["b1"].public_uuid})
+    assert limited.status_code == 200, limited.text
+    assert limited.json()["can_commit"] is False
+    assert any(w["code"] == "building_scope_mismatch" for w in limited.json()["warnings"])
+    forbidden = client.post(preview_url, files=files, data={"create_owner_users": "true"},
+                            headers=_bearer(world["bld_admin_tok"]))
+    assert forbidden.status_code == 404
+    for data in (
+        {"building_uuid": world["b1"].public_uuid},
+        {"mode": "smart"},
+        {"import_strategy": "replace_scope"},
+    ):
+        response = client.post(preview_url, files=files, headers=headers,
+                               data={**data, "create_owner_users": "true"})
+        assert response.status_code == 400, response.text
+
+    regular = client.post(preview_url, files=files, headers=headers)
+    assert regular.json()["can_commit"] is True
+    changed = client.post(commit_url, headers=headers, json={
+        "preview_token": regular.json()["preview_token"], "create_owner_users": True,
+    })
+    assert changed.status_code == 400, changed.text
+    plain_import = client.post(commit_url, headers=headers, json={"preview_token": regular.json()["preview_token"]})
+    assert plain_import.status_code == 200, plain_import.text
+    assert plain_import.json()["owner_users_created"] == 0
+    assert iam.count_users() == count_before
+
+    for expected in (1, 0):
+        reviewed = client.post(preview_url, files=files, headers=headers, data={"create_owner_users": "true"})
+        assert reviewed.status_code == 200, reviewed.text
+        assert reviewed.json()["can_commit"] is True
+        assert iam.count_users() == count_before + (1 - expected)
+        token = reviewed.json()["preview_token"]
+        response = client.post(commit_url, headers=headers, json={"preview_token": token, "create_owner_users": True})
+        assert response.status_code == 200, response.text
+        assert response.json()["owner_users_created"] == expected
+
+    addresses = {"Import Street 10", "Import Street 20"}
+    units = [
+        unit for b in buildings.list_buildings(organization_id=default_org.id)
+        if b.address in addresses for unit in buildings.list_apartments_for_building(b.id, organization_id=default_org.id)
+    ]
+    assert len(units) == 2
+    owners = [buildings.list_unit_owners_for_apartment(unit.id, organization_id=default_org.id)[0] for unit in units]
+    account = iam.get_user_by_id(owners[0].user_id)
+    assert owners[1].user_id == account.id
+    assert account.is_active and account.password_hash is None
+    assert account.email.endswith("@example.invalid")
+    roles = iam.list_active_user_roles(account.id)
+    assert len(roles) == 2
+    assert {(r.organization_id, r.role, r.scope_type, r.scope_id) for r in roles} == {
+        (default_org.id, "unit_owner", "unit", unit.id) for unit in units
+    }
+    assert iam.count_users() == count_before + 1
+
+
+def test_owner_import_rolls_back_property_and_accounts_on_role_failure(
+    client, db_session, default_org, receipt_world, monkeypatch,
+) -> None:
+    iam = SQLAlchemyIAMRepository(db_session)
+    repo = SQLAlchemyBuildingRepository(db_session)
+    baseline = iam.count_users()
+    files = _owner_import_file("Rollback Street 10", owner_name="Rollback Owner")
+    headers = _bearer(receipt_world["org_admin_tok"])
+    review = client.post("/api/v2/import/preview", headers=headers, files=files, data={"create_owner_users": "true"})
+    assert review.json()["can_commit"]
+
+    from app.importer._service_guards import ImportValidationError
+
+    def reject_role(*args, **kwargs):
+        raise ImportValidationError("Role write failed")
+
+    monkeypatch.setattr(SQLAlchemyIAMRepository, "grant_user_role", reject_role)
+    response = client.post("/api/v2/import/commit", headers=headers, json={
+        "preview_token": review.json()["preview_token"], "create_owner_users": True,
+    })
+    assert response.status_code == 400, response.text
+    assert iam.count_users() == baseline
+    assert all(b.address != "Rollback Street 10" for b in repo.list_buildings(organization_id=default_org.id))
+
+
+def test_rent_export_requires_the_matching_silo_and_payer(client, db_session, receipt_world, monkeypatch) -> None:
+    # This access test keeps the local date independent of the host's IANA data.
+    monkeypatch.setattr("app.iam.policy_engine.ZoneInfo", lambda _: timezone.utc)
+    world = receipt_world
+    lease, payer = world["lease1"], world["payer1"]
+    co_payer = SQLAlchemyBuildingRepository(db_session).create_lease_payer(LeasePayerRecord(
+        organization_id=lease.organization_id, lease_id=lease.id, payer_name="Other share",
+    ))
+    co_share = SQLAlchemyRentRepository(db_session).create_charge_payer(RentChargePayerRecord(
+        organization_id=lease.organization_id, rent_charge_id=world["rent_share"].rent_charge_id,
+        payer_id=co_payer.id, amount_responsible=Decimal("150"),
+    ))
+    _record_rent_payment(db_session, world["b1"], lease, co_payer, co_share, "150")
+    db_session.commit()
+
+    for headers, count in (
+        (_bearer(world["org_admin_tok"]), 2),
+        (_bearer(world["owner1_tok"]), 2),
+        (_bearer(world["tenant1_tok"]), 1),
+        ({MAGIC_LINK_HEADER_NAME: world["magic_tok"]}, 1),
+    ):
+        response = client.get(
+            "/api/v2/export/xlsx", params={"lang": "en", "building_uuid": world["b1"].public_uuid}, headers=headers,
+        )
+        assert response.status_code == 200, response.text
+        wb = openpyxl.load_workbook(io.BytesIO(response.content), read_only=True)
+        try:
+            assert wb["Rent Payments"].max_row == count + 1
+            assert wb["Rent Payment Allocations"].max_row == count + 1
+            if count == 1:
+                assert wb["Rent Payments"]["C2"].value == payer.public_uuid
+                assert "Rent Charges" not in wb.sheetnames
+        finally:
+            wb.close()
+
+    for token in ("org_building_admin_tok", "bld_admin_tok"):
+        headers = _bearer(world[token])
+        response = client.get("/api/v2/export/xlsx", headers=headers)
+        assert response.status_code == 200
+        wb = openpyxl.load_workbook(io.BytesIO(response.content), read_only=True)
+        try:
+            assert SHEET_LEASES not in wb.sheetnames
+            assert not set(wb.sheetnames).intersection(RENT_LEDGER_SHEETS)
+        finally:
+            wb.close()
+        assert client.get(
+            "/api/v2/export/xlsx", params={"sections": "rent_payments"}, headers=headers,
+        ).status_code == 404
+
+
 def test_roundtrip_export_preview_and_atomic_commit_api(
     client: TestClient, db_session: Session, default_org, second_org, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     world = _seed_api_world(db_session, default_org, second_org, monkeypatch)
 
     # Export canonical .xlsx as Org_Admin
-    export_resp = client.get("/api/v2/export/xlsx", headers=_bearer(world["org_admin_tok"]))
+    export_resp = client.get(
+        "/api/v2/export/xlsx", params={"sections": CANONICAL_SHEETS}, headers=_bearer(world["org_admin_tok"]),
+    )
     assert export_resp.status_code == 200
     xlsx_bytes = export_resp.content
 
@@ -680,7 +941,8 @@ def test_roundtrip_export_preview_and_atomic_commit_api(
     # Building_Admin single-building replace_scope succeeds when scoped to b1
     b1_uuid = reloaded_b1.public_uuid
     b1_export = client.get(
-        f"/api/v2/export/xlsx?building_uuid={b1_uuid}",
+        "/api/v2/export/xlsx",
+        params={"building_uuid": b1_uuid, "sections": CANONICAL_SHEETS},
         headers=_bearer(world["org_admin_tok"]),
     )
     assert b1_export.status_code == 200
@@ -1016,9 +1278,9 @@ def test_smart_import_preview_and_commit_with_overrides_and_stale_guard(
 
 
 def test_pdf_endpoints_building_and_lease_silo_downloads(
-    client: TestClient, db_session: Session, default_org, second_org, monkeypatch: pytest.MonkeyPatch
+    client: TestClient, receipt_world: dict, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    world = _seed_api_world(db_session, default_org, second_org, monkeypatch)
+    world = receipt_world
 
     captured_html: list[str] = []
 
@@ -1057,6 +1319,10 @@ def test_pdf_endpoints_building_and_lease_silo_downloads(
     )
     assert r_rcpt.status_code == 200
     assert r_rcpt.content.startswith(b"%PDF-1.4")
+    assert client.get(
+        f"/api/v2/leases/{world['lease1'].public_uuid}/pdf/receipt?year=2026&month=11",
+        headers=_bearer(world["bld_admin_tok"]),
+    ).status_code == 404
 
     # 4. Lease Notice HTML preview (Unit_Owner read-only TENANCY_SILO)
     r_notice_html = client.get(
@@ -1075,6 +1341,157 @@ def test_pdf_endpoints_building_and_lease_silo_downloads(
     assert "600,00" in captured_html[2]
 
 
+def test_rent_receipt_only_uses_verified_cash_for_the_exact_lease_and_payer(
+    client: TestClient, db_session: Session, receipt_world: dict,
+) -> None:
+    world = receipt_world
+    lease, payer, building = world["lease1"], world["payer1"], world["b1"]
+    org_id = lease.organization_id
+    b_repo = SQLAlchemyBuildingRepository(db_session)
+    former_lease = b_repo.create_lease(LeaseRecord(
+        organization_id=org_id, apartment_id=lease.apartment_id, tenant_name="Prior occupant",
+        start_date=date(2026, 10, 1), end_date=date(2026, 11, 2), is_active=False,
+    ))
+    assert former_lease.id is not None
+    former_payer = b_repo.create_lease_payer(LeasePayerRecord(
+        organization_id=org_id, lease_id=former_lease.id, payer_name="Prior occupant", is_active=False,
+    ))
+    former_share = _seed_rent_share(db_session, former_payer, 11, "475.00")
+    former_payment = _record_rent_payment(db_session, building, former_lease, former_payer, former_share, "475.00")
+    wrong_lease = _record_rent_payment(db_session, building, lease, payer, former_share, "61.09")
+
+    co_payer = b_repo.create_lease_payer(LeasePayerRecord(
+        organization_id=org_id, lease_id=lease.id, payer_name="Other payer", payer_role="co_tenant",
+    ))
+    rent_repo = SQLAlchemyRentRepository(db_session)
+    co_share = rent_repo.create_charge_payer(RentChargePayerRecord(
+        organization_id=org_id, rent_charge_id=world["rent_share"].rent_charge_id,
+        payer_id=co_payer.id, amount_responsible=Decimal("297.01"),
+    ))
+    co_payment = _record_rent_payment(db_session, building, lease, co_payer, co_share, "297.01")
+    wrong_payer = _record_rent_payment(db_session, building, lease, payer, co_share, "77.21")
+    unpaid_share = _seed_rent_share(db_session, payer, 10, "600.00")
+    pending = _record_rent_payment(
+        db_session, building, lease, payer, unpaid_share, "295.11", billing_month=10, state="pending_review",
+    )
+    rejected = _record_rent_payment(
+        db_session, building, lease, payer, unpaid_share, "93.11", billing_month=10, state="rejected",
+    )
+    rent_repo.create_settlement(RentSettlementRecord(
+        organization_id=org_id, rent_charge_payer_id=unpaid_share.id, amount=Decimal("304.89"),
+        settlement_type="historical", reason="Historical closeout", effective_at=datetime(2026, 10, 31, tzinfo=timezone.utc),
+    ))
+    db_session.commit()
+
+    headers = _bearer(world["tenant1_tok"])
+    lease_url = f"/api/v2/leases/{lease.public_uuid}/pdf/receipt"
+    display = {"year": 2026, "month": 11, "format": "html", "lang": "en"}
+    overrides = {"rent_paid_amount": "10101", "previous_rent_paid": "20202"}
+    receipt = client.get(lease_url, params=display | overrides, headers=headers)
+    assert receipt.status_code == 200, receipt.text
+    assert receipt.text == client.get(lease_url, params=display, headers=headers).text
+    assert "600.00" in receipt.text
+    for unauthorized in ("Prior occupant", "Other payer", "475.00", "297.01", "61.09", "77.21", "1,075.00"):
+        assert unauthorized not in receipt.text
+    param_names = {item["name"] for item in client.get("/openapi.json").json()["paths"][
+        "/api/v2/leases/{lease_uuid}/pdf/receipt"
+    ]["get"]["parameters"] if item["in"] == "query"}
+    assert param_names == display.keys()
+    assert client.get(lease_url, params=display | overrides | {"month": 10}, headers=headers).status_code == 404
+
+    for payment in (former_payment, co_payment, wrong_lease, wrong_payer, pending, rejected):
+        url = f"/api/v2/payments/{payment.public_uuid}/pdf/receipt?format=html"
+        assert client.get(url, headers=headers).status_code == 404
+    for payment in (wrong_lease, wrong_payer, pending, rejected):
+        url = f"/api/v2/payments/{payment.public_uuid}/pdf/receipt?format=html"
+        assert client.get(url, headers=_bearer(world["org_admin_tok"])).status_code == 404
+
+
+def test_rent_payment_receipt_reprint_uses_issued_amount_and_historical_payer(
+    client: TestClient, db_session: Session, receipt_world: dict,
+) -> None:
+    world = receipt_world
+    lease, payer, building = world["lease1"], world["payer1"], world["b1"]
+    share = _seed_rent_share(db_session, payer, 10, "398.51")
+    _record_rent_payment(db_session, building, lease, payer, share, "73.04", billing_month=10)
+    payment = _record_rent_payment(db_session, building, lease, payer, share, "120.13", billing_month=10)
+    db_session.commit()
+
+    url = f"/api/v2/payments/{payment.public_uuid}/pdf/receipt?format=html&lang=en"
+    headers = _bearer(world["tenant1_tok"])
+    original = client.get(url, headers=headers)
+    assert original.status_code == 200, original.text
+    for displayed in ("398.51", "73.04", "120.13", "205.34", "October", payer.payer_name):
+        assert displayed in original.text
+    for unrelated in ("600.00", "Καθαρισμός Κλιμακοστασίου", "ΔΕΗ Κοινοχρήστων"):
+        assert unrelated not in original.text
+    assert client.get(url, headers=_bearer(world["bld_admin_tok"])).status_code == 404
+    assert client.get(url, headers=_bearer(world["other_org_tok"])).status_code == 404
+
+    _record_rent_payment(
+        db_session, building, lease, payer, share, "19.01", billing_month=10, received_on=date(2026, 11, 1),
+    )
+    SQLAlchemyBuildingRepository(db_session).update_lease_payer(
+        replace(payer, is_active=False, valid_to=date(2026, 11, 5)), organization_id=lease.organization_id,
+    )
+    db_session.commit()
+    assert client.get(url, headers=headers).text == original.text
+
+
+def test_multi_period_receipt_preserves_each_verified_installment_on_reprint(
+    client: TestClient, db_session: Session, receipt_world: dict,
+) -> None:
+    world = receipt_world
+    lease, payer = world["lease1"], world["payer1"]
+    org_id = lease.organization_id
+    _seed_rent_share(db_session, payer, 9, "360.00")
+    _seed_rent_share(db_session, payer, 10, "450.00")
+    rent_repo = SQLAlchemyRentRepository(db_session)
+    owner, = SQLAlchemyBuildingRepository(db_session).list_unit_owners_for_apartment(
+        lease.apartment_id, organization_id=org_id,
+    )
+    charges = {charge.period_start.month: charge for charge in rent_repo.list_rent_charges(org_id, lease_id=lease.id)}
+    for month in (9, 10):
+        charge = charges[month]
+        rent_repo.create_charge_beneficiary(RentChargeBeneficiaryRecord(
+            organization_id=org_id, rent_charge_id=charge.id, beneficiary_id=owner.id,
+            amount_expected=charge.amount_due, ownership_right=owner.ownership_type,
+        ))
+    db_session.commit()
+    owner_headers = _bearer(world["owner1_tok"])
+    tenant = _bearer(world["tenant1_tok"])
+
+    def record(headers, amounts):
+        response = client.post("/api/v2/payments", headers=headers, json={
+            "building_uuid": world["b1"].public_uuid, "apartment_uuid": world["apt1"].public_uuid,
+            "lease_uuid": lease.public_uuid, "lease_payer_uuid": payer.public_uuid, "target_type": "rent",
+            "amount_base": str(sum(amounts.values())),
+            "selected_amounts": {charges[month].public_uuid: str(amount) for month, amount in amounts.items()},
+            "payment_date": "2026-12-10",
+        })
+        assert response.status_code == 201, response.text
+        return response.json()["public_uuid"]
+
+    prior = record(owner_headers, {9: 140})
+    pending = record(tenant, {10: 75})
+    combined = record(owner_headers, {9: 220, 10: 180})
+    url = f"/api/v2/payments/{combined}/pdf/receipt?format=html&lang=en"
+    original = client.get(url, headers=tenant)
+    assert original.status_code == 200, original.text
+    rows = original.text.split('class="utilities rent-allocations"', 1)[1]
+    september, october = rows.split('<th scope="row">October 2026')
+    assert all(value in september for value in ("September 2026", "140.00", "220.00", "for final settlement"))
+    assert all(value in october for value in ("180.00", "270.00", "as 1st installment"))
+    assert "400.00" in original.text
+    assert "75.00" not in original.text
+
+    response = client.post(f"/api/v2/payments/{pending}/verify", headers=owner_headers)
+    assert response.status_code == 200, response.text
+    response = client.patch(f"/api/v2/payments/{prior}", headers=owner_headers, json={"amount_base": "120"})
+    assert response.status_code == 200, response.text
+    assert client.get(url, headers=tenant).text == original.text
+
+
 def _make_totp_code(secret_b32: str, now: datetime | None = None) -> str:
     import base64
 
@@ -1088,7 +1505,7 @@ def _make_totp_code(secret_b32: str, now: datetime | None = None) -> str:
 
 def _with_modified_building_iban(xlsx_bytes: bytes, new_iban: str) -> bytes:
     wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes))
-    ws = wb[SHEET_BUILDINGS]
+    ws = wb[SHEET_APARTMENTS_OWNERS]
     iban_col = next(
         col for col in range(1, ws.max_column + 1) if "IBAN" in str(ws.cell(1, col).value or "")
     )
@@ -1103,7 +1520,9 @@ def test_import_iban_step_up_server_side_enforcement_password_and_totp(
     client: TestClient, db_session: Session, default_org, second_org, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     world = _seed_api_world(db_session, default_org, second_org, monkeypatch)
-    export_resp = client.get("/api/v2/export/xlsx", headers=_bearer(world["org_admin_tok"]))
+    export_resp = client.get(
+        "/api/v2/export/xlsx", params={"sections": CANONICAL_SHEETS}, headers=_bearer(world["org_admin_tok"]),
+    )
     assert export_resp.status_code == 200
 
     new_iban_1 = "GR9608100010000001234567890"
@@ -1120,6 +1539,10 @@ def test_import_iban_step_up_server_side_enforcement_password_and_totp(
     p1_json = prev1.json()
     assert p1_json["can_commit"] is True
     assert p1_json["iban_change_detected"] is True
+    assert any(
+        warning["code"] == "iban_confirmation_required" and warning["severity"] == "warning"
+        for warning in p1_json["warnings"]
+    )
     assert p1_json["requires_totp"] is False
     tok1 = p1_json["preview_token"]
 
@@ -1163,9 +1586,14 @@ def test_import_iban_step_up_server_side_enforcement_password_and_totp(
     assert ok_pwd_resp.status_code == 200, ok_pwd_resp.text
     b_repo = SQLAlchemyBuildingRepository(db_session)
     db_session.expire_all()
-    b1_after_1 = [b for b in b_repo.list_buildings(organization_id=default_org.id) if b.address == "Ευδόξου 26"][0]
-    assert b1_after_1.iban_encrypted is not None
-    assert world["crypto"].decrypt_iban(b1_after_1.iban_encrypted) == new_iban_1
+    all_owners_1 = [
+        o
+        for b in b_repo.list_buildings(organization_id=default_org.id)
+        for a in b_repo.list_apartments_for_building(b.id, organization_id=default_org.id)
+        for o in b_repo.list_unit_owners_for_apartment(a.id, organization_id=default_org.id)
+        if o.payout_iban_encrypted is not None
+    ]
+    assert any(world["crypto"].decrypt_iban(o.payout_iban_encrypted) == new_iban_1 for o in all_owners_1)
 
     # 5. Enable 2FA TOTP on org_admin user -> requires_totp=True & password alone rejected
     iam_repo = SQLAlchemyIAMRepository(db_session)
@@ -1228,10 +1656,14 @@ def test_import_iban_step_up_server_side_enforcement_password_and_totp(
     )
     assert ok_totp.status_code == 200
     db_session.expire_all()
-    b1_after_2 = [b for b in b_repo.list_buildings(organization_id=default_org.id) if b.address == "Ευδόξου 26"][0]
-    assert b1_after_2.iban_encrypted is not None
-    assert world["crypto"].decrypt_iban(b1_after_2.iban_encrypted) == new_iban_2
-
+    all_owners_2 = [
+        o
+        for b in b_repo.list_buildings(organization_id=default_org.id)
+        for a in b_repo.list_apartments_for_building(b.id, organization_id=default_org.id)
+        for o in b_repo.list_unit_owners_for_apartment(a.id, organization_id=default_org.id)
+        if o.payout_iban_encrypted is not None
+    ]
+    assert any(world["crypto"].decrypt_iban(o.payout_iban_encrypted) == new_iban_2 for o in all_owners_2)
 
 def test_saas_subscription_guard_blocks_import_commit_402_but_allows_export(
     client: TestClient, db_session: Session, default_org, second_org, monkeypatch: pytest.MonkeyPatch
@@ -1240,7 +1672,9 @@ def test_saas_subscription_guard_blocks_import_commit_402_but_allows_export(
     monkeypatch.setenv("DEPLOYMENT_MODE", "saas")
 
     # Export canonical workbook while still active
-    export_active = client.get("/api/v2/export/xlsx", headers=_bearer(world["org_admin_tok"]))
+    export_active = client.get(
+        "/api/v2/export/xlsx", params={"sections": CANONICAL_SHEETS}, headers=_bearer(world["org_admin_tok"]),
+    )
     assert export_active.status_code == 200
     xlsx_bytes = export_active.content
 

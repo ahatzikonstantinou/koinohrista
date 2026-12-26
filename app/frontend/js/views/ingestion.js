@@ -302,8 +302,8 @@ export async function mount({ root, store, navigate, openReviewDrawer }) {
       onClick: (ev) => withButtonLock(ev.currentTarget, () => loadData()),
     });
 
-    const toolbar = createEl("section", { className: "view-toolbar", "data-guide-id": "ingestion-header" }, [
-      createEl("div", {}, [
+    const toolbar = createEl("section", { className: "page-header", "data-guide-id": "ingestion-header" }, [
+      createEl("div", { className: "page-header-main" }, [
         createEl("h1", { text: t("ingestion.title") }),
         createEl("div", { className: "cluster text-sm text-secondary" }, [
           createEl("span", { text: `${currentCtx.building_name} · ${periodLabel}` }),
@@ -311,7 +311,7 @@ export async function mount({ root, store, navigate, openReviewDrawer }) {
         ]),
         createEl("p", { className: "text-sm text-secondary", text: t("ingestion.subtitle") }),
       ]),
-      createEl("div", { className: "cluster" }, [refreshBtn]),
+      createEl("div", { className: "page-header-actions" }, [refreshBtn]),
     ]);
 
     const uploadCard = buildIngestionUploadCard(currentCtx, {
@@ -360,14 +360,14 @@ export async function mount({ root, store, navigate, openReviewDrawer }) {
     }
     const tabBar = createEl(
       "div",
-      { className: "density-toggle", role: "tablist", "data-guide-id": "ingestion-tabs" },
+      { className: "page-tabs", role: "tablist", "data-guide-id": "ingestion-tabs" },
       tabSpecs.map((tb) => {
         const isSelected = tb.id === activeTab;
         return createEl("button", {
           type: "button",
           role: "tab",
+          className: "page-tab",
           "aria-selected": String(isSelected),
-          "aria-pressed": String(isSelected),
           text: tb.label,
           onClick: () => {
             if (activeTab === tb.id) return;

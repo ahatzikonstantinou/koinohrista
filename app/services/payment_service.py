@@ -9,29 +9,37 @@ Zero SQLAlchemy, zero FastAPI, zero Starlette, and zero Pydantic imports.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import replace
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Any
+from functools import wraps
+from typing import Any, Protocol
 
 from app.domain.building import ApartmentRecord, BuildingRecord
 from app.domain.iam import IamAuditLogRecord, IamOrganizationRecord, IamUserRecord
 from app.domain.ledger import (
     CommonChargeAssessmentRecord,
+    CreditSourceRecord,
     PaymentAllocationRecord,
     PaymentRecord,
 )
+from app.engines._common import quantize_money
 from app.iam._auth_helpers import utcnow
 from app.iam.interfaces import ActorContext, SiloAccessDeniedError
 from app.iam.policy_engine import SiloPolicyEngine
 from app.repositories.iam_interfaces import IAMRepositoryPort
-from app.repositories.interfaces import BuildingRepositoryPort, LedgerRepositoryPort
+from app.repositories.interfaces import (
+    BuildingRepositoryPort,
+    FinanceLedgerRepositoryPort,
+    LedgerRepositoryPort,
+)
+from app.repositories.rent_interfaces import RentRepositoryPort
 from app.services import _payment_allocations as _alloc
 from app.services import _payment_auth as _auth
+from app.services import _payment_reconcile as _reconcile
+from app.services import _payment_recording as _recording
 from app.services._payment_auth import (
-    ALLOWED_PAYER_TYPES,
-    ALLOWED_TARGET_TYPES,
-    PaymentActorScope,
     PaymentAllocationView,
     PaymentConflictError,
     PaymentTargetType,
@@ -41,7 +49,36 @@ from app.services._payment_auth import (
 from app.services._property_auth import ensure_utc, normalize_uuid_or_404, resolve_org_and_user
 
 _ONE_FX = Decimal("1.000000")
-_IDEMPOTENCY_AUDIT_ACTIONS: frozenset[str] = frozenset({"quick_payment_recorded", "payment_recorded"})
+
+
+class PaymentLedgerPort(LedgerRepositoryPort, Protocol):
+    """Payment write operations in the caller's ledger unit of work."""
+
+    def payment_transaction(self, organization_uuid: str) -> AbstractContextManager[None]: ...
+    def payment_request_uuid(self, operation: str, key: str, *, organization_id: int) -> str | None: ...
+    def payment_request(
+        self, public_uuid: str, operation: str, *, organization_id: int,
+    ) -> tuple[int | None, dict[str, Any]]: ...
+    def verified_rent_splits(
+        self, charge_id: int, *, organization_id: int, exclude_payment: str,
+    ) -> list[tuple[Decimal, dict[str, str]]]: ...
+    def update_payment(
+        self, public_uuid: str, *, organization_id: int, amount_base: Decimal | None, payment_date: date | None,
+        payment_method: str | None, reference_code: str | None, notes: str | None,
+    ) -> PaymentRecord | None: ...
+    def update_payment_allocation_amount(
+        self, public_uuid: str, allocated_amount: Decimal, *, organization_id: int,
+    ) -> PaymentAllocationRecord | None: ...
+    def delete_payment_allocation(self, public_uuid: str, *, organization_id: int) -> bool: ...
+    def delete_payment(self, public_uuid: str, *, organization_id: int) -> bool: ...
+
+
+def _atomic_payment(method):
+    @wraps(method)
+    def write(self: PaymentService, actor: ActorContext, *args, **kwargs):
+        with self._ledger_repo.payment_transaction(normalize_uuid_or_404(actor.organization_uuid)):
+            return method(self, actor, *args, **kwargs)
+    return write
 
 
 class PaymentService:
@@ -50,15 +87,19 @@ class PaymentService:
     def __init__(
         self,
         *,
-        ledger_repo: LedgerRepositoryPort,
+        ledger_repo: PaymentLedgerPort,
         building_repo: BuildingRepositoryPort,
         iam_repo: IAMRepositoryPort,
+        rent_repo: RentRepositoryPort | None = None,
+        finance_repo: FinanceLedgerRepositoryPort | None = None,
         policy_engine: SiloPolicyEngine | None = None,
         now_fn: Callable[[], datetime] | None = None,
     ) -> None:
         self._ledger_repo = ledger_repo
         self._building_repo = building_repo
         self._iam_repo = iam_repo
+        self._rent_repo = rent_repo
+        self._finance_repo = finance_repo
         self._policy_engine = policy_engine or SiloPolicyEngine(iam_repo=iam_repo, building_repo=building_repo)
         self._now_fn: Callable[[], datetime] = now_fn if now_fn is not None else utcnow
 
@@ -77,242 +118,30 @@ class PaymentService:
             )
         )
 
-    def _check_idempotent_replay(
-        self, *, org_id: int, actor_user_id: int, idempotency_key: str, fingerprint: str
-    ) -> PaymentView | None:
-        logs = self._iam_repo.list_audit_logs(org_id, entity_type="payment", limit=500)
-        for log in logs:
-            if log.action not in _IDEMPOTENCY_AUDIT_ACTIONS:
-                continue
-            if log.actor_user_id != actor_user_id or log.actor_magic_link_id is not None:
-                continue
-            payload_json = log.new_value_json
-            if not isinstance(payload_json, Mapping) or payload_json.get("idempotency_key") != idempotency_key:
-                continue
-            if payload_json.get("request_fingerprint") != fingerprint:
-                raise PaymentConflictError("Idempotency-Key was already used with a different request payload.")
-            if not log.entity_uuid:
-                continue
-            existing_pmt = self._ledger_repo.get_payment_by_uuid(log.entity_uuid, organization_id=org_id)
-            if existing_pmt is None:
-                continue
-            snapshot = payload_json.get("payment_snapshot")
-            if isinstance(snapshot, Mapping):
-                return _auth.deserialize_replay_view(
-                    payment=existing_pmt, snapshot=snapshot, idempotency_key=idempotency_key
-                )
-        return None
-
-    def _resolve_target_apartment(
-        self, *, org_id: int, building_uuid: str | None, apartment_uuid: str | None, lease_uuid: str | None
-    ) -> tuple[BuildingRecord, ApartmentRecord]:
-        if apartment_uuid is None and lease_uuid is None:
-            raise PaymentValidationError("Either apartment_uuid or lease_uuid must be provided.")
-        if apartment_uuid is not None:
-            apt = self._building_repo.get_apartment_by_uuid(normalize_uuid_or_404(apartment_uuid), organization_id=org_id)
-            if apt is None or apt.id is None or not apt.is_active:
-                raise SiloAccessDeniedError("Target not found.")
-        else:
-            assert lease_uuid is not None
-            lease = self._building_repo.get_lease_by_uuid(normalize_uuid_or_404(lease_uuid), organization_id=org_id)
-            if lease is None or lease.id is None:
-                raise SiloAccessDeniedError("Target not found.")
-            apt = self._building_repo.get_apartment_by_id(lease.apartment_id, organization_id=org_id)
-            if apt is None or apt.id is None or not apt.is_active:
-                raise SiloAccessDeniedError("Target not found.")
-
-        bld = self._building_repo.get_building_by_id(apt.building_id, organization_id=org_id)
-        if bld is None or bld.id is None or not bld.is_active:
-            raise SiloAccessDeniedError("Target not found.")
-        if building_uuid is not None and bld.public_uuid != normalize_uuid_or_404(building_uuid):
-            raise SiloAccessDeniedError("Target not found.")
-        return bld, apt
-
+    @_atomic_payment
     def record_payment(
         self, actor: ActorContext, *, apartment_uuid: str | None = None, building_uuid: str | None = None,
         amount: Decimal | int | str | float, payment_date: date | None = None,
         payment_method: str = "bank_transfer", currency: str | None = None,
         target_type: PaymentTargetType = "mixed", target_uuid: str | None = None,
+        selected_amounts: Mapping[str, Decimal | int | str | float] | None = None,
+        credit_amount: Decimal | int | str | float = 0,
         year: int | None = None, month: int | None = None, payer_type: str | None = None,
         lease_uuid: str | None = None, lease_payer_uuid: str | None = None,
         unit_owner_uuid: str | None = None, reference_code: str | None = None,
         notes: str | None = None, idempotency_key: str | None = None,
         audit_action: str = "payment_recorded", ip_address: str | None = None,
     ) -> PaymentView:
-        """Authorize, validate, idempotently record, allocate, reconcile & audit a payment."""
-        norm_idem_key = _auth.normalize_idempotency_key(idempotency_key)
-        parsed_amount = _auth.parse_positive_money(amount, field_name="amount")
-        cleaned_method = _auth.validate_payment_method(payment_method)
-        if target_type not in ALLOWED_TARGET_TYPES:
-            raise PaymentValidationError(f"Unsupported target_type {target_type!r}.")
-        if payer_type is not None and payer_type not in ALLOWED_PAYER_TYPES:
-            raise PaymentValidationError(f"Unsupported payer_type {payer_type!r}.")
-        cleaned_target_uuid = _auth.clean_optional_str(target_uuid, max_len=64, field_name="target_uuid")
-        cleaned_lp_uuid = _auth.clean_optional_str(lease_payer_uuid, max_len=64, field_name="lease_payer_uuid")
-        cleaned_own_uuid = _auth.clean_optional_str(unit_owner_uuid, max_len=64, field_name="unit_owner_uuid")
-        cleaned_ref = _auth.clean_optional_str(reference_code, max_len=128, field_name="reference_code")
-        cleaned_notes = _auth.clean_optional_str(notes, max_len=2000, field_name="notes")
-        if cleaned_lp_uuid and cleaned_own_uuid:
-            raise PaymentValidationError("Cannot specify both lease_payer_uuid and unit_owner_uuid.")
-
-        org, user, role = resolve_org_and_user(actor=actor, iam_repo=self._iam_repo)
-        assert org.id is not None and user.id is not None
-        now = self._now()
-        effective_date = payment_date or now.date()
-
-        bld, apt = self._resolve_target_apartment(
-            org_id=org.id, building_uuid=building_uuid, apartment_uuid=apartment_uuid, lease_uuid=lease_uuid
+        """Authorize and record a payment in the ledger transaction."""
+        return _recording.record_payment(
+            self, actor, apartment_uuid=apartment_uuid, building_uuid=building_uuid,
+            amount=amount, payment_date=payment_date, payment_method=payment_method,
+            currency=currency, target_type=target_type, target_uuid=target_uuid,
+            selected_amounts=selected_amounts, credit_amount=credit_amount, year=year, month=month,
+            payer_type=payer_type, lease_uuid=lease_uuid, lease_payer_uuid=lease_payer_uuid,
+            unit_owner_uuid=unit_owner_uuid, reference_code=reference_code, notes=notes,
+            idempotency_key=idempotency_key, audit_action=audit_action, ip_address=ip_address,
         )
-        assert bld.id is not None and apt.id is not None
-        _auth.validate_currency(currency, expected=bld.base_currency)
-
-        fingerprint = _auth.compute_request_fingerprint(
-            apartment_uuid=apt.public_uuid, amount=parsed_amount, effective_date=effective_date,
-            payment_method=cleaned_method, target_type=target_type, target_uuid=cleaned_target_uuid,
-            year=year, month=month, payer_type=payer_type, lease_payer_uuid=cleaned_lp_uuid,
-            unit_owner_uuid=cleaned_own_uuid, reference_code=cleaned_ref, notes=cleaned_notes,
-        )
-        if norm_idem_key is not None:
-            replay = self._check_idempotent_replay(
-                org_id=org.id, actor_user_id=user.id, idempotency_key=norm_idem_key, fingerprint=fingerprint
-            )
-            if replay is not None:
-                return replay
-
-        apt_leases = self._building_repo.list_leases_for_apartment(apt.id, organization_id=org.id)
-        if lease_uuid is not None:
-            norm_ls_uuid = normalize_uuid_or_404(lease_uuid)
-            if not any(ls.public_uuid == norm_ls_uuid for ls in apt_leases):
-                raise SiloAccessDeniedError("Target not found.")
-            if target_type == "rent" and cleaned_target_uuid is None:
-                cleaned_target_uuid = norm_ls_uuid
-
-        scope = _auth.resolve_payment_actor_scope(
-            actor=actor, org=org, user=user, role=role, building=bld, apartment=apt,
-            apt_leases=apt_leases, iam_repo=self._iam_repo, policy_engine=self._policy_engine,
-            now=now, ip_address=ip_address,
-        )
-        if scope.is_tenant and (payer_type == "owner" or cleaned_own_uuid is not None):
-            raise SiloAccessDeniedError("Target not found.")
-
-        target_year, target_month, period_start, period_end = _auth.resolve_period_bounds(
-            year=year, month=month, reference_date=effective_date
-        )
-        plan = _alloc.plan_payment_allocations(
-            target_type=target_type, target_uuid=cleaned_target_uuid, req_year=year, req_month=month,
-            amount=parsed_amount, apt=apt, building=bld, org_id=org.id, scope=scope,
-            ledger_repo=self._ledger_repo, apt_leases=apt_leases, target_year=target_year,
-            target_month=target_month, period_start=period_start, period_end=period_end,
-        )
-
-        eff_payer_type = payer_type or plan.inferred_payer_type or ("tenant" if apt_leases else "owner")
-        if scope.is_tenant and eff_payer_type == "owner":
-            raise SiloAccessDeniedError("Target not found.")
-
-        lease_id, lease_payer_id, unit_owner_id = self._resolve_payer_fks(
-            org_id=org.id, apt_id=apt.id, eff_payer_type=eff_payer_type, plan=plan,
-            scope=scope, apt_leases=apt_leases, effective_date=effective_date,
-            period_start=period_start, period_end=period_end,
-            cleaned_lp_uuid=cleaned_lp_uuid, cleaned_own_uuid=cleaned_own_uuid, actor_user_id=user.id,
-        )
-
-        verification_status = "pending_review" if scope.is_tenant else "verified"
-        created_pmt = self._ledger_repo.create_payment(
-            PaymentRecord(
-                organization_id=org.id, building_id=bld.id, apartment_id=apt.id,
-                lease_id=lease_id, lease_payer_id=lease_payer_id, unit_owner_id=unit_owner_id,
-                payer_type=eff_payer_type, payment_date=effective_date, payment_method=cleaned_method,
-                currency_original=bld.base_currency, amount_original=parsed_amount,
-                exchange_rate_to_base=_ONE_FX, base_currency=bld.base_currency, amount_base=parsed_amount,
-                verification_status=verification_status, reference_code=cleaned_ref, notes=cleaned_notes,
-            )
-        )
-        assert created_pmt.id is not None
-
-        alloc_views: list[PaymentAllocationView] = []
-        touched_assessments: dict[int, CommonChargeAssessmentRecord] = {}
-        for line in plan.lines:
-            rec = line.record
-            created_alloc = self._ledger_repo.create_payment_allocation(
-                PaymentAllocationRecord(
-                    organization_id=org.id, payment_id=created_pmt.id, target_type=rec.target_type,
-                    common_charge_assessment_id=rec.common_charge_assessment_id, expense_bill_id=rec.expense_bill_id,
-                    lease_payer_id=(lease_payer_id if eff_payer_type != "owner" else None) if rec.lease_payer_id is None else rec.lease_payer_id,
-                    unit_owner_id=(unit_owner_id if eff_payer_type == "owner" else None) if rec.unit_owner_id is None else rec.unit_owner_id,
-                    billing_year=rec.billing_year, billing_month=rec.billing_month, allocated_amount=rec.allocated_amount,
-                )
-            )
-            alloc_views.append(
-                PaymentAllocationView(
-                    allocation=created_alloc,
-                    target_uuid=line.target_uuid,
-                    assessment_uuid=line.target_uuid if created_alloc.target_type == "common_charge_assessment" else None,
-                    expense_bill_uuid=line.target_uuid if created_alloc.target_type == "specific_bill" else None,
-                )
-            )
-            if line.assessment is not None and line.assessment.id is not None:
-                touched_assessments[line.assessment.id] = line.assessment
-
-        if verification_status == "verified" and touched_assessments:
-            _alloc.reconcile_assessments_and_statements(
-                ledger_repo=self._ledger_repo, building_id=bld.id, org_id=org.id, touched_assessments=touched_assessments
-            )
-
-        view = self._build_view(
-            org_id=org.id, building=bld, apartment=apt, payment=created_pmt,
-            allocations=tuple(alloc_views), idempotency_key=norm_idem_key, idempotent_replay=False,
-        )
-        self._audit(
-            org_id=org.id, user_id=user.id, action=audit_action, entity_uuid=created_pmt.public_uuid, ip=ip_address,
-            new_val={
-                "idempotency_key": norm_idem_key,
-                "request_fingerprint": fingerprint,
-                "payment_snapshot": _auth.serialize_payment_view(view),
-            },
-        )
-        return view
-
-    def _resolve_payer_fks(
-        self, *, org_id: int, apt_id: int, eff_payer_type: str, plan: _alloc.AllocationPlan,
-        scope: PaymentActorScope, apt_leases: Sequence[Any], effective_date: date,
-        period_start: date, period_end: date, cleaned_lp_uuid: str | None,
-        cleaned_own_uuid: str | None, actor_user_id: int,
-    ) -> tuple[int | None, int | None, int | None]:
-        if eff_payer_type == "owner":
-            unit_owner_id = plan.inferred_owner_id
-            if cleaned_own_uuid is not None:
-                owner = self._building_repo.get_unit_owner_by_uuid(normalize_uuid_or_404(cleaned_own_uuid), organization_id=org_id)
-                if owner is None or owner.id is None or owner.apartment_id != apt_id:
-                    raise SiloAccessDeniedError("Target not found.")
-                unit_owner_id = owner.id
-            elif unit_owner_id is None:
-                owners = [
-                    o for o in self._building_repo.list_unit_owners_for_apartment(apt_id, organization_id=org_id, active_only=True)
-                    if o.id is not None and _alloc.is_owner_active_on(o, effective_date) and o.ownership_type != "bare_ownership"
-                ]
-                if len(owners) == 1:
-                    unit_owner_id = owners[0].id
-            return None, None, unit_owner_id
-
-        lease_id = plan.inferred_lease_id
-        if lease_id is None:
-            candidates = scope.accessible_leases if scope.is_tenant else apt_leases
-            picked = _alloc.pick_lease_for_period(candidates, period_start=period_start, period_end=period_end)
-            lease_id = picked.id if picked is not None else None
-        lease_payer_id: int | None = None
-        if cleaned_lp_uuid is not None:
-            lp = self._building_repo.get_lease_payer_by_uuid(normalize_uuid_or_404(cleaned_lp_uuid), organization_id=org_id)
-            if lp is None or lp.id is None or (lease_id is not None and lp.lease_id != lease_id):
-                raise SiloAccessDeniedError("Target not found.")
-            lease_payer_id = lp.id
-        elif lease_id is not None:
-            payers = self._building_repo.list_lease_payers(lease_id, organization_id=org_id, active_only=True)
-            if scope.is_tenant:
-                matched = next((p for p in payers if p.user_id == actor_user_id), None)
-                lease_payer_id = matched.id if matched is not None else None
-            elif len(payers) == 1:
-                lease_payer_id = payers[0].id
-        return lease_id, lease_payer_id, None
 
     def _build_view(
         self, *, org_id: int, building: BuildingRecord, apartment: ApartmentRecord,
@@ -343,10 +172,26 @@ class PaymentService:
             idempotency_key=idempotency_key, idempotent_replay=idempotent_replay, allocations=allocations,
         )
 
-    def _load_payment_for_review(
-        self, actor: ActorContext, payment_uuid: str, *, ip_address: str | None
+    def _authorize_targets(
+        self, actor: ActorContext, payment: PaymentRecord, allocations: Sequence[PaymentAllocationRecord],
+        building: BuildingRecord, apartment: ApartmentRecord, *, now: datetime, ip_address: str | None,
+        submitting: bool = False, actor_user_id: int | None = None,
+    ) -> None:
+        resolved_user_id = actor_user_id
+        if resolved_user_id is None and actor.user_uuid and not actor.is_magic_link:
+            found_user = self._iam_repo.get_user_by_uuid(actor.user_uuid)
+            resolved_user_id = found_user.id if found_user is not None else None
+        _auth.authorize_payment_targets(
+            actor=actor, payment=payment, allocations=allocations, building=building, apartment=apartment,
+            ledger_repo=self._ledger_repo, building_repo=self._building_repo, rent_repo=self._rent_repo,
+            policy_engine=self._policy_engine, now=now, ip_address=ip_address, submitting=submitting,
+            actor_user_id=resolved_user_id,
+        )
+
+    def _load_authorized_payment(
+        self, actor: ActorContext, payment_uuid: str, *, ip_address: str | None, submitting: bool = False,
     ) -> tuple[IamOrganizationRecord, IamUserRecord, PaymentRecord, BuildingRecord, ApartmentRecord, list[PaymentAllocationRecord]]:
-        org, user, role = resolve_org_and_user(actor=actor, iam_repo=self._iam_repo)
+        org, user, _ = resolve_org_and_user(actor=actor, iam_repo=self._iam_repo)
         assert org.id is not None
         now = self._now()
         pmt = self._ledger_repo.get_payment_by_uuid(normalize_uuid_or_404(payment_uuid), organization_id=org.id)
@@ -357,84 +202,375 @@ class PaymentService:
         if bld is None or bld.id is None or not bld.is_active or apt is None or apt.id is None or apt.building_id != bld.id:
             raise SiloAccessDeniedError("Target not found.")
         allocs = self._ledger_repo.list_allocations_for_payment(pmt.id, organization_id=org.id)
-        _auth.authorize_payment_review(
-            actor=actor, org=org, user=user, role=role, payment=pmt, allocations=allocs,
-            building=bld, apartment=apt, ledger_repo=self._ledger_repo, iam_repo=self._iam_repo,
-            policy_engine=self._policy_engine, now=now, ip_address=ip_address,
+        self._authorize_targets(
+            actor, pmt, allocs, bld, apt, now=now, ip_address=ip_address, submitting=submitting,
+            actor_user_id=user.id,
         )
-        if pmt.verification_status != "pending_review":
-            raise PaymentConflictError(
-                f"Only pending_review payments can be verified or rejected (current status: {pmt.verification_status})."
-            )
         return org, user, pmt, bld, apt, allocs
 
-    def _reconcile_and_project_allocations(
-        self, *, org_id: int, building_id: int, allocs: Sequence[PaymentAllocationRecord]
-    ) -> tuple[PaymentAllocationView, ...]:
-        assess_by_id: dict[int, CommonChargeAssessmentRecord] = {}
-        if any(a.common_charge_assessment_id is not None for a in allocs):
-            for stmt in self._ledger_repo.list_statements_for_building(building_id, organization_id=org_id):
+    def _project(
+        self, payment: PaymentRecord, allocs: Sequence[PaymentAllocationRecord],
+    ) -> tuple[tuple[PaymentAllocationView, ...], dict[int, CommonChargeAssessmentRecord]]:
+        org_id = payment.organization_id
+        wanted = {a.common_charge_assessment_id for a in allocs if a.common_charge_assessment_id is not None}
+        assessments = {}
+        if wanted:
+            for stmt in self._ledger_repo.list_statements_for_building(payment.building_id, organization_id=org_id):
                 if stmt.id is not None:
                     for assess in self._ledger_repo.list_assessments_for_statement(stmt.id, organization_id=org_id):
-                        if assess.id is not None:
-                            assess_by_id[assess.id] = assess
-
-        touched: dict[int, CommonChargeAssessmentRecord] = {}
-        views: list[PaymentAllocationView] = []
+                        if assess.id in wanted:
+                            assessments[assess.id] = assess
+        shares = [a.rent_charge_payer_id for a in allocs if a.rent_charge_payer_id is not None]
+        rents = self._ledger_repo.rent_targets(shares, organization_id=org_id) if shares else {}
+        views = []
         for alloc in allocs:
-            assess_uuid: str | None = None
-            bill_uuid: str | None = None
-            if alloc.common_charge_assessment_id is not None:
-                assess = assess_by_id.get(alloc.common_charge_assessment_id)
-                if assess is not None and assess.id is not None:
-                    assess_uuid = assess.public_uuid
-                    touched[assess.id] = assess
-            elif alloc.expense_bill_id is not None:
-                bill = self._ledger_repo.get_expense_bill_by_id(alloc.expense_bill_id, organization_id=org_id)
-                if bill is not None:
-                    bill_uuid = bill.public_uuid
-            views.append(
-                PaymentAllocationView(
-                    allocation=alloc, target_uuid=assess_uuid or bill_uuid,
-                    assessment_uuid=assess_uuid, expense_bill_uuid=bill_uuid,
+            assess = assessments.get(alloc.common_charge_assessment_id)
+            bill = self._ledger_repo.get_expense_bill_by_id(
+                alloc.expense_bill_id, organization_id=org_id,
+            ) if alloc.expense_bill_id is not None else None
+            ea = self._ledger_repo.get_expense_allocation_by_id(
+                alloc.expense_allocation_id, organization_id=org_id,
+            ) if alloc.expense_allocation_id is not None else None
+            views.append(PaymentAllocationView(
+                allocation=alloc,
+                target_uuid=(
+                    assess.public_uuid if assess
+                    else ea.public_uuid if ea
+                    else bill.public_uuid if bill
+                    else rents.get(alloc.rent_charge_payer_id)
+                ),
+                assessment_uuid=assess.public_uuid if assess else None,
+                expense_bill_uuid=bill.public_uuid if bill else None,
+                expense_allocation_uuid=ea.public_uuid if ea else None,
+            ))
+        return tuple(views), assessments
+
+    def _recheck(
+        self, payment: PaymentRecord, lines: Sequence[PaymentAllocationView], building: BuildingRecord,
+        apartment: ApartmentRecord, already_paid: Mapping[str, Decimal],
+        *, actor: ActorContext, user: IamUserRecord, ip: str | None,
+    ) -> None:
+        """Check only new money, against exactly the authorized targets. Never rerun FIFO."""
+        org_id = payment.organization_id
+        if not lines or payment.base_currency != building.base_currency or payment.exchange_rate_to_base != _ONE_FX:
+            raise PaymentConflictError("Payment scope or currency changed.")
+        amounts: dict[str, Decimal] = {}
+        for line in lines:
+            a = line.allocation
+            extra = a.allocated_amount - already_paid.get(a.public_uuid, Decimal(0))
+            if extra > 0:
+                target_key = line.expense_allocation_uuid or line.target_uuid
+                if not target_key or target_key in amounts:
+                    raise PaymentConflictError("Invalid payment targets.")
+                amounts[target_key] = extra
+        if not amounts:
+            return
+        leases = self._building_repo.list_leases_for_apartment(payment.apartment_id, organization_id=org_id)
+        assert user.id is not None
+        if payment.payment_domain == "combined":
+            self._recheck_combined(payment, lines, building, apartment, leases, already_paid)
+            return
+        scope = _auth.resolve_payment_actor_scope(
+            actor=actor, building=building, apartment=apartment, target_type=lines[0].allocation.target_type,
+            apt_leases=leases, policy_engine=self._policy_engine, building_repo=self._building_repo, user_id=user.id,
+            now=self._now(), ip_address=ip,
+        )
+        try:
+            if payment.payment_domain == "rent":
+                plan = _alloc.plan_rent_target(
+                    rent_repo=self._rent_repo, org_id=org_id, scope=scope, ledger_repo=self._ledger_repo,
+                    building_id=payment.building_id, leases=[ls for ls in leases if ls.id == payment.lease_id],
+                    lease_payer_id=payment.lease_payer_id, target_uuid=None, selected_amounts=amounts,
+                    period_start=payment.payment_date, period_end=payment.payment_date,
+                    amount=sum(amounts.values()), currency=payment.base_currency,
                 )
+                if {a.record.rent_charge_payer_id for a in plan.lines} != {
+                    line.allocation.rent_charge_payer_id for line in lines if line.target_uuid in amounts
+                }:
+                    raise PaymentConflictError("Rent payer changed.")
+            else:
+                _alloc.plan_payment_allocations(
+                    target_type=lines[0].allocation.target_type, target_uuid=None, selected_amounts=amounts,
+                    req_year=payment.payment_date.year, req_month=payment.payment_date.month,
+                    amount=sum(amounts.values()), apt=apartment, building=building, org_id=org_id, scope=scope,
+                    ledger_repo=self._ledger_repo, apt_leases=leases, building_repo=self._building_repo,
+                    lease_id_filter=payment.lease_id, payer_id=payment.lease_payer_id,
+                    owner_id=payment.unit_owner_id, payer_type=payment.payer_type,
+                )
+        except PaymentValidationError as exc:
+            raise PaymentConflictError("Payment exceeds the current outstanding balance.") from exc
+
+    def _recheck_combined(
+        self, payment: PaymentRecord, lines: Sequence[PaymentAllocationView], building: BuildingRecord,
+        apartment: ApartmentRecord, leases: Sequence[Any], already_paid: Mapping[str, Decimal],
+    ) -> None:
+        """Recheck each line of a combined receipt in its own domain without rerunning FIFO."""
+        org_id = payment.organization_id
+        full_scope = _auth.PaymentActorScope(
+            is_building_admin=True, is_owner=True, is_tenant=False,
+            accessible_leases=tuple(leases), accessible_lease_ids=frozenset(), is_org_admin=True,
+        )
+        by_domain: dict[str, list[PaymentAllocationView]] = {}
+        for line in lines:
+            extra = line.allocation.allocated_amount - already_paid.get(line.allocation.public_uuid, Decimal(0))
+            if extra > 0:
+                if not line.target_uuid:
+                    raise PaymentConflictError("Invalid payment targets.")
+                by_domain.setdefault(line.allocation.payment_domain, []).append(line)
+        try:
+            for dom, dom_lines in by_domain.items():
+                amounts: dict[str, Decimal] = {}
+                for line in dom_lines:
+                    key = line.expense_allocation_uuid or line.target_uuid
+                    extra = line.allocation.allocated_amount - already_paid.get(line.allocation.public_uuid, Decimal(0))
+                    if not key or key in amounts:
+                        raise PaymentConflictError("Invalid payment targets.")
+                    amounts[key] = extra
+                if dom == "rent":
+                    rent_leases = [ls for ls in leases if payment.lease_id is None or ls.id == payment.lease_id]
+                    plan = _alloc.plan_rent_target(
+                        rent_repo=self._rent_repo, org_id=org_id, scope=full_scope, ledger_repo=self._ledger_repo,
+                        building_id=payment.building_id, leases=rent_leases, lease_payer_id=None,
+                        target_uuid=None, selected_amounts=amounts,
+                        period_start=payment.payment_date, period_end=payment.payment_date,
+                        amount=sum(amounts.values()), currency=payment.base_currency,
+                    )
+                    if {a.record.rent_charge_payer_id for a in plan.lines} != {
+                        line.allocation.rent_charge_payer_id for line in dom_lines
+                    }:
+                        raise PaymentConflictError("Rent payer changed.")
+                else:
+                    target_type = "specific_bill" if dom == "private_bill" else "common_charge_assessment"
+                    _alloc.plan_payment_allocations(
+                        target_type=target_type, target_uuid=None, selected_amounts=amounts,
+                        req_year=payment.payment_date.year, req_month=payment.payment_date.month,
+                        amount=sum(amounts.values()), apt=apartment, building=building, org_id=org_id,
+                        scope=full_scope, ledger_repo=self._ledger_repo, apt_leases=leases,
+                        building_repo=self._building_repo, lease_id_filter=None,
+                        payer_id=None, owner_id=None, payer_type=None,
+                    )
+        except PaymentValidationError as exc:
+            raise PaymentConflictError("Payment exceeds the current outstanding balance.") from exc
+
+    def _save_change(
+        self, *, before: PaymentView, after: PaymentView, assessments: dict[int, CommonChargeAssessmentRecord],
+        user_id: int | None, action: str, ip: str | None, detail: dict[str, Any],
+    ) -> PaymentView:
+        payment = after.payment
+        org_id = payment.organization_id
+        previous = self._ledger_repo.payment_snapshot(payment.public_uuid, organization_id=org_id) or _recording.payment_snapshot(self, before)
+        snapshot = _recording.payment_snapshot(self, after, previous)
+        if assessments:
+            # Remove the old contribution from the cached paid amount before reconciling.
+            for view, sign in ((before, -1), (after, 1)):
+                if view.payment.verification_status != "verified":
+                    continue
+                for line in view.allocations:
+                    key = line.allocation.common_charge_assessment_id
+                    if key in assessments:
+                        assess = assessments[key]
+                        assessments[key] = replace(assess, amount_paid=assess.amount_paid + sign * line.allocation.allocated_amount)
+            _reconcile.reconcile_assessments_and_statements(
+                ledger_repo=self._ledger_repo, building_id=payment.building_id, org_id=org_id,
+                touched_assessments=assessments, finance_repo=self._finance_repo,
             )
-        if touched:
-            _alloc.reconcile_assessments_and_statements(
-                ledger_repo=self._ledger_repo, building_id=building_id, org_id=org_id, touched_assessments=touched
+        _reconcile.reconcile_expense_allocations(
+            ledger_repo=self._ledger_repo, org_id=org_id, before_payment=before, after_payment=after,
+            finance_repo=self._finance_repo,
+        )
+        if action == "payment_reversed" and self._finance_repo is not None and payment.id is not None:
+            for src in self._finance_repo.list_credit_sources(
+                organization_id=org_id, currency=payment.base_currency, include_restricted=True,
+            ):
+                if src.payment_id != payment.id or src.reverses_source_id is not None or src.id is None:
+                    continue
+                locked = self._finance_repo.lock_credit_source(src.public_uuid, organization_id=org_id)
+                if locked is None or locked.id is None:
+                    continue
+                avail = self._finance_repo.get_credit_source_available_balance(locked.id, organization_id=org_id)
+                orig_q = quantize_money(locked.original_amount, currency=locked.currency)
+                if avail < orig_q:
+                    raise PaymentConflictError(
+                        "Cannot reverse payment whose surplus credit has already been applied or refunded."
+                    )
+                if avail > Decimal("0"):
+                    self._finance_repo.create_credit_source(
+                        CreditSourceRecord(
+                            organization_id=org_id,
+                            relationship=locked.relationship,
+                            source_type=locked.source_type,
+                            original_amount=avail,
+                            currency=locked.currency,
+                            effective_date=payment.payment_date,
+                            reverses_source_id=locked.id,
+                            recorded_by_user_id=user_id,
+                            idempotency_key=f"pmt-surplus-rev:{payment.public_uuid}:{locked.public_uuid}",
+                            notes=str(detail.get("reason") or f"Reversal of payment {payment.public_uuid}"),
+                        )
+                    )
+        _reconcile.sync_oil_move_in_reserve_entries(
+            ledger_repo=self._ledger_repo, building_repo=self._building_repo,
+            org_id=org_id, user_id=user_id, payment_view=after,
+        )
+        self._audit(
+            org_id=org_id, user_id=user_id, action=action, entity_uuid=payment.public_uuid, ip=ip,
+            old_val=previous, new_val={**detail, "verification_status": payment.verification_status,
+                                      "credit_amount": snapshot["credit_amount"], "payment_snapshot": snapshot},
+        )
+        return after
+
+    @_atomic_payment
+    def _review(
+        self, actor: ActorContext, payment_uuid: str, *, action: str, ip: str | None, detail: dict[str, Any],
+    ) -> PaymentView:
+        org, user, pmt, bld, apt, allocs = self._load_authorized_payment(actor, payment_uuid, ip_address=ip)
+        assert org.id is not None
+        required = "verified" if action == "payment_reversed" else "pending_review"
+        if pmt.verification_status != required:
+            raise PaymentConflictError(f"Payment must be {required} for this operation.")
+        lines, assessments = self._project(pmt, allocs)
+        before = self._build_view(org_id=org.id, building=bld, apartment=apt, payment=pmt, allocations=lines)
+        if action == "payment_verified":
+            creator, _ = self._ledger_repo.payment_request(
+                pmt.public_uuid, pmt.idempotency_operation, organization_id=org.id,
             )
-        return tuple(views)
+            if creator == user.id:
+                raise SiloAccessDeniedError("Target not found.")
+            if sum(a.allocated_amount for a in allocs) > pmt.amount_base:
+                raise PaymentConflictError("Allocations exceed the receipt.")
+            self._recheck(pmt, lines, bld, apt, {}, actor=actor, user=user, ip=ip)
+        # Reversals retain the full receipt and its links. Only verified rows contribute to cash.
+        status = "verified" if action == "payment_verified" else "rejected"
+        updated = self._ledger_repo.update_payment_verification(pmt.public_uuid, status, organization_id=org.id)
+        if updated is None:
+            raise PaymentConflictError("Payment changed during review.")
+        return self._save_change(
+            before=before, after=replace(before, payment=updated), assessments=assessments,
+            user_id=user.id, action=action, ip=ip, detail=detail,
+        )
 
     def verify_payment(
-        self, actor: ActorContext, payment_uuid: str, *, notes: str | None = None, ip_address: str | None = None
+        self, actor: ActorContext, payment_uuid: str, *, notes: str | None = None, ip_address: str | None = None,
     ) -> PaymentView:
-        """Verify a ``pending_review`` payment, reconcile assessments/statements, and audit."""
-        cleaned_notes = _auth.clean_optional_str(notes, max_len=2000, field_name="notes")
-        org, user, pmt, bld, apt, allocs = self._load_payment_for_review(actor, payment_uuid, ip_address=ip_address)
-        assert org.id is not None and bld.id is not None
-        updated = self._ledger_repo.update_payment_verification(pmt.public_uuid, "verified", organization_id=org.id)
-        final_pmt = updated or replace(pmt, verification_status="verified")
-        alloc_views = self._reconcile_and_project_allocations(org_id=org.id, building_id=bld.id, allocs=allocs)
-        self._audit(
-            org_id=org.id, user_id=user.id, action="payment_verified", entity_uuid=final_pmt.public_uuid, ip=ip_address,
-            old_val={"verification_status": "pending_review"},
-            new_val={"verification_status": "verified", **({"notes": cleaned_notes} if cleaned_notes else {})},
-        )
-        return self._build_view(org_id=org.id, building=bld, apartment=apt, payment=final_pmt, allocations=alloc_views)
+        notes = _auth.clean_optional_str(notes, max_len=2000, field_name="notes")
+        return self._review(actor, payment_uuid, action="payment_verified", ip=ip_address,
+                            detail={"notes": notes} if notes else {})
 
     def reject_payment(
-        self, actor: ActorContext, payment_uuid: str, *, reason: str, ip_address: str | None = None
+        self, actor: ActorContext, payment_uuid: str, *, reason: str, ip_address: str | None = None,
     ) -> PaymentView:
-        """Reject a ``pending_review`` payment with a required reason, reconcile, and audit."""
-        cleaned_reason = _auth.clean_required_reason(reason)
-        org, user, pmt, bld, apt, allocs = self._load_payment_for_review(actor, payment_uuid, ip_address=ip_address)
-        assert org.id is not None and bld.id is not None
-        updated = self._ledger_repo.update_payment_verification(pmt.public_uuid, "rejected", organization_id=org.id)
-        final_pmt = updated or replace(pmt, verification_status="rejected")
-        alloc_views = self._reconcile_and_project_allocations(org_id=org.id, building_id=bld.id, allocs=allocs)
-        self._audit(
-            org_id=org.id, user_id=user.id, action="payment_rejected", entity_uuid=final_pmt.public_uuid, ip=ip_address,
-            old_val={"verification_status": "pending_review"},
-            new_val={"verification_status": "rejected", "reason": cleaned_reason},
+        return self._review(actor, payment_uuid, action="payment_rejected", ip=ip_address,
+                            detail={"reason": _auth.clean_required_reason(reason)})
+
+    def reverse_payment(
+        self, actor: ActorContext, payment_uuid: str, *, reason: str, ip_address: str | None = None,
+    ) -> PaymentView:
+        return self._review(actor, payment_uuid, action="payment_reversed", ip=ip_address,
+                            detail={"reason": _auth.clean_required_reason(reason)})
+
+    @staticmethod
+    def has_linked_records(allocs: Sequence[PaymentAllocationRecord]) -> bool:
+        """Return True if any allocation links to an assessment, specific bill, or rent lease."""
+        return any(
+            a.common_charge_assessment_id is not None
+            or a.expense_bill_id is not None
+            or a.target_type == "rent"
+            for a in allocs
         )
-        return self._build_view(org_id=org.id, building=bld, apartment=apt, payment=final_pmt, allocations=alloc_views)
+
+    @staticmethod
+    def _require_editable(payment: PaymentRecord) -> None:
+        if payment.verification_status == "rejected" or payment.receipt_document_path or payment.receipt_file_metadata_flag:
+            raise PaymentConflictError("This payment cannot be edited or deleted.")
+
+    @_atomic_payment
+    def update_payment(
+        self, actor: ActorContext, payment_uuid: str, *, amount: Decimal | int | str | float | None = None,
+        payment_date: date | None = None, payment_method: str | None = None, reference_code: str | None = None,
+        notes: str | None = None, ip_address: str | None = None,
+    ) -> PaymentView:
+        org, user, pmt, bld, apt, allocs = self._load_authorized_payment(actor, payment_uuid, ip_address=ip_address)
+        assert org.id is not None
+        self._require_editable(pmt)
+        parsed = _recording.payment_amount(amount, pmt.base_currency) if amount is not None else pmt.amount_base
+        lines, assessments = self._project(pmt, allocs)
+        before = self._build_view(org_id=org.id, building=bld, apartment=apt, payment=pmt, allocations=lines)
+        revised = list(lines)
+        if parsed != pmt.amount_base:
+            credit = pmt.amount_base - sum(a.allocated_amount for a in allocs)
+            remaining = parsed - credit
+            if not lines or credit < 0 or remaining <= 0 or pmt.exchange_rate_to_base != _ONE_FX:
+                raise PaymentConflictError("Amount change would alter the reserved credit or exchange rate.")
+            revised = []
+            for index, line in enumerate(lines):
+                if not remaining:
+                    break
+                value = remaining if index == len(lines) - 1 else min(remaining, line.allocation.allocated_amount)
+                revised.append(replace(line, allocation=replace(line.allocation, allocated_amount=value)))
+                remaining -= value
+            paid = {a.public_uuid: a.allocated_amount for a in allocs} if pmt.verification_status == "verified" else {}
+            self._recheck(pmt, revised, bld, apt, paid, actor=actor, user=user, ip=ip_address)
+
+        updated = self._ledger_repo.update_payment(
+            pmt.public_uuid, amount_base=parsed if amount is not None else None, payment_date=payment_date,
+            payment_method=_auth.validate_payment_method(payment_method) if payment_method is not None else None,
+            reference_code=(_auth.clean_optional_str(reference_code, max_len=128, field_name="reference_code") or "")
+            if reference_code is not None else None,
+            notes=(_auth.clean_optional_str(notes, max_len=2000, field_name="notes") or "") if notes is not None else None,
+            organization_id=org.id,
+        )
+        if updated is None:
+            raise PaymentConflictError("Payment changed during update.")
+        for index, old in enumerate(allocs):
+            if index >= len(revised):
+                if not self._ledger_repo.delete_payment_allocation(old.public_uuid, organization_id=org.id):
+                    raise PaymentConflictError("Allocation changed during update.")
+            elif old.allocated_amount != revised[index].allocation.allocated_amount:
+                saved = self._ledger_repo.update_payment_allocation_amount(
+                    old.public_uuid, revised[index].allocation.allocated_amount, organization_id=org.id,
+                )
+                if saved is None:
+                    raise PaymentConflictError("Allocation changed during update.")
+                revised[index] = replace(revised[index], allocation=saved)
+        return self._save_change(
+            before=before, after=replace(before, payment=updated, allocations=tuple(revised)), assessments=assessments,
+            user_id=user.id, action="payment_updated", ip=ip_address, detail={},
+        )
+
+    @_atomic_payment
+    def remove_payment_allocation(
+        self, actor: ActorContext, payment_uuid: str, allocation_uuid: str, *, ip_address: str | None = None,
+    ) -> PaymentView:
+        uuid = normalize_uuid_or_404(allocation_uuid)
+        org, user, pmt, bld, apt, allocs = self._load_authorized_payment(actor, payment_uuid, ip_address=ip_address)
+        assert org.id is not None
+        if not any(a.public_uuid == uuid for a in allocs):
+            raise SiloAccessDeniedError("Target not found.")
+        self._require_editable(pmt)
+        lines, assessments = self._project(pmt, allocs)
+        before = self._build_view(org_id=org.id, building=bld, apartment=apt, payment=pmt, allocations=lines)
+        if not self._ledger_repo.delete_payment_allocation(uuid, organization_id=org.id):
+            raise PaymentConflictError("Allocation changed during removal.")
+        return self._save_change(
+            before=before, after=replace(before, allocations=tuple(a for a in lines if a.allocation.public_uuid != uuid)),
+            assessments=assessments, user_id=user.id, action="payment_allocation_removed", ip=ip_address,
+            detail={"allocation_uuid": uuid},
+        )
+
+    @_atomic_payment
+    def delete_payment(self, actor: ActorContext, payment_uuid: str, *, ip_address: str | None = None) -> None:
+        org, user, pmt, bld, apt, allocs = self._load_authorized_payment(actor, payment_uuid, ip_address=ip_address)
+        assert org.id is not None
+        self._require_editable(pmt)
+        if self.has_linked_records(allocs):
+            raise PaymentConflictError("Cannot delete a linked payment.")
+        lines, _ = self._project(pmt, allocs)
+        previous = _recording.payment_snapshot(self, self._build_view(
+            org_id=org.id, building=bld, apartment=apt, payment=pmt, allocations=lines,
+        ))
+        if not self._ledger_repo.delete_payment(pmt.public_uuid, organization_id=org.id):
+            raise PaymentConflictError("Cannot delete a linked payment.")
+        self._audit(
+            org_id=org.id, user_id=user.id, action="payment_deleted", entity_uuid=pmt.public_uuid,
+            ip=ip_address, old_val=previous,
+        )

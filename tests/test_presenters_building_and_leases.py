@@ -20,9 +20,15 @@ from app.domain.building import (
     LeaseRecord,
     OilPurchaseRecord,
     OilTankBalanceRecord,
+    OilTankSettlementPayerRecord,
+    OilTankSettlementRecord,
+    ReserveFundEntryRecord,
+    SubmeterParticipantRecord,
     UnitOwnerRecord,
 )
 from app.domain.iam import IamUserRecord, IamUserRoleRecord
+from app.domain.ledger import ExpenseAllocationRecord, ExpenseBillRecord
+from app.domain.rent import LeaseRentTermRecord
 from app.iam.crypto import FieldCryptoService
 from app.iam.interfaces import ActorContext, SiloAccessDeniedError
 from app.iam.policy_engine import SiloPolicyEngine
@@ -35,9 +41,40 @@ from app.presenters import (
 )
 from app.repositories.building_repo import SQLAlchemyBuildingRepository
 from app.repositories.iam_repo import SQLAlchemyIAMRepository
+from app.repositories.ledger_repo import SQLAlchemyLedgerRepository
+from app.repositories.rent_repo import SQLAlchemyRentRepository
+from app.schemas.leases import (
+    LeaseCreateRequest,
+    LeaseRenewRequest,
+    LeaseTerminateRequest,
+)
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 FORBIDDEN_PREFIXES = ("sqlalchemy", "fastapi", "starlette", "app.db", "app.database")
+
+
+def test_lease_lifecycle_schemas_validate_term_fields_and_intervals() -> None:
+    request = LeaseCreateRequest(
+        apartment_uuid=str(uuid.uuid4()),
+        start_date=date(2026, 1, 1),
+        end_date=date(2026, 12, 31),
+        monthly_rent=Decimal("700"),
+        billing_cycle="monthly",
+        due_day=31,
+        proration_strategy="actual_days",
+    )
+    assert request.due_day == 31
+    with pytest.raises(ValueError, match="end_date"):
+        LeaseCreateRequest(
+            apartment_uuid=str(uuid.uuid4()),
+            start_date=date(2026, 2, 1),
+            end_date=date(2026, 1, 31),
+            monthly_rent=Decimal("700"),
+        )
+    with pytest.raises(ValueError, match="effective_from"):
+        LeaseRenewRequest(new_end_date=date(2026, 6, 1), effective_from=date(2026, 6, 2))
+    with pytest.raises(ValueError, match="effective_from"):
+        LeaseTerminateRequest(termination_date=date(2026, 6, 1), effective_from=date(2026, 6, 2))
 
 
 @pytest.mark.parametrize(
@@ -74,7 +111,11 @@ def _setup(db_session: Session):
         iam_repo=iam_repo, building_repo=building_repo, policy_engine=policy_engine, crypto_service=crypto
     )
     leases_presenter = LeasesPresenter(
-        iam_repo=iam_repo, building_repo=building_repo, policy_engine=policy_engine
+        iam_repo=iam_repo,
+        building_repo=building_repo,
+        policy_engine=policy_engine,
+        rent_repo=SQLAlchemyRentRepository(db_session),
+        ledger_repo=SQLAlchemyLedgerRepository(db_session),
     )
     return iam_repo, building_repo, crypto, ctx_presenter, bld_presenter, leases_presenter
 
@@ -213,10 +254,26 @@ def test_building_presenter_empty_db_oil_conditional_and_silo(
             building_id=b_oil.id,
             name="General",
             allocation_method="per_mill",
+            default_collection_mode="common_charges",
             is_default=True,
             shares=(
                 AllocationProfileShareRecord(apartment_id=a1.id, share_value=Decimal("600.0000")),
                 AllocationProfileShareRecord(apartment_id=a2.id, share_value=Decimal("400.0000")),
+            ),
+        )
+    )
+    building_repo.create_allocation_profile(
+        AllocationProfileRecord(
+            organization_id=org_id,
+            building_id=b_oil.id,
+            name="Natural Gas",
+            allocation_method="submeter",
+            default_collection_mode="standalone",
+            closed_unit_owner_pct=Decimal("30.00"),
+            is_default=False,
+            participants=(
+                SubmeterParticipantRecord(apartment_id=a1.id, is_active=True),
+                SubmeterParticipantRecord(apartment_id=a2.id, is_active=True),
             ),
         )
     )
@@ -251,15 +308,31 @@ def test_building_presenter_empty_db_oil_conditional_and_silo(
     assert vm_oil.oil_tank_capacity_liters == Decimal("3000.00")
     assert vm_oil.can_edit_building is True
     assert vm_oil.can_edit_oil is True
-    assert len(vm_oil.allocation_profiles) == 1
-    assert vm_oil.allocation_profiles[0].total_shares == Decimal("1000.0000")
-    assert len(vm_oil.allocation_profiles[0].shares) == 2
+    assert "submeter" in vm_oil.supported_allocation_methods
+    assert "metered" not in vm_oil.supported_allocation_methods
+    assert len(vm_oil.allocation_profiles) == 2
+    general_prof = next(p for p in vm_oil.allocation_profiles if p.name == "General")
+    assert general_prof.default_collection_mode == "common_charges"
+    assert general_prof.total_shares == Decimal("1000.0000")
+    assert len(general_prof.shares) == 2
+    assert general_prof.participants == ()
+    assert not hasattr(general_prof.shares[0], "previous_reading")
+    assert not hasattr(general_prof.shares[0], "current_reading")
+    assert not hasattr(general_prof.shares[0], "rollover_max")
+
+    gas_prof = next(p for p in vm_oil.allocation_profiles if p.name == "Natural Gas")
+    assert gas_prof.allocation_method == "submeter"
+    assert gas_prof.default_collection_mode == "standalone"
+    assert gas_prof.closed_unit_owner_pct == Decimal("0.00")
+    assert gas_prof.total_shares == Decimal("0.00")
+    assert gas_prof.shares == ()
+    assert [p.apartment_uuid for p in gas_prof.participants] == [a1.public_uuid, a2.public_uuid]
     assert vm_oil.oil is not None
     assert len(vm_oil.oil.purchases) == 1
     assert len(vm_oil.oil.balances) == 1
     assert vm_oil.oil.summary.period_purchases_liters == Decimal("500.00")
 
-    # Unit owner scoped to A1 sees only A1 shares and cannot edit building
+    # Unit owner scoped to A1 sees only A1 shares & participants and cannot edit building
     iam_repo.grant_user_role(
         IamUserRoleRecord(organization_id=org_id, user_id=org_owner.id, scope_type="unit", scope_id=a1.id, role="unit_owner")
     )
@@ -269,7 +342,10 @@ def test_building_presenter_empty_db_oil_conditional_and_silo(
     vm_owner = bld_presenter.present(owner_actor, building_uuid=b_oil.public_uuid, year=2026, month=2)
     assert vm_owner.can_edit_building is False
     assert vm_owner.can_edit_oil is False
-    assert [s.apartment_uuid for s in vm_owner.allocation_profiles[0].shares] == [a1.public_uuid]
+    owner_general = next(p for p in vm_owner.allocation_profiles if p.name == "General")
+    owner_gas = next(p for p in vm_owner.allocation_profiles if p.name == "Natural Gas")
+    assert [s.apartment_uuid for s in owner_general.shares] == [a1.public_uuid]
+    assert [p.apartment_uuid for p in owner_gas.participants] == [a1.public_uuid]
 
     # Building without oil tank hides oil section (Zero Dead UI)
     b_no_oil = building_repo.create_building(
@@ -330,6 +406,17 @@ def test_leases_presenter_silo_isolation_and_payers(
         )
     )
     assert ls1_active.id is not None and ls1_past.id is not None and ls2_active.id is not None
+    SQLAlchemyRentRepository(db_session).create_rent_term(
+        LeaseRentTermRecord(
+            organization_id=org_id,
+            lease_id=ls1_active.id,
+            monthly_amount=Decimal("700.00"),
+            valid_from=date(2026, 1, 1),
+            billing_cycle="monthly",
+            due_day=1,
+            proration_strategy="actual_days",
+        )
+    )
 
     building_repo.create_lease_payer(
         LeasePayerRecord(
@@ -374,6 +461,14 @@ def test_leases_presenter_silo_isolation_and_payers(
     assert [ls.public_uuid for ls in owner_vm.active_leases] == [ls1_active.public_uuid]
     assert [ls.public_uuid for ls in owner_vm.past_leases] == [ls1_past.public_uuid]
     assert owner_vm.active_leases[0].payers[0].grace_days == 5
+    assert owner_vm.active_leases[0].payers[0].valid_from is None
+    assert owner_vm.active_leases[0].write_capabilities.can_manage_terms is True
+    assert owner_vm.active_leases[0].active_term.monthly_amount == Decimal("700.00")
+    assert owner_vm.active_leases[0].rent_terms[0].public_uuid
+    assert owner_vm.active_leases[0].allowed_strategies["proration"].allowed == (
+        "actual_days",
+        "full_period",
+    )
 
     # Filtering by another owner's apartment raises Zero Enumeration
     with pytest.raises(SiloAccessDeniedError):
@@ -397,3 +492,219 @@ def test_leases_presenter_silo_isolation_and_payers(
     )
     assert len(admin_vm.active_leases) == 2
     assert len(admin_vm.past_leases) == 1
+
+
+def test_building_presenter_live_reserve_fund_and_leases_oil_settlements(
+    db_session: Session, default_org
+) -> None:
+    iam_repo, building_repo, _, _, bld_presenter, leases_presenter = _setup(db_session)
+    ledger_repo = SQLAlchemyLedgerRepository(db_session)
+    org_id = default_org.id
+    assert org_id is not None
+
+    org_admin = iam_repo.create_user(IamUserRecord(email="rf_admin@example.com"))
+    assert org_admin.id is not None
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(
+            organization_id=org_id, user_id=org_admin.id, scope_type="organization", role="building_admin"
+        )
+    )
+    admin_actor = ActorContext(
+        user_uuid=org_admin.public_uuid, organization_uuid=default_org.public_uuid, active_role="org_admin"
+    )
+
+    bld = building_repo.create_building(
+        BuildingRecord(
+            organization_id=org_id,
+            name="Reserve Bldg",
+            initial_reserve_fund=Decimal("500.00"),
+            module_overrides={"has_oil_tank": True},
+        )
+    )
+    assert bld.id is not None
+    building_repo.create_reserve_fund_entry(
+        ReserveFundEntryRecord(
+            organization_id=org_id,
+            building_id=bld.id,
+            entry_date=date(2026, 2, 1),
+            entry_type="contribution",
+            party_type="tenant",
+            amount=Decimal("200.00"),
+            currency="EUR",
+            source_type="oil_move_in",
+        )
+    )
+    building_repo.create_reserve_fund_entry(
+        ReserveFundEntryRecord(
+            organization_id=org_id,
+            building_id=bld.id,
+            entry_date=date(2026, 2, 15),
+            entry_type="withdrawal",
+            party_type="tenant",
+            amount=Decimal("150.00"),
+            currency="EUR",
+            source_type="oil_move_out",
+        )
+    )
+    building_repo.create_reserve_fund_entry(
+        ReserveFundEntryRecord(
+            organization_id=org_id,
+            building_id=bld.id,
+            entry_date=date(2026, 2, 15),
+            entry_type="offset_recovery",
+            party_type="tenant",
+            amount=Decimal("50.00"),
+            currency="EUR",
+            source_type="oil_move_out",
+        )
+    )
+
+    bld_vm = bld_presenter.present(
+        admin_actor, building_uuid=bld.public_uuid, year=2026, month=2,
+        as_of=datetime(2026, 2, 20, tzinfo=timezone.utc),
+    )
+    assert bld_vm.reserve_fund is not None
+    assert bld_vm.reserve_fund.initial_reserve_fund == Decimal("500.00")
+    assert bld_vm.reserve_fund.total_contributions == Decimal("250.00")
+    assert bld_vm.reserve_fund.total_withdrawals == Decimal("150.00")
+    assert bld_vm.reserve_fund.closing_balance == Decimal("600.00")
+    assert bld_vm.reserve_fund.entries_processed == 3
+
+    a1 = building_repo.create_apartment(ApartmentRecord(organization_id=org_id, building_id=bld.id, name="A1"))
+    assert a1.id is not None
+    lease = building_repo.create_lease(
+        LeaseRecord(
+            organization_id=org_id,
+            apartment_id=a1.id,
+            tenant_name="Oil Tenant",
+            start_date=date(2026, 1, 1),
+            monthly_rent=Decimal("600.00"),
+            is_active=True,
+        )
+    )
+    assert lease.id is not None
+    lp = building_repo.create_lease_payer(
+        LeasePayerRecord(
+            organization_id=org_id,
+            lease_id=lease.id,
+            payer_name="Oil Tenant",
+            payer_role="primary_tenant",
+            charge_category="oil",
+            split_type="percentage",
+            split_value=Decimal("100.00"),
+        )
+    )
+    assert lp.id is not None
+
+    bill = ledger_repo.create_expense_bill(
+        ExpenseBillRecord(
+            organization_id=org_id,
+            building_id=bld.id,
+            apartment_id=a1.id,
+            lease_id=lease.id,
+            title="Oil Purchase Feb",
+            collection_mode="standalone",
+            status="issued",
+            payer_responsibility="tenant",
+            entry_direction="charge",
+            origin_type="oil_purchase",
+            billing_year=2026,
+            billing_month=2,
+            bill_date=date(2026, 2, 5),
+            amount_original=Decimal("120.00"),
+            amount_base=Decimal("120.00"),
+        )
+    )
+    assert bill.id is not None
+    ledger_repo.replace_expense_allocations_for_bill(
+        bill.id,
+        [
+            ExpenseAllocationRecord(
+                organization_id=org_id,
+                building_id=bld.id,
+                expense_bill_id=bill.id,
+                apartment_id=a1.id,
+                lease_id=lease.id,
+                lease_payer_id=lp.id,
+                collection_mode="standalone",
+                payer_responsibility="tenant",
+                payer_name="Oil Tenant",
+                share_pct=Decimal("100.00"),
+                currency="EUR",
+                amount_due=Decimal("120.00"),
+                amount_paid=Decimal("20.00"),
+                status="partially_paid",
+            )
+        ],
+        organization_id=org_id,
+    )
+
+    tank_bal = building_repo.record_oil_tank_balance(
+        OilTankBalanceRecord(
+            organization_id=org_id,
+            building_id=bld.id,
+            measured_at=datetime(2026, 1, 1, 10, 0, tzinfo=timezone.utc),
+            level_cm=Decimal("40.00"),
+            liters=Decimal("400.00"),
+        )
+    )
+    assert tank_bal.id is not None
+
+    settlement = building_repo.create_oil_tank_settlement(
+        OilTankSettlementRecord(
+            organization_id=org_id,
+            building_id=bld.id,
+            apartment_id=a1.id,
+            lease_id=lease.id,
+            oil_tank_balance_id=tank_bal.id,
+            expense_bill_id=bill.id,
+            settlement_type="move_in",
+            settlement_date=date(2026, 1, 1),
+            remaining_liters=Decimal("400.00"),
+            share_pct=Decimal("100.00"),
+            gross_amount=Decimal("480.00"),
+            offset_amount=Decimal("0.00"),
+            net_amount=Decimal("480.00"),
+            currency="EUR",
+            status="confirmed",
+            manual_override=True,
+        )
+    )
+    assert settlement.id is not None
+    building_repo.replace_oil_tank_settlement_payers(
+        settlement.id,
+        [
+            OilTankSettlementPayerRecord(
+                organization_id=org_id,
+                settlement_id=settlement.id,
+                lease_payer_id=lp.id,
+                payer_name="Oil Tenant",
+                split_pct=Decimal("100.00"),
+                gross_amount=Decimal("480.00"),
+                offset_amount=Decimal("0.00"),
+                net_amount=Decimal("480.00"),
+            ),
+        ],
+        organization_id=org_id,
+    )
+
+    lease_vm = leases_presenter.present(
+        admin_actor, building_uuid=bld.public_uuid, as_of=datetime(2026, 2, 20, tzinfo=timezone.utc)
+    )
+    assert len(lease_vm.active_leases) == 1
+    item = lease_vm.active_leases[0]
+    assert len(item.oil_settlements) == 1
+    st = item.oil_settlements[0]
+    assert st.settlement_type == "move_in"
+    assert st.net_amount == Decimal("480.00")
+    assert st.manual_override is True
+    assert st.desync_warning == "manual_override_desynced"
+    assert st.expense_bill_uuid == bill.public_uuid
+    assert len(st.payers) == 1
+    assert st.payers[0].lease_payer_uuid == lp.public_uuid
+    assert st.payers[0].net_amount == Decimal("480.00")
+    assert len(item.open_oil_expenses) == 1
+    exp = item.open_oil_expenses[0]
+    assert exp.public_uuid == bill.public_uuid
+    assert exp.balance_due == Decimal("100.00")
+    assert exp.lease_payer_uuid == lp.public_uuid

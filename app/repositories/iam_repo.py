@@ -83,6 +83,15 @@ class SQLAlchemyIAMRepository(BaseRepository[IamOrganization]):
     def get_organization_by_id(self, organization_id: int) -> IamOrganizationRecord | None:
         return self._get_record(IamOrganization, to_organization_record, entity_id=organization_id)
 
+    def lock_active_organization(self, organization_id: int) -> bool:
+        """Serialize changes for an active organization in the caller's transaction."""
+        locked = self.session.execute(
+            update(IamOrganization)
+            .where(IamOrganization.id == organization_id, IamOrganization.is_active.is_(True))
+            .values(updated_at=IamOrganization.updated_at)
+        )
+        return locked.rowcount == 1
+
     def get_organization_by_uuid(self, public_uuid: str) -> IamOrganizationRecord | None:
         return self._get_record(IamOrganization, to_organization_record, public_uuid=public_uuid)
 

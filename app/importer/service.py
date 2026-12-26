@@ -7,11 +7,15 @@ and pure calculation engines (`app/engines/`) inside a single atomic database tr
 from __future__ import annotations
 
 from collections import defaultdict
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import delete, update
+from sqlalchemy import delete, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+
+from app.importer._owner_accounts import provision_owner_accounts
 
 from app.db.models.building import (
     AllocationProfile,
@@ -32,6 +36,7 @@ from app.db.models.ledger import (
     Payment,
     PaymentAllocation,
 )
+from app.db.models.rent import DepositMovement, LeaseRentTerm, RentCharge
 from app.domain.iam import IamAuditLogRecord
 from app.iam.crypto import FieldCryptoService
 from app.iam.interfaces import ActorContext
@@ -65,7 +70,13 @@ from app.importer._service_ledger_upserts import (
     upsert_expense_bills,
     upsert_payments,
 )
+from app.importer._service_rent_upserts import RentWorkbookImport, protect_replace_scope
+from app.importer._service_oil_upserts import OilWorkbookImport, protect_oil_replace_scope
+from app.importer._service_finance_upserts import FinanceWorkbookImport, protect_finance_replace_scope
 from app.importer.schema import (
+    FINANCE_LEDGER_SHEETS,
+    OIL_LEDGER_SHEETS,
+    TYPED_LEDGER_SHEETS,
     ImportCommitResult,
     ImportPreview,
     ImportWarning,
@@ -73,6 +84,7 @@ from app.importer.schema import (
     WorkbookBundle,
 )
 from app.repositories.building_repo import SQLAlchemyBuildingRepository
+from app.repositories.finance_repo import SQLAlchemyFinanceRepository
 from app.repositories.iam_repo import SQLAlchemyIAMRepository
 from app.repositories.ledger_repo import SQLAlchemyLedgerRepository
 
@@ -93,6 +105,8 @@ def _bundle_counts(bundle: WorkbookBundle) -> dict[str, int]:
         "oil_purchases": len(bundle.oil_purchases),
         "oil_tank_balances": len(bundle.oil_tank_balances),
         "carryovers": len(bundle.carryovers),
+        **{field: len(getattr(bundle, field)) for field, _ in TYPED_LEDGER_SHEETS.values()},
+        **{field: len(getattr(bundle, field)) for field, _ in FINANCE_LEDGER_SHEETS.values()},
     }
 
 
@@ -109,6 +123,7 @@ class WorkbookImportService:
         self._session = session
         self._building_repo = SQLAlchemyBuildingRepository(session)
         self._ledger_repo = SQLAlchemyLedgerRepository(session)
+        self._finance_repo = SQLAlchemyFinanceRepository(session)
         self._iam_repo = SQLAlchemyIAMRepository(session)
         self._crypto_service = crypto_service
         self._preview_store = preview_store or PreviewTokenStore(PREVIEW_TOKEN_TTL_SECONDS)
@@ -129,6 +144,8 @@ class WorkbookImportService:
         effective_scope = scope or ImportScope()
         now = as_of or _utcnow()
 
+        if effective_scope.create_owner_users and mode != "standard":
+            raise ImportValidationError("Η δημιουργία λογαριασμών ιδιοκτητών απαιτεί τυπική εισαγωγή.")
         auth_ctx = authorize_import_actor(
             actor,
             effective_scope,
@@ -145,6 +162,17 @@ class WorkbookImportService:
             building_repo=self._building_repo,
             crypto_service=self._crypto_service,
         )
+        if not any(w.severity == "error" for w in (*existing_warnings, *guard_warnings)):
+            try:
+                self._validate_ledger_import(bundle, auth_ctx, effective_scope, actor.active_role)
+            except ImportAuthorizationError:
+                guard_warnings.append(ImportWarning(
+                    sheet_name="", code="unauthorized_scope", severity="error", message=ZERO_ENUMERATION_ERROR_MSG,
+                ))
+            except ImportValidationError as exc:
+                guard_warnings.append(ImportWarning(
+                    sheet_name="", code="invalid_ledger_import", severity="error", message=str(exc),
+                ))
         all_warnings = tuple(existing_warnings) + tuple(guard_warnings)
         can_commit = not any(w.severity == "error" for w in all_warnings)
 
@@ -153,6 +181,7 @@ class WorkbookImportService:
             self._ledger_repo,
             auth_ctx.org.id,
             target_building_uuid=effective_scope.target_building_uuid,
+            finance_repo=self._finance_repo,
         )
         token_rec = self._preview_store.issue(
             state_hash=state_hash,
@@ -191,6 +220,8 @@ class WorkbookImportService:
         effective_scope = scope or ImportScope()
         now = as_of or _utcnow()
 
+        if effective_scope.create_owner_users and mode != "standard":
+            raise ImportValidationError("Η δημιουργία λογαριασμών ιδιοκτητών απαιτεί τυπική εισαγωγή.")
         auth_ctx = authorize_import_actor(
             actor,
             effective_scope,
@@ -201,49 +232,63 @@ class WorkbookImportService:
         assert auth_ctx.org.id is not None
         org_id = auth_ctx.org.id
 
-        if not skip_preview_token:
-            if not preview_token:
-                raise PreviewTokenError("Απαιτείται έγκυρο preview_token από το dry-run preview.")
-            current_state_hash = compute_scope_state_hash(
-                self._building_repo,
-                self._ledger_repo,
-                org_id,
-                target_building_uuid=effective_scope.target_building_uuid,
-            )
-            self._preview_store.validate(
-                preview_token,
-                current_state_hash=current_state_hash,
-                actor=actor,
-                scope=effective_scope,
-                now=now,
-            )
-
-        guard_warnings = validate_bundle_silo_and_iban(
-            bundle,
-            auth_ctx,
-            effective_scope,
-            building_repo=self._building_repo,
-            crypto_service=self._crypto_service,
-        )
-        error_warnings = [w for w in guard_warnings if w.severity == "error"]
-        if error_warnings:
-            first_err = error_warnings[0]
-            if first_err.code == "iban_step_up_required":
-                raise ImportSecurityError(first_err.message)
-            if first_err.code == "unauthorized_scope":
-                raise ImportAuthorizationError(first_err.message)
-            raise ImportValidationError(first_err.message)
+        if not skip_preview_token and not preview_token:
+            raise PreviewTokenError("Απαιτείται έγκυρο preview_token από το dry-run preview.")
 
         try:
-            result = self._execute_atomic_write(
-                bundle=bundle,
-                auth_ctx=auth_ctx,
-                scope=effective_scope,
-                mode=mode,
-                ip_address=ip_address,
+            ledger_lock = (
+                self._ledger_repo.payment_transaction(auth_ctx.org.public_uuid)
+                if bundle.rent_ledger_row_count or bundle.oil_ledger_row_count
+                or bundle.finance_ledger_row_count
+                or effective_scope.import_strategy == "replace_scope"
+                or effective_scope.create_owner_users
+                else nullcontext()
             )
+            with ledger_lock:
+                if not skip_preview_token:
+                    current_state_hash = compute_scope_state_hash(
+                        self._building_repo, self._ledger_repo, org_id,
+                        target_building_uuid=effective_scope.target_building_uuid,
+                        finance_repo=self._finance_repo,
+                    )
+                    self._preview_store.validate(
+                        preview_token, current_state_hash=current_state_hash, actor=actor,
+                        scope=effective_scope, now=now,
+                    )
+                guard_warnings = validate_bundle_silo_and_iban(
+                    bundle, auth_ctx, effective_scope, building_repo=self._building_repo,
+                    crypto_service=self._crypto_service,
+                )
+                error = next((w for w in guard_warnings if w.severity == "error"), None)
+                if error is not None:
+                    if error.code == "iban_step_up_required":
+                        raise ImportSecurityError(error.message)
+                    if error.code == "unauthorized_scope":
+                        raise ImportAuthorizationError(error.message)
+                    raise ImportValidationError(error.message)
+                self._validate_ledger_import(bundle, auth_ctx, effective_scope, actor.active_role, lock=True)
+                result = self._execute_atomic_write(
+                    bundle=bundle,
+                    auth_ctx=auth_ctx,
+                    scope=effective_scope,
+                    mode=mode,
+                    ip_address=ip_address,
+                    now=now,
+                )
             self._session.flush()
             self._session.commit()
+        except IntegrityError as exc:
+            self._session.rollback()
+            if (
+                bundle.rent_ledger_row_count
+                or bundle.oil_ledger_row_count
+                or bundle.finance_ledger_row_count
+                or effective_scope.create_owner_users
+            ):
+                raise ImportValidationError(
+                    "Το αρχείο περιέχει διπλό UUID, διπλό κύκλο χρέωσης ή ασύμβατη σύνδεση.",
+                ) from exc
+            raise
         except Exception:
             self._session.rollback()
             raise
@@ -251,6 +296,29 @@ class WorkbookImportService:
         if preview_token:
             self._preview_store.consume(preview_token)
         return result
+
+    def _validate_ledger_import(
+        self, bundle: WorkbookBundle, auth: AuthorizedImportContext, scope: ImportScope, active_role: str,
+        *, lock: bool = False,
+    ) -> None:
+        active_role = active_role.strip().lower()
+        if bundle.rent_ledger_row_count:
+            RentWorkbookImport(self._session, auth).validate_references(
+                bundle, active_role=active_role, lock=lock,
+            )
+        if active_role != "org_admin" and any(
+            row.lease_uuid or row.origin_type != "manual" or row.entry_direction != "charge" or row.manual_override
+            for row in bundle.expense_bills
+        ):
+            raise ImportAuthorizationError(ZERO_ENUMERATION_ERROR_MSG)
+        if bundle.oil_ledger_row_count:
+            OilWorkbookImport(self._session, auth).validate(bundle, active_role)
+        if bundle.finance_ledger_row_count:
+            FinanceWorkbookImport(self._session, auth).validate(bundle, active_role)
+        if scope.import_strategy == "replace_scope":
+            protect_replace_scope(self._session, auth.org.id, scope.target_building_uuid, lock=lock)
+            protect_oil_replace_scope(self._session, auth.org.id, scope.target_building_uuid)
+            protect_finance_replace_scope(self._session, auth.org.id, scope.target_building_uuid)
 
     def _execute_atomic_write(
         self,
@@ -260,6 +328,7 @@ class WorkbookImportService:
         scope: ImportScope,
         mode: str,
         ip_address: str | None,
+        now: datetime,
     ) -> ImportCommitResult:
         assert auth_ctx.org.id is not None
         assert auth_ctx.user.id is not None
@@ -328,7 +397,7 @@ class WorkbookImportService:
             )
 
         # 3. Owners
-        owners_by_apt = upsert_owners(
+        owners_by_apt, imported_owners = upsert_owners(
             self._building_repo,
             bundle,
             org_id,
@@ -345,12 +414,35 @@ class WorkbookImportService:
             self._building_repo, bundle, org_id, bld_by_key, apt_by_key, counts
         )
 
-        # 5. Leases (+ default LeasePayer)
-        leases_by_apt = upsert_leases(self._building_repo, bundle, org_id, apt_by_key, counts)
+        # 5. Leases and the explicit rent ledger before shared payments and assessments.
+        protected = set()
+        if bundle.leases:
+            lease_ids = select(LeaseRentTerm.lease_id).where(LeaseRentTerm.organization_id == org_id).union(
+                select(RentCharge.lease_id).where(RentCharge.organization_id == org_id),
+                select(DepositMovement.lease_id).where(DepositMovement.organization_id == org_id),
+                select(Payment.lease_id).where(Payment.organization_id == org_id, Payment.payment_domain == "rent"),
+            )
+            protected.update(self._session.scalars(lease_ids))
+        leases_by_apt = upsert_leases(
+            self._building_repo, bundle, org_id, apt_by_key, counts, protected_lease_ids=protected,
+        )
+        if bundle.rent_ledger_row_count:
+            try:
+                RentWorkbookImport(self._session, auth_ctx).write(bundle, counts)
+            except ValueError as exc:
+                raise ImportValidationError(str(exc)) from exc
 
         # 6. Expense Bills
         affected_periods = upsert_expense_bills(
-            self._ledger_repo, bundle, org_id, bld_by_key, apt_by_key, profiles_by_key, counts
+            self._ledger_repo,
+            bundle,
+            org_id,
+            bld_by_key,
+            apt_by_key,
+            profiles_by_key,
+            leases_by_apt,
+            counts,
+            owners_by_apt=owners_by_apt,
         )
 
         # 7. Oil Purchases & Oil Tank Balances
@@ -369,7 +461,7 @@ class WorkbookImportService:
         )
 
         # 8. Payments & Allocations
-        upsert_payments(
+        pending_allocations = upsert_payments(
             self._building_repo,
             self._ledger_repo,
             bundle,
@@ -389,6 +481,7 @@ class WorkbookImportService:
             org_id,
             bld_by_key,
             affected_periods,
+            pending_allocations,
         )
 
         # 10. Record Carryovers
@@ -402,6 +495,16 @@ class WorkbookImportService:
             leases_by_apt,
             counts,
         )
+        if bundle.oil_ledger_row_count:
+            OilWorkbookImport(self._session, auth_ctx).write(bundle, counts)
+        if bundle.finance_ledger_row_count:
+            FinanceWorkbookImport(self._session, auth_ctx).write(bundle, counts)
+
+        if scope.create_owner_users:
+            counts["owner_users_created"] = provision_owner_accounts(
+                imported_owners, org=auth_ctx.org, actor_user_id=auth_ctx.user.id,
+                iam_repo=self._iam_repo, building_repo=self._building_repo, now=now,
+            )
 
         # 11. Append-Only IAM Audit Log
         self._iam_repo.append_audit_log(
@@ -415,6 +518,7 @@ class WorkbookImportService:
                 new_value_json={
                     "mode": mode,
                     "import_strategy": scope.import_strategy,
+                    "create_owner_users": scope.create_owner_users,
                     "counts": dict(counts),
                 },
             )
@@ -423,12 +527,14 @@ class WorkbookImportService:
         return ImportCommitResult(
             import_strategy=scope.import_strategy,
             mode=mode,
+            oil_ledger_created={field: counts[field + "_created"] for field, _ in OIL_LEDGER_SHEETS.values()},
             buildings_created=counts["buildings_created"],
             buildings_updated=counts["buildings_updated"],
             apartments_created=counts["apartments_created"],
             apartments_updated=counts["apartments_updated"],
             owners_created=counts["owners_created"],
             owners_updated=counts["owners_updated"],
+            owner_users_created=counts["owner_users_created"],
             allocation_shares_written=counts["allocation_shares_written"],
             leases_created=counts["leases_created"],
             leases_updated=counts["leases_updated"],

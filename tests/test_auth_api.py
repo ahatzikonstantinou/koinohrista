@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -14,6 +15,7 @@ from sqlalchemy import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
 import app.main as main_mod
+from app.countries import CountryRegistry
 from app.database import get_db
 from app.db.models import IamOrganization
 from app.domain.building import (
@@ -23,7 +25,6 @@ from app.domain.building import (
     LeaseRecord,
 )
 from app.domain.iam import IamUserRecord, IamUserRoleRecord
-from app.domain.ledger import PaymentAllocationRecord, PaymentRecord
 from app.iam import (
     SESSION_COOKIE_NAME,
     ActorContext,
@@ -36,7 +37,6 @@ from app.main import app
 from app.repositories import (
     SQLAlchemyBuildingRepository,
     SQLAlchemyIAMRepository,
-    SQLAlchemyLedgerRepository,
 )
 
 
@@ -130,7 +130,7 @@ def _seed_auth_world(
     )
     assert lease1.id is not None and lease2.id is not None
 
-    b_repo.create_lease_payer(
+    payer1 = b_repo.create_lease_payer(
         LeasePayerRecord(
             organization_id=default_org.id,
             lease_id=lease1.id,
@@ -189,6 +189,7 @@ def _seed_auth_world(
         "apt2": apt2,
         "lease1": lease1,
         "lease2": lease2,
+        "payer1": payer1,
         "admin_user": admin_user,
         "tenant_user": tenant_user,
         "inactive_user": inactive_user,
@@ -406,11 +407,13 @@ def test_magic_link_redirect_303_headers_cookie_and_3_silo_enforcement(
     db_session: Session,
     default_org: IamOrganization,
     second_org: IamOrganization,
+    record_verified_november_rent,
 ) -> None:
     world = _seed_auth_world(db_session, default_org, second_org)
     provider: LocalBuiltInAuthProvider = world["provider"]
     org1 = world["org1"]
     bld, apt1, apt2, lease1 = world["bld"], world["apt1"], world["apt2"], world["lease1"]
+    record_verified_november_rent(bld, lease1, world["payer1"], Decimal("400.00"))
 
     valid_ml = provider.issue_magic_link(
         organization_uuid=org1.public_uuid,
@@ -478,8 +481,9 @@ def test_magic_link_redirect_303_headers_cookie_and_3_silo_enforcement(
     assert units_list.status_code == 200
     assert [item["apartment_uuid"] for item in units_list.json()["items"]] == [apt1.public_uuid]
     assert client.get(f"/api/v2/ui/units/{apt2.public_uuid}").status_code == 404
-    assert client.get(f"/api/v2/leases/{lease1.public_uuid}/pdf/receipt", params={"format": "html"}).status_code == 200
-    assert client.get(f"/api/v2/leases/{lease2.public_uuid}/pdf/receipt", params={"format": "html"}).status_code == 404
+    receipt_period = {"format": "html", "year": 2026, "month": 11}
+    assert client.get(f"/api/v2/leases/{lease1.public_uuid}/pdf/receipt", params=receipt_period).status_code == 200
+    assert client.get(f"/api/v2/leases/{lease2.public_uuid}/pdf/receipt", params=receipt_period).status_code == 404
     assert client.get(f"/api/v2/buildings/{bld.public_uuid}/pdf/doorbells", params={"format": "html"}).status_code == 404
     assert (
         client.post("/api/v2/ui/workspace/switch", json={"target_role": "building_admin"}).status_code
@@ -559,6 +563,11 @@ def test_first_run_setup_auto_login_and_permanent_404_lock(
         "setup_required": True,
         "self_registration_enabled": False,
         "deployment_mode": "self_hosted",
+        "property_jurisdiction_options": [{
+            "country_code": "GR",
+            "country_name": "Greece",
+            "subdivisions": [{"subdivision": None, "time_zones": ["Europe/Athens"]}],
+        }],
     }
     assert "no-store" in status_before.headers.get("cache-control", "")
 
@@ -599,6 +608,7 @@ def test_first_run_setup_auto_login_and_permanent_404_lock(
     status_after = client.get("/api/v2/auth/setup-status")
     assert status_after.status_code == 200
     assert status_after.json()["setup_required"] is False
+    assert status_after.json()["property_jurisdiction_options"] == []
 
     # Permanent 404 lock after first user exists (even after logout)
     assert client.post("/api/v2/auth/logout").status_code == 200
@@ -676,6 +686,73 @@ def test_self_registration_guard_and_saas_register(
     assert dup_resp.status_code == 409
 
 
+@pytest.mark.parametrize("route", ["first-run-setup", "register"])
+def test_organization_onboarding_uses_active_property_choices_independent_of_locale(
+    route: str,
+    client: TestClient,
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ENABLE_SELF_REGISTRATION", "true")
+    load = CountryRegistry.load
+    greece = load("GR")
+    policy = greece.rental_policies[0]
+    zone = policy.rent["time_zone"]
+    ontario = replace(policy, subdivision="CA-ON", rent={"time_zone": replace(
+        zone, default="America/Toronto", allowed=("America/Toronto", "America/Thunder_Bay"),
+        override_at=("organization",),
+    )})
+    british_columbia = replace(policy, subdivision="CA-BC", rent={
+        "time_zone": replace(zone, default="America/Vancouver"),
+    })
+    local_policy = replace(ontario, locality="Toronto")
+    future_policy = replace(ontario, subdivision="CA-QC", effective_from=date(9999, 1, 1))
+    canada = replace(greece, country_code="CA", country_name="Canada", rental_policies=(
+        ontario, british_columbia, local_policy, future_policy,
+    ))
+    monkeypatch.setattr(CountryRegistry, "load", staticmethod(lambda code: canada if code == "CA" else load(code)))
+    monkeypatch.setattr(CountryRegistry, "list_available", staticmethod(lambda: ("CA", "GR")))
+
+    choices = client.get("/api/v2/auth/setup-status").json()["property_jurisdiction_options"]
+    assert [choice["country_code"] for choice in choices] == ["CA", "GR"]
+    assert choices[0] == {
+        "country_code": "CA",
+        "country_name": "Canada",
+        "subdivisions": [
+            {"subdivision": "CA-BC", "time_zones": ["America/Vancouver"]},
+            {"subdivision": "CA-ON", "time_zones": ["America/Thunder_Bay", "America/Toronto"]},
+        ],
+    }
+
+    url = f"/api/v2/auth/{route}"
+    payload = {
+        "organization_name": "Ontario Properties",
+        "email": "ontario@example.com",
+        "password": "OnboardingPass#2026",
+        "ui_language": "el",
+        "locale_country_code": "GB",
+        "reporting_currency": "GBP",
+    }
+    assert client.post(url, json=payload).status_code == 422
+    payload["property_country_code"] = "CA"
+    assert client.post(url, json=payload).status_code == 422
+    payload["property_subdivision"] = "CA-ON"
+    assert client.post(url, json=payload).status_code == 422
+    assert client.post(url, json={**payload, "property_time_zone": "America/Vancouver"}).status_code == 422
+    repo = SQLAlchemyIAMRepository(db_session)
+    assert repo.get_user_by_email(payload["email"]) is None
+
+    response = client.post(url, json={**payload, "property_time_zone": "America/Thunder_Bay"})
+    assert response.status_code == 201
+    body = response.json()
+    organization = repo.get_organization_by_uuid(body["organization_uuid"])
+    assert organization is not None
+    assert (organization.property_country_code, organization.property_subdivision, organization.property_time_zone) == (
+        "CA", "CA-ON", "America/Thunder_Bay",
+    )
+    assert body["user_locale_pack"]["locale_country_code"] == "GB"
+
+
 def test_claim_invite_one_time_activation_and_auto_login(
     client: TestClient,
     db_session: Session,
@@ -686,6 +763,9 @@ def test_claim_invite_one_time_activation_and_auto_login(
     iam_repo: SQLAlchemyIAMRepository = world["iam_repo"]
     provider: LocalBuiltInAuthProvider = world["provider"]
     org1, apt1 = world["org1"], world["apt1"]
+    default_org.property_subdivision = "CA-ON"
+    default_org.property_country_code = "CA"
+    default_org.property_time_zone = "America/Toronto"
 
     invited_user = iam_repo.create_user(
         IamUserRecord(
@@ -731,10 +811,12 @@ def test_claim_invite_one_time_activation_and_auto_login(
         == 401
     )
 
-    claim_resp = client.post(
+    invite_payload = {"token": invite_ml.raw_token, "password": "ClaimedPass#2026"}
+    assert client.post(
         "/api/v2/auth/claim-invite",
-        json={"token": invite_ml.raw_token, "password": "ClaimedPass#2026"},
-    )
+        json={**invite_payload, "property_country_code": "GR"},
+    ).status_code == 422
+    claim_resp = client.post("/api/v2/auth/claim-invite", json=invite_payload)
     assert claim_resp.status_code == 200
     claim_body = claim_resp.json()
     assert claim_body["authenticated"] is True
@@ -752,6 +834,9 @@ def test_claim_invite_one_time_activation_and_auto_login(
     assert replay_resp.status_code == 401
 
     db_session.expire_all()
+    assert (default_org.property_country_code, default_org.property_subdivision, default_org.property_time_zone) == (
+        "CA", "CA-ON", "America/Toronto",
+    )
     refreshed = iam_repo.get_user_by_id(invited_user.id)
     assert refreshed is not None
     assert refreshed.is_active is True
@@ -774,13 +859,13 @@ def test_upgrade_magic_link_lease_preserves_history_and_building_staff_with_revo
     db_session: Session,
     default_org: IamOrganization,
     second_org: IamOrganization,
+    record_verified_november_rent,
 ) -> None:
     world = _seed_auth_world(db_session, default_org, second_org)
     iam_repo: SQLAlchemyIAMRepository = world["iam_repo"]
     b_repo = SQLAlchemyBuildingRepository(db_session)
-    l_repo = SQLAlchemyLedgerRepository(db_session)
     provider: LocalBuiltInAuthProvider = world["provider"]
-    org1, bld, apt2, lease2 = world["org1"], world["bld"], world["apt2"], world["lease2"]
+    org1, bld, lease2 = world["org1"], world["bld"], world["lease2"]
 
     # Unlinked LeasePayer (user_id=None) with existing payment history on lease2
     payer2 = b_repo.create_lease_payer(
@@ -795,29 +880,7 @@ def test_upgrade_magic_link_lease_preserves_history_and_building_staff_with_revo
             split_value=Decimal("100.0000"),
         )
     )
-    pmt = l_repo.create_payment(
-        PaymentRecord(
-            organization_id=org1.id,
-            building_id=bld.id,
-            apartment_id=apt2.id,
-            lease_id=lease2.id,
-            amount_base=Decimal("450.00"),
-            amount_original=Decimal("450.00"),
-            payment_date=date(2026, 11, 5),
-            payment_method="bank_transfer",
-            verification_status="verified",
-        )
-    )
-    assert pmt.id is not None and payer2.id is not None
-    l_repo.create_payment_allocation(
-        PaymentAllocationRecord(
-            organization_id=org1.id,
-            payment_id=pmt.id,
-            lease_payer_id=payer2.id,
-            target_type="rent",
-            allocated_amount=Decimal("450.00"),
-        )
-    )
+    record_verified_november_rent(bld, lease2, payer2, Decimal("450.00"))
 
     lease_ml = provider.issue_magic_link(
         organization_uuid=org1.public_uuid,

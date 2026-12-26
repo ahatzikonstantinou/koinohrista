@@ -5,26 +5,27 @@
   <title>{{ doc_title or title }}</title>
   <style>
     @page { size: A4; margin: 16mm 15mm 15mm; }
-    body { font-family: 'DejaVu Sans', 'Liberation Sans', sans-serif; font-size: 10.5pt; color: #111; margin: 0; }
-    .header { border-bottom: 1.5pt solid #222; padding-bottom: 4.5mm; margin-bottom: 6mm; }
-    .header-top { display: flex; justify-content: space-between; font-size: 9.5pt; color: #333; margin-bottom: 2.5mm; }
-    h1 { margin: 0; text-align: center; font-size: 15.5pt; }
-    .meta { width: 100%; margin-top: 4mm; border-collapse: collapse; }
-    .meta td { padding: 1.5mm 1mm; vertical-align: top; }
-    .meta .label { width: 42mm; font-weight: bold; color: #222; }
-    .body { line-height: 1.55; }
+    body { font-family: 'DejaVu Sans', 'Liberation Sans', sans-serif; font-size: 10pt; color: #000; background: #fff; margin: 0; }
+    .header { border-bottom: 1.5pt solid #000; padding-bottom: 4mm; margin-bottom: 5mm; }
+    .header-top { display: flex; justify-content: space-between; font-size: 9pt; color: #222; margin-bottom: 2mm; }
+    h1 { margin: 0; text-align: center; font-size: 15pt; letter-spacing: 0.2pt; }
+    .meta { width: 100%; margin-top: 3.5mm; border-collapse: collapse; }
+    .meta td { padding: 1.2mm 1mm; vertical-align: top; }
+    .meta .label { width: 44mm; font-weight: bold; color: #000; }
+    .body { line-height: 1.5; }
     .body p { margin: 0 0 3mm; }
-    .payer-share-note { margin: 3mm 0; padding: 2mm 3mm; background: #f4f6f8; border-left: 2.5pt solid #2f4f6f; font-size: 9.5pt; }
-    .block { margin: 4.5mm 0; }
-    .block h3 { margin: 0 0 2mm; font-size: 10.5pt; border-bottom: 0.5pt solid #888; padding-bottom: 1mm; }
+    .payer-share-note, .summary-note { margin: 3mm 0; padding: 2mm 3mm; background: #f5f5f5; border-left: 2.5pt solid #000; font-size: 9.5pt; break-inside: avoid; }
+    .block { margin: 4mm 0; break-inside: avoid; }
+    .block h3 { margin: 0 0 2mm; font-size: 10pt; border-bottom: 0.8pt solid #000; padding-bottom: 1mm; }
     table.utilities, table.summary-grid { width: 100%; border-collapse: collapse; margin-top: 2mm; font-size: 9.5pt; }
-    table.utilities th, table.utilities td, table.summary-grid td { border: 0.6pt solid #666; padding: 1.5mm 2mm; }
+    table.utilities th, table.utilities td, table.summary-grid td { border: 0.6pt solid #333; padding: 1.5mm 2mm; }
     table.utilities th { background: #efefef; text-align: left; }
     table.utilities th.numeric, table.utilities td.numeric, table.summary-grid td.numeric { text-align: right; }
     table.summary-grid td.label { font-weight: 600; width: 65%; }
     .payable { font-weight: bold; }
-    .total { margin-top: 5mm; border: 1pt solid #333; padding: 3.5mm 4mm; display: flex; justify-content: space-between; align-items: center; font-size: 12.5pt; font-weight: bold; }
-    .status-line { margin-top: 2.5mm; font-size: 9.5pt; color: #333; text-align: right; }
+    .period-summary { margin: 4mm 0; break-inside: avoid; }
+    .total { margin-top: 5mm; border: 1.2pt solid #000; padding: 3mm 4mm; display: flex; justify-content: space-between; align-items: center; font-size: 12pt; font-weight: bold; break-inside: avoid; }
+    .status-line { margin-top: 2mm; font-size: 9pt; color: #222; text-align: right; }
     {% if custom_css %}{{ custom_css | safe }}{% endif %}
   </style>
 </head>
@@ -65,6 +66,20 @@
       {{ oil_tank_balance_table }}
     </section>
   {% endif %}
+
+  <div class="period-summary">
+    <table class="summary-grid">
+      <tbody>
+        <tr><td class="label">{{ labels.period }}</td><td class="numeric">{{ utilities_month_genitive }} {{ year }}</td></tr>
+        <tr><td class="label">{{ labels.previous_carryover }}</td><td class="numeric">{{ utilities_previous_carryover }}</td></tr>
+        <tr><td class="label">{{ labels.current_charges }}</td><td class="numeric">{{ utilities_current_charges }}</td></tr>
+        {% if has_credit_applied %}
+          <tr><td class="label">{{ labels.credit_applied }}</td><td class="numeric">-{{ credit_applied_amount }}</td></tr>
+        {% endif %}
+        <tr><td class="label">{{ labels.verified_paid }}</td><td class="numeric">{{ utilities_paid_amount }}</td></tr>
+      </tbody>
+    </table>
+  </div>
 
   <div class="total">
     <span>{{ labels.total_due }}:</span>

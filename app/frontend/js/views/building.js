@@ -23,6 +23,7 @@ import {
 } from "./_building_info_modals.js";
 import { renderOilTab } from "./_building_oil_tab.js";
 import { renderProfilesTab } from "./_building_profiles_tab.js";
+import { createPaymentProfilesDialog } from "./_payment_profiles.js";
 
 export async function mount({ root, store }) {
   let destroyed = false;
@@ -60,7 +61,7 @@ export async function mount({ root, store }) {
     }
 
     const errorEl = createEl("div", { className: "alert alert-danger", role: "alert", hidden: true });
-    const { gridEl, collectPayload } = buildBuildingFormFields({ prefix: "first-bld" });
+    const { gridEl, collectPayload, refreshJurisdictionOnError } = buildBuildingFormFields({ prefix: "first-bld" });
     const submitBtn = createEl("button", {
       type: "submit",
       className: "btn btn-primary",
@@ -76,18 +77,19 @@ export async function mount({ root, store }) {
     formEl.addEventListener("submit", async (event) => {
       event.preventDefault();
       errorEl.hidden = true;
-      const { error, payload } = collectPayload();
-      if (error) {
-        errorEl.textContent = error;
-        errorEl.hidden = false;
-        return;
-      }
       await withButtonLock(submitBtn, async () => {
+        const { error, payload } = await collectPayload();
+        if (error) {
+          errorEl.textContent = error;
+          errorEl.hidden = false;
+          return;
+        }
         try {
           const created = await createBuilding(payload);
           showToast(t("building.created_toast"), { variant: "success" });
           dispatchBuildingContextRefresh(created.public_uuid);
         } catch (err) {
+          refreshJurisdictionOnError(err);
           errorEl.textContent = err instanceof ApiError ? err.userMessage : t("errors.unknown_error");
           errorEl.hidden = false;
         }
@@ -119,11 +121,17 @@ export async function mount({ root, store }) {
     const ibanModal = detail.can_edit_building
       ? createIbanStepUpDialog({ dialogHost, detail, onSaved: loadAndRender })
       : null;
+    const paymentProfiles = detail.can_edit_building
+      ? createPaymentProfilesDialog({ hostContainer: dialogHost })
+      : null;
     if (newBuildingModal) {
       dialogCleanups.push(() => newBuildingModal.destroy());
     }
     if (ibanModal) {
       dialogCleanups.push(() => ibanModal.destroy());
+    }
+    if (paymentProfiles) {
+      dialogCleanups.push(() => paymentProfiles.destroy());
     }
 
     const tabs = [
@@ -169,7 +177,7 @@ export async function mount({ root, store }) {
             return;
           }
           errorEl.hidden = true;
-          const { error, payload } = collectPayload();
+          const { error, payload } = await collectPayload();
           if (error) {
             errorEl.textContent = error;
             errorEl.hidden = false;
@@ -196,14 +204,16 @@ export async function mount({ root, store }) {
                 text: detail.has_iban ? detail.iban_masked || "****" : t("building.iban_not_set"),
               }),
             ]),
-            detail.can_edit_building
-              ? createEl("button", {
-                type: "button",
-                className: "btn btn-secondary",
-                text: t("building.iban_manage_btn"),
+            detail.can_edit_building ? createEl("div", { className: "cluster" }, [
+              createEl("button", {
+                type: "button", className: "btn btn-secondary", text: t("building.iban_manage_btn"),
                 onClick: () => ibanModal?.open(),
-              })
-              : null,
+              }),
+              createEl("button", {
+                type: "button", className: "btn btn-secondary", text: t("payment_profiles.title"),
+                onClick: (event) => paymentProfiles?.open(detail.building_uuid, event.currentTarget),
+              }),
+            ]) : null,
           ]),
         ]);
 
@@ -237,13 +247,13 @@ export async function mount({ root, store }) {
 
     const tabListEl = createEl(
       "div",
-      { className: "density-toggle", role: "tablist", "data-guide-id": "building-tabs" },
+      { className: "page-tabs", role: "tablist", "data-guide-id": "building-tabs" },
       tabs.map((tab) => {
         const btn = createEl("button", {
           type: "button",
           role: "tab",
+          className: "page-tab",
           "aria-selected": "false",
-          "aria-pressed": "false",
           "data-guide-id": tab.guideId,
           text: tab.label,
           onClick: () => activateTab(tab.id),
@@ -253,8 +263,8 @@ export async function mount({ root, store }) {
       }),
     );
 
-    const toolbarEl = createEl("section", { className: "view-toolbar", "data-guide-id": "building-header" }, [
-      createEl("div", { className: "stack", style: { gap: "0.25rem" } }, [
+    const toolbarEl = createEl("section", { className: "page-header", "data-guide-id": "building-header" }, [
+      createEl("div", { className: "page-header-main" }, [
         createEl("h1", { text: detail.name || t("nav.building") }),
         createEl("div", { className: "cluster" }, [
           createEl("span", { className: "badge badge-neutral", text: detail.country_code }),
@@ -265,13 +275,15 @@ export async function mount({ root, store }) {
         ]),
       ]),
       detail.can_create_building
-        ? createEl("button", {
-          type: "button",
-          className: "btn btn-secondary",
-          "data-guide-id": "building-add-new",
-          text: t("building.create_new_btn"),
-          onClick: () => newBuildingModal?.open(),
-        })
+        ? createEl("div", { className: "page-header-actions" }, [
+          createEl("button", {
+            type: "button",
+            className: "btn btn-primary",
+            "data-guide-id": "building-add-new",
+            text: t("building.create_new_btn"),
+            onClick: () => newBuildingModal?.open(),
+          }),
+        ])
         : null,
     ]);
 

@@ -92,9 +92,15 @@ class AllocationProfileShareView:
     apartment_uuid: str
     apartment_name: str | None
     share_value: Decimal
-    previous_reading: Decimal | None = None
-    current_reading: Decimal | None = None
-    rollover_max: Decimal | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SubmeterParticipantView:
+    """Public-UUID submeter participant projection inside an AllocationProfileView."""
+
+    apartment_uuid: str
+    apartment_name: str | None
+    is_active: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,6 +109,7 @@ class AllocationProfileView:
 
     profile: AllocationProfileRecord
     shares: tuple[AllocationProfileShareView, ...] = ()
+    participants: tuple[SubmeterParticipantView, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,14 +195,20 @@ def to_profile_view(
             apartment_uuid=apartment_by_id[share.apartment_id].public_uuid,
             apartment_name=apartment_by_id[share.apartment_id].name,
             share_value=share.share_value,
-            previous_reading=share.previous_reading,
-            current_reading=share.current_reading,
-            rollover_max=share.rollover_max,
         )
         for share in profile.shares
         if share.apartment_id in apartment_by_id
     )
-    return AllocationProfileView(profile=profile, shares=shares)
+    participants = tuple(
+        SubmeterParticipantView(
+            apartment_uuid=apartment_by_id[part.apartment_id].public_uuid,
+            apartment_name=apartment_by_id[part.apartment_id].name,
+            is_active=part.is_active,
+        )
+        for part in profile.participants
+        if part.apartment_id in apartment_by_id
+    )
+    return AllocationProfileView(profile=profile, shares=shares, participants=participants)
 
 
 def ensure_utc(dt: datetime) -> datetime:

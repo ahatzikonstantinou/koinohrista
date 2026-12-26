@@ -15,14 +15,13 @@ from app.iam._auth_helpers import (
     ensure_utc,
     utcnow,
 )
-from app.iam.crypto import FieldCryptoService, get_field_crypto_service
+from app.iam.crypto import FieldCryptoService
 from app.iam.interfaces import ActorContext
 from app.iam.magic_links import MagicLinkService
 from app.iam.subscription_guard import DeploymentMode, get_deployment_mode
 from app.repositories.iam_interfaces import IAMRepositoryPort
 from app.repositories.interfaces import BuildingRepositoryPort
 from app.services._platform_org_helpers import (
-    PlatformOrgConflictError,
     PlatformOrgCreateResult,
     PlatformOrgDeleteResult,
     PlatformOrgGrantSelfAdminResult,
@@ -32,13 +31,15 @@ from app.services._platform_org_helpers import (
     PlatformOrgView,
     normalize_uuid,
     validate_email,
+    validate_multi_country,
     validate_optional_limit,
     validate_org_name,
+    validate_property_defaults,
     validate_subscription_status,
     validate_subscription_tier,
-    verify_platform_org_step_up,
 )
 from app.services._platform_org_lifecycle import (
+    delete_organization as delete_org_lifecycle,
     grant_self_admin as grant_self_admin_lifecycle,
     reactivate_organization as reactivate_org_lifecycle,
 )
@@ -175,6 +176,10 @@ class PlatformOrgService:
         grace_ends_at: datetime | None = None,
         current_period_ends_at: datetime | None = None,
         billing_customer_id: str | None = None,
+        property_country_code: str | None = None,
+        property_subdivision: str | None = None,
+        property_time_zone: str | None = None,
+        allow_multi_country: bool = False,
         ip_address: str | None = None,
         as_of: datetime | None = None,
     ) -> PlatformOrgCreateResult:
@@ -185,6 +190,8 @@ class PlatformOrgService:
         clean_status = validate_subscription_status(subscription_status)
         clean_max_buildings = validate_optional_limit(max_buildings, field_name="max_buildings")
         clean_max_units = validate_optional_limit(max_units, field_name="max_units")
+        jurisdiction = validate_property_defaults(property_country_code, property_subdivision, property_time_zone, now)
+        multi_country = validate_multi_country(allow_multi_country)
 
         mode = self.deployment_mode
         clean_tier = (
@@ -204,6 +211,8 @@ class PlatformOrgService:
                 max_buildings=clean_max_buildings if mode == "saas" else None,
                 max_units=clean_max_units if mode == "saas" else None,
                 billing_customer_id=billing_customer_id if mode == "saas" else None,
+                allow_multi_country=multi_country,
+                **jurisdiction,
             )
         )
         assert org.id is not None
@@ -258,6 +267,8 @@ class PlatformOrgService:
                 "initial_admin_role_uuid": initial_role.id,
                 "self_admin_granted": self_admin_granted,
                 "invite_link_uuid": invite_link.magic_link_uuid if invite_link else None,
+                "allow_multi_country": multi_country,
+                **jurisdiction,
             },
             ip_address=ip_address,
             now=now,
@@ -283,6 +294,10 @@ class PlatformOrgService:
         grace_ends_at: datetime | None | object = _UNSET,
         current_period_ends_at: datetime | None | object = _UNSET,
         billing_customer_id: str | None | object = _UNSET,
+        property_country_code: str | object = _UNSET,
+        property_subdivision: str | None | object = _UNSET,
+        property_time_zone: str | None | object = _UNSET,
+        allow_multi_country: bool | object = _UNSET,
         ip_address: str | None = None,
         as_of: datetime | None = None,
     ) -> IamOrganizationRecord:
@@ -291,6 +306,30 @@ class PlatformOrgService:
         assert org.id is not None
         now = self._now(as_of)
         changes: dict[str, object] = {}
+        old_values: dict[str, object] = {"name": org.name, "subscription_status": org.subscription_status}
+        if any(value is not _UNSET for value in (property_country_code, property_subdivision, property_time_zone)):
+            country = org.property_country_code if property_country_code is _UNSET else property_country_code
+            if not isinstance(country, str):
+                raise PlatformOrgValidationError("property_country_code must be a string.")
+            same_country = country.strip().upper() == org.property_country_code
+            subdivision = property_subdivision
+            if subdivision is _UNSET:
+                subdivision = org.property_subdivision if same_country else None
+            if subdivision is not None and not isinstance(subdivision, str):
+                raise PlatformOrgValidationError("property_subdivision must be a string or null.")
+            normalized_subdivision = subdivision.strip().upper() if subdivision is not None else None
+            same_scope = same_country and normalized_subdivision == org.property_subdivision
+            time_zone = property_time_zone
+            if time_zone is _UNSET:
+                time_zone = org.property_time_zone if same_scope else None
+            if time_zone is not None and not isinstance(time_zone, str):
+                raise PlatformOrgValidationError("property_time_zone must be a string or null.")
+            jurisdiction = validate_property_defaults(country, subdivision, time_zone, now)
+            changes.update(jurisdiction)
+            old_values.update({key: getattr(org, key) for key in jurisdiction})
+        if allow_multi_country is not _UNSET:
+            changes["allow_multi_country"] = validate_multi_country(allow_multi_country)
+            old_values["allow_multi_country"] = org.allow_multi_country
         if name is not _UNSET:
             if not isinstance(name, str):
                 raise PlatformOrgValidationError("Organization name must be a string.")
@@ -343,7 +382,7 @@ class PlatformOrgService:
             actor_user_id=platform_admin.id,
             action="platform_org_updated",
             entity_uuid=org.public_uuid,
-            old_val={"name": org.name, "subscription_status": org.subscription_status},
+            old_val=old_values,
             new_val=changes,
             ip_address=ip_address,
             now=now,
@@ -361,43 +400,16 @@ class PlatformOrgService:
         ip_address: str | None = None,
         as_of: datetime | None = None,
     ) -> PlatformOrgDeleteResult:
-        platform_admin = self._require_platform_actor(actor)
-        org = self._require_org(organization_uuid)
-        assert org.id is not None
-        now = self._now(as_of)
-        if confirm_name != org.name:
-            raise PlatformOrgValidationError("The exact organization name is required.")
-        if self._iam_repo.list_sessions_for_user(
-            platform_admin.id, organization_id=org.id, active_only=True, as_of=now
-        ):
-            raise PlatformOrgConflictError("The organization has an active session.")
-        crypto = (
-            (self._crypto or get_field_crypto_service())
-            if platform_admin.totp_secret_enc
-            else None
-        )
-        verify_platform_org_step_up(
-            platform_admin,
-            crypto_service=crypto,
-            password_service=self._passwords,
+        return delete_org_lifecycle(
+            self,
+            actor,
+            organization_uuid,
+            confirm_name=confirm_name,
             totp_code=totp_code,
             current_password=current_password,
-            now=now,
-        )
-        deleted = self._iam_repo.update_organization(replace(org, is_active=False))
-        if deleted is None:
-            raise PlatformOrgNotFoundError("Organization not found.")
-        self._audit(
-            org_id=org.id,
-            actor_user_id=platform_admin.id,
-            action="platform_org_deleted",
-            entity_uuid=org.public_uuid,
-            old_val={"is_active": True},
-            new_val={"is_active": False},
             ip_address=ip_address,
-            now=now,
+            as_of=as_of,
         )
-        return PlatformOrgDeleteResult(organization=deleted, deleted_at=now)
 
     def reactivate_organization(
         self,

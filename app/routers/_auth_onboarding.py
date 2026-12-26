@@ -32,6 +32,7 @@ from app.iam.subscription_guard import DeploymentMode
 from app.presenters.context import ShellType, ShellUrl, resolve_shell_for_role
 from app.repositories.iam_interfaces import IAMRepositoryPort
 from app.repositories.interfaces import BuildingRepositoryPort
+from app.services._setup_helpers import PropertyCountryOptions
 from app.services.onboarding_service import (
     OnboardingConflictError,
     OnboardingError,
@@ -85,6 +86,7 @@ class SetupStatusResponse(BaseModel):
     setup_required: bool
     self_registration_enabled: bool
     deployment_mode: DeploymentMode
+    property_jurisdiction_options: list[PropertyCountryOptions]
 
 
 class OrganizationOnboardingRequest(BaseModel):
@@ -100,6 +102,9 @@ class OrganizationOnboardingRequest(BaseModel):
     locale_country_code: str = Field(default="GR", min_length=2, max_length=4)
     reporting_currency: str = Field(default="EUR", min_length=3, max_length=3)
     tax_residence_country: str = Field(default="GR", min_length=2, max_length=4)
+    property_country_code: str | None = Field(default=None, min_length=2, max_length=4)
+    property_subdivision: str | None = Field(default=None, min_length=1, max_length=64)
+    property_time_zone: str | None = Field(default=None, min_length=1, max_length=128)
 
     @field_validator(
         "organization_name", "email", "ui_language",
@@ -287,10 +292,16 @@ def get_setup_status(
     """Return instance bootstrap status (whether First-Run Setup or Self-Registration is available)."""
     setup_service = FirstRunSetupService(iam_repo)
     _apply_no_store_headers(response)
+    setup_required = setup_service.is_setup_required()
+    self_registration_enabled = setup_service.is_self_registration_enabled()
     return SetupStatusResponse(
-        setup_required=setup_service.is_setup_required(),
-        self_registration_enabled=setup_service.is_self_registration_enabled(),
+        setup_required=setup_required,
+        self_registration_enabled=self_registration_enabled,
         deployment_mode=setup_service.deployment_mode,
+        property_jurisdiction_options=(
+            setup_service.get_property_jurisdiction_options()
+            if setup_required or self_registration_enabled else []
+        ),
     )
 
 
@@ -310,7 +321,11 @@ def first_run_setup(
             org_name=payload.organization_name, email=payload.email, password=payload.password,
             enable_dual_role=payload.enable_dual_role, ui_language=payload.ui_language,
             locale_country_code=payload.locale_country_code, reporting_currency=payload.reporting_currency,
-            tax_residence_country=payload.tax_residence_country, ip_address=_extract_client_ip(request),
+            tax_residence_country=payload.tax_residence_country,
+            property_country_code=payload.property_country_code,
+            property_subdivision=payload.property_subdivision,
+            property_time_zone=payload.property_time_zone,
+            ip_address=_extract_client_ip(request),
         )
         issued = _issue_session_for_user(
             auth_provider=auth_provider, user_uuid=result.user.public_uuid,
@@ -348,7 +363,11 @@ def register_organization(
             org_name=payload.organization_name, email=payload.email, password=payload.password,
             enable_dual_role=payload.enable_dual_role, ui_language=payload.ui_language,
             locale_country_code=payload.locale_country_code, reporting_currency=payload.reporting_currency,
-            tax_residence_country=payload.tax_residence_country, ip_address=_extract_client_ip(request),
+            tax_residence_country=payload.tax_residence_country,
+            property_country_code=payload.property_country_code,
+            property_subdivision=payload.property_subdivision,
+            property_time_zone=payload.property_time_zone,
+            ip_address=_extract_client_ip(request),
         )
         issued = _issue_session_for_user(
             auth_provider=auth_provider, user_uuid=result.user.public_uuid,

@@ -20,13 +20,25 @@ const LOCALE_MAP = {
 /**
  * Strip leading and trailing whitespace and known currency symbols/codes.
  * @param {string} input
+ * @param {string[] | undefined} tokens
  * @returns {string}
  */
-function stripCurrencyTokens(input) {
+function stripCurrencyTokens(input, tokens) {
   let text = input.trim();
   let changed = true;
   while (changed && text.length > 0) {
     changed = false;
+    for (const token of tokens ?? []) {
+      if (text.toUpperCase().startsWith(token)) {
+        text = text.slice(token.length).trim();
+        changed = true;
+      }
+      if (text.toUpperCase().endsWith(token)) {
+        text = text.slice(0, -token.length).trim();
+        changed = true;
+      }
+    }
+    if (tokens) continue;
     const leadingMatch = text.match(CURRENCY_TOKEN_RE);
     if (leadingMatch) {
       text = text.slice(leadingMatch[0].length).trim();
@@ -47,9 +59,10 @@ function stripCurrencyTokens(input) {
  * decimal string (`"1234.56"`, `"-0.5"`) or `null` if invalid.
  *
  * @param {string | number | null | undefined} raw
+ * @param {{ currencyTokens?: string[], groupSeparator?: string }} [options]
  * @returns {string | null}
  */
-export function parseDecimalInput(raw) {
+export function parseDecimalInput(raw, { currencyTokens, groupSeparator } = {}) {
   if (raw === null || raw === undefined || typeof raw === "boolean") {
     return null;
   }
@@ -87,11 +100,12 @@ export function parseDecimalInput(raw) {
   if (!extractSign()) {
     return null;
   }
-  text = stripCurrencyTokens(text);
+  const tokens = currencyTokens?.filter(Boolean).map((token) => token.toUpperCase());
+  text = stripCurrencyTokens(text, tokens);
   if (!extractSign()) {
     return null;
   }
-  text = stripCurrencyTokens(text);
+  text = stripCurrencyTokens(text, tokens);
 
   if (!text || !/^[0-9., ]+$/.test(text)) {
     return null;
@@ -114,6 +128,14 @@ export function parseDecimalInput(raw) {
     text = text.replace(/ /g, "");
   }
 
+  const hadCurrencyToken = tokens?.some((token) => raw.toUpperCase().includes(token));
+  if (hadCurrencyToken && (groupSeparator === "." || groupSeparator === ",")) {
+    const [whole, group] = text.split(groupSeparator);
+    if (/^[1-9]\d{0,2}$/.test(whole) && /^\d{3}$/.test(group)
+      && text === whole + groupSeparator + group) {
+      text = whole + group;
+    }
+  }
   const dotCount = (text.match(/\./g) || []).length;
   const commaCount = (text.match(/,/g) || []).length;
 
@@ -196,30 +218,16 @@ function resolveLocale(locale = "el") {
 }
 
 /**
- * Convert an input number or decimal string to a finite JS number, or `null`.
- * @param {string | number | null | undefined} value
- * @returns {number | null}
- */
-function toFiniteNumber(value) {
-  const normalized = parseDecimalInput(value);
-  if (normalized === null) {
-    return null;
-  }
-  const num = Number(normalized);
-  return Number.isFinite(num) ? num : null;
-}
-
-/**
  * Format a numeric value for localized decimal display (comma `,` in `el`, dot `.` in `en`).
  *
  * @param {string | number | null | undefined} value
  * @param {string} [locale="el"]
- * @param {{ minimumFractionDigits?: number, maximumFractionDigits?: number, decimals?: number }} [options]
+ * @param {{ minimumFractionDigits?: number, maximumFractionDigits?: number, decimals?: number, useGrouping?: boolean }} [options]
  * @returns {string}
  */
 export function formatDecimalDisplay(value, locale = "el", options = {}) {
-  const num = toFiniteNumber(value);
-  if (num === null) {
+  const amount = parseDecimalInput(value);
+  if (amount === null) {
     return "";
   }
   const hasFixed = typeof options.decimals === "number";
@@ -229,7 +237,26 @@ export function formatDecimalDisplay(value, locale = "el", options = {}) {
   return new Intl.NumberFormat(resolveLocale(locale), {
     minimumFractionDigits: minFrac,
     maximumFractionDigits: Math.max(minFrac, maxFrac),
-  }).format(num);
+    useGrouping: options.useGrouping,
+  }).format(amount);
+}
+
+export function currencyNumberFormat(currency = "EUR", locale = "el", options = {}) {
+  const code = String(currency || "EUR").trim().toUpperCase() || "EUR";
+  const tag = resolveLocale(locale);
+  const min = options.decimals ?? options.minimumFractionDigits;
+  const max = options.decimals ?? options.maximumFractionDigits;
+  const digits = {
+    minimumFractionDigits: min,
+    maximumFractionDigits: min !== undefined && max !== undefined ? Math.max(min, max) : max,
+  };
+  if (/^[A-Z]{3}$/.test(code)) {
+    return new Intl.NumberFormat(tag, { style: "currency", currency: code, ...digits });
+  }
+  return new Intl.NumberFormat(tag, {
+    minimumFractionDigits: min ?? 2,
+    maximumFractionDigits: Math.max(min ?? 2, max ?? 2),
+  });
 }
 
 /**
@@ -238,33 +265,19 @@ export function formatDecimalDisplay(value, locale = "el", options = {}) {
  * @param {string | number | null | undefined} value
  * @param {string} [currency="EUR"]
  * @param {string} [locale="el"]
- * @param {{ minimumFractionDigits?: number, maximumFractionDigits?: number }} [options]
+ * @param {{ decimals?: number, minimumFractionDigits?: number, maximumFractionDigits?: number }} [options]
  * @returns {string}
  */
 export function formatCurrency(value, currency = "EUR", locale = "el", options = {}) {
-  const num = toFiniteNumber(value);
-  if (num === null) {
+  const amount = parseDecimalInput(value);
+  if (amount === null) {
     return "";
   }
-  const resolvedLocale = resolveLocale(locale);
-  const normalizedCurrency = String(currency || "EUR").trim().toUpperCase() || "EUR";
-  const minFrac = options.minimumFractionDigits ?? 2;
-  const maxFrac = Math.max(minFrac, options.maximumFractionDigits ?? 2);
-
-  try {
-    return new Intl.NumberFormat(resolvedLocale, {
-      style: "currency",
-      currency: normalizedCurrency,
-      minimumFractionDigits: minFrac,
-      maximumFractionDigits: maxFrac,
-    }).format(num);
-  } catch {
-    const formatted = formatDecimalDisplay(num, locale, {
-      minimumFractionDigits: minFrac,
-      maximumFractionDigits: maxFrac,
-    });
-    return `${formatted} ${normalizedCurrency}`;
-  }
+  const formatter = currencyNumberFormat(currency, locale, options);
+  const formatted = formatter.format(amount);
+  return formatter.resolvedOptions().style === "currency"
+    ? formatted
+    : `${formatted} ${String(currency).trim().toUpperCase()}`;
 }
 
 /**
@@ -379,7 +392,8 @@ export function applyAccessibilityPreferences(prefs = {}, root = globalThis.docu
     root.setAttribute("data-font-scale", fontScalePct);
     root.setAttribute("dir", dir);
     if (typeof rawLang === "string" && rawLang.trim()) {
-      root.setAttribute("lang", rawLang.trim().toLowerCase());
+      const shortLang = rawLang.trim().toLowerCase();
+      root.setAttribute("lang", shortLang === "el" ? "el-GR" : shortLang);
     }
 
     if (root.style && typeof root.style.setProperty === "function") {

@@ -11,9 +11,11 @@ import copy
 import re
 from collections.abc import Mapping
 from dataclasses import replace
-from typing import Annotated, Any
+from datetime import date
+from decimal import Decimal
+from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.orm import Session
 
@@ -24,6 +26,7 @@ from app.iam.dependencies import (
     get_building_repository,
     get_current_actor,
     get_iam_repository,
+    get_rent_repository,
     get_silo_policy_engine,
 )
 from app.iam.interfaces import (
@@ -40,6 +43,7 @@ from app.presenters import (
     HeatingOilWhatIfPresenter,
     OilWhatIfRequest,
     OilWhatIfViewModel,
+    PaymentsViewModel,
     TenantPortalPresenter,
     TenantPortalViewModel,
     UIContextPresenter,
@@ -52,8 +56,10 @@ from app.presenters import (
 from app.routers._ui_payments import (
     QuickPaymentRequest,
     QuickPaymentResponse,
+    UncollectedKindLiteral,
     execute_quick_payment,
     normalize_idempotency_key,
+    present_ui_payments,
 )
 from app.presenters.context import (
     HEX_COLOR_RE,
@@ -62,9 +68,18 @@ from app.presenters.context import (
     FontScalePct,
     ThemeMode,
 )
+from app.presenters._portal_payments import PaymentInstructionPreview
+from app.repositories.finance_repo import SQLAlchemyFinanceRepository
 from app.repositories.iam_interfaces import IAMRepositoryPort
-from app.repositories.interfaces import BuildingRepositoryPort, LedgerRepositoryPort
+from app.repositories.interfaces import (
+    BuildingRepositoryPort,
+    FinanceLedgerRepositoryPort,
+    LedgerRepositoryPort,
+)
 from app.repositories.ledger_repo import SQLAlchemyLedgerRepository
+from app.repositories.rent_interfaces import RentRepositoryPort
+from app.services._payment_auth import TENANT_PAYMENT_ROLES
+from app.services.payment_instructions import PaymentDomain, PaymentInstruction
 
 router = APIRouter(prefix="/api/v2/ui", tags=["ui-v2"])
 
@@ -74,6 +89,11 @@ _LANG_CODE_RE = re.compile(r"^[a-z]{2}(?:-[a-z0-9]{2,8})?$")
 def get_ledger_repository(db: Session = Depends(get_db)) -> LedgerRepositoryPort:
     """Provide a request-scoped ``LedgerRepositoryPort`` backed by SQLAlchemy."""
     return SQLAlchemyLedgerRepository(db)
+
+
+def get_finance_repository(db: Session = Depends(get_db)) -> FinanceLedgerRepositoryPort:
+    """Provide a request-scoped ``FinanceLedgerRepositoryPort`` backed by SQLAlchemy."""
+    return SQLAlchemyFinanceRepository(db)
 
 
 def get_ui_context_presenter(
@@ -94,6 +114,8 @@ def get_dashboard_presenter(
     building_repo: Annotated[BuildingRepositoryPort, Depends(get_building_repository)],
     ledger_repo: Annotated[LedgerRepositoryPort, Depends(get_ledger_repository)],
     policy_engine: Annotated[SiloPolicyEngine, Depends(get_silo_policy_engine)],
+    rent_repo: Annotated[RentRepositoryPort, Depends(get_rent_repository)],
+    finance_repo: Annotated[FinanceLedgerRepositoryPort, Depends(get_finance_repository)],
 ) -> DashboardPresenter:
     """Instantiate the pure ``DashboardPresenter``."""
     return DashboardPresenter(
@@ -101,6 +123,8 @@ def get_dashboard_presenter(
         building_repo=building_repo,
         ledger_repo=ledger_repo,
         policy_engine=policy_engine,
+        rent_repo=rent_repo,
+        finance_repo=finance_repo,
     )
 
 
@@ -109,6 +133,8 @@ def get_units_presenter(
     building_repo: Annotated[BuildingRepositoryPort, Depends(get_building_repository)],
     ledger_repo: Annotated[LedgerRepositoryPort, Depends(get_ledger_repository)],
     policy_engine: Annotated[SiloPolicyEngine, Depends(get_silo_policy_engine)],
+    rent_repo: Annotated[RentRepositoryPort, Depends(get_rent_repository)],
+    finance_repo: Annotated[FinanceLedgerRepositoryPort, Depends(get_finance_repository)],
 ) -> UnitsPresenter:
     """Instantiate the pure ``UnitsPresenter``."""
     return UnitsPresenter(
@@ -116,6 +142,8 @@ def get_units_presenter(
         building_repo=building_repo,
         ledger_repo=ledger_repo,
         policy_engine=policy_engine,
+        rent_repo=rent_repo,
+        finance_repo=finance_repo,
     )
 
 
@@ -124,6 +152,8 @@ def get_tenant_portal_presenter(
     building_repo: Annotated[BuildingRepositoryPort, Depends(get_building_repository)],
     ledger_repo: Annotated[LedgerRepositoryPort, Depends(get_ledger_repository)],
     policy_engine: Annotated[SiloPolicyEngine, Depends(get_silo_policy_engine)],
+    rent_repo: Annotated[RentRepositoryPort, Depends(get_rent_repository)],
+    finance_repo: Annotated[FinanceLedgerRepositoryPort, Depends(get_finance_repository)],
 ) -> TenantPortalPresenter:
     """Instantiate the pure ``TenantPortalPresenter``."""
     return TenantPortalPresenter(
@@ -131,6 +161,8 @@ def get_tenant_portal_presenter(
         building_repo=building_repo,
         ledger_repo=ledger_repo,
         policy_engine=policy_engine,
+        rent_repo=rent_repo,
+        finance_repo=finance_repo,
     )
 
 
@@ -367,12 +399,14 @@ def switch_ui_workspace(
 def get_ui_tenant_portal(
     actor: Annotated[ActorContext, Depends(get_current_actor)],
     presenter: Annotated[TenantPortalPresenter, Depends(get_tenant_portal_presenter)],
+    response: Response,
     building_uuid: str | None = Query(default=None),
     lease_uuid: str | None = Query(default=None),
     year: int | None = Query(default=None, ge=1900, le=2200),
     month: int | None = Query(default=None, ge=1, le=12),
 ) -> TenantPortalViewModel:
     """Return strict ``TENANCY_SILO`` Tenant Portal ViewModel with Trust Banner & Copy-Helpers."""
+    response.headers["Cache-Control"] = "no-store"
     try:
         return presenter.present(
             actor,
@@ -385,6 +419,33 @@ def get_ui_tenant_portal(
         raise _not_found_from_silo(exc) from exc
     except EngineError as exc:
         raise HTTPException(status_code=exc.http_status, detail=str(exc)) from exc
+
+
+@router.get("/portal/tenant/payment-instructions", response_model=tuple[PaymentInstruction, ...])
+def preview_tenant_payment_instructions(
+    actor: Annotated[ActorContext, Depends(get_current_actor)],
+    presenter: Annotated[TenantPortalPresenter, Depends(get_tenant_portal_presenter)],
+    response: Response,
+    lease_uuid: Annotated[str, Query(min_length=1, max_length=64)],
+    year: Annotated[int, Query(ge=1900, le=2200)],
+    month: Annotated[int, Query(ge=1, le=12)],
+    payment_domain: PaymentDomain,
+    target_uuid: Annotated[str, Query(min_length=1, max_length=64)],
+    payer_uuid: Annotated[str, Query(min_length=1, max_length=64)],
+    amount: Annotated[Decimal, Query(max_digits=18)],
+) -> tuple[PaymentInstruction, ...]:
+    """Re-resolve the approved destinations for an amount within one visible share."""
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        vm = presenter.present(
+            actor, lease_uuid=lease_uuid, year=year, month=month,
+            payment_preview=PaymentInstructionPreview(payment_domain, target_uuid, payer_uuid, amount),
+        )
+    except SiloAccessDeniedError as exc:
+        raise _not_found_from_silo(exc) from exc
+    except EngineError as exc:
+        raise HTTPException(status_code=exc.http_status, detail=str(exc)) from exc
+    return vm.payment_instructions
 
 
 @router.post("/heating-oil/what-if", response_model=OilWhatIfViewModel)
@@ -402,6 +463,54 @@ def preview_ui_heating_oil_what_if(
         raise HTTPException(status_code=exc.http_status, detail=str(exc)) from exc
 
 
+@router.get("/payments", response_model=PaymentsViewModel)
+def get_ui_payments(
+    actor: Annotated[ActorContext, Depends(get_current_actor)],
+    iam_repo: Annotated[IAMRepositoryPort, Depends(get_iam_repository)],
+    building_repo: Annotated[BuildingRepositoryPort, Depends(get_building_repository)],
+    ledger_repo: Annotated[LedgerRepositoryPort, Depends(get_ledger_repository)],
+    finance_repo: Annotated[FinanceLedgerRepositoryPort, Depends(get_finance_repository)],
+    policy_engine: Annotated[SiloPolicyEngine, Depends(get_silo_policy_engine)],
+    building_uuid: str = Query(...),
+    year: int | None = Query(default=None, ge=1900, le=2200),
+    month: int | None = Query(default=None, ge=1, le=12),
+    scope: Literal["period", "year", "range", "all"] = Query(default="period"),
+    date_from: date | None = Query(default=None),
+    date_to: date | None = Query(default=None),
+    billing_year: int | None = Query(default=None, ge=1900, le=2200),
+    billing_month: int | None = Query(default=None, ge=1, le=12),
+    verification_status: str | None = Query(default=None),
+    apartment_uuid: str | None = Query(default=None),
+    lease_payer_uuid: str | None = Query(default=None),
+    unit_owner_uuid: str | None = Query(default=None),
+    payment_domain: str | None = Query(default=None),
+    uncollected_kind: UncollectedKindLiteral | None = Query(default=None),
+) -> PaymentsViewModel:
+    """Return Silo-scoped Payer Ledger, Uncollected Receivables & Earmarked Advances ViewModel."""
+    return present_ui_payments(
+        actor=actor,
+        iam_repo=iam_repo,
+        building_repo=building_repo,
+        ledger_repo=ledger_repo,
+        finance_repo=finance_repo,
+        policy_engine=policy_engine,
+        building_uuid=building_uuid,
+        year=year,
+        month=month,
+        scope=scope,
+        date_from=date_from,
+        date_to=date_to,
+        billing_year=billing_year,
+        billing_month=billing_month,
+        verification_status=verification_status,
+        apartment_uuid=apartment_uuid,
+        lease_payer_uuid=lease_payer_uuid,
+        unit_owner_uuid=unit_owner_uuid,
+        payment_domain=payment_domain,
+        uncollected_kind=uncollected_kind,
+    )
+
+
 @router.post("/payments/quick", response_model=QuickPaymentResponse)
 def record_ui_quick_payment(
     request: Request,
@@ -411,10 +520,18 @@ def record_ui_quick_payment(
     iam_repo: Annotated[IAMRepositoryPort, Depends(get_iam_repository)],
     building_repo: Annotated[BuildingRepositoryPort, Depends(get_building_repository)],
     ledger_repo: Annotated[LedgerRepositoryPort, Depends(get_ledger_repository)],
+    finance_repo: Annotated[FinanceLedgerRepositoryPort, Depends(get_finance_repository)],
     policy_engine: Annotated[SiloPolicyEngine, Depends(get_silo_policy_engine)],
+    rent_repo: Annotated[RentRepositoryPort, Depends(get_rent_repository)],
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ) -> QuickPaymentResponse:
     """Record a Quick Payment with Silo write guard, Decimal validation, Idempotency-Key, and audit log."""
+    is_tenant = actor.active_role in TENANT_PAYMENT_ROLES
+    if (
+        actor.is_magic_link or (payload.tenant_declaration and not is_tenant)
+        or (is_tenant and payload.lease_payer_uuid is None)
+    ):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Target not found.")
     normalized_key = normalize_idempotency_key(idempotency_key)
     client_ip = request.client.host if request.client is not None and request.client.host else None
     try:
@@ -424,7 +541,9 @@ def record_ui_quick_payment(
             iam_repo=iam_repo,
             building_repo=building_repo,
             ledger_repo=ledger_repo,
+            finance_repo=finance_repo,
             policy_engine=policy_engine,
+            rent_repo=rent_repo,
             idempotency_key=normalized_key,
             ip_address=client_ip,
         )

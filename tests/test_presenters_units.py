@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import uuid
+from dataclasses import replace
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -17,15 +18,20 @@ from app.domain.building import (
     BuildingRecord,
     LeasePayerRecord,
     LeaseRecord,
+    OilTankBalanceRecord,
+    OilTankSettlementPayerRecord,
+    OilTankSettlementRecord,
     UnitOwnerRecord,
 )
 from app.domain.iam import IamEmergencyDelegationRecord, IamUserRecord, IamUserRoleRecord
 from app.domain.ledger import (
     CommonChargeAssessmentRecord,
+    ExpenseAllocationRecord,
     ExpenseBillRecord,
     PaymentAllocationRecord,
     PaymentRecord,
 )
+from app.domain.rent import RentChargePayerRecord, RentChargeRecord, RentSettlementRecord
 from app.engines import EngineValidationError
 from app.iam.interfaces import ActorContext, SiloAccessDeniedError
 from app.iam.local_provider import LocalBuiltInAuthProvider
@@ -42,6 +48,7 @@ from app.presenters import (
 from app.repositories.building_repo import SQLAlchemyBuildingRepository
 from app.repositories.iam_repo import SQLAlchemyIAMRepository
 from app.repositories.ledger_repo import SQLAlchemyLedgerRepository
+from app.repositories.rent_repo import SQLAlchemyRentRepository
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 PRESENTERS_DIR = ROOT_DIR / "app" / "presenters"
@@ -90,9 +97,38 @@ def _setup_repos(db_session: Session):
         building_repo=building_repo,
         ledger_repo=ledger_repo,
         policy_engine=policy_engine,
+        rent_repo=SQLAlchemyRentRepository(db_session),
     )
     auth = LocalBuiltInAuthProvider.for_testing(iam_repo)
     return iam_repo, building_repo, ledger_repo, presenter, auth
+
+
+def _issue_rent(repo, lease, start, end, amount, *, due_date=None):
+    return repo.create_rent_charge(RentChargeRecord(
+        organization_id=lease.organization_id, lease_id=lease.id, period_start=start, period_end=end,
+        contractual_amount=lease.monthly_rent, amount_due=Decimal(amount), due_date=due_date,
+    ))
+
+
+def _rent_share(repo, charge, payer, amount, *, grace_days=0, due_date=None):
+    return repo.create_charge_payer(RentChargePayerRecord(
+        organization_id=charge.organization_id, rent_charge_id=charge.id, payer_id=payer.id,
+        amount_responsible=Decimal(amount), grace_days=grace_days, due_date=due_date,
+    ))
+
+
+def _allocate_rent(ledger, *, building, lease, payer, shares, status):
+    payment = ledger.create_payment(PaymentRecord(
+        organization_id=lease.organization_id, building_id=building.id, apartment_id=lease.apartment_id,
+        lease_id=lease.id, lease_payer_id=payer.id, payer_type="tenant", payment_date=AS_OF.date(),
+        amount_base=sum((amount for _, amount in shares), Decimal("0.00")),
+        verification_status=status, payment_domain="rent",
+    ))
+    for share, amount in shares:
+        ledger.create_payment_allocation(PaymentAllocationRecord(
+            organization_id=lease.organization_id, payment_id=payment.id, target_type="rent",
+            payment_domain="rent", rent_charge_payer_id=share.id, allocated_amount=amount,
+        ))
 
 
 def _build_units_scenario(db_session: Session, org_id: int, org_uuid: str):
@@ -261,31 +297,31 @@ def _build_units_scenario(db_session: Session, org_id: int, org_uuid: str):
     l_repo.create_expense_bill(
         ExpenseBillRecord(
             organization_id=org_id, building_id=building.id, title="Πετρέλαιο Μαΐου",
-            category="heating", billing_year=2026, billing_month=5, amount_base=Decimal("100.00"),
+            origin_type="oil_purchase", billing_year=2026, billing_month=5, amount_base=Decimal("100.00"),
             bill_date=date(2026, 5, 4), provider_name="EKO", provider_paid_date=date(2026, 5, 5),
-            receipt_document_path="/docs/may_oil.pdf", include_in_monthly_sheet=True,
+            receipt_document_path="/docs/may_oil.pdf", collection_mode="common_charges", status="issued",
         )
     )
     l_repo.create_expense_bill(
         ExpenseBillRecord(
             organization_id=org_id, building_id=building.id, title="Καθαρισμός Μαΐου",
-            category="general", billing_year=2026, billing_month=5, amount_base=Decimal("100.00"),
-            bill_date=date(2026, 5, 8), provider_name="CleanCo", include_in_monthly_sheet=True,
+            billing_year=2026, billing_month=5, amount_base=Decimal("100.00"),
+            bill_date=date(2026, 5, 8), provider_name="CleanCo", collection_mode="common_charges", status="issued",
         )
     )
     l_repo.create_expense_bill(
         ExpenseBillRecord(
             organization_id=org_id, building_id=building.id, title="Θέρμανση Ιουνίου",
-            category="heating", billing_year=2026, billing_month=6, amount_base=Decimal("50.00"),
-            bill_date=date(2026, 6, 3), include_in_monthly_sheet=True,
+            origin_type="oil_purchase", billing_year=2026, billing_month=6, amount_base=Decimal("50.00"),
+            bill_date=date(2026, 6, 3), collection_mode="common_charges", status="issued",
         )
     )
     l_repo.create_expense_bill(
         ExpenseBillRecord(
             organization_id=org_id, building_id=building.id, title="ΔΕΗ Κοινοχρήστων",
-            category="general", billing_year=2026, billing_month=6, amount_base=Decimal("120.00"),
+            billing_year=2026, billing_month=6, amount_base=Decimal("120.00"),
             bill_date=date(2026, 6, 5), provider_paid_date=date(2026, 6, 6),
-            receipt_document_path="/docs/jun_dei.pdf", include_in_monthly_sheet=True,
+            receipt_document_path="/docs/jun_dei.pdf", collection_mode="common_charges", status="issued",
         )
     )
 
@@ -352,8 +388,8 @@ def _build_units_scenario(db_session: Session, org_id: int, org_uuid: str):
     sb_owner_apt1 = l_repo.create_expense_bill(
         ExpenseBillRecord(
             organization_id=org_id, building_id=building.id, apartment_id=apt1.id,
-            title="Επισκευή Μπάνιου Α1", category="plumbing", payer_responsibility="owner",
-            include_in_monthly_sheet=False, track_settlement=True,
+            title="Επισκευή Μπάνιου Α1", payer_responsibility="owner",
+            collection_mode="standalone", status="issued",
             billing_year=2026, billing_month=6, bill_date=date(2026, 6, 2),
             due_date=date(2026, 6, 10), amount_base=Decimal("200.00"),
             provider_name="Υδραυλικός ΑΕ", provider_paid_date=date(2026, 6, 4),
@@ -363,8 +399,8 @@ def _build_units_scenario(db_session: Session, org_id: int, org_uuid: str):
     sb_tenant_apt2 = l_repo.create_expense_bill(
         ExpenseBillRecord(
             organization_id=org_id, building_id=building.id, apartment_id=apt2.id,
-            title="Καθαρισμός Κουφωμάτων Β1", category="cleaning", payer_responsibility="tenant",
-            include_in_monthly_sheet=False, track_settlement=True,
+            title="Καθαρισμός Κουφωμάτων Β1", payer_responsibility="tenant",
+            collection_mode="standalone", status="issued",
             billing_year=2026, billing_month=6, bill_date=date(2026, 6, 5),
             due_date=date(2026, 6, 20), amount_base=Decimal("100.00"),
         )
@@ -402,38 +438,15 @@ def _build_units_scenario(db_session: Session, org_id: int, org_uuid: str):
             expense_bill_id=sb_owner_apt1.id, unit_owner_id=own1_a1.id, allocated_amount=Decimal("120.00"),
         )
     )
-    # Pending review rent (600) on apt1
-    pmt_rent_pending = l_repo.create_payment(
-        PaymentRecord(
-            organization_id=org_id, building_id=building.id, apartment_id=apt1.id,
-            lease_id=lease1.id, lease_payer_id=lp1.id, payer_type="tenant",
-            payment_date=date(2026, 6, 12), amount_base=Decimal("600.00"),
-            verification_status="pending_review",
+    rent = SQLAlchemyRentRepository(db_session)
+    june, july = date(2026, 6, 1), date(2026, 7, 1)
+    charge1 = _issue_rent(rent, lease1, june, july, "600", due_date=date(2026, 6, 15))
+    share1 = _rent_share(rent, charge1, lp1, "600")
+    for status in ("pending_review", "rejected"):
+        _allocate_rent(
+            l_repo, building=building, lease=lease1, payer=lp1,
+            shares=[(share1, Decimal("600.00"))], status=status,
         )
-    )
-    assert pmt_rent_pending.id is not None
-    l_repo.create_payment_allocation(
-        PaymentAllocationRecord(
-            organization_id=org_id, payment_id=pmt_rent_pending.id, target_type="rent",
-            lease_payer_id=lp1.id, billing_year=2026, billing_month=6, allocated_amount=Decimal("600.00"),
-        )
-    )
-    # Rejected rent (600) on apt1 -> must NEVER reduce debt or appear as pending_review!
-    pmt_rent_rejected = l_repo.create_payment(
-        PaymentRecord(
-            organization_id=org_id, building_id=building.id, apartment_id=apt1.id,
-            lease_id=lease1.id, lease_payer_id=lp1.id, payer_type="tenant",
-            payment_date=date(2026, 6, 13), amount_base=Decimal("600.00"),
-            verification_status="rejected",
-        )
-    )
-    assert pmt_rent_rejected.id is not None
-    l_repo.create_payment_allocation(
-        PaymentAllocationRecord(
-            organization_id=org_id, payment_id=pmt_rent_rejected.id, target_type="rent",
-            lease_payer_id=lp1.id, billing_year=2026, billing_month=6, allocated_amount=Decimal("600.00"),
-        )
-    )
     # Pending review CC (50) on a2a_may
     pmt_cc_pending = l_repo.create_payment(
         PaymentRecord(
@@ -450,20 +463,12 @@ def _build_units_scenario(db_session: Session, org_id: int, org_uuid: str):
             common_charge_assessment_id=a2a_may.id, lease_payer_id=lp2a.id, allocated_amount=Decimal("50.00"),
         )
     )
-    # Verified rent (800) on apt2 via IRIS
-    pmt_rent_verified = l_repo.create_payment(
-        PaymentRecord(
-            organization_id=org_id, building_id=building.id, apartment_id=apt2.id,
-            lease_id=lease2.id, payer_type="tenant", payment_date=date(2026, 6, 3),
-            payment_method="iris", amount_base=Decimal("800.00"), verification_status="verified",
-        )
-    )
-    assert pmt_rent_verified.id is not None
-    l_repo.create_payment_allocation(
-        PaymentAllocationRecord(
-            organization_id=org_id, payment_id=pmt_rent_verified.id, target_type="rent",
-            billing_year=2026, billing_month=6, allocated_amount=Decimal("800.00"),
-        )
+    charge2 = _issue_rent(rent, lease2, june, july, "800")
+    share2a = _rent_share(rent, charge2, lp2a, "400")
+    _rent_share(rent, charge2, lp2b, "400")
+    _allocate_rent(
+        l_repo, building=building, lease=lease2, payer=lp2a,
+        shares=[(share2a, Decimal("400.00"))], status="verified",
     )
 
     ml_read = auth.resolve_magic_link(
@@ -621,6 +626,7 @@ def test_unit_card_strict_two_section_separation_and_read_only_breakdown(
     assert not hasattr(card, "heating_mills")
     assert not hasattr(card, "elevator_mills")
     assert len(card.owners) == 1 and card.owners[0].is_operational is True
+    assert card.owners[0].can_manage_payment_profile is True
 
     # Section 1: unpaid_period_assessments (May 40 FIFO before June 70, void 999 excluded)
     assert [(a.year, a.month, a.status, a.balance_due) for a in card.unpaid_period_assessments] == [
@@ -672,10 +678,23 @@ def test_unit_card_strict_two_section_separation_and_read_only_breakdown(
     assert card.rent_summary.pending_review_amount == Decimal("600.00")
     assert card.rent_summary.balance_due == Decimal("600.00")
     assert card.rent_summary.status == "unpaid"
+    assert len(card.rent_cycles) == 1
+    assert card.rent_cycles[0].charge_uuid == card.quick_rent_targets[0].charge_uuid
+    assert card.rent_cycles[0].lease_uuid == card.rent_summary.lease_uuid
+    assert card.capabilities.can_view_lease is True
+    assert card.capabilities.can_view_ownership is True
+    assert [item.category for item in card.category_breakdown] == [
+        "rent", "common_charges", "specific_bills",
+    ]
+    assert card.category_breakdown[2].can_record_payment is True
 
-    # Quick action smart prefill excludes read-only tenant CC (110) and uses writable rent (600) + owner SB (120)
+    # The generic action covers the owner bill and rent has its own charge/payer target.
     assert card.quick_action is not None
-    assert card.quick_action.smart_prefill_amount == Decimal("720.00")
+    assert card.quick_action.smart_prefill_amount == Decimal("120.00")
+    assert card.quick_action.smart_prefill_target_type == "specific_bill"
+    target, = card.quick_rent_targets
+    assert target.charge_uuid != target.lease_uuid
+    assert target.balance_due == Decimal("600.00")
     assert card.quick_action.smart_prefill_method == "cash"  # inferred from verified payment on apt1!
 
     # Admin viewing apt2 card: sees unpaid a2a_may + settled a2b_may, §2.3.3 general-before-heating order, NO rent/owners
@@ -752,7 +771,7 @@ def test_usufruct_vs_bare_ownership_exclusion_and_read_only_enforcement(
         ExpenseBillRecord(
             organization_id=default_org.id, building_id=bld.id, apartment_id=apt.id,
             title="Επισκευή Στέγης", payer_responsibility="owner",
-            include_in_monthly_sheet=False, track_settlement=True,
+            collection_mode="standalone", status="issued",
             billing_year=2026, billing_month=6, bill_date=date(2026, 6, 2), amount_base=Decimal("100.00"),
         )
     )
@@ -765,6 +784,7 @@ def test_usufruct_vs_bare_ownership_exclusion_and_read_only_enforcement(
     assert card_usu.bare_ownership_excluded is True
     assert card_usu.is_read_only is False
     assert [o.is_operational for o in card_usu.owners] == [True, True, False]
+    assert [o.owner_name for o in card_usu.owners if o.can_manage_payment_profile] == ["Usufruct Holder"]
     assert [a.amount_due for a in card_usu.unpaid_period_assessments] == [Decimal("50.00")]
     assert len(card_usu.specific_bills) == 1
     # Specific bill splits 50/50 across usufruct + full_ownership; bare_ownership is completely excluded!
@@ -779,6 +799,7 @@ def test_usufruct_vs_bare_ownership_exclusion_and_read_only_enforcement(
     card_bare = presenter.present_unit_card(bare_actor, apartment_uuid=apt.public_uuid, year=2026, month=6, as_of=AS_OF)
     assert card_bare.actor_is_bare_owner is True
     assert card_bare.is_read_only is True
+    assert all(not owner.can_manage_payment_profile for owner in card_bare.owners)
     assert all(a.is_read_only is True and a.can_record_payment is False for a in card_bare.unpaid_period_assessments)
     assert all(b.is_read_only is True and b.can_record_payment is False for b in card_bare.specific_bills)
     assert card_bare.quick_action is None
@@ -824,7 +845,8 @@ def test_tenant_co_tenant_third_party_and_magic_link_isolation(
     )
     assert card_ml_rw.is_read_only is False
     assert card_ml_rw.quick_action is not None
-    assert card_ml_rw.quick_action.smart_prefill_amount == Decimal("710.00")
+    assert card_ml_rw.quick_action.smart_prefill_amount == Decimal("110.00")
+    assert card_ml_rw.quick_rent_targets == ()
 
     # Tenant cannot view other apartments (Zero Enumeration)
     with pytest.raises(SiloAccessDeniedError):
@@ -893,6 +915,102 @@ def test_accountant_hybrid_field_staff_agent_and_break_glass(
     assert len(sc["iam_repo"].list_audit_logs(default_org.id, action="break_glass_access")) >= 1
     with pytest.raises(SiloAccessDeniedError):
         presenter.present_unit_card(sc["actors"]["heir"], apartment_uuid=apt2.public_uuid)
+
+
+def test_units_bulk_rent_balances_cover_successive_leases_and_grace(
+    db_session: Session, default_org, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sc = _build_units_scenario(db_session, default_org.id, default_org.public_uuid)
+    presenter = sc["presenter"]
+    building = sc["building"]
+    apt1, _, apt3 = sc["apts"]
+    current, _ = sc["leases"]
+    building_repo = sc["building_repo"]
+    ledger = sc["ledger_repo"]
+    rent = SQLAlchemyRentRepository(db_session)
+    may, june, july, august = (date(2026, month, 1) for month in range(5, 9))
+    building_repo.update_lease(
+        replace(current, start_date=june, monthly_rent=Decimal("950")), organization_id=default_org.id,
+    )
+    former = building_repo.create_lease(LeaseRecord(
+        organization_id=default_org.id, apartment_id=apt1.id, tenant_name="Former tenant",
+        start_date=may, end_date=date(2026, 5, 31), is_active=False, monthly_rent=Decimal("500"),
+    ))
+    former_payer = building_repo.create_lease_payer(LeasePayerRecord(
+        organization_id=default_org.id, lease_id=former.id, payer_name="Former payer",
+        is_active=False, valid_to=june,
+    ))
+    old_charge = _issue_rent(rent, former, may, june, "500", due_date=may)
+    old_share = _rent_share(rent, old_charge, former_payer, "500", grace_days=5, due_date=date(2026, 5, 4))
+    _allocate_rent(
+        ledger, building=building, lease=former, payer=former_payer,
+        shares=[(old_share, Decimal("200"))], status="verified",
+    )
+    rent.create_settlement(RentSettlementRecord(
+        organization_id=default_org.id, rent_charge_payer_id=old_share.id, amount=Decimal("50"),
+        settlement_type="historical", reason="Prior settlement", effective_at=AS_OF,
+    ))
+    rent.create_settlement(RentSettlementRecord(
+        organization_id=default_org.id, rent_charge_payer_id=old_share.id, amount=Decimal("-10"),
+        settlement_type="correction", reason="Correct prior settlement", effective_at=AS_OF,
+    ))
+
+    lease3 = building_repo.create_lease(LeaseRecord(
+        organization_id=default_org.id, apartment_id=apt3.id, tenant_name="New tenant",
+        start_date=june, monthly_rent=Decimal("999"),
+    ))
+    payer3 = building_repo.create_lease_payer(LeasePayerRecord(
+        organization_id=default_org.id, lease_id=lease3.id, payer_name="New payer",
+    ))
+    charge3 = _issue_rent(rent, lease3, june, july, "70", due_date=date(2026, 6, 10))
+    _rent_share(rent, charge3, payer3, "70", grace_days=5)
+    _rent_share(rent, _issue_rent(rent, lease3, july, august, "999"), payer3, "999")
+
+    calls = []
+    for method in (
+        "list_rent_charges", "list_charge_payers_by_charge_ids", "list_payments_by_charge_ids",
+        "list_settlements_by_charge_ids",
+    ):
+        original = getattr(SQLAlchemyRentRepository, method)
+
+        def track(repo, *args, _method=method, _original=original, **kwargs):
+            calls.append((_method, kwargs.get("lease_ids", args[0])))
+            assert repo.session is db_session
+            return _original(repo, *args, **kwargs)
+
+        monkeypatch.setattr(SQLAlchemyRentRepository, method, track)
+
+    owner = sc["actors"]["owner1"]
+    listing = presenter.present_units_list(
+        owner, building_uuid=building.public_uuid, year=2026, month=6, as_of=AS_OF,
+    )
+    assert [name for name, _ in calls] == [
+        "list_rent_charges", "list_payments_by_charge_ids", "list_settlements_by_charge_ids",
+        "list_charge_payers_by_charge_ids",
+    ]
+    assert set(calls[0][1]) == {former.id, current.id, lease3.id}
+    assert listing.total_rent_due == Decimal("930")
+    units = {unit.apartment_uuid: unit for unit in listing.items}
+    assert units[apt1.public_uuid].rent_balance_due == Decimal("860")
+    assert units[apt1.public_uuid].max_days_overdue == (AS_OF.date() - date(2026, 5, 9)).days
+    assert units[apt3.public_uuid].rent_balance_due == Decimal("70")
+    assert units[apt3.public_uuid].has_overdue is False
+
+    card = presenter.present_unit_card(owner, apartment_uuid=apt1.public_uuid, year=2026, month=6, as_of=AS_OF)
+    assert card.rent_summary.monthly_rent == Decimal("600")
+    assert card.rent_summary.amount_paid == Decimal("200")
+    assert card.rent_summary.pending_review_amount == Decimal("600")
+    target, = card.quick_rent_targets
+    assert target.lease_uuid == current.public_uuid
+    assert target.balance_due == Decimal("600")
+
+    after_grace = presenter.present_unit_card(
+        owner, apartment_uuid=apt3.public_uuid, year=2026, month=6, as_of=AS_OF.replace(day=16),
+    )
+    assert after_grace.overdue_amount == Decimal("70")
+    assert after_grace.has_overdue is True
+    assert after_grace.quick_action.smart_prefill_amount == Decimal("30")
+    assert after_grace.quick_rent_targets[0].charge_uuid == charge3.public_uuid
 
 
 def test_cross_org_bad_uuids_validation_and_frozen_models(
@@ -1002,15 +1120,15 @@ def test_shared_specific_bill_and_fallback_breakdown_without_mills(
     l_repo.create_expense_bill(
         ExpenseBillRecord(
             organization_id=default_org.id, building_id=bld.id, title="Πετρέλαιο",
-            category="heating", billing_year=2026, billing_month=6, amount_base=Decimal("90.00"),
-            bill_date=date(2026, 6, 3), include_in_monthly_sheet=True,
+            origin_type="oil_purchase", billing_year=2026, billing_month=6, amount_base=Decimal("90.00"),
+            bill_date=date(2026, 6, 3), collection_mode="common_charges", status="issued",
         )
     )
     l_repo.create_expense_bill(
         ExpenseBillRecord(
             organization_id=default_org.id, building_id=bld.id, title="Καθαριότητα",
-            category="general", billing_year=2026, billing_month=6, amount_base=Decimal("40.00"),
-            bill_date=date(2026, 6, 4), include_in_monthly_sheet=True,
+            billing_year=2026, billing_month=6, amount_base=Decimal("40.00"),
+            bill_date=date(2026, 6, 4), collection_mode="common_charges", status="issued",
         )
     )
     stmt = l_repo.get_or_create_statement(bld.id, 2026, 6, organization_id=default_org.id, due_date=date(2026, 6, 25))
@@ -1026,7 +1144,7 @@ def test_shared_specific_bill_and_fallback_breakdown_without_mills(
         ExpenseBillRecord(
             organization_id=default_org.id, building_id=bld.id, apartment_id=apt.id,
             title="Κοινή Επισκευή 50/50", payer_responsibility="shared",
-            include_in_monthly_sheet=False, track_settlement=True,
+            collection_mode="standalone", status="issued",
             billing_year=2026, billing_month=6, bill_date=date(2026, 6, 5), amount_base=Decimal("100.00"),
         )
     )
@@ -1038,9 +1156,9 @@ def test_shared_specific_bill_and_fallback_breakdown_without_mills(
     # Fallback breakdown orders general before heating even with 0 mills
     assert [ln.display_group for ln in t_card.unpaid_period_assessments[0].expense_breakdown] == ["general", "heating"]
     assert all(ln.effective_share_pct is None and ln.is_read_only is True for ln in t_card.unpaid_period_assessments[0].expense_breakdown)
-    # Tenant restricted to common_charges has not_applicable rent
-    assert t_card.rent_summary is not None and t_card.rent_summary.status == "not_applicable"
-    assert t_card.rent_summary.amount_due == Decimal("0.00")
+    # Without an issued rent share the contract alone does not create debt.
+    assert t_card.rent_summary is None
+    assert t_card.rent_balance_due == Decimal("0.00")
     # Shared specific bill exposes ONLY tenant share (50.00) to tenant, never owner share!
     assert len(t_card.specific_bills) == 1
     assert t_card.specific_bills[0].amount_due == Decimal("50.00")
@@ -1049,4 +1167,269 @@ def test_shared_specific_bill_and_fallback_breakdown_without_mills(
     o_card = presenter.present_unit_card(o_actor, apartment_uuid=apt.public_uuid, year=2026, month=6, as_of=AS_OF)
     assert o_card.specific_bills[0].amount_due == Decimal("100.00")
     assert [p.payer_responsibility for p in o_card.specific_bills[0].payer_settlements] == ["owner", "tenant"]
+
+
+def test_tenant_debt_isolation_and_oil_settlements_in_units_and_portal(
+    db_session: Session, default_org
+) -> None:
+    """New tenant never inherits prior tenant's specific_bill/oil debts; roommates see only own share;
+    active Move-In charge produces payment instruction; Move-Out refund never inflates balance_due."""
+    from app.presenters.portal_tenant import TenantPortalPresenter
+
+    assert default_org.id is not None
+    iam_repo, b_repo, l_repo, presenter, _ = _setup_repos(db_session)
+    rent_repo = SQLAlchemyRentRepository(db_session)
+    policy = SiloPolicyEngine(iam_repo, b_repo)
+    portal_presenter = TenantPortalPresenter(
+        iam_repo=iam_repo,
+        building_repo=b_repo,
+        ledger_repo=l_repo,
+        policy_engine=policy,
+        rent_repo=rent_repo,
+    )
+
+    bld = b_repo.create_building(
+        BuildingRecord(
+            organization_id=default_org.id,
+            name="Oil Iso Bldg",
+            base_currency="EUR",
+            module_overrides={"has_oil_tank": True},
+        )
+    )
+    assert bld.id is not None
+    apt = b_repo.create_apartment(
+        ApartmentRecord(organization_id=default_org.id, building_id=bld.id, name="Α1")
+    )
+    assert apt.id is not None
+
+    old_u = iam_repo.create_user(IamUserRecord(email="old_tenant_iso@example.com"))
+    new_a_u = iam_repo.create_user(IamUserRecord(email="new_tenant_a_iso@example.com"))
+    new_b_u = iam_repo.create_user(IamUserRecord(email="new_tenant_b_iso@example.com"))
+    assert old_u.id and new_a_u.id and new_b_u.id
+
+    old_lease = b_repo.create_lease(
+        LeaseRecord(
+            organization_id=default_org.id, apartment_id=apt.id, tenant_name="Old Tenant",
+            start_date=date(2025, 1, 1), end_date=date(2025, 12, 31),
+            monthly_rent=Decimal("500.00"), is_active=False,
+        )
+    )
+    new_lease = b_repo.create_lease(
+        LeaseRecord(
+            organization_id=default_org.id, apartment_id=apt.id, tenant_name="New Roommates",
+            start_date=date(2026, 2, 1), monthly_rent=Decimal("600.00"), is_active=True,
+        )
+    )
+    assert old_lease.id and new_lease.id
+
+    lp_old = b_repo.create_lease_payer(
+        LeasePayerRecord(
+            organization_id=default_org.id, lease_id=old_lease.id, payer_name="Old Tenant",
+            user_id=old_u.id, payer_role="primary_tenant", split_value=Decimal("100.00"),
+        )
+    )
+    lp_a = b_repo.create_lease_payer(
+        LeasePayerRecord(
+            organization_id=default_org.id, lease_id=new_lease.id, payer_name="Roommate A",
+            user_id=new_a_u.id, payer_role="co_tenant", split_value=Decimal("60.00"),
+        )
+    )
+    lp_b = b_repo.create_lease_payer(
+        LeasePayerRecord(
+            organization_id=default_org.id, lease_id=new_lease.id, payer_name="Roommate B",
+            user_id=new_b_u.id, payer_role="co_tenant", split_value=Decimal("40.00"),
+        )
+    )
+    assert lp_old.id and lp_a.id and lp_b.id
+
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(organization_id=default_org.id, user_id=new_a_u.id, scope_type="lease", scope_id=new_lease.id, role="tenant")
+    )
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(organization_id=default_org.id, user_id=new_b_u.id, scope_type="lease", scope_id=new_lease.id, role="tenant")
+    )
+
+    # 1. Old lease pinned oil_purchase bill (MUST NOT leak to new roommates)
+    old_oil_bill = l_repo.create_expense_bill(
+        ExpenseBillRecord(
+            organization_id=default_org.id, building_id=bld.id, apartment_id=apt.id,
+            lease_id=old_lease.id, title="Παλιό Πετρέλαιο",
+            origin_type="oil_purchase", entry_direction="charge",
+            payer_responsibility="tenant", collection_mode="standalone", status="issued",
+            billing_year=2025, billing_month=11, bill_date=date(2025, 11, 10), amount_base=Decimal("180.00"),
+        )
+    )
+    assert old_oil_bill.id is not None
+    l_repo.create_expense_allocation(
+        ExpenseAllocationRecord(
+            organization_id=default_org.id, building_id=bld.id, expense_bill_id=old_oil_bill.id, apartment_id=apt.id,
+            lease_id=old_lease.id, lease_payer_id=lp_old.id, payer_responsibility="tenant",
+            payer_name="Old Tenant", share_pct=Decimal("100.0000"), currency="EUR",
+            amount_due=Decimal("180.00"), amount_paid=Decimal("0.00"), status="unpaid",
+        )
+    )
+
+    # 2. Legacy unpinned bill dated BEFORE new lease start (MUST NOT leak to new roommates)
+    l_repo.create_expense_bill(
+        ExpenseBillRecord(
+            organization_id=default_org.id, building_id=bld.id, apartment_id=apt.id,
+            title="Παλιά Χρέωση Χωρίς Μίσθωση",
+            payer_responsibility="tenant", collection_mode="standalone", status="issued",
+            billing_year=2025, billing_month=12, bill_date=date(2025, 12, 15), amount_base=Decimal("90.00"),
+        )
+    )
+
+    # 3. Active Move-In oil charge on new_lease split 60/40 via expense_allocations
+    move_in_bill = l_repo.create_expense_bill(
+        ExpenseBillRecord(
+            organization_id=default_org.id, building_id=bld.id, apartment_id=apt.id,
+            lease_id=new_lease.id, title="Πετρέλαιο Move-In",
+            origin_type="oil_move_in", entry_direction="charge",
+            payer_responsibility="tenant", collection_mode="standalone", status="issued",
+            billing_year=2026, billing_month=2, bill_date=date(2026, 2, 1),
+            due_date=date(2026, 2, 15), amount_base=Decimal("200.00"),
+        )
+    )
+    assert move_in_bill.id is not None
+    l_repo.create_expense_allocation(
+        ExpenseAllocationRecord(
+            organization_id=default_org.id, building_id=bld.id, expense_bill_id=move_in_bill.id, apartment_id=apt.id,
+            lease_id=new_lease.id, lease_payer_id=lp_a.id, payer_responsibility="tenant",
+            payer_name="Roommate A", share_pct=Decimal("60.0000"), currency="EUR",
+            amount_due=Decimal("120.00"), amount_paid=Decimal("0.00"), status="unpaid",
+            due_date=date(2026, 2, 15),
+        )
+    )
+    l_repo.create_expense_allocation(
+        ExpenseAllocationRecord(
+            organization_id=default_org.id, building_id=bld.id, expense_bill_id=move_in_bill.id, apartment_id=apt.id,
+            lease_id=new_lease.id, lease_payer_id=lp_b.id, payer_responsibility="tenant",
+            payer_name="Roommate B", share_pct=Decimal("40.0000"), currency="EUR",
+            amount_due=Decimal("80.00"), amount_paid=Decimal("0.00"), status="unpaid",
+            due_date=date(2026, 2, 15),
+        )
+    )
+    mi_bal = b_repo.record_oil_tank_balance(
+        OilTankBalanceRecord(
+            organization_id=default_org.id, building_id=bld.id,
+            measurement_type="move_in", measured_at=datetime(2026, 2, 1, 10, 0, tzinfo=timezone.utc),
+            liters=Decimal("400.00"),
+        )
+    )
+    assert mi_bal.id is not None
+    mi_settlement = b_repo.create_oil_tank_settlement(
+        OilTankSettlementRecord(
+            organization_id=default_org.id, building_id=bld.id, apartment_id=apt.id,
+            lease_id=new_lease.id, oil_tank_balance_id=mi_bal.id, expense_bill_id=move_in_bill.id,
+            settlement_type="move_in", settlement_date=date(2026, 2, 1),
+            remaining_liters=Decimal("400.00"), share_pct=Decimal("50.00"),
+            gross_amount=Decimal("200.00"), offset_amount=Decimal("0.00"),
+            net_amount=Decimal("200.00"), currency="EUR", status="confirmed",
+        )
+    )
+    assert mi_settlement.id is not None
+    b_repo.replace_oil_tank_settlement_payers(
+        mi_settlement.id,
+        (
+            OilTankSettlementPayerRecord(
+                organization_id=default_org.id, settlement_id=mi_settlement.id,
+                lease_payer_id=lp_a.id, payer_name="Roommate A",
+                split_pct=Decimal("60.0000"), gross_amount=Decimal("120.00"),
+                offset_amount=Decimal("0.00"), net_amount=Decimal("120.00"),
+            ),
+            OilTankSettlementPayerRecord(
+                organization_id=default_org.id, settlement_id=mi_settlement.id,
+                lease_payer_id=lp_b.id, payer_name="Roommate B",
+                split_pct=Decimal("40.0000"), gross_amount=Decimal("80.00"),
+                offset_amount=Decimal("0.00"), net_amount=Decimal("80.00"),
+            ),
+        ),
+        organization_id=default_org.id,
+    )
+
+    # 4. Recorded Move-Out refund bill (ONLY for Roommate A to verify roommate isolation & non-debt)
+    refund_bill = l_repo.create_expense_bill(
+        ExpenseBillRecord(
+            organization_id=default_org.id, building_id=bld.id, apartment_id=apt.id,
+            lease_id=new_lease.id, title="Επιστροφή Πετρελαίου Move-Out",
+            origin_type="oil_move_out", entry_direction="refund",
+            payer_responsibility="tenant", collection_mode="standalone", status="issued",
+            billing_year=2026, billing_month=6, bill_date=date(2026, 6, 1), amount_base=Decimal("50.00"),
+        )
+    )
+    assert refund_bill.id is not None
+    l_repo.create_expense_allocation(
+        ExpenseAllocationRecord(
+            organization_id=default_org.id, building_id=bld.id, expense_bill_id=refund_bill.id, apartment_id=apt.id,
+            lease_id=new_lease.id, lease_payer_id=lp_a.id, payer_responsibility="tenant",
+            payer_name="Roommate A", share_pct=Decimal("100.0000"), currency="EUR",
+            amount_due=Decimal("50.00"), amount_paid=Decimal("0.00"), status="unpaid",
+        )
+    )
+    mo_bal = b_repo.record_oil_tank_balance(
+        OilTankBalanceRecord(
+            organization_id=default_org.id, building_id=bld.id,
+            measurement_type="move_out", measured_at=datetime(2026, 6, 1, 10, 0, tzinfo=timezone.utc),
+            liters=Decimal("100.00"),
+        )
+    )
+    assert mo_bal.id is not None
+    mo_settlement = b_repo.create_oil_tank_settlement(
+        OilTankSettlementRecord(
+            organization_id=default_org.id, building_id=bld.id, apartment_id=apt.id,
+            lease_id=new_lease.id, oil_tank_balance_id=mo_bal.id, expense_bill_id=refund_bill.id,
+            settlement_type="move_out", settlement_date=date(2026, 6, 1),
+            remaining_liters=Decimal("100.00"), share_pct=Decimal("50.00"),
+            gross_amount=Decimal("50.00"), offset_amount=Decimal("0.00"),
+            net_amount=Decimal("50.00"), currency="EUR", status="confirmed",
+        )
+    )
+    assert mo_settlement.id is not None
+    b_repo.replace_oil_tank_settlement_payers(
+        mo_settlement.id,
+        (
+            OilTankSettlementPayerRecord(
+                organization_id=default_org.id, settlement_id=mo_settlement.id,
+                lease_payer_id=lp_a.id, payer_name="Roommate A",
+                split_pct=Decimal("100.0000"), gross_amount=Decimal("50.00"),
+                offset_amount=Decimal("0.00"), net_amount=Decimal("50.00"),
+            ),
+        ),
+        organization_id=default_org.id,
+    )
+
+    actor_a = ActorContext(user_uuid=new_a_u.public_uuid, organization_uuid=default_org.public_uuid, active_role="tenant")
+    actor_b = ActorContext(user_uuid=new_b_u.public_uuid, organization_uuid=default_org.public_uuid, active_role="tenant")
+
+    # UnitsPresenter card for Roommate A: NO old bills, Move-In = 120, Move-Out refund excluded from debt
+    card_a = presenter.present_unit_card(actor_a, apartment_uuid=apt.public_uuid, year=2026, month=6, as_of=AS_OF)
+    assert [b.title for b in card_a.specific_bills] == ["Πετρέλαιο Move-In", "Επιστροφή Πετρελαίου Move-Out"]
+    assert card_a.specific_bills_balance_due == Decimal("120.00")
+    assert card_a.total_balance_due == Decimal("120.00")
+    refund_item = next(b for b in card_a.specific_bills if b.entry_direction == "refund")
+    assert refund_item.can_record_payment is False
+    assert refund_item.is_overdue is False
+
+    # TenantPortalPresenter for Roommate A
+    portal_a = portal_presenter.present(actor_a, year=2026, month=6, as_of=AS_OF)
+    assert portal_a.specific_bills_balance_due == Decimal("120.00")
+    assert len(portal_a.payment_instructions) == 1
+    assert portal_a.payment_instructions[0].payment_domain == "private_bill"
+    assert portal_a.payment_instructions[0].amount_due == Decimal("120.00")
+    assert portal_a.payment_instructions[0].payer_uuid == lp_a.public_uuid
+    assert [(s.settlement_type, s.payer_net_amount) for s in portal_a.oil_settlements] == [
+        ("move_out", Decimal("50.00")),
+        ("move_in", Decimal("120.00")),
+    ]
+
+    # TenantPortalPresenter for Roommate B: NO old bills, NO Roommate A refund, Move-In = 80
+    portal_b = portal_presenter.present(actor_b, year=2026, month=6, as_of=AS_OF)
+    assert [b.title for b in portal_b.specific_bills] == ["Πετρέλαιο Move-In"]
+    assert portal_b.specific_bills_balance_due == Decimal("80.00")
+    assert len(portal_b.payment_instructions) == 1
+    assert portal_b.payment_instructions[0].amount_due == Decimal("80.00")
+    assert portal_b.payment_instructions[0].payer_uuid == lp_b.public_uuid
+    assert [(s.settlement_type, s.payer_net_amount) for s in portal_b.oil_settlements] == [
+        ("move_in", Decimal("80.00")),
+    ]
 

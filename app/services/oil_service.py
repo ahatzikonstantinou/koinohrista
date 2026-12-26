@@ -10,14 +10,14 @@ Zero SQLAlchemy, zero FastAPI, and zero Starlette imports.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import replace
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
 from app.countries import CountryRegistry
-from app.domain.building import BuildingRecord, OilPurchaseRecord, OilTankBalanceRecord
+from app.domain.building import BuildingRecord, OilPurchaseAllocationRecord, OilPurchaseRecord
 from app.domain.iam import IamAuditLogRecord
 from app.engines._common import EngineValidationError
 from app.engines.inventory_settlement_engine import (
@@ -28,17 +28,23 @@ from app.iam._auth_helpers import utcnow
 from app.iam.interfaces import ActorContext, SiloAccessDeniedError
 from app.iam.policy_engine import AccessMode, DataSilo, PolicyTarget, SiloPolicyEngine
 from app.repositories.iam_interfaces import IAMRepositoryPort
-from app.repositories.interfaces import BuildingRepositoryPort
+from app.repositories.interfaces import (
+    BuildingRepositoryPort,
+    FinanceLedgerRepositoryPort,
+    LedgerRepositoryPort,
+)
+from app.services.advance_service import AdvanceConflictError, AdvanceService, AdvanceValidationError
 from app.services._oil_helpers import (
+    OilConflictError,
     OilError,
     OilPurchaseView,
     OilTankBalanceView,
     OilValidationError,
-    balance_audit_snapshot,
     clean_optional_text as _clean_text,
-    compute_tank_balance_metrics,
+    inspect_linked_oil_payments,
     purchase_audit_snapshot,
     resolve_updated_purchase_amounts,
+    select_default_oil_profile,
 )
 from app.services._property_auth import (
     authorize_silo,
@@ -47,8 +53,11 @@ from app.services._property_auth import (
     resolve_org_and_user,
 )
 from app.services._property_helpers import UNSET
+from app.services._oil_purchase_allocations import _OilPurchaseAllocationsMixin
+from app.services._oil_tank_balances import _OilTankBalancesMixin
 
 __all__ = [
+    "OilConflictError",
     "OilError",
     "OilPurchaseView",
     "OilService",
@@ -56,10 +65,7 @@ __all__ = [
     "OilValidationError",
 ]
 
-_VALID_MEASUREMENT_TYPES: frozenset[str] = frozenset({"periodic", "move_out", "move_in", "handover"})
-
-
-class OilService:
+class OilService(_OilPurchaseAllocationsMixin, _OilTankBalancesMixin):
     """Hexagonal CRUD service for building heating-oil purchases and tank balances."""
 
     def __init__(
@@ -67,11 +73,15 @@ class OilService:
         *,
         building_repo: BuildingRepositoryPort,
         iam_repo: IAMRepositoryPort,
+        ledger_repo: LedgerRepositoryPort | None = None,
+        finance_repo: FinanceLedgerRepositoryPort | None = None,
         policy_engine: SiloPolicyEngine | None = None,
         now_fn: Callable[[], datetime] | None = None,
     ) -> None:
         self._building_repo = building_repo
         self._iam_repo = iam_repo
+        self._ledger_repo = ledger_repo
+        self._finance_repo = finance_repo
         self._policy_engine = policy_engine or SiloPolicyEngine(iam_repo=iam_repo, building_repo=building_repo)
         self._now_fn: Callable[[], datetime] = now_fn if now_fn is not None else utcnow
         self._country_registry = CountryRegistry()
@@ -160,7 +170,21 @@ class OilService:
         rows = self._building_repo.list_oil_purchases(
             bld.id, billing_year=billing_year, billing_month=billing_month, organization_id=org_id
         )
-        return [OilPurchaseView(purchase=p, building_uuid=bld.public_uuid) for p in rows]
+        purchase_ids = [p.id for p in rows if p.id is not None]
+        allocs_by_purchase: dict[int, list[OilPurchaseAllocationRecord]] = {}
+        if purchase_ids:
+            for alloc in self._building_repo.list_oil_purchase_allocations_for_purchases(
+                purchase_ids, organization_id=org_id
+            ):
+                allocs_by_purchase.setdefault(alloc.oil_purchase_id, []).append(alloc)
+        return [
+            OilPurchaseView(
+                purchase=p,
+                building_uuid=bld.public_uuid,
+                allocations=tuple(allocs_by_purchase.get(p.id, ())) if p.id is not None else (),
+            )
+            for p in rows
+        ]
 
     def create_oil_purchase(
         self,
@@ -174,6 +198,11 @@ class OilService:
         supplier_name: str | None = None,
         invoice_number: str | None = None,
         notes: str | None = None,
+        allocation_profile_uuid: str | None = None,
+        custom_weights: Mapping[str, Decimal | int | str | float] | None = None,
+        advance_request_uuid: str | None = None,
+        due_date: date | None = None,
+        idempotency_key: str | None = None,
         ip_address: str | None = None,
     ) -> OilPurchaseView:
         org_id, user_id, bld, _ = self._require_building_with_oil(
@@ -187,22 +216,97 @@ class OilService:
         except EngineValidationError as exc:
             raise OilValidationError(str(exc)) from exc
 
-        created = self._building_repo.create_oil_purchase(
-            OilPurchaseRecord(
-                organization_id=org_id,
-                building_id=bld.id,
-                purchase_date=purchase_date,
-                liters=calc.liters,
-                price_per_liter=calc.price_per_liter,
-                total_cost=calc.total_cost,
-                supplier_name=self._clean_opt(supplier_name),
-                invoice_number=self._clean_opt(invoice_number),
-                billing_year=purchase_date.year,
-                billing_month=purchase_date.month,
-                remaining_liters=calc.liters,
-                notes=self._clean_opt(notes),
-            )
+        profile = self._resolve_allocation_profile(
+            org_id=org_id, building_id=bld.id,
+            allocation_profile_uuid=allocation_profile_uuid, custom_weights=custom_weights,
         )
+        adv_req = None
+        if advance_request_uuid is not None:
+            if self._finance_repo is None or self._ledger_repo is None:
+                raise OilValidationError(
+                    "Advance settlement requires ledger_repo and finance_repo to be configured."
+                )
+            adv_req = self._finance_repo.get_advance_request_by_uuid(
+                normalize_uuid_or_404(advance_request_uuid), organization_id=org_id
+            )
+            if adv_req is None or adv_req.building_id != bld.id:
+                raise SiloAccessDeniedError("Target not found.")
+            if adv_req.purpose_type != "oil_purchase":
+                raise OilValidationError(
+                    f"Advance request purpose_type must be 'oil_purchase', got {adv_req.purpose_type!r}."
+                )
+            if adv_req.status != "issued":
+                raise OilConflictError(
+                    f"Cannot settle advance request in status {adv_req.status!r}."
+                )
+            if adv_req.oil_purchase_id is not None:
+                raise OilConflictError("Advance request is already linked to an oil purchase.")
+
+        def _persist() -> tuple[OilPurchaseRecord, tuple[OilPurchaseAllocationRecord, ...]]:
+            created_rec = self._building_repo.create_oil_purchase(
+                OilPurchaseRecord(
+                    organization_id=org_id,
+                    building_id=bld.id,
+                    purchase_date=purchase_date,
+                    liters=calc.liters,
+                    price_per_liter=calc.price_per_liter,
+                    total_cost=calc.total_cost,
+                    supplier_name=self._clean_opt(supplier_name),
+                    invoice_number=self._clean_opt(invoice_number),
+                    billing_year=purchase_date.year,
+                    billing_month=purchase_date.month,
+                    remaining_liters=calc.liters,
+                    notes=self._clean_opt(notes),
+                )
+            )
+            saved_allocs = self._sync_purchase_allocations_and_bills(
+                org_id=org_id,
+                bld=bld,
+                purchase=created_rec,
+                profile=profile,
+                custom_weights=custom_weights,
+                skip_bills=adv_req is not None,
+            )
+            if adv_req is not None:
+                assert self._finance_repo is not None and self._ledger_repo is not None
+                adv_service = AdvanceService(
+                    building_repo=self._building_repo,
+                    ledger_repo=self._ledger_repo,
+                    finance_repo=self._finance_repo,
+                    iam_repo=self._iam_repo,
+                    policy_engine=self._policy_engine,
+                    now_fn=self._now_fn,
+                )
+                try:
+                    adv_service.settle(
+                        actor,
+                        request_uuid=adv_req.public_uuid,
+                        oil_purchase_uuid=created_rec.public_uuid,
+                        actual_total_amount=created_rec.total_cost,
+                        actual_shares_by_apartment={
+                            a.apartment_id: a.allocated_amount for a in saved_allocs
+                        },
+                        settlement_date=purchase_date,
+                        receivable_due_date=due_date,
+                        notes=self._clean_opt(notes),
+                        idempotency_key=idempotency_key,
+                        ip_address=ip_address,
+                    )
+                except AdvanceConflictError as exc:
+                    raise OilConflictError(str(exc)) from exc
+                except AdvanceValidationError as exc:
+                    raise OilValidationError(str(exc)) from exc
+            return created_rec, saved_allocs
+
+        if adv_req is not None and self._finance_repo is not None:
+            with self._finance_repo.finance_transaction(org_id):
+                created, allocs = _persist()
+        else:
+            created, allocs = _persist()
+
+        audit_val = purchase_audit_snapshot(created, building_uuid=bld.public_uuid)
+        if adv_req is not None:
+            audit_val["advance_request_uuid"] = adv_req.public_uuid
         self._audit(
             org_id=org_id,
             user_id=user_id,
@@ -210,9 +314,9 @@ class OilService:
             entity_type="oil_purchase",
             entity_uuid=created.public_uuid,
             ip=ip_address,
-            new_val=purchase_audit_snapshot(created, building_uuid=bld.public_uuid),
+            new_val=audit_val,
         )
-        return OilPurchaseView(purchase=created, building_uuid=bld.public_uuid)
+        return OilPurchaseView(purchase=created, building_uuid=bld.public_uuid, allocations=allocs)
 
 
     def update_oil_purchase(
@@ -228,6 +332,8 @@ class OilService:
         supplier_name: Any = UNSET,
         invoice_number: Any = UNSET,
         notes: Any = UNSET,
+        allocation_profile_uuid: Any = UNSET,
+        custom_weights: Any = UNSET,
         ip_address: str | None = None,
     ) -> OilPurchaseView:
         org_id, user_id, bld, _ = self._require_building_with_oil(
@@ -237,8 +343,12 @@ class OilService:
         existing = self._building_repo.get_oil_purchase_by_uuid(
             normalize_uuid_or_404(purchase_uuid), organization_id=org_id
         )
-        if existing is None or existing.building_id != bld.id:
+        if existing is None or existing.building_id != bld.id or existing.id is None:
             raise SiloAccessDeniedError("Target not found.")
+        if self._linked_advance_request(org_id=org_id, building_id=bld.id, purchase_id=existing.id) is not None:
+            raise OilConflictError(
+                "Cannot modify oil purchase linked to a settled advance request."
+            )
 
         try:
             new_liters, new_price, new_total = resolve_updated_purchase_amounts(
@@ -246,6 +356,17 @@ class OilService:
             )
         except EngineValidationError as exc:
             raise OilValidationError(str(exc)) from exc
+
+        existing_allocs = self._building_repo.list_oil_purchase_allocations(existing.id, organization_id=org_id)
+        if self._ledger_repo is not None and new_total < existing.total_cost:
+            bill_ids = [a.expense_bill_id for a in existing_allocs if a.expense_bill_id is not None]
+            verified_paid, _ = inspect_linked_oil_payments(
+                ledger_repo=self._ledger_repo, org_id=org_id, bill_ids=bill_ids
+            )
+            if verified_paid > 0:
+                raise OilConflictError(
+                    "Cannot reduce oil purchase amount when verified payments exist on linked expense allocations."
+                )
 
         new_date = existing.purchase_date if purchase_date is UNSET or purchase_date is None else purchase_date
         updated_rec = replace(
@@ -265,6 +386,26 @@ class OilService:
         if saved is None:
             raise SiloAccessDeniedError("Target not found.")
 
+        prof_arg = None if allocation_profile_uuid is UNSET else allocation_profile_uuid
+        weights_arg = None if custom_weights is UNSET else custom_weights
+        if allocation_profile_uuid is UNSET and custom_weights is UNSET and existing_allocs:
+            saved_prof_id = next((a.allocation_profile_id for a in existing_allocs if a.allocation_profile_id is not None), None)
+            if saved_prof_id is not None:
+                profiles = self._building_repo.list_allocation_profiles_for_building(bld.id, organization_id=org_id)
+                profile = next((p for p in profiles if p.id == saved_prof_id), None) or select_default_oil_profile(profiles)
+            else:
+                profile = self._resolve_allocation_profile(
+                    org_id=org_id, building_id=bld.id, allocation_profile_uuid=None, custom_weights=None
+                )
+        else:
+            profile = self._resolve_allocation_profile(
+                org_id=org_id, building_id=bld.id, allocation_profile_uuid=prof_arg, custom_weights=weights_arg
+            )
+
+        allocs = self._sync_purchase_allocations_and_bills(
+            org_id=org_id, bld=bld, purchase=saved, profile=profile,
+            custom_weights=weights_arg, existing_allocs=existing_allocs,
+        )
         self._audit(
             org_id=org_id,
             user_id=user_id,
@@ -276,7 +417,7 @@ class OilService:
             new_val=purchase_audit_snapshot(saved),
         )
 
-        return OilPurchaseView(purchase=saved, building_uuid=bld.public_uuid)
+        return OilPurchaseView(purchase=saved, building_uuid=bld.public_uuid, allocations=allocs)
 
     def delete_oil_purchase(
         self,
@@ -293,8 +434,34 @@ class OilService:
         existing = self._building_repo.get_oil_purchase_by_uuid(
             normalize_uuid_or_404(purchase_uuid), organization_id=org_id
         )
-        if existing is None or existing.building_id != bld.id:
+        if existing is None or existing.building_id != bld.id or existing.id is None:
             raise SiloAccessDeniedError("Target not found.")
+        if self._linked_advance_request(org_id=org_id, building_id=bld.id, purchase_id=existing.id) is not None:
+            raise OilConflictError(
+                "Cannot delete oil purchase linked to a settled advance request."
+            )
+
+        existing_allocs = self._building_repo.list_oil_purchase_allocations(existing.id, organization_id=org_id)
+        bill_ids = [a.expense_bill_id for a in existing_allocs if a.expense_bill_id is not None]
+        if self._ledger_repo is not None and bill_ids:
+            verified_paid, has_pa = inspect_linked_oil_payments(
+                ledger_repo=self._ledger_repo, org_id=org_id, bill_ids=bill_ids
+            )
+            if verified_paid > 0:
+                raise OilConflictError(
+                    "Cannot delete oil purchase with verified payments on linked expense allocations."
+                )
+            if has_pa:
+                raise OilConflictError(
+                    "Cannot delete oil purchase with payment allocations on linked expense allocations."
+                )
+
+        self._building_repo.delete_oil_purchase_allocations(existing.id, organization_id=org_id)
+        if self._ledger_repo is not None and bill_ids:
+            for bill_id in bill_ids:
+                bill = self._ledger_repo.get_expense_bill_by_id(bill_id, organization_id=org_id)
+                if bill is not None:
+                    self._ledger_repo.delete_expense_bill(bill.public_uuid, organization_id=org_id)
 
         if not self._building_repo.delete_oil_purchase(existing.public_uuid, organization_id=org_id):
             raise SiloAccessDeniedError("Target not found.")
@@ -310,190 +477,5 @@ class OilService:
                 "purchase_date": existing.purchase_date.isoformat(),
                 "liters": str(existing.liters),
                 "total_cost": str(existing.total_cost),
-            },
-        )
-
-    # --- Oil Tank Balances ---
-
-    def list_oil_tank_balances(
-        self,
-        actor: ActorContext,
-        building_uuid: str,
-        *,
-        measurement_type: str | None = None,
-        ip_address: str | None = None,
-    ) -> list[OilTankBalanceView]:
-        org_id, _, bld, _ = self._require_building_with_oil(
-            actor, building_uuid, mode=AccessMode.READ, ip_address=ip_address
-        )
-        assert bld.id is not None
-        rows = self._building_repo.list_oil_tank_balances(
-            bld.id, measurement_type=measurement_type, organization_id=org_id
-        )
-        return [OilTankBalanceView(balance=b, building_uuid=bld.public_uuid) for b in rows]
-
-    def record_oil_tank_balance(
-        self,
-        actor: ActorContext,
-        building_uuid: str,
-        *,
-        measurement_date: date,
-        height_cm: Decimal | int | str | float | None = None,
-        liters: Decimal | int | str | float | None = None,
-        measurement_type: str = "periodic",
-        notes: str | None = None,
-        ip_address: str | None = None,
-    ) -> OilTankBalanceView:
-        org_id, user_id, bld, config = self._require_building_with_oil(
-            actor, building_uuid, mode=AccessMode.WRITE, ip_address=ip_address
-        )
-        assert bld.id is not None
-
-        if measurement_type not in _VALID_MEASUREMENT_TYPES:
-            raise OilValidationError(f"Unsupported measurement_type {measurement_type!r}.")
-        level_cm_val, effective_liters, unit_price, estimated_value, ref_purchase_id = (
-            self._resolve_tank_balance_metrics(
-                org_id=org_id, bld=bld, config=config, height_cm=height_cm, liters=liters
-            )
-        )
-        measured_at = datetime.combine(measurement_date, time.min, tzinfo=timezone.utc)
-        created = self._building_repo.record_oil_tank_balance(
-            OilTankBalanceRecord(
-                organization_id=org_id,
-                building_id=bld.id,
-                measured_at=measured_at,
-                level_cm=level_cm_val,
-                liters=effective_liters,
-                unit_price=unit_price,
-                estimated_value=estimated_value,
-                measurement_type=measurement_type,
-                reference_purchase_id=ref_purchase_id,
-                notes=self._clean_opt(notes),
-            )
-        )
-        self._audit(
-            org_id=org_id,
-            user_id=user_id,
-            action="oil_tank_balance.create",
-            entity_type="oil_tank_balance",
-            entity_uuid=created.public_uuid,
-            ip=ip_address,
-            new_val=balance_audit_snapshot(created, building_uuid=bld.public_uuid),
-        )
-        return OilTankBalanceView(balance=created, building_uuid=bld.public_uuid)
-
-
-    def _resolve_tank_balance_metrics(
-        self,
-        *,
-        org_id: int,
-        bld: BuildingRecord,
-        config: Any,
-        height_cm: Decimal | int | str | float | None,
-        liters: Decimal | int | str | float | None,
-    ) -> tuple[Decimal | None, Decimal, Decimal | None, Decimal, int | None]:
-        assert bld.id is not None
-        purchases = self._building_repo.list_oil_purchases(bld.id, organization_id=org_id)
-        try:
-            return compute_tank_balance_metrics(
-                bld=bld, config=config, purchases=purchases, height_cm=height_cm, liters=liters
-            )
-        except EngineValidationError as exc:
-            raise OilValidationError(str(exc)) from exc
-
-
-    def update_oil_tank_balance(
-        self,
-        actor: ActorContext,
-        building_uuid: str,
-        balance_uuid: str,
-        *,
-        measurement_date: Any = UNSET,
-        height_cm: Any = UNSET,
-        liters: Any = UNSET,
-        notes: Any = UNSET,
-        ip_address: str | None = None,
-    ) -> OilTankBalanceView:
-        org_id, user_id, bld, config = self._require_building_with_oil(
-            actor, building_uuid, mode=AccessMode.WRITE, ip_address=ip_address
-        )
-        assert bld.id is not None
-        existing = self._building_repo.get_oil_tank_balance_by_uuid(
-            normalize_uuid_or_404(balance_uuid), organization_id=org_id
-        )
-        if existing is None or existing.building_id != bld.id:
-            raise SiloAccessDeniedError("Target not found.")
-
-        h_arg = existing.level_cm if height_cm is UNSET else height_cm
-        l_arg = (existing.liters if height_cm is UNSET else None) if liters is UNSET else liters
-        level_cm_val, effective_liters, unit_price, estimated_value, ref_purchase_id = (
-            self._resolve_tank_balance_metrics(
-                org_id=org_id, bld=bld, config=config, height_cm=h_arg, liters=l_arg
-            )
-        )
-        new_date = (
-            existing.measured_at.date()
-            if measurement_date is UNSET or measurement_date is None
-            else measurement_date
-        )
-        updated_rec = replace(
-            existing,
-            measured_at=datetime.combine(new_date, time.min, tzinfo=timezone.utc),
-            level_cm=level_cm_val,
-            liters=effective_liters,
-            unit_price=unit_price,
-            estimated_value=estimated_value,
-            reference_purchase_id=ref_purchase_id,
-            notes=existing.notes if notes is UNSET else self._clean_opt(notes),
-        )
-        saved = self._building_repo.update_oil_tank_balance(updated_rec, organization_id=org_id)
-        if saved is None:
-            raise SiloAccessDeniedError("Target not found.")
-
-        self._audit(
-            org_id=org_id,
-            user_id=user_id,
-            action="oil_tank_balance.update",
-            entity_type="oil_tank_balance",
-            entity_uuid=saved.public_uuid,
-            ip=ip_address,
-            old_val=balance_audit_snapshot(existing),
-            new_val=balance_audit_snapshot(saved),
-        )
-
-        return OilTankBalanceView(balance=saved, building_uuid=bld.public_uuid)
-
-    def delete_oil_tank_balance(
-        self,
-        actor: ActorContext,
-        building_uuid: str,
-        balance_uuid: str,
-        *,
-        ip_address: str | None = None,
-    ) -> None:
-        org_id, user_id, bld, _ = self._require_building_with_oil(
-            actor, building_uuid, mode=AccessMode.WRITE, ip_address=ip_address
-        )
-        assert bld.id is not None
-        existing = self._building_repo.get_oil_tank_balance_by_uuid(
-            normalize_uuid_or_404(balance_uuid), organization_id=org_id
-        )
-        if existing is None or existing.building_id != bld.id:
-            raise SiloAccessDeniedError("Target not found.")
-
-        if not self._building_repo.delete_oil_tank_balance(existing.public_uuid, organization_id=org_id):
-            raise SiloAccessDeniedError("Target not found.")
-        self._audit(
-            org_id=org_id,
-            user_id=user_id,
-            action="oil_tank_balance.delete",
-            entity_type="oil_tank_balance",
-            entity_uuid=existing.public_uuid,
-            ip=ip_address,
-            old_val={
-                "building_uuid": bld.public_uuid,
-                "measurement_date": existing.measured_at.date().isoformat(),
-                "liters": str(existing.liters),
-                "estimated_value": str(existing.estimated_value),
             },
         )

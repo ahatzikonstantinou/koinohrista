@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import struct
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
@@ -15,6 +16,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app.countries import CountryRegistry
 from app.db.models import IamAuditLog, IamMagicLink, IamOrganization
 from app.domain.building import (
     ApartmentRecord,
@@ -899,6 +901,7 @@ def test_platform_organization_api_crud_gate_and_step_up(
     created = create_resp.json()
     created_uuid = created["organization"]["organization_uuid"]
     assert created["organization"]["user_count"] == 2
+    assert created["organization"]["allow_multi_country"] is False
     assert created["invite"]["raw_token"]
 
     patch_resp = client.patch(
@@ -969,3 +972,73 @@ def test_platform_organization_api_crud_gate_and_step_up(
         json={"confirm_name": second_org.name, "current_password": world["password"]},
     )
     assert delete_second.status_code == 200, delete_second.text
+
+
+def test_platform_organization_property_defaults_and_country_exceptions(
+    client: TestClient,
+    db_session: Session,
+    default_org: IamOrganization,
+    second_org: IamOrganization,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DEPLOYMENT_MODE", "self_hosted")
+    monkeypatch.setenv("KOINOHRISTA_MASTER_KEY", "test-master-key-for-platform-org-api")
+    world = _seed_settings_iam_world(db_session, default_org, second_org)
+    load = CountryRegistry.load
+    greece = load("GR")
+    policy = greece.rental_policies[0]
+    zone = replace(
+        policy.rent["time_zone"], default="America/Toronto",
+        allowed=("America/Toronto", "America/Thunder_Bay"), override_at=("organization",),
+    )
+    canada = replace(greece, country_code="CA", country_name="Canada", rental_policies=(
+        replace(policy, subdivision="CA-ON", rent={"time_zone": zone}),
+    ))
+    monkeypatch.setattr(CountryRegistry, "load", staticmethod(lambda code: canada if code == "CA" else load(code)))
+    monkeypatch.setattr(CountryRegistry, "list_available", staticmethod(lambda: ("CA", "GR")))
+
+    url = "/api/v2/iam/organizations"
+    defaults = {
+        "property_country_code": "CA",
+        "property_subdivision": "CA-ON",
+        "property_time_zone": "America/Thunder_Bay",
+        "allow_multi_country": True,
+    }
+    create_payload = {"name": "Property jurisdictions", "initial_admin_email": "jurisdiction@example.com", **defaults}
+    _use_cookie(client, _login(client, world["org_admin"].email, world["password"]))
+    assert client.post(url, json=create_payload).status_code == 404
+    assert client.patch(f"{url}/{default_org.public_uuid}", json=defaults).status_code == 404
+
+    _use_cookie(client, _login(client, world["platform_org_admin"].email, world["password"]))
+    listing = client.get(url).json()
+    choices = listing["property_jurisdiction_options"]
+    original_orgs = {item["organization_uuid"]: item for item in listing["organizations"]}
+    assert choices[0] == {
+        "country_code": "CA", "country_name": "Canada",
+        "subdivisions": [{"subdivision": "CA-ON", "time_zones": ["America/Thunder_Bay", "America/Toronto"]}],
+    }
+    assert client.post(url, json={**create_payload, "allow_multi_country": "true"}).status_code == 422
+    created = client.post(url, json=create_payload)
+    assert created.status_code == 201, created.text
+    org = created.json()["organization"]
+    org_url = f"{url}/{org['organization_uuid']}"
+    assert {key: org[key] for key in defaults} == defaults
+
+    invalid = client.patch(org_url, json={"property_time_zone": "Europe/Athens", "allow_multi_country": False})
+    assert invalid.status_code == 422
+    after_rejection = {item["organization_uuid"]: item for item in client.get(url).json()["organizations"]}
+    assert {key: after_rejection[org["organization_uuid"]][key] for key in defaults} == defaults
+    renamed = client.patch(org_url, json={"name": "Renamed property jurisdictions"})
+    assert renamed.status_code == 200, renamed.text
+    assert {key: renamed.json()[key] for key in defaults} == defaults
+
+    changed = client.patch(org_url, json={"property_country_code": "GR", "allow_multi_country": False})
+    assert changed.status_code == 200, changed.text
+    expected = {
+        "property_country_code": "GR", "property_subdivision": None,
+        "property_time_zone": "Europe/Athens", "allow_multi_country": False,
+    }
+    assert {key: changed.json()[key] for key in expected} == expected
+    persisted = {item["organization_uuid"]: item for item in client.get(url).json()["organizations"]}
+    assert {key: persisted[org["organization_uuid"]][key] for key in expected} == expected
+    assert {uuid: persisted[uuid] for uuid in original_orgs} == original_orgs

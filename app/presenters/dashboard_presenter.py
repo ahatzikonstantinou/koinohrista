@@ -1,14 +1,12 @@
 """DashboardPresenter — Silo-scoped Bento KPIs, Pending Actions & Oil Summary.
 
-Depends exclusively on repository ports (``IAMRepositoryPort``, ``BuildingRepositoryPort``,
-``LedgerRepositoryPort``), ``SiloPolicyEngine``, ``CountryRegistry``, pure domain
-engines (``app/engines/``), and Pydantic v2 — zero SQLAlchemy or FastAPI imports.
+Uses repository ports, the Silo policy engine, the shared rent projection, and pure domain engines.
 """
 
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 from app.countries import EffectiveConfig
@@ -23,6 +21,7 @@ from app.domain.iam import IamUserRecord
 from app.domain.ledger import (
     CommonChargeAssessmentRecord,
     PaymentAllocationRecord,
+    PaymentRecord,
 )
 from app.engines import quantize_money, resolve_apartment_occupancy, resolve_payment_credit
 from app.iam.interfaces import ActorContext
@@ -37,7 +36,10 @@ from app.presenters._dashboard_actions import (
 )
 from app.presenters._dashboard_kpis import (
     build_oil_summary_card,
+    build_rent_kpis,
     compose_dashboard_kpis,
+    evaluate_credit_and_advance_totals,
+    evaluate_unpaid_provider_bills,
 )
 from app.presenters._dashboard_models import (
     ActionSeverity,
@@ -60,8 +62,15 @@ from app.presenters._helpers import (
     resolve_screen_density,
     resolve_user_locale_inputs,
 )
+from app.presenters.rent_presenter import RentPresenter
 from app.repositories.iam_interfaces import IAMRepositoryPort
-from app.repositories.interfaces import BuildingRepositoryPort, LedgerRepositoryPort
+from app.repositories.interfaces import (
+    BuildingRepositoryPort,
+    FinanceLedgerRepositoryPort,
+    LedgerRepositoryPort,
+)
+from app.repositories.rent_interfaces import RentRepositoryPort
+from app.schemas.rent import RentWindow
 
 _SEVERITY_RANK: dict[ActionSeverity, int] = {"danger": 0, "warning": 1, "info": 2}
 _ACTION_RANK: dict[PendingActionType, int] = {
@@ -93,11 +102,15 @@ class DashboardPresenter:
         building_repo: BuildingRepositoryPort,
         ledger_repo: LedgerRepositoryPort,
         policy_engine: SiloPolicyEngine,
+        rent_repo: RentRepositoryPort,
+        finance_repo: FinanceLedgerRepositoryPort | None = None,
     ) -> None:
         self._iam_repo = iam_repo
         self._building_repo = building_repo
         self._ledger_repo = ledger_repo
         self._policy_engine = policy_engine
+        self._rent = RentPresenter(rent_repo, building_repo)
+        self._finance_repo = finance_repo
 
     def present(
         self,
@@ -347,6 +360,11 @@ class DashboardPresenter:
         bill_by_id = {b.id: b for b in all_bills if b.id is not None}
         all_payments = self._ledger_repo.list_payments(building.id, organization_id=org_id)
         payment_by_id = {p.id: p for p in all_payments if p.id is not None}
+        rent_kpis, base_rent_due = self._build_rent_kpis(
+            org_id=org_id, scope=scope, currency=currency,
+            period_start=period_start, period_end=period_end, ref_date=ref_date,
+            payers_by_id=payers_by_id, my_payer_ids=my_payer_ids, all_payments=all_payments,
+        )
 
         allocs_by_payment: dict[int, list[PaymentAllocationRecord]] = defaultdict(list)
         all_allocations: list[PaymentAllocationRecord] = []
@@ -422,26 +440,54 @@ class DashboardPresenter:
             currency=currency,
         )
 
+        bill_ids = [b.id for b in all_bills if b.id is not None]
+        provider_payments = (
+            self._ledger_repo.list_provider_payments(
+                organization_id=org_id, building_id=building.id, expense_bill_ids=bill_ids
+            )
+            if bill_ids
+            else []
+        )
+        unpaid_provider_total, unpaid_provider_count = evaluate_unpaid_provider_bills(
+            all_bills=all_bills,
+            provider_payments=provider_payments,
+            scope=scope,
+            year=year,
+            month=month,
+            currency=currency,
+        )
+        free_credit_total, earmarked_advance_total, earmarked_advance_count = (
+            evaluate_credit_and_advance_totals(
+                finance_repo=self._finance_repo,
+                org_id=org_id,
+                building_id=building.id,
+                scope=scope,
+                my_payer_ids=my_payer_ids,
+                payment_by_id=payment_by_id,
+                currency=currency,
+            )
+        )
+
         kpis = compose_dashboard_kpis(
             scope=scope,
             currency=currency,
             year=year,
             month=month,
-            period_start=period_start,
-            period_end=period_end,
             all_bills=all_bills,
             stmt_by_id=stmt_by_id,
-            occ_leases=occ_leases,
-            payers_by_lease=payers_by_lease,
-            my_payer_ids=my_payer_ids,
-            payment_by_id=payment_by_id,
-            all_allocations=all_allocations,
+            rent_kpis=rent_kpis,
+            base_rent_due=base_rent_due,
             unpaid_cc_total=unpaid_cc_total,
             unpaid_cc_count=unpaid_cc_count,
             unpaid_spec_total=unpaid_spec_total,
             unpaid_spec_count=unpaid_spec_count,
             pending_pmt_total=pending_pmt_total,
             pending_pmt_count=pending_pmt_count,
+            unpaid_provider_total=unpaid_provider_total,
+            unpaid_provider_count=unpaid_provider_count,
+            free_credit_total=free_credit_total,
+            earmarked_advance_total=earmarked_advance_total,
+            earmarked_advance_count=earmarked_advance_count,
         )
 
         all_actions = [*overdue_actions, *pending_pmt_actions, *spec_actions, *reminder_actions]
@@ -455,3 +501,43 @@ class DashboardPresenter:
             )
         )
         return kpis, tuple(all_actions)
+
+    def _build_rent_kpis(
+        self,
+        *,
+        org_id: int,
+        scope: BuildingSiloScope,
+        currency: str,
+        period_start: date,
+        period_end: date,
+        ref_date: date,
+        payers_by_id: dict[int, LeasePayerRecord],
+        my_payer_ids: frozenset[int],
+        all_payments: list[PaymentRecord],
+    ) -> tuple[tuple[DashboardKpiCard, ...], Decimal]:
+        is_tenant = scope.effective_role == "tenant"
+        if not is_tenant and "OWNERSHIP_SILO" not in scope.allowed_silos:
+            return (), Decimal(0)
+
+        lease_ids = {lease.id for lease in scope.accessible_leases if lease.id is not None}
+        visible_payers = {
+            pid: payer for pid, payer in payers_by_id.items()
+            if payer.lease_id in lease_ids and (not is_tenant or pid in my_payer_ids)
+        }
+        charges, _, totals = self._rent.project(
+            organization_id=org_id, lease_ids=sorted(lease_ids), payers=visible_payers,
+            as_of=ref_date, can_pay=False,
+            window=RentWindow(window_start=period_start, window_end=period_end + timedelta(days=1)),
+        )
+        cash: dict[str, Decimal] = defaultdict(Decimal)
+        for payment in all_payments:
+            if (
+                payment.payment_domain == "rent"
+                and payment.verification_status == "verified"
+                and payment.lease_id in lease_ids
+                and period_start <= payment.payment_date <= period_end
+                and (not is_tenant or payment.lease_payer_id in visible_payers)
+            ):
+                amount = payment.amount_original if payment.amount_original is not None else payment.amount_base
+                cash[payment.currency_original] += quantize_money(amount, currency=payment.currency_original)
+        return build_rent_kpis(scope=scope, currency=currency, charges=charges, totals=totals, cash=cash)

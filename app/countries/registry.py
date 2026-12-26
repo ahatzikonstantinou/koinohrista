@@ -8,12 +8,24 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import date
 from decimal import Decimal, InvalidOperation
 from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
+
+from .rental_policy import (
+    IndicatorSourceProfile,
+    PropertyAddressRule,
+    RentalPolicy,
+    RentalRule,
+    _setting,
+    parse_indicator_source_profiles,
+    parse_property_address_rules,
+    parse_rental_policies,
+)
 
 COUNTRIES_DIR = Path(__file__).resolve().parent
 
@@ -122,6 +134,9 @@ class CountryPack:
     insurance_rules: Mapping[str, Any]
     localization: Mapping[str, Any]
     raw_defaults: Mapping[str, Any]
+    rental_policies: tuple[RentalPolicy, ...] = ()
+    property_address_rules: tuple[PropertyAddressRule, ...] = ()
+    indicator_source_profiles: tuple[IndicatorSourceProfile, ...] = ()
 
     @property
     def heating_oil_tank(self) -> bool:
@@ -156,6 +171,9 @@ class EffectiveConfig:
     localization: Mapping[str, Any]
     unit_mode: str = "long_term"
     str_night_cap: int | None = None
+    rental_policies: tuple[RentalPolicy, ...] = ()
+    applied_rental_policies: tuple[RentalPolicy, ...] = ()
+    rental_settings: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
 
     @property
     def has_oil_tank(self) -> bool:
@@ -297,6 +315,13 @@ def _validate_pack_payload(data: dict[str, Any], expected_code: str) -> CountryP
         )
     )
 
+    try:
+        rental_policies = parse_rental_policies(data.get("rental_policies", []))
+        address_rules = parse_property_address_rules(data.get("property_address_rules", []), rental_policies)
+        indicator_source_profiles = parse_indicator_source_profiles(data.get("indicator_source_profiles", []))
+    except ValueError as exc:
+        raise CountryPackValidationError(f"Country pack '{code}': {exc}") from exc
+
     return CountryPack(
         country_code=code,
         country_name=str(data["country_name"]),
@@ -318,7 +343,111 @@ def _validate_pack_payload(data: dict[str, Any], expected_code: str) -> CountryP
         insurance_rules=_freeze_value(insurance_rules),
         localization=_freeze_value(data.get("localization") or {}),
         raw_defaults=_freeze_value(defaults),
+        rental_policies=rental_policies,
+        property_address_rules=address_rules,
+        indicator_source_profiles=indicator_source_profiles,
     )
+
+
+def _select_rental_policies(
+    pack: CountryPack,
+    category: str,
+    reference_date: date,
+    subdivision: str | None,
+    locality: str | None,
+) -> tuple[RentalPolicy, ...]:
+    policies = tuple(p for p in pack.rental_policies if p.contract_category == category)
+    if not policies:
+        raise CountryPackValidationError(f"No rental policy for {pack.country_code}/{category}")
+
+    locality_scope = None
+    if locality is not None:
+        parents = {
+            p.subdivision for p in pack.rental_policies
+            if p.locality == locality and (subdivision is None or p.subdivision in (None, subdivision))
+        }
+        if not parents:
+            raise CountryPackValidationError(f"Unknown locality {locality!r} in subdivision {subdivision!r}")
+        if subdivision is None:
+            if len(parents) > 1:
+                raise CountryPackValidationError(f"Ambiguous locality {locality!r}; specify a subdivision")
+            subdivision = next(iter(parents))
+        locality_scope = (subdivision if subdivision in parents else None, locality)
+
+    if subdivision is not None and not any(p.subdivision == subdivision for p in pack.rental_policies):
+        raise CountryPackValidationError(f"Unknown subdivision {subdivision!r} for {pack.country_code}")
+
+    scopes = [(None, None)]
+    if subdivision is not None:
+        scopes.append((subdivision, None))
+    if locality_scope is not None:
+        scopes.append(locality_scope)
+    selected = []
+    for region, place in scopes:
+        versions = [p for p in policies if (p.subdivision, p.locality) == (region, place)]
+        if not versions:
+            continue
+        active = next((
+            p for p in versions
+            if p.effective_from <= reference_date and (p.effective_to is None or reference_date < p.effective_to)
+        ), None)
+        if active is None:
+            raise CountryPackValidationError(
+                f"No active rental policy for {pack.country_code}/{category} at scope "
+                f"{(region, place)!r} on {reference_date}"
+            )
+        selected.append(active)
+    if not selected:
+        raise CountryPackValidationError(f"No applicable rental policy for {pack.country_code}/{category}")
+    return tuple(selected)
+
+
+def _check_rental_value(rule: RentalRule, value: Any, path: str) -> None:
+    if rule.mode == "mandatory" and value != rule.default:
+        raise CountryPackValidationError(f"{path} conflicts with a mandatory rental rule")
+    if rule.allowed and value not in rule.allowed:
+        raise CountryPackValidationError(f"{path} is not an allowed rental value")
+    if (rule.minimum is not None and value < rule.minimum) or (
+        rule.maximum is not None and value > rule.maximum
+    ):
+        raise CountryPackValidationError(f"{path} is outside rental policy bounds")
+
+
+def _resolve_rental_settings(
+    policies: tuple[RentalPolicy, ...],
+    layers: Mapping[str, Mapping[str, Any] | None],
+) -> Mapping[str, Any]:
+    rules: dict[str, list[RentalRule]] = {}
+    settings: dict[str, Any] = {}
+    for policy in policies:
+        for name, rule in policy.rent.items():
+            inherited = rules.setdefault(name, [])
+            for constraint in inherited:
+                _check_rental_value(constraint, rule.default, f"{policy.policy_version}.{name}")
+            inherited.append(rule)
+            settings[name] = rule.default
+
+    for level, layer in layers.items():
+        if layer is None or "rental_overrides" not in layer:
+            continue
+        overrides = layer["rental_overrides"]
+        if not isinstance(overrides, Mapping):
+            raise CountryPackValidationError(f"{level}.rental_overrides must be an object")
+        for name, raw_value in overrides.items():
+            path = f"{level}.rental_overrides.{name}"
+            constraints = rules.get(name)
+            if not constraints:
+                raise CountryPackValidationError(f"Unknown rental setting: {path}")
+            if any(level not in rule.override_at for rule in constraints):
+                raise CountryPackValidationError(f"Rental override not permitted at {path}")
+            try:
+                value = _setting(name, raw_value, path)
+            except ValueError as exc:
+                raise CountryPackValidationError(str(exc)) from exc
+            for constraint in constraints:
+                _check_rental_value(constraint, value, path)
+            settings[name] = value
+    return MappingProxyType(settings)
 
 
 class CountryRegistry:
@@ -365,9 +494,35 @@ class CountryRegistry:
         building_overrides: Mapping[str, Any] | None = None,
         unit_overrides: Mapping[str, Any] | None = None,
         user_locale: Mapping[str, Any] | str | None = None,
+        *,
+        subdivision: str | None = None,
+        locality: str | None = None,
+        contract_category: str | None = None,
+        reference_date: date | None = None,
+        organization_overrides: Mapping[str, Any] | None = None,
+        lease_overrides: Mapping[str, Any] | None = None,
     ) -> EffectiveConfig:
-        """Merge CountryPack -> Building overrides -> Unit overrides -> User locale."""
+        """Resolve property defaults and, with a category and date, versioned rental rules.
+
+        Rental inputs are nested under rental_overrides at each business level.
+        User locale is applied only to the presentation fields.
+        """
         pack = cls.load(country_code)
+        rental_layers = {
+            "organization": organization_overrides,
+            "building": building_overrides,
+            "unit": unit_overrides,
+            "lease": lease_overrides,
+        }
+        applied_policies = ()
+        if (
+            any(value is not None for value in (subdivision, locality, contract_category, reference_date))
+            or any(layer is not None and "rental_overrides" in layer for layer in rental_layers.values())
+        ):
+            if not contract_category or type(reference_date) is not date:
+                raise CountryPackValidationError("Rental resolution requires a contract category and reference date")
+            applied_policies = _select_rental_policies(pack, contract_category, reference_date, subdivision, locality)
+        rental_settings = _resolve_rental_settings(applied_policies, rental_layers)
 
         base_currency = pack.base_currency
         measurement_system = pack.measurement_system
@@ -475,6 +630,9 @@ class CountryRegistry:
             property_identifiers=pack.property_identifiers,
             insurance_rules=pack.insurance_rules,
             localization=pack.localization,
+            rental_policies=pack.rental_policies,
+            applied_rental_policies=applied_policies,
+            rental_settings=rental_settings,
             unit_mode=unit_mode,
             str_night_cap=str_night_cap,
         )

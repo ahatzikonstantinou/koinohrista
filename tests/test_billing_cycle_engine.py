@@ -3,32 +3,190 @@
 from __future__ import annotations
 
 import ast
-from datetime import date
+import struct
+import zoneinfo
+from dataclasses import replace
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
 import pytest
 
 from app.countries import CountryRegistry
+from app.countries.rental_policy import parse_rental_policies
 from app.domain.building import (
     AllocationProfileRecord,
     AllocationProfileShareRecord,
     ApartmentRecord,
     BuildingRecord,
+    LeasePayerRecord,
     LeaseRecord,
+    UnitOwnerRecord,
 )
-from app.domain.ledger import ExpenseBillRecord
+from app.domain.ledger import (
+    CommonChargeAssessmentRecord,
+    ExpenseAllocationRecord,
+    ExpenseBillRecord,
+    PaymentAllocationRecord,
+    PaymentRecord,
+)
 from app.engines import (
+    ApartmentAllocationLine,
     BudgetAdvanceEntry,
     EngineValidationError,
+    ExpenseAllocationResult,
     RecurringExpenseTemplate,
     RecurringWindow,
     build_monthly_actual_statement,
+    build_period_assessments,
     generate_recurring_expenses,
     reconcile_annual_budget_advance,
+    reconcile_assessments,
+    reconcile_expense_allocations,
     recurring_template_from_bill,
     validate_expense_bill,
 )
+from app.engines._billing_rules import adjust_business_date, property_local_date, resolve_property_time_zone
+
+
+@pytest.fixture
+def local_tzif(tmp_path: Path) -> Path:
+    """Create TZif data with the Athens transitions for 2026, independent of the OS."""
+    zone = tmp_path / "Europe" / "Athens"
+    zone.parent.mkdir()
+    transitions = (
+        datetime(2026, 3, 29, 1, tzinfo=timezone.utc),
+        datetime(2026, 10, 25, 1, tzinfo=timezone.utc),
+    )
+    abbreviations = b"EET\0EEST\0"
+    zone.write_bytes(
+        struct.pack(">4sc15x6I", b"TZif", b"\0", 0, 0, 0, len(transitions), 2, len(abbreviations))
+        + struct.pack(">2i2B", *(int(instant.timestamp()) for instant in transitions), 1, 0)
+        + struct.pack(">iBBiBB", 7200, 0, 0, 10800, 1, 4)
+        + abbreviations
+    )
+    return tmp_path
+
+
+def test_effective_property_zone_handles_dst_and_local_day_boundaries(local_tzif: Path) -> None:
+    config = CountryRegistry.resolve("GR", contract_category="residential", reference_date=date(2026, 1, 1))
+    zone = resolve_property_time_zone(config.rental_settings, tzif_root=local_tzif)
+    assert zone.key == "Europe/Athens"
+    for month, day, before, after in ((3, 29, 2, 3), (10, 25, 3, 2)):
+        transition = datetime(2026, month, day, 1, tzinfo=timezone.utc)
+        assert (transition - timedelta(seconds=1)).astimezone(zone).utcoffset() == timedelta(hours=before)
+        assert transition.astimezone(zone).utcoffset() == timedelta(hours=after)
+    assert datetime(2026, 10, 25, 1, 30, tzinfo=timezone.utc).astimezone(zone).fold == 1
+
+    winter = datetime(2026, 1, 31, 21, 30, tzinfo=timezone.utc)
+    summer = datetime(2026, 7, 31, 21, 30, tzinfo=timezone.utc)
+    new_year = datetime(2026, 12, 31, 22, tzinfo=timezone.utc)
+    assert property_local_date(winter, zone) == date(2026, 1, 31)
+    assert property_local_date(summer, zone) == date(2026, 8, 1)
+    assert property_local_date(new_year, zone) == date(2027, 1, 1)
+
+    for invalid in (winter.replace(tzinfo=None), winter.astimezone(zone)):
+        with pytest.raises(EngineValidationError, match="aware UTC"):
+            property_local_date(invalid, zone)
+
+
+def test_property_zone_uses_configured_zoneinfo_search_path(
+    local_tzif: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Use a unique key so the test cannot reuse a ZoneInfo object cached by another test.
+    (local_tzif / "Test").mkdir()
+    (local_tzif / "Europe" / "Athens").rename(local_tzif / "Test" / "Property")
+    original_path = zoneinfo.TZPATH
+    monkeypatch.setenv("PYTHONTZPATH", str(local_tzif))
+    zoneinfo.reset_tzpath()
+    try:
+        zone = resolve_property_time_zone({"time_zone": "Test/Property"})
+        utc_instant = datetime(2026, 12, 31, 22, tzinfo=timezone.utc)
+        assert property_local_date(utc_instant, zone) == date(2027, 1, 1)
+    finally:
+        zoneinfo.ZoneInfo.clear_cache(only_keys=["Test/Property"])
+        zoneinfo.reset_tzpath(original_path)
+
+
+@pytest.mark.parametrize("key", ["../Athens", "Europe/../Athens", "/Europe/Athens", r"Europe\Athens", "C:/Athens"])
+def test_rental_policy_and_engine_reject_unsafe_zone_keys(key: str, tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match=r"rent\.time_zone must be an IANA"):
+        _rental_policy(time_zone=key)
+    with pytest.raises(EngineValidationError, match="time_zone must be an IANA"):
+        resolve_property_time_zone({"time_zone": key}, tzif_root=tmp_path)
+
+
+def test_unavailable_or_invalid_timezone_data_has_diagnostics(tmp_path: Path) -> None:
+    with pytest.raises(EngineValidationError, match="must define time_zone"):
+        resolve_property_time_zone({})
+    with pytest.raises(EngineValidationError, match="Test/Missing.*PYTHONTZPATH"):
+        resolve_property_time_zone({"time_zone": "Test/Missing"})
+    with pytest.raises(EngineValidationError, match="Test/Missing"):
+        resolve_property_time_zone({"time_zone": "Test/Missing"}, tzif_root=tmp_path)
+    with pytest.raises(EngineValidationError, match="absolute path"):
+        resolve_property_time_zone({"time_zone": "UTC"}, tzif_root=Path("relative"))
+    (tmp_path / "Broken").write_bytes(b"invalid")
+    with pytest.raises(EngineValidationError, match="Unable to load.*Broken"):
+        resolve_property_time_zone({"time_zone": "Broken"}, tzif_root=tmp_path)
+
+
+def test_explicit_tzif_directory_rejects_file_outside_root(tmp_path: Path) -> None:
+    root = tmp_path / "zones"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.touch()
+    try:
+        (root / "Alias").symlink_to(outside)
+    except OSError as exc:
+        pytest.skip(f"Cannot create a symlink on this host: {exc}")
+    with pytest.raises(EngineValidationError, match="inside the TZif directory"):
+        resolve_property_time_zone({"time_zone": "Alias"}, tzif_root=root)
+
+
+def _rental_policy(**rules):
+    return parse_rental_policies([{
+        "policy_version": "test-1",
+        "effective_from": "2026-01-01",
+        "contract_category": "residential",
+        "rent": rules,
+    }])[0]
+
+
+@pytest.mark.parametrize(
+    ("adjustment", "expected"),
+    [
+        ("following", date(2027, 1, 5)),
+        ("preceding", date(2026, 12, 31)),
+        ("none", date(2027, 1, 1)),
+    ],
+)
+def test_business_calendar_applies_configured_weekdays_and_holidays(adjustment: str, expected: date) -> None:
+    rule = _rental_policy(calendar={
+        "working_weekdays": [2, 3, 4, 5, 6],
+        "holidays": ["2027-01-01", "2027-01-02"],
+        "adjustment": adjustment,
+    }).rent["calendar"]
+    assert adjust_business_date(date(2027, 1, 1), rule.default) == expected
+    assert adjust_business_date(date(2027, 1, 5), rule.default) == date(2027, 1, 5)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("working_weekdays", []),
+        ("working_weekdays", [True, 7]),
+        ("working_weekdays", [0, 1]),
+        ("working_weekdays", [1, 1]),
+        ("holidays", ["2026-02-29"]),
+        ("holidays", ["2027-01-01", "2027-01-01"]),
+        ("adjustment", "unknown"),
+    ],
+)
+def test_policy_rejects_invalid_calendar_parameters(field: str, value: object) -> None:
+    calendar = {"working_weekdays": [1, 2, 3, 4, 5], "holidays": [], "adjustment": "following"}
+    calendar[field] = value
+    with pytest.raises(ValueError, match=rf"calendar\.{field}"):
+        _rental_policy(calendar=calendar)
 
 
 def _building(*, billing_model: str = "monthly_actual", base_currency: str = "EUR") -> BuildingRecord:
@@ -139,7 +297,7 @@ def test_validate_expense_bill_future_allows_null_bill_date_and_reminder_bounds(
     assert res.is_reminder_active is False
     assert res.period_start == date(2026, 6, 1)
     assert res.period_end == date(2026, 6, 30)
-    assert res.classification == "monthly_sheet"
+    assert res.classification == "common_charges"
 
     # When reference_date reaches reminder_start_date, reminder becomes active
     res_active = validate_expense_bill(future_bill, date(2026, 5, 15))
@@ -258,24 +416,68 @@ def test_validate_expense_bill_reminder_and_structural_errors() -> None:
             ref,
         )
 
-    # include_in_monthly_sheet + track_settlement simultaneously -> error
-    with pytest.raises(EngineValidationError, match="track_settlement"):
-        validate_expense_bill(
-            ExpenseBillRecord(
-                organization_id=10,
-                building_id=1,
-                title="Invalid mix",
-                billing_year=2026,
-                billing_month=3,
-                bill_date=date(2026, 3, 10),
-                include_in_monthly_sheet=True,
-                track_settlement=True,
-                amount_base=Decimal("50.00"),
-            ),
-            ref,
+    # ownership silo cannot use collection_mode='common_charges' (domain & engine guards)
+    with pytest.raises(ValueError, match="ownership silo"):
+        ExpenseBillRecord(
+            organization_id=10,
+            building_id=1,
+            title="Invalid silo mix",
+            billing_year=2026,
+            billing_month=3,
+            bill_date=date(2026, 3, 10),
+            collection_mode="common_charges",
+            silo="ownership",
+            beneficiary_type="unit_owner",
+            beneficiary_unit_owner_id=1,
+            amount_base=Decimal("50.00"),
         )
+    bad_silo = ExpenseBillRecord(
+        organization_id=10,
+        building_id=1,
+        title="Invalid silo mix",
+        billing_year=2026,
+        billing_month=3,
+        bill_date=date(2026, 3, 10),
+        collection_mode="standalone",
+        silo="ownership",
+        beneficiary_type="unit_owner",
+        beneficiary_unit_owner_id=1,
+        amount_base=Decimal("50.00"),
+    )
+    object.__setattr__(bad_silo, "collection_mode", "common_charges")
+    with pytest.raises(EngineValidationError, match="Ownership-silo"):
+        validate_expense_bill(bad_silo, ref)
 
-    # specific_bill classification & invalid fields
+    # common_charges cannot target unit_owner beneficiary (domain & engine guards)
+    with pytest.raises(ValueError, match="unit_owner beneficiary"):
+        ExpenseBillRecord(
+            organization_id=10,
+            building_id=1,
+            title="Invalid beneficiary mix",
+            billing_year=2026,
+            billing_month=3,
+            bill_date=date(2026, 3, 10),
+            collection_mode="common_charges",
+            silo="building",
+            beneficiary_type="unit_owner",
+            beneficiary_unit_owner_id=1,
+            amount_base=Decimal("50.00"),
+        )
+    bad_ben = ExpenseBillRecord(
+        organization_id=10,
+        building_id=1,
+        title="Invalid beneficiary mix",
+        billing_year=2026,
+        billing_month=3,
+        bill_date=date(2026, 3, 10),
+        collection_mode="common_charges",
+        amount_base=Decimal("50.00"),
+    )
+    object.__setattr__(bad_ben, "beneficiary_type", "unit_owner")
+    with pytest.raises(EngineValidationError, match="beneficiary_type"):
+        validate_expense_bill(bad_ben, ref)
+
+    # standalone classification
     spec = validate_expense_bill(
         ExpenseBillRecord(
             organization_id=10,
@@ -284,14 +486,13 @@ def test_validate_expense_bill_reminder_and_structural_errors() -> None:
             billing_year=2026,
             billing_month=3,
             bill_date=date(2026, 3, 10),
-            include_in_monthly_sheet=False,
-            track_settlement=True,
+            collection_mode="standalone",
             payer_responsibility="owner",
             amount_base=Decimal("300.00"),
         ),
         ref,
     )
-    assert spec.classification == "specific_bill"
+    assert spec.classification == "standalone"
 
 
 # ---------------------------------------------------------------------------
@@ -355,7 +556,7 @@ def test_recurring_generation_with_windows_interval_and_current_period() -> None
         organization_id=10,
         building_id=1,
         title="Συντήρηση Καυστήρα",
-        category="heating",
+        collection_mode="common_charges",
         amount_base=Decimal("120.00"),
         start_year=2026,
         start_month=2,
@@ -413,6 +614,45 @@ def test_recurring_template_validation_errors() -> None:
     )
     with pytest.raises(EngineValidationError, match="window"):
         generate_recurring_expenses(bad_window, from_year=2026, from_month=1, to_year=2026, to_month=6)
+
+    metered_flag = RecurringExpenseTemplate(
+        organization_id=10,
+        building_id=1,
+        title="Αέριο",
+        amount_base=Decimal("80.00"),
+        start_year=2026,
+        start_month=1,
+        requires_meter_readings=True,
+    )
+    with pytest.raises(EngineValidationError, match="fresh meter readings"):
+        generate_recurring_expenses(metered_flag, from_year=2026, from_month=1, to_year=2026, to_month=3)
+
+    submeter_profile = AllocationProfileRecord(
+        id=7,
+        organization_id=10,
+        building_id=1,
+        name="Φυσικό Αέριο",
+        code="gas",
+        allocation_method="submeter",
+    )
+    metered_profile_tpl = RecurringExpenseTemplate(
+        organization_id=10,
+        building_id=1,
+        title="Αέριο",
+        allocation_profile_id=7,
+        amount_base=Decimal("80.00"),
+        start_year=2026,
+        start_month=1,
+    )
+    with pytest.raises(EngineValidationError, match="submeter"):
+        generate_recurring_expenses(
+            metered_profile_tpl,
+            from_year=2026,
+            from_month=1,
+            to_year=2026,
+            to_month=3,
+            profiles=[submeter_profile],
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1137,3 +1377,387 @@ def test_billing_cycle_engine_has_zero_framework_imports() -> None:
                     assert not alias.name.startswith(forbidden), f"{rel_path}: {alias.name}"
             elif isinstance(node, ast.ImportFrom) and node.module:
                 assert not node.module.startswith(forbidden), f"{rel_path}: {node.module}"
+
+
+def test_engines_package_exports_receipt_and_advance_apis() -> None:
+    import app.engines as engines
+
+    for name in (
+        "ReceiptTarget",
+        "ReceiptAllocationLine",
+        "ReceiptAllocationResult",
+        "plan_receipt_allocations",
+        "ADVANCE_ALLOWED_TRANSITIONS",
+        "AdvanceCommitmentInput",
+        "ActualShareInput",
+        "AdvanceSettlementPlan",
+        "AdvanceCancellationPlan",
+        "can_transition_advance_status",
+        "require_advance_transition",
+        "plan_advance_settlement",
+        "plan_advance_cancellation",
+    ):
+        assert hasattr(engines, name), f"app.engines missing export {name}"
+
+
+# ---------------------------------------------------------------------------
+# 6. Step 16: precomputed allocations, frozen obligors & standalone exclusion
+# ---------------------------------------------------------------------------
+
+
+def test_monthly_statement_excludes_standalone_ownership_and_void_bills() -> None:
+    building = _building(billing_model="monthly_actual")
+    apts = [
+        ApartmentRecord(id=1, organization_id=10, building_id=1, name="Α1"),
+        ApartmentRecord(id=2, organization_id=10, building_id=1, name="Α2"),
+    ]
+    leases = [
+        LeaseRecord(id=1, organization_id=10, apartment_id=1, tenant_name="T1", start_date=date(2025, 1, 1)),
+        LeaseRecord(id=2, organization_id=10, apartment_id=2, tenant_name="T2", start_date=date(2025, 1, 1)),
+    ]
+    profile = AllocationProfileRecord(
+        id=1,
+        organization_id=10,
+        building_id=1,
+        name="Γενικά",
+        code="general",
+        allocation_method="per_mill",
+        is_default=True,
+        shares=(
+            AllocationProfileShareRecord(apartment_id=1, share_value=Decimal("500")),
+            AllocationProfileShareRecord(apartment_id=2, share_value=Decimal("500")),
+        ),
+    )
+    bills = [
+        ExpenseBillRecord(
+            id=1,
+            organization_id=10,
+            building_id=1,
+            title="ΔΕΗ Κοινοχρήστων",
+            billing_year=2026,
+            billing_month=4,
+            amount_base=Decimal("100.00"),
+            collection_mode="common_charges",
+            status="issued",
+        ),
+        ExpenseBillRecord(
+            id=2,
+            organization_id=10,
+            building_id=1,
+            apartment_id=1,
+            title="Αυτοτελές Αέριο",
+            billing_year=2026,
+            billing_month=4,
+            amount_base=Decimal("70.86"),
+            collection_mode="standalone",
+            status="issued",
+        ),
+        ExpenseBillRecord(
+            id=3,
+            organization_id=10,
+            building_id=1,
+            apartment_id=1,
+            title="Ιδιωτική Επισκευή",
+            billing_year=2026,
+            billing_month=4,
+            amount_base=Decimal("250.00"),
+            collection_mode="standalone",
+            silo="ownership",
+            beneficiary_type="unit_owner",
+            beneficiary_unit_owner_id=9,
+            status="issued",
+        ),
+        ExpenseBillRecord(
+            id=4,
+            organization_id=10,
+            building_id=1,
+            title="Ακυρωμένη Δαπάνη",
+            billing_year=2026,
+            billing_month=4,
+            amount_base=Decimal("90.00"),
+            collection_mode="common_charges",
+            status="void",
+        ),
+    ]
+    res = build_monthly_actual_statement(building, apts, leases, bills, year=2026, month=4, profiles=[profile])
+    assert [ln.bill.id for ln in res.bill_lines] == [1]
+    assert [b.id for b in res.excluded_bills] == [2, 3, 4]
+    assert res.total_amount == Decimal("100.00")
+
+    # Mismatched currency raises
+    usd_bill = replace(bills[0], id=5, base_currency="USD")
+    with pytest.raises(EngineValidationError, match="currency"):
+        build_monthly_actual_statement(building, apts, leases, [usd_bill], year=2026, month=4, profiles=[profile])
+
+
+def test_monthly_statement_with_precomputed_submeter_allocation_and_assessments() -> None:
+    building = _building(billing_model="monthly_actual")
+    apts = [
+        ApartmentRecord(id=1, organization_id=10, building_id=1, name="Ισόγειο"),
+        ApartmentRecord(id=2, organization_id=10, building_id=1, name="4ος"),
+        ApartmentRecord(id=3, organization_id=10, building_id=1, name="Γκαρσονιέρα"),
+    ]
+    leases = [
+        LeaseRecord(id=101, organization_id=10, apartment_id=1, tenant_name="T1", start_date=date(2025, 1, 1)),
+        LeaseRecord(id=102, organization_id=10, apartment_id=2, tenant_name="T2", start_date=date(2025, 1, 1)),
+        LeaseRecord(id=103, organization_id=10, apartment_id=3, tenant_name="T3", start_date=date(2025, 1, 1)),
+    ]
+    payers = [
+        LeasePayerRecord(id=201, organization_id=10, lease_id=101, payer_name="P1", split_type="percentage", split_value=Decimal("100")),
+        LeasePayerRecord(id=202, organization_id=10, lease_id=102, payer_name="P2", split_type="percentage", split_value=Decimal("100")),
+        LeasePayerRecord(id=203, organization_id=10, lease_id=103, payer_name="P3", split_type="percentage", split_value=Decimal("100")),
+    ]
+    profiles = [
+        AllocationProfileRecord(
+            id=1,
+            organization_id=10,
+            building_id=1,
+            name="Γενικά",
+            code="general",
+            allocation_method="per_mill",
+            is_default=True,
+            shares=(
+                AllocationProfileShareRecord(apartment_id=1, share_value=Decimal("200")),
+                AllocationProfileShareRecord(apartment_id=2, share_value=Decimal("500")),
+                AllocationProfileShareRecord(apartment_id=3, share_value=Decimal("300")),
+            ),
+        ),
+        AllocationProfileRecord(
+            id=2,
+            organization_id=10,
+            building_id=1,
+            name="Φυσικό Αέριο",
+            code="heating",
+            allocation_method="submeter",
+        ),
+    ]
+    bills = [
+        ExpenseBillRecord(
+            id=10,
+            organization_id=10,
+            building_id=1,
+            allocation_profile_id=1,
+            title="Καθαριότητα",
+            billing_year=2026,
+            billing_month=3,
+            amount_base=Decimal("100.00"),
+            collection_mode="common_charges",
+            status="issued",
+        ),
+        ExpenseBillRecord(
+            id=11,
+            organization_id=10,
+            building_id=1,
+            allocation_profile_id=2,
+            title="Φυσικό Αέριο 18/03",
+            billing_year=2026,
+            billing_month=3,
+            amount_base=Decimal("209.40"),
+            collection_mode="common_charges",
+            status="issued",
+        ),
+    ]
+    # Precomputed submeter allocation covers ONLY apts 2 & 3 (4ος & Γκαρσονιέρα)
+    submeter_alloc = ExpenseAllocationResult(
+        allocation_method="submeter",
+        total_amount=Decimal("209.40"),
+        total_allocated=Decimal("209.40"),
+        total_tenant_charge=Decimal("209.40"),
+        total_owner_charge=Decimal("0.00"),
+        closed_unit_owner_pct=Decimal("0.00"),
+        closed_unit_rule_applied=False,
+        lines=(
+            ApartmentAllocationLine(2, "4ος", "4ος", "Α", Decimal("116.19"), Decimal("116.19"), Decimal("33.8411"), Decimal("70.86"), Decimal("70.86"), Decimal("0.00")),
+            ApartmentAllocationLine(3, "Γκαρσονιέρα", "Γκαρσονιέρα", "Α", Decimal("227.15"), Decimal("227.15"), Decimal("66.1589"), Decimal("138.54"), Decimal("138.54"), Decimal("0.00")),
+        ),
+    )
+
+    stmt_res = build_monthly_actual_statement(
+        building,
+        apts,
+        leases,
+        bills,
+        year=2026,
+        month=3,
+        profiles=profiles,
+        precomputed_allocations={11: submeter_alloc},
+    )
+    assert stmt_res.total_amount == Decimal("309.40")
+    by_apt = stmt_res.by_apartment()
+    # Apt 1 did not participate in submeter -> hidden_zero_share_bill_count == 1
+    assert by_apt[1].hidden_zero_share_bill_count == 1
+    assert by_apt[1].total_tenant_charge == Decimal("20.00")
+    assert by_apt[2].total_tenant_charge == Decimal("120.86")  # 50.00 + 70.86
+    assert by_apt[3].total_tenant_charge == Decimal("168.54")  # 30.00 + 138.54
+
+    assess_res = build_period_assessments(stmt_res, [], payers, statement_id=77)
+    # Exactly ONE consolidated receivable assessment per (period, apartment, obligor)
+    assert [(a.apartment_id, a.lease_payer_id, a.amount_due) for a in assess_res.assessments] == [
+        (1, 201, Decimal("20.00")),
+        (2, 202, Decimal("120.86")),
+        (3, 203, Decimal("168.54")),
+    ]
+    assert assess_res.total_amount_due == Decimal("309.40")
+    # Cost-breakdown lines are non-receivable common_charges lines with zero paid
+    assert len(assess_res.cost_breakdown_lines) == 5
+    assert all(
+        cb.collection_mode == "common_charges" and cb.amount_paid == Decimal("0.00") and cb.status == "unpaid"
+        for cb in assess_res.cost_breakdown_lines
+    )
+
+    # Validation errors on bad precomputed allocations
+    bad_total = replace(submeter_alloc, total_allocated=Decimal("200.00"))
+    with pytest.raises(EngineValidationError, match="expected bill amount|inconsistent"):
+        build_monthly_actual_statement(
+            building, apts, leases, bills, year=2026, month=3, profiles=profiles,
+            precomputed_allocations={11: replace(bad_total, lines=(submeter_alloc.lines[0],))},
+        )
+    unknown_apt = replace(
+        submeter_alloc,
+        lines=(
+            replace(submeter_alloc.lines[0], apartment_id=999),
+            submeter_alloc.lines[1],
+        ),
+    )
+    with pytest.raises(EngineValidationError, match="unknown apartment_id"):
+        build_monthly_actual_statement(
+            building, apts, leases, bills, year=2026, month=3, profiles=profiles,
+            precomputed_allocations={11: unknown_apt},
+        )
+
+
+def test_frozen_per_obligor_expense_allocations_aggregate_and_reject_direct_payments() -> None:
+    building = _building(billing_model="monthly_actual")
+    apts = [ApartmentRecord(id=1, organization_id=10, building_id=1, name="Α1")]
+    leases = [LeaseRecord(id=101, organization_id=10, apartment_id=1, tenant_name="Roommates", start_date=date(2025, 1, 1))]
+    bills = [
+        ExpenseBillRecord(
+            id=1, organization_id=10, building_id=1, title="ΔΕΗ", billing_year=2026, billing_month=5,
+            amount_base=Decimal("60.00"), collection_mode="common_charges", status="issued",
+        ),
+        ExpenseBillRecord(
+            id=2, organization_id=10, building_id=1, title="Νερό", billing_year=2026, billing_month=5,
+            amount_base=Decimal("15.00"), collection_mode="common_charges", status="issued",
+        ),
+    ]
+    frozen_rows = [
+        ExpenseAllocationRecord(
+            id=1, organization_id=10, building_id=1, expense_bill_id=1, apartment_id=1,
+            lease_id=101, lease_payer_id=11, payer_responsibility="tenant", share_pct=Decimal("66.6667"),
+            currency="EUR", amount_due=Decimal("40.00"), collection_mode="common_charges",
+        ),
+        ExpenseAllocationRecord(
+            id=2, organization_id=10, building_id=1, expense_bill_id=1, apartment_id=1,
+            lease_id=101, lease_payer_id=12, payer_responsibility="tenant", share_pct=Decimal("33.3333"),
+            currency="EUR", amount_due=Decimal("20.00"), collection_mode="common_charges",
+        ),
+        ExpenseAllocationRecord(
+            id=3, organization_id=10, building_id=1, expense_bill_id=2, apartment_id=1,
+            lease_id=101, lease_payer_id=11, payer_responsibility="tenant", share_pct=Decimal("66.6667"),
+            currency="EUR", amount_due=Decimal("10.00"), collection_mode="common_charges",
+        ),
+        ExpenseAllocationRecord(
+            id=4, organization_id=10, building_id=1, expense_bill_id=2, apartment_id=1,
+            lease_id=101, lease_payer_id=12, payer_responsibility="tenant", share_pct=Decimal("33.3333"),
+            currency="EUR", amount_due=Decimal("5.00"), collection_mode="common_charges",
+        ),
+    ]
+
+    stmt_res = build_monthly_actual_statement(
+        building, apts, leases, bills, year=2026, month=5, expense_allocations=frozen_rows
+    )
+    # Empty lease_payers list proves assessments used the frozen per-obligor rows directly
+    assess_res = build_period_assessments(stmt_res, [], [], statement_id=88)
+    assert [(a.apartment_id, a.lease_payer_id, a.amount_due) for a in assess_res.assessments] == [
+        (1, 11, Decimal("50.00")),
+        (1, 12, Decimal("25.00")),
+    ]
+    assert len(assess_res.cost_breakdown_lines) == 4
+    assert all(cb.collection_mode == "common_charges" and cb.amount_paid == Decimal("0.00") for cb in assess_res.cost_breakdown_lines)
+
+    # Reject standalone allocation record targeting an included monthly bill
+    bad_mode = replace(frozen_rows[0], collection_mode="standalone")
+    with pytest.raises(EngineValidationError, match="common_charges"):
+        build_monthly_actual_statement(
+            building, apts, leases, [bills[0]], year=2026, month=5,
+            expense_allocations=[bad_mode, frozen_rows[1]],
+        )
+
+    # Reject cost-breakdown row carrying a direct payment (bypassing domain __post_init__)
+    bad_paid = replace(frozen_rows[0])
+    object.__setattr__(bad_paid, "amount_paid", Decimal("10.00"))
+    with pytest.raises(EngineValidationError, match="payment allocations"):
+        build_monthly_actual_statement(
+            building, apts, leases, [bills[0]], year=2026, month=5,
+            expense_allocations=[bad_paid, frozen_rows[1]],
+        )
+
+    # Reject providing both precomputed_allocations and expense_allocations for the same bill
+    precomp = stmt_res.bill_lines[0].allocation
+    with pytest.raises(EngineValidationError, match="both precomputed_allocations and expense_allocations"):
+        build_monthly_actual_statement(
+            building, apts, leases, [bills[0]], year=2026, month=5,
+            precomputed_allocations={1: precomp},
+            expense_allocations=frozen_rows[:2],
+        )
+
+    # Reject injected standalone bill inside build_period_assessments
+    standalone_line = replace(
+        stmt_res.bill_lines[0],
+        bill=replace(bills[0], collection_mode="standalone", include_in_monthly_sheet=False, track_settlement=True),
+    )
+    with pytest.raises(EngineValidationError, match="non-common-charges"):
+        build_period_assessments(replace(stmt_res, bill_lines=(standalone_line,)), [], [], statement_id=88)
+
+    # Reject common_charges cost-breakdown lines passed into reconcile_expense_allocations
+    standalone_bill = replace(
+        bills[0],
+        collection_mode="standalone",
+        include_in_monthly_sheet=False,
+        track_settlement=True,
+        apartment_id=1,
+    )
+    with pytest.raises(EngineValidationError, match="collection_mode='common_charges'"):
+        reconcile_expense_allocations(standalone_bill, frozen_rows[:2])
+
+    # Reject payment allocation mixing common_charge_assessment with expense_allocation_id
+    assess = CommonChargeAssessmentRecord(
+        id=50, organization_id=10, statement_id=88, apartment_id=1,
+        lease_id=101, lease_payer_id=11, amount_due=Decimal("50.00"),
+    )
+    pmt = PaymentRecord(
+        id=60, organization_id=10, building_id=1, apartment_id=1,
+        payment_date=date(2026, 5, 10), amount_base=Decimal("50.00"), verification_status="verified",
+    )
+    mixed_pa = PaymentAllocationRecord(
+        organization_id=10, payment_id=60, target_type="common_charge_assessment",
+        common_charge_assessment_id=50, expense_allocation_id=1, allocated_amount=Decimal("50.00"),
+    )
+    with pytest.raises(EngineValidationError, match="cannot also target"):
+        reconcile_assessments([assess], [pmt], [mixed_pa])
+
+
+def test_monthly_statement_kwd_three_decimal_precision() -> None:
+    building = _building(billing_model="monthly_actual", base_currency="KWD")
+    apts = [ApartmentRecord(id=1, organization_id=10, building_id=1, name="Α1")]
+    leases = [LeaseRecord(id=1, organization_id=10, apartment_id=1, tenant_name="T1", start_date=date(2025, 1, 1))]
+    bill = ExpenseBillRecord(
+        id=1, organization_id=10, building_id=1, title="Utility",
+        billing_year=2026, billing_month=5, base_currency="KWD", currency_original="KWD",
+        amount_base=Decimal("10.125"), collection_mode="common_charges", status="issued",
+    )
+    kwd_alloc = ExpenseAllocationRecord(
+        id=1, organization_id=10, building_id=1, expense_bill_id=1, apartment_id=1,
+        lease_id=1, lease_payer_id=11, payer_responsibility="tenant",
+        share_pct=Decimal("100.0000"), currency="KWD", amount_due=Decimal("10.125"),
+        collection_mode="common_charges",
+    )
+    res = build_monthly_actual_statement(
+        building, apts, leases, [bill], year=2026, month=5, expense_allocations=[kwd_alloc]
+    )
+    assert res.statement.currency == "KWD"
+    assert res.total_amount == Decimal("10.125")
+    assert res.by_apartment()[1].total_tenant_charge == Decimal("10.125")
+    assess_res = build_period_assessments(res, [], [], statement_id=99)
+    assert assess_res.total_amount_due == Decimal("10.125")
+    assert assess_res.assessments[0].amount_due == Decimal("10.125")

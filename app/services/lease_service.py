@@ -11,19 +11,21 @@ Zero SQLAlchemy, zero FastAPI, and zero Starlette imports.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
-from datetime import date, datetime
+from contextlib import AbstractContextManager
+from dataclasses import replace
+from datetime import date, datetime, timedelta
 from decimal import Decimal
-from typing import Any
+from typing import Any, Protocol
 
-from app.domain.building import ApartmentRecord, BuildingRecord, LeasePayerRecord, LeaseRecord
+from app.domain.building import ApartmentRecord, BuildingRecord, LeaseRecord
 from app.domain.iam import IamAuditLogRecord
-from app.engines._common import EngineValidationError, quantize_money, to_decimal
+from app.domain.rent import LeaseChangePreview, LeaseRentTermRecord, RentSettlementRecord
 from app.iam._auth_helpers import utcnow
 from app.iam.interfaces import ActorContext, SiloAccessDeniedError
 from app.iam.policy_engine import AccessMode, DataSilo, PolicyTarget, SiloPolicyEngine
 from app.repositories.iam_interfaces import IAMRepositoryPort
 from app.repositories.interfaces import BuildingRepositoryPort
+from app.repositories.rent_interfaces import RentRepositoryPort
 from app.services._property_auth import (
     authorize_silo,
     ensure_utc,
@@ -32,13 +34,6 @@ from app.services._property_auth import (
 )
 from app.services._property_helpers import UNSET
 
-_ZERO_MONEY = Decimal("0.00")
-_MAX_PCT = Decimal("100.00")
-_VALID_PAYER_ROLES: frozenset[str] = frozenset({"primary_tenant", "roommate", "guarantor", "third_party"})
-_VALID_CHARGE_CATEGORIES: frozenset[str] = frozenset({"all", "rent", "common_charges", "heating", "utilities"})
-_VALID_SPLIT_TYPES: frozenset[str] = frozenset({"percentage", "fixed_amount"})
-
-
 from app.services._lease_helpers import (
     LeaseConflictError,
     LeaseError,
@@ -46,7 +41,19 @@ from app.services._lease_helpers import (
     LeaseValidationError,
     LeaseView,
     _LeaseServiceHelpersMixin,
+    ensure_distinct_payer_window,
 )
+
+_DAY = timedelta(days=1)
+
+
+class _LeaseLedger(RentRepositoryPort, Protocol):
+    def lease_creation_transaction(self, organization_id: int, apartment_id: int) -> AbstractContextManager[bool]: ...
+
+    def generation_transaction(self, organization_id: int, lease_uuid: str) -> AbstractContextManager[bool]: ...
+
+    def revise_rent_term(self, record: LeaseRentTermRecord) -> None: ...
+
 
 class LeaseService(_LeaseServiceHelpersMixin):
     """Hexagonal CRUD & lifecycle service for leases and lease payers."""
@@ -56,11 +63,13 @@ class LeaseService(_LeaseServiceHelpersMixin):
         *,
         building_repo: BuildingRepositoryPort,
         iam_repo: IAMRepositoryPort,
+        rent_repo: _LeaseLedger,
         policy_engine: SiloPolicyEngine | None = None,
         now_fn: Callable[[], datetime] | None = None,
     ) -> None:
         self._building_repo = building_repo
         self._iam_repo = iam_repo
+        self._rent = rent_repo
         self._policy_engine = policy_engine or SiloPolicyEngine(iam_repo=iam_repo, building_repo=building_repo)
         self._now_fn: Callable[[], datetime] = now_fn if now_fn is not None else utcnow
 
@@ -191,6 +200,13 @@ class LeaseService(_LeaseServiceHelpersMixin):
         currency: str = "EUR",
         notes: str | None = None,
         payers: Sequence[Mapping[str, Any]] = (),
+        coverage_from: date | None = UNSET,
+        require_history_decision: bool = False,
+        contract_category: str = "residential",
+        billing_cycle: Mapping[str, Any] | str | None = None,
+        due_day: int | None = None,
+        proration_strategy: str | None = None,
+        clause_code: str | None = None,
         ip_address: str | None = None,
     ) -> LeaseView:
         org, user, role = resolve_org_and_user(actor=actor, iam_repo=self._iam_repo)
@@ -218,225 +234,209 @@ class LeaseService(_LeaseServiceHelpersMixin):
             ip_address=ip_address,
         )
 
-        if end_date is not None and end_date < start_date:
+        if require_history_decision:
+            today = self._today(bld)
+            if start_date < today and coverage_from is UNSET:
+                raise LeaseValidationError(
+                    "Choose when rent generation begins or defer historical coverage.",
+                    error_key="leases.history_required",
+                )
+            if coverage_from not in (UNSET, None) and coverage_from < today:
+                raise LeaseValidationError(
+                    "Past coverage requires historical review.",
+                    error_key="leases.history_required",
+                )
+
+        if start_date == date.max or end_date == date.max or (end_date is not None and end_date < start_date):
             raise LeaseValidationError("end_date must be on or after start_date.")
-        rent_dec = quantize_money(self._to_dec(monthly_rent, field_name="monthly_rent"), decimals=2)
-        dep_dec = quantize_money(self._to_dec(deposit_amount, field_name="deposit_amount"), decimals=2)
-        if rent_dec < 0 or dep_dec < 0:
-            raise LeaseValidationError("monthly_rent and deposit_amount must be non-negative.")
-        cur_clean = currency.strip().upper()
-        if len(cur_clean) < 3:
-            raise LeaseValidationError("Invalid currency code.")
-
-        validated_payers: list[tuple[str, str | None, str | None, str, str, str, Decimal, int]] = []
-        for item in payers:
-            p_name, p_val, p_grace = self._validate_payer_fields(
-                full_name=str(item.get("full_name", "")),
-                payer_role=str(item.get("payer_role", "primary_tenant")),
-                charge_category=str(item.get("charge_category", "all")),
-                split_type=str(item.get("split_type", "percentage")),
-                split_value=item.get("split_value", Decimal("100")),
-                grace_days=int(item.get("grace_days", 0)),
-            )
-            validated_payers.append(
-                (
-                    p_name,
-                    self._clean_opt(item.get("email")),
-                    self._clean_opt(item.get("phone")),
-                    str(item.get("payer_role", "primary_tenant")),
-                    str(item.get("charge_category", "all")),
-                    str(item.get("split_type", "percentage")),
-                    p_val,
-                    p_grace,
-                )
-            )
-
-        self._check_active_overlap(
-            org_id=org.id, apartment_id=apt.id, start_date=start_date, end_date=end_date
+        cur = currency.strip().upper()
+        lease = LeaseRecord(
+            organization_id=org.id, apartment_id=apt.id, tenant_name="—",
+            start_date=start_date, end_date=end_date, currency=cur, notes=self._clean_opt(notes),
+            monthly_rent=self._money(monthly_rent, cur), deposit_amount=self._money(deposit_amount, cur),
         )
-
-        primary = next((p for p in validated_payers if p[3] == "primary_tenant"), None)
-        tenant_name = primary[0] if primary else (validated_payers[0][0] if validated_payers else "—")
-
-        created_lease = self._building_repo.create_lease(
-            LeaseRecord(
-                organization_id=org.id,
-                apartment_id=apt.id,
-                tenant_name=tenant_name,
-                start_date=start_date,
-                end_date=end_date,
-                monthly_rent=rent_dec,
-                currency=cur_clean,
-                deposit_amount=dep_dec,
-                is_active=True,
-                notes=self._clean_opt(notes),
-            )
+        term = self._term(
+            bld, lease, start_date, amount=lease.monthly_rent, currency=cur, coverage_from=coverage_from,
+            billing_cycle=billing_cycle, due_day=due_day, proration_strategy=proration_strategy,
+            clause_code=clause_code, contract_category=contract_category,
         )
-        assert created_lease.id is not None
-        for p_name, p_email, p_phone, p_role, p_cat, p_stype, p_sval, p_grace in validated_payers:
-            self._building_repo.create_lease_payer(
-                LeasePayerRecord(
-                    organization_id=org.id,
-                    lease_id=created_lease.id,
-                    payer_name=p_name,
-                    payer_role=p_role,
-                    charge_category=p_cat,
-                    split_type=p_stype,
-                    split_value=p_sval,
-                    grace_days=p_grace,
-                    preferred_currency=cur_clean,
-                    is_active=True,
-                )
-            )
+        records = [self._payer_record(
+            lease, item.get("valid_from") or start_date, full_name=item.get("full_name", ""),
+            payer_role=item.get("payer_role", "primary_tenant"), charge_category=item.get("charge_category", "all"),
+            split_type=item.get("split_type", "percentage"), split_value=item.get("split_value", 100),
+            grace_days=item.get("grace_days", 0), valid_to=item.get("valid_to"),
+        ) for item in payers]
+        for index, payer in enumerate(records):
+            ensure_distinct_payer_window(payer, records[:index])
+        if records:
+            primary = next((p for p in records if p.payer_role == "primary_tenant"), records[0])
+            lease = replace(lease, tenant_name=primary.payer_name)
 
-        self._audit(
-            org_id=org.id,
-            user_id=user.id,
-            action="lease.create",
-            entity_type="lease",
-            entity_uuid=created_lease.public_uuid,
-            ip=ip_address,
-            new_val={
-                "apartment_uuid": apt.public_uuid,
-                "start_date": start_date.isoformat(),
-                "end_date": end_date.isoformat() if end_date else None,
-                "monthly_rent": str(rent_dec),
-                "currency": cur_clean,
-            },
-        )
-        return self._build_lease_view(created_lease, apartment=apt, building=bld, org_id=org.id)
+        with self._rent.lease_creation_transaction(org.id, apt.id) as found:
+            if not found:
+                raise SiloAccessDeniedError("Target not found.")
+            self._check_active_overlap(org_id=org.id, apartment_id=apt.id, start_date=start_date, end_date=end_date)
+            saved = self._building_repo.create_lease(lease)
+            self._rent.create_rent_term(replace(term, lease_id=saved.id))
+            for payer in records:
+                self._building_repo.create_lease_payer(replace(payer, lease_id=saved.id))
+            self._audit(
+                org_id=org.id, user_id=user.id, action="lease.create", entity_type="lease",
+                entity_uuid=saved.public_uuid, ip=ip_address,
+                new_val={"apartment_uuid": apt.public_uuid, "start_date": start_date.isoformat(),
+                         "end_date": end_date.isoformat() if end_date else None, "monthly_rent": str(saved.monthly_rent),
+                         "currency": cur, "term_uuid": term.public_uuid,
+                         "coverage_from": term.coverage_from.isoformat() if term.coverage_from else None},
+            )
+            return self._build_lease_view(saved, apartment=apt, building=bld, org_id=org.id)
 
     def update_lease(
-        self,
-        actor: ActorContext,
-        lease_uuid: str,
-        *,
-        start_date: Any = UNSET,
-        end_date: Any = UNSET,
-        monthly_rent: Any = UNSET,
-        deposit_amount: Any = UNSET,
-        currency: Any = UNSET,
-        notes: Any = UNSET,
-        ip_address: str | None = None,
-    ) -> LeaseView:
-        org_id, user_id, bld, apt, existing = self._require_lease_target(
-            actor, lease_uuid, mode=AccessMode.WRITE, ip_address=ip_address
+        self, actor: ActorContext, lease_uuid: str, *, start_date=UNSET, end_date=UNSET,
+        monthly_rent=UNSET, deposit_amount=UNSET, currency=UNSET, notes=UNSET,
+        effective_from: date | None = None, billing_cycle=None, due_day=None,
+        proration_strategy=None, clause_code=UNSET, dry_run=False, confirmed_preview=None, ip_address=None,
+    ) -> LeaseView | LeaseChangePreview:
+        return self._change(
+            actor, lease_uuid, "update", end_date, effective_from, notes, dry_run, confirmed_preview, ip_address,
+            start_date=start_date, deposit_amount=deposit_amount, monthly_rent=monthly_rent, currency=currency,
+            billing_cycle=billing_cycle, due_day=due_day, proration_strategy=proration_strategy, clause_code=clause_code,
         )
-        assert existing.id is not None and apt.id is not None
-
-        new_start = existing.start_date if start_date is UNSET or start_date is None else start_date
-        new_end = existing.end_date if end_date is UNSET else end_date
-        if new_end is not None and new_end < new_start:
-            raise LeaseValidationError("end_date must be on or after start_date.")
-
-        new_rent = (
-            existing.monthly_rent
-            if monthly_rent is UNSET or monthly_rent is None
-            else quantize_money(self._to_dec(monthly_rent, field_name="monthly_rent"), decimals=2)
-        )
-        new_dep = (
-            existing.deposit_amount
-            if deposit_amount is UNSET or deposit_amount is None
-            else quantize_money(self._to_dec(deposit_amount, field_name="deposit_amount"), decimals=2)
-        )
-        if new_rent < 0 or new_dep < 0:
-            raise LeaseValidationError("monthly_rent and deposit_amount must be non-negative.")
-
-        new_cur = existing.currency if currency is UNSET or currency is None else str(currency).strip().upper()
-        if len(new_cur) < 3:
-            raise LeaseValidationError("Invalid currency code.")
-
-        if existing.is_active and (new_start != existing.start_date or new_end != existing.end_date):
-            self._check_active_overlap(
-                org_id=org_id,
-                apartment_id=apt.id,
-                start_date=new_start,
-                end_date=new_end,
-                exclude_lease_id=existing.id,
-            )
-
-        updated = self._building_repo.update_lease(
-            replace(
-                existing,
-                start_date=new_start,
-                end_date=new_end,
-                monthly_rent=new_rent,
-                deposit_amount=new_dep,
-                currency=new_cur,
-                notes=existing.notes if notes is UNSET else self._clean_opt(notes),
-            ),
-            organization_id=org_id,
-        )
-        if updated is None:
-            raise SiloAccessDeniedError("Target not found.")
-
-        self._audit(
-            org_id=org_id,
-            user_id=user_id,
-            action="lease.update",
-            entity_type="lease",
-            entity_uuid=updated.public_uuid,
-            ip=ip_address,
-            old_val={"monthly_rent": str(existing.monthly_rent), "end_date": str(existing.end_date)},
-            new_val={"monthly_rent": str(updated.monthly_rent), "end_date": str(updated.end_date)},
-        )
-        return self._build_lease_view(updated, apartment=apt, building=bld, org_id=org_id)
 
     def renew_lease(
-        self,
-        actor: ActorContext,
-        lease_uuid: str,
-        *,
-        new_end_date: date,
-        new_monthly_rent: Decimal | int | str | float | None = None,
-        notes: str | None = None,
-        ip_address: str | None = None,
-    ) -> LeaseView:
-        org_id, user_id, bld, apt, existing = self._require_lease_target(
-            actor, lease_uuid, mode=AccessMode.WRITE, ip_address=ip_address
+        self, actor: ActorContext, lease_uuid: str, *, new_end_date: date, new_monthly_rent=None,
+        effective_from: date | None = None, billing_cycle=None, due_day=None, proration_strategy=None,
+        clause_code=UNSET, notes=None, dry_run=False, confirmed_preview=None, ip_address=None,
+    ) -> LeaseView | LeaseChangePreview:
+        return self._change(
+            actor, lease_uuid, "renew", new_end_date, effective_from, notes if notes is not None else UNSET,
+            dry_run, confirmed_preview, ip_address, monthly_rent=new_monthly_rent,
+            billing_cycle=billing_cycle, due_day=due_day, proration_strategy=proration_strategy, clause_code=clause_code,
         )
-        assert existing.id is not None and apt.id is not None
-        if not existing.is_active:
-            raise LeaseConflictError("Cannot renew a terminated lease.")
-        if new_end_date < existing.start_date:
-            raise LeaseValidationError("new_end_date must be on or after start_date.")
-        if existing.end_date is not None and new_end_date <= existing.end_date:
-            raise LeaseValidationError("new_end_date must be after the current end_date.")
 
-        rent_dec = existing.monthly_rent
-        if new_monthly_rent is not None:
-            rent_dec = quantize_money(self._to_dec(new_monthly_rent, field_name="new_monthly_rent"), decimals=2)
-            if rent_dec < 0:
-                raise LeaseValidationError("new_monthly_rent must be non-negative.")
-
-        self._check_active_overlap(
-            org_id=org_id,
-            apartment_id=apt.id,
-            start_date=existing.start_date,
-            end_date=new_end_date,
-            exclude_lease_id=existing.id,
+    def terminate_lease(
+        self, actor: ActorContext, lease_uuid: str, *, termination_date: date, notes=None,
+        dry_run=False, confirmed_preview=None, ip_address=None,
+    ) -> LeaseView | LeaseChangePreview:
+        return self._change(
+            actor, lease_uuid, "terminate", termination_date, None, notes if notes is not None else UNSET,
+            dry_run, confirmed_preview, ip_address,
         )
-        updated = self._building_repo.update_lease(
-            replace(
-                existing,
-                end_date=new_end_date,
-                monthly_rent=rent_dec,
-                notes=existing.notes if notes is None else self._clean_opt(notes),
-            ),
-            organization_id=org_id,
-        )
-        if updated is None:
-            raise SiloAccessDeniedError("Target not found.")
 
-        self._audit(
-            org_id=org_id,
-            user_id=user_id,
-            action="lease.renew",
-            entity_type="lease",
-            entity_uuid=updated.public_uuid,
-            ip=ip_address,
-            old_val={"end_date": str(existing.end_date), "monthly_rent": str(existing.monthly_rent)},
-            new_val={"end_date": new_end_date.isoformat(), "monthly_rent": str(rent_dec)},
-        )
-        return self._build_lease_view(updated, apartment=apt, building=bld, org_id=org_id)
+    def _change(
+        self, actor, lease_uuid, action, end_date, effective_from, notes, dry_run, confirmed_preview, ip_address,
+        *, start_date=UNSET, deposit_amount=UNSET, monthly_rent=UNSET, currency=UNSET, **options,
+    ):
+        with self._write_target(actor, lease_uuid, ip_address, dry_run=dry_run) as (org, user, bld, apt, lease):
+            end = lease.end_date if end_date is UNSET else end_date
+            terminating = action == "terminate"
+            if start_date not in (UNSET, None, lease.start_date):
+                raise LeaseConflictError("The start date anchors the rent history.")
+            if (action != "update" and end is None) or (end is not None and (end < lease.start_date or end == date.max)):
+                raise LeaseValidationError("Invalid contract end date.")
+            if action == "renew" and lease.end_date and end <= lease.end_date:
+                raise LeaseValidationError("Renewal must extend the contract.")
+            if terminating and lease.end_date and end > lease.end_date:
+                raise LeaseValidationError("Termination cannot extend the contract.")
+            if end != lease.end_date and not terminating:
+                self._check_active_overlap(org_id=org, apartment_id=apt.id, start_date=lease.start_date,
+                                           end_date=end, exclude_lease_id=lease.id)
+            today = self._today(bld)
+            day = max(lease.start_date, min(today, end or date.max))
+            if terminating:
+                effective = end
+            elif effective_from is not None:
+                effective = effective_from
+            elif action == "renew" and lease.end_date:
+                effective = lease.end_date + _DAY
+            else:
+                effective = day
+            if not lease.start_date <= effective <= (end or date.max):
+                raise LeaseValidationError("Effective date is outside the contract.")
 
+            proposed = replace(lease, end_date=end, is_active=not terminating,
+                               notes=lease.notes if notes is UNSET else self._clean_opt(notes))
+            terms = self._rent.list_rent_terms(org, lease_id=lease.id)
+            current = next((t for t in terms if t.valid_from <= effective < (t.valid_to or date.max)), None)
+            if current is None:
+                raise LeaseConflictError("Missing historical rent term.")
+            revision = addition = None
+            if terminating:
+                revision = self._close_term(current, end + _DAY)
+            elif any(v is not UNSET and v is not None for v in (monthly_rent, currency, *options.values())) or (
+                options.get("clause_code", UNSET) is None
+            ):
+                cur = current.currency if currency in (UNSET, None) else currency.strip().upper()
+                amount = current.monthly_amount if monthly_rent in (UNSET, None) else monthly_rent
+                candidate = self._term(
+                    bld, proposed, effective, previous=current, currency=cur, amount=self._money(amount, cur), **options,
+                )
+                if any(getattr(candidate, k) != getattr(current, k) for k in (
+                    "monthly_amount", "currency", "billing_cycle", "due_day", "proration_strategy", "clause_code",
+                )):
+                    candidate = replace(candidate, valid_to=current.valid_to,
+                                        coverage_to=current.coverage_to if candidate.coverage_from else None,
+                                        source=action)
+                    if effective == current.valid_from:
+                        revision = replace(candidate, id=current.id, public_uuid=current.public_uuid)
+                    else:
+                        revision, addition = self._close_term(current, effective), candidate
+            if revision:
+                terms[terms.index(current)] = revision
+            if addition:
+                terms.append(addition)
+            projection = next((t for t in terms if t.valid_from <= day < (t.valid_to or date.max)), None)
+            if projection is None:
+                raise LeaseConflictError("Missing current rent term.")
+            proposed = replace(proposed, monthly_rent=projection.monthly_amount, currency=projection.currency)
+            if deposit_amount not in (UNSET, None):
+                proposed = replace(proposed, deposit_amount=self._money(deposit_amount, projection.currency))
+
+            affected = effective if revision and not terminating else date.max
+            if end != lease.end_date:
+                affected = min(affected, min(lease.end_date or date.max, end or date.max) + _DAY)
+            charges = []
+            if affected < date.max:
+                charges = [c for c in self._rent.list_rent_charges(org, lease_id=lease.id)
+                           if c.period_end > affected]
+            differences = list(self._differences(proposed, terms, charges)) if charges else []
+            agreed = addition or revision or current
+            preview = LeaseChangePreview(
+                lease.public_uuid, action, effective, end, tuple(c.public_uuid for c in charges),
+                agreed.monthly_amount, agreed.currency, agreed.due_day, agreed.proration_strategy,
+                agreed.clause_code, tuple(d for _, d in differences),
+            )
+            if dry_run:
+                return preview
+            if (charges or confirmed_preview is not None) and preview != confirmed_preview:
+                raise LeaseConflictError("Review and confirm the current rent correction preview.")
+
+            if revision:
+                self._rent.revise_rent_term(revision)
+            if addition:
+                self._rent.create_rent_term(addition)
+            for target, diff in differences:
+                self._rent.create_settlement(RentSettlementRecord(
+                    organization_id=org, rent_charge_payer_id=target, settlement_type="correction",
+                    amount=diff.amount, target_uuid=diff.charge_uuid, source="lease_change", reason=f"lease.{action}",
+                    actor_user_id=user, effective_at=self._now(),
+                    snapshot={"previous": str(diff.previous), "proposed": str(diff.proposed),
+                              "currency": diff.currency, "effective_from": effective.isoformat()},
+                ))
+            saved = self._building_repo.update_lease(proposed, organization_id=org)
+            if saved is None:
+                raise SiloAccessDeniedError("Target not found.")
+            audit = {"monthly_rent": str(saved.monthly_rent), "end_date": str(end),
+                     "effective_from": effective.isoformat(), "corrections": len(differences),
+                     "term_uuid": agreed.public_uuid, "agreed_rent": str(agreed.monthly_amount),
+                     "currency": agreed.currency}
+            if terminating:
+                for payer in self._building_repo.list_lease_payers(lease.id, organization_id=org, active_only=False):
+                    if payer.is_active or (payer.valid_to and payer.valid_to > end + _DAY):
+                        self._close_payer(payer, min(payer.valid_to or date.max, end + _DAY))
+                audit.update(is_active=False, auto_revoked_magic_links_count=self._revoke_links(saved, user, ip_address))
+            self._audit(
+                org_id=org, user_id=user, action=f"lease.{action}", entity_type="lease", entity_uuid=saved.public_uuid,
+                ip=ip_address, old_val={"monthly_rent": str(lease.monthly_rent), "end_date": str(lease.end_date)},
+                new_val=audit,
+            )
+            return self._build_lease_view(saved, apartment=apt, building=bld, org_id=org)

@@ -381,14 +381,17 @@ def test_tenant_portal_shell_html_zero_admin_chrome_and_js_contracts(client: Tes
         "trust-banner--unverified",
         "is_first_payment",
         "last_payment_amount",
-        "bindCopyHelper",
-        "copy-helper-btn",
         "receipt_pdf_url",
         "notice_pdf_url",
         "pwa-install-card",
         "disclosure",
     ):
         assert token in renderers_js, f"Missing {token!r} in _tenant_portal_renderers.js"
+
+    payment_dialog = client.get("/static/js/portals/_tenant_payment_dialog.js")
+    assert payment_dialog.status_code == 200
+    for token in ("bindCopyHelper", "copy-helper-btn"):
+        assert token in payment_dialog.text
 
     locales_dir = Path(__file__).resolve().parent.parent / "app" / "frontend" / "locales"
     el_data = json.loads((locales_dir / "el.json").read_text(encoding="utf-8"))

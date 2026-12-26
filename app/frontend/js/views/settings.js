@@ -77,8 +77,8 @@ export async function mount({ root, store }) {
       return createEl("button", {
         type: "button",
         role: "tab",
+        className: "page-tab",
         "aria-selected": isSelected ? "true" : "false",
-        "aria-pressed": isSelected ? "true" : "false",
         "data-guide-id": tab.guideId,
         text: t(tab.labelKey),
         onClick: () => {
@@ -90,7 +90,9 @@ export async function mount({ root, store }) {
     });
 
     const nodes = [
-      createEl("header", { className: "row-between" }, [createEl("h1", { text: t("settings.title") })]),
+      createEl("header", { className: "page-header" }, [
+        createEl("div", { className: "page-header-main" }, [createEl("h1", { text: t("settings.title") })]),
+      ]),
     ];
     if (isReadOnly) {
       nodes.push(
@@ -103,7 +105,7 @@ export async function mount({ root, store }) {
       );
     }
     nodes.push(
-      createEl("div", { className: "density-toggle", role: "tablist", "data-guide-id": "settings-tabs" }, tabButtons),
+      createEl("div", { className: "page-tabs", role: "tablist", "data-guide-id": "settings-tabs" }, tabButtons),
       tabHost,
     );
 

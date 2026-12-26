@@ -167,6 +167,19 @@ a.btn {
   color: var(--color-primary-text);
 }
 
+form button[type="submit"]:not(:disabled),
+dialog form button[type="submit"]:not(:disabled) {
+  box-shadow: 0 0 0 0.125rem var(--bg-surface), 0 0 0 0.25rem var(--color-primary);
+}
+
+form button[type="submit"]:not(:disabled)::after,
+dialog form button[type="submit"]:not(:disabled)::after {
+  content: "↵";
+  font-size: var(--text-sm);
+  opacity: 0.85;
+  margin-inline-start: 0.125rem;
+}
+
 .btn-secondary {
   background-color: var(--bg-surface-subtle);
   border-color: var(--border-strong);
@@ -268,7 +281,8 @@ textarea:disabled {
   color: var(--color-danger);
 }
 
-/* Currency Input Suffix */
+/* Numeric Stepper Arrows (shown on focus) & Currency Input Suffix */
+.numeric-input-wrap,
 .currency-input-wrap {
   position: relative;
   display: flex;
@@ -276,9 +290,18 @@ textarea:disabled {
   inline-size: 100%;
 }
 
+.numeric-input-wrap:focus-within input {
+  padding-inline-end: 2rem;
+}
+
+.numeric-input-wrap.has-currency input,
 .currency-input-wrap input {
   padding-inline-end: 2.25rem;
   inline-size: 100%;
+}
+
+.numeric-input-wrap.has-currency:focus-within input {
+  padding-inline-end: 3.25rem;
 }
 
 .currency-input-suffix {
@@ -288,6 +311,96 @@ textarea:disabled {
   font-weight: 700;
   pointer-events: none;
   user-select: none;
+  transition: inset-inline-end var(--transition-fast);
+}
+
+.numeric-input-wrap.has-currency:focus-within .currency-input-suffix {
+  inset-inline-end: 1.85rem;
+}
+
+.numeric-step-btns {
+  position: absolute;
+  inset-inline-end: 0.25rem;
+  inset-block: 0.25rem;
+  display: flex;
+  flex-direction: column;
+  width: 1.375rem;
+  border-inline-start: var(--border-width) solid var(--border-subtle);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--transition-fast);
+}
+
+.numeric-input-wrap:focus-within .numeric-step-btns {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.numeric-step-btn {
+  flex: 1 1 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 0.5625rem;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.numeric-step-btn:hover {
+  background-color: var(--bg-surface-subtle);
+  color: var(--text-primary);
+}
+
+/* Locale-Aware Date Input Overlay */
+.locale-date-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  inline-size: 100%;
+}
+
+.locale-date-wrap input.locale-date-display {
+  inline-size: 100%;
+  padding-inline-end: 2.5rem;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.locale-date-native {
+  position: absolute;
+  inset: 0;
+  inline-size: 100%;
+  block-size: 100%;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.locale-date-picker-btn {
+  position: absolute;
+  inset-inline-end: 0.375rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: 2rem;
+  min-block-size: 2rem;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 1rem;
+  cursor: pointer;
+}
+
+.locale-date-picker-btn:hover:not(:disabled) {
+  background-color: var(--bg-surface-subtle);
+  color: var(--text-primary);
 }
 
 /* --------------------------------------------------------------------------
@@ -578,6 +691,13 @@ details.disclosure[open] summary {
   align-items: center;
   justify-content: flex-end;
   gap: var(--touch-gap-min);
+}
+
+.stack-2xs {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  align-items: flex-start;
 }
 
 .stack-sm {

@@ -8,12 +8,22 @@ from __future__ import annotations
 from calendar import monthrange
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
-from typing import Literal
+from pathlib import Path
+from struct import error as StructError
+from typing import Any, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from app.countries.rental_policy import validate_time_zone_key
 from app.domain.building import AllocationProfileRecord, ApartmentRecord, BuildingRecord
-from app.domain.ledger import ExpenseBillRecord
+from app.domain.ledger import (
+    BENEFICIARY_TYPES,
+    COLLECTION_MODES,
+    EXPENSE_BILL_SILOS,
+    EXPENSE_BILL_STATUSES,
+    ExpenseBillRecord,
+)
 from app.engines._common import EngineValidationError, to_decimal
 from app.engines.allocation_engine import (
     ApartmentAllocationLine,
@@ -24,23 +34,6 @@ from app.engines.allocation_engine import (
 
 VALID_PAYER_RESPONSIBILITIES: frozenset[str] = frozenset({"tenant", "owner", "shared"})
 
-_GENERAL_PRIMARY_CATEGORIES: frozenset[str] = frozenset({"general", "γενικό", "γενικο"})
-_HEATING_CATEGORIES: frozenset[str] = frozenset(
-    {
-        "heating",
-        "oil",
-        "πετρέλαιο",
-        "πετρελαίου",
-        "πετρελαιου",
-        "θέρμανση",
-        "θερμανση",
-        "θέρμανσης",
-        "θερμανσης",
-    }
-)
-_ELEVATOR_CATEGORIES: frozenset[str] = frozenset(
-    {"elevator", "ανελκυστήρας", "ανελκυστηρας", "ασανσέρ", "ασανσερ"}
-)
 _ZERO_MONEY = Decimal("0.00")
 
 
@@ -55,7 +48,7 @@ class ExpenseBillValidationResult:
     is_future_period: bool
     is_future: bool
     is_reminder_active: bool
-    classification: Literal["monthly_sheet", "specific_bill", "untracked"]
+    classification: Literal["common_charges", "standalone"]
 
 
 def validate_period_bounds(year: int, month: int, *, label: str = "billing") -> tuple[date, date]:
@@ -89,6 +82,64 @@ def clamped_date(year: int, month: int, day: int) -> date:
     return date(year, month, min(day, monthrange(year, month)[1]))
 
 
+def resolve_property_time_zone(
+    rental_settings: Mapping[str, object], *, tzif_root: Path | None = None,
+) -> ZoneInfo:
+    """Load the effective property zone from local IANA data or a trusted TZif directory."""
+    if "time_zone" not in rental_settings:
+        raise EngineValidationError("The effective rental policy must define time_zone")
+    try:
+        key = validate_time_zone_key(rental_settings["time_zone"])
+    except ValueError as exc:
+        raise EngineValidationError(str(exc)) from exc
+
+    if tzif_root is None:
+        try:
+            return ZoneInfo(key)
+        except ZoneInfoNotFoundError as exc:
+            raise EngineValidationError(
+                f"IANA time zone {key!r} is unavailable. Install local IANA data or set PYTHONTZPATH "
+                "to an absolute directory containing compiled TZif files."
+            ) from exc
+        except (OSError, ValueError, EOFError, StructError) as exc:
+            raise EngineValidationError(f"Unable to read local data for IANA time zone {key!r}: {exc}") from exc
+
+    if not tzif_root.is_absolute():
+        raise EngineValidationError("The local TZif directory must be an absolute path")
+    try:
+        root = tzif_root.resolve(strict=True)
+        zone_file = root.joinpath(*key.split("/")).resolve(strict=True)
+        if not zone_file.is_relative_to(root) or not zone_file.is_file():
+            raise ValueError("the resolved path must be a file inside the TZif directory")
+        with zone_file.open("rb") as source:
+            return ZoneInfo.from_file(source, key=key)
+    except (OSError, ValueError, RuntimeError, EOFError, StructError) as exc:
+        raise EngineValidationError(f"Unable to load IANA time zone {key!r} from {tzif_root}: {exc}") from exc
+
+
+def property_local_date(timestamp: datetime, zone: ZoneInfo) -> date:
+    """Convert an aware UTC timestamp to the property's civil date."""
+    if not isinstance(timestamp, datetime) or timestamp.utcoffset() != timedelta(0):
+        raise EngineValidationError("timestamp must be an aware UTC datetime")
+    return timestamp.astimezone(zone).date()
+
+
+def adjust_business_date(day: date, calendar: Mapping[str, Any]) -> date:
+    """Apply the validated calendar rule using ISO weekdays and local holiday dates."""
+    adjustment = calendar["adjustment"]
+    if adjustment == "none":
+        return day
+    step = timedelta(days=1 if adjustment == "following" else -1)
+    weekdays = calendar["working_weekdays"]
+    holidays = frozenset(calendar["holidays"])
+    try:
+        while day.isoweekday() not in weekdays or day in holidays:
+            day += step
+    except OverflowError as exc:
+        raise EngineValidationError("No business date within the supported date range") from exc
+    return day
+
+
 def validate_expense_bill(
     bill: ExpenseBillRecord,
     reference_date: date | None = None,
@@ -100,7 +151,8 @@ def validate_expense_bill(
     - ``due_date`` (when present) must not precede ``bill_date`` (when present).
     - ``reminder_start_date`` (when present) must be ``<= period_end``, ``<= due_date`` (if set),
       and ``>= bill_date`` (if set).
-    - Monthly-sheet bills (``include_in_monthly_sheet=True``) cannot enable ``track_settlement=True``.
+    - Ownership-silo bills must use ``collection_mode='standalone'``; ``common_charges`` bills
+      must target ``beneficiary_type='building'``.
     """
     ref = date.today() if reference_date is None else reference_date
     if isinstance(ref, datetime) or not isinstance(ref, date):
@@ -116,9 +168,29 @@ def validate_expense_bill(
             f"Unsupported payer_responsibility {bill.payer_responsibility!r}; "
             f"expected one of {sorted(VALID_PAYER_RESPONSIBILITIES)}"
         )
-    if bill.include_in_monthly_sheet and bill.track_settlement:
+    if bill.collection_mode not in COLLECTION_MODES:
         raise EngineValidationError(
-            "Monthly-sheet expense bills cannot use per-bill settlement tracking (track_settlement=True)"
+            f"Unsupported collection_mode {bill.collection_mode!r}; expected one of {sorted(COLLECTION_MODES)}"
+        )
+    if bill.status not in EXPENSE_BILL_STATUSES:
+        raise EngineValidationError(
+            f"Unsupported status {bill.status!r}; expected one of {sorted(EXPENSE_BILL_STATUSES)}"
+        )
+    if bill.silo not in EXPENSE_BILL_SILOS:
+        raise EngineValidationError(
+            f"Unsupported silo {bill.silo!r}; expected one of {sorted(EXPENSE_BILL_SILOS)}"
+        )
+    if bill.beneficiary_type not in BENEFICIARY_TYPES:
+        raise EngineValidationError(
+            f"Unsupported beneficiary_type {bill.beneficiary_type!r}; expected one of {sorted(BENEFICIARY_TYPES)}"
+        )
+    if bill.silo == "ownership" and bill.collection_mode != "standalone":
+        raise EngineValidationError(
+            "Ownership-silo expense bills must use collection_mode='standalone'"
+        )
+    if bill.collection_mode == "common_charges" and bill.beneficiary_type != "building":
+        raise EngineValidationError(
+            "common_charges expense bills must target beneficiary_type='building'"
         )
 
     if to_decimal(bill.amount_base, field_name="amount_base") < 0:
@@ -157,10 +229,8 @@ def validate_expense_bill(
 
     is_future = is_future_period or (bill.bill_date is not None and bill.bill_date > ref)
     is_reminder_active = bill.reminder_start_date is not None and bill.reminder_start_date <= ref
-    classification: Literal["monthly_sheet", "specific_bill", "untracked"] = (
-        "monthly_sheet"
-        if bill.include_in_monthly_sheet
-        else ("specific_bill" if bill.track_settlement else "untracked")
+    classification: Literal["common_charges", "standalone"] = (
+        "common_charges" if bill.collection_mode == "common_charges" else "standalone"
     )
     return ExpenseBillValidationResult(
         bill=bill,
@@ -215,13 +285,13 @@ def classify_bill_group(
     bill: ExpenseBillRecord,
     profile: AllocationProfileRecord | None,
 ) -> tuple[int, Literal["general", "heating"], str]:
-    cat = (bill.category or "general").strip().lower()
+    del bill
     prof_code = profile.code.strip().lower() if profile is not None and profile.code else ""
-    if cat in _HEATING_CATEGORIES or prof_code in ("heating", "oil"):
+    if prof_code in ("heating", "oil"):
         return 2, "heating", "heating"
-    if cat in _GENERAL_PRIMARY_CATEGORIES:
+    if prof_code == "general":
         return 0, "general", "general"
-    if cat in _ELEVATOR_CATEGORIES or prof_code == "elevator":
+    if prof_code == "elevator":
         return 1, "general", "elevator"
     return 1, "general", "general"
 
@@ -242,25 +312,18 @@ def resolve_bill_profile(
             )
         return resolved
 
-    cat = (bill.category or "general").strip().lower()
-    target_codes = (
-        ("heating", "oil")
-        if cat in _HEATING_CATEGORIES
-        else (("elevator",) if cat in _ELEVATOR_CATEGORIES else ("general",))
-    )
     for prof in ordered_profiles:
-        if prof.code.strip().lower() in target_codes:
+        if prof.is_default:
             return prof
-    if target_codes == ("general",):
-        for prof in ordered_profiles:
-            if prof.is_default:
-                return prof
+    for prof in ordered_profiles:
+        if prof.code.strip().lower() == "general":
+            return prof
 
     return AllocationProfileRecord(
         organization_id=bill.organization_id,
         building_id=bill.building_id,
-        name=target_codes[0],
-        code=target_codes[0],
+        name="general",
+        code="general",
         allocation_method=default_method,
         closed_unit_owner_pct=default_closed_pct,
     )

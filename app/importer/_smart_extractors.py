@@ -65,6 +65,37 @@ _PAYER_RESP_ALIASES: dict[str, str] = {
     "κοινο": "shared", "μεικτο": "shared", "shared": "shared", "both": "shared",
 }
 
+_COLLECTION_MODE_ALIASES: dict[str, str] = {
+    "κοινοχρηστα": "common_charges", "μηνιαια": "common_charges", "μηνιαια κοινοχρηστα": "common_charges",
+    "common_charges": "common_charges", "common charges": "common_charges", "monthly": "common_charges",
+    "αυτοτελης": "standalone", "αυτοτελες": "standalone", "ανεξαρτητη": "standalone",
+    "ειδικη": "standalone", "standalone": "standalone", "separate": "standalone", "direct": "standalone",
+}
+
+_ORIGIN_TYPE_ALIASES: dict[str, str] = {
+    "χειροκινητη": "manual", "manual": "manual",
+    "λογαριασμος": "bill", "bill": "bill",
+    "αγορα πετρελαιου": "oil_purchase", "oil_purchase": "oil_purchase",
+    "oil_move_in": "oil_move_in",
+    "εκκαθαριση προκαταβολης": "advance_settlement", "advance_settlement": "advance_settlement",
+    "διορθωση": "correction", "correction": "correction",
+    "επαναλαμβανομενη": "recurring", "recurring": "recurring",
+}
+
+_BENEFICIARY_TYPE_ALIASES: dict[str, str] = {
+    "κτηριο": "building", "κοινοχρηστο": "building", "building": "building",
+    "ιδιοκτητης": "unit_owner", "owner": "unit_owner", "unit_owner": "unit_owner",
+}
+
+_ALLOCATION_METHOD_ALIASES: dict[str, str] = {
+    "submeter": "submeter", "υπομετρητης": "submeter", "μετρητης": "submeter",
+    "ωρες": "submeter", "ωρομετρηση": "submeter", "meter": "submeter",
+    "per_mill": "per_mill", "χιλιοστα": "per_mill", "mills": "per_mill",
+    "equal": "equal", "ισα": "equal", "ισομερης": "equal",
+    "sqm": "sqm", "τμ": "sqm", "τετραγωνικα": "sqm",
+    "fixed": "fixed", "σταθερο": "fixed",
+}
+
 _PAYMENT_TARGET_ALIASES: dict[str, str] = {
     "ενοικιο": "rent", "rent": "rent",
     "κοινοχρηστα": "common_charge_assessment", "utilities": "common_charge_assessment",
@@ -465,6 +496,12 @@ def extract_allocation_shares(
         b_addr = tracker.resolve(c, fallback_building, warnings)
         prof_name = c.text("profile_name") or sheet_name
         closed_pct = c.dec("closed_unit_owner_pct", _THIRTY)
+        raw_method = normalize_text(c.text("allocation_method") or "")
+        alloc_method = _ALLOCATION_METHOD_ALIASES.get(raw_method, c.text("allocation_method") or "per_mill")
+        raw_coll = normalize_text(c.text("default_collection_mode") or "")
+        default_coll = _COLLECTION_MODE_ALIASES.get(raw_coll, "common_charges") if raw_coll else "common_charges"
+        if raw_coll and raw_coll not in _COLLECTION_MODE_ALIASES:
+            c.warn("invalid_collection_mode", f"Άγνωστος τρόπος είσπραξης '{raw_coll}'.", field="default_collection_mode")
         result.append(
             AllocationShareRow(
                 building_address=b_addr,
@@ -472,10 +509,14 @@ def extract_allocation_shares(
                 apartment_name=apt_name,
                 share_value=share_val,
                 profile_code=c.text("profile_code") or "custom",
-                allocation_method=c.text("allocation_method") or "per_mill",
+                allocation_method=alloc_method,
                 closed_unit_owner_pct=_THIRTY if closed_pct is None else closed_pct,
                 is_default=bool(c.flag("is_default", False)),
                 profile_public_uuid=c.text("profile_public_uuid"),
+                default_collection_mode=default_coll,
+                submeter_uuid=c.text("submeter_uuid"),
+                submeter_label=c.text("submeter_label"),
+                initial_reading=c.dec("initial_reading"),
             )
         )
     return result
@@ -572,10 +613,52 @@ def extract_expense_bills(
             continue
 
         b_addr = tracker.resolve(c, fallback_building, warnings)
+        apt_name = c.text("apartment_name")
+        prof_name = c.text("allocation_profile_name")
+        apt_uuid = c.text("apartment_uuid")
+        prof_uuid = c.text("allocation_profile_uuid")
+        if (apt_name or apt_uuid) and (prof_name or prof_uuid):
+            c.warn(
+                "dual_distribution_target",
+                "Η δαπάνη δεν μπορεί να έχει ταυτόχρονα προφίλ κατανομής και συγκεκριμένο διαμέρισμα.",
+            )
+            continue
+
         cat_raw = normalize_text(c.text("category") or "")
         category = _CATEGORY_ALIASES.get(cat_raw, "general" if not cat_raw else cat_raw)
         resp_raw = normalize_text(c.text("payer_responsibility") or "")
         responsibility = _PAYER_RESP_ALIASES.get(resp_raw, "tenant")
+
+        coll_raw = normalize_text(c.text("collection_mode") or "")
+        collection_mode: str | None = None
+        if coll_raw:
+            if coll_raw not in _COLLECTION_MODE_ALIASES:
+                c.warn("invalid_collection_mode", f"Άγνωστος τρόπος είσπραξης '{coll_raw}'.", field="collection_mode")
+                continue
+            collection_mode = _COLLECTION_MODE_ALIASES[coll_raw]
+        elif c.has("include_in_monthly_sheet"):
+            inc_flag = c.flag("include_in_monthly_sheet")
+            if inc_flag is not None:
+                collection_mode = "common_charges" if inc_flag else "standalone"
+
+        origin_raw = normalize_text(c.text("origin_type") or "")
+        origin_type = _ORIGIN_TYPE_ALIASES.get(origin_raw, "manual") if origin_raw else "manual"
+        ben_raw = normalize_text(c.text("beneficiary_type") or "")
+        beneficiary_type = _BENEFICIARY_TYPE_ALIASES.get(ben_raw, "building") if ben_raw else "building"
+        ben_owner_uuid = c.text("beneficiary_unit_owner_uuid")
+        if beneficiary_type == "building" and ben_owner_uuid is not None:
+            c.warn(
+                "ambiguous_beneficiary",
+                "Ο δικαιούχος κτηρίου δεν μπορεί να συνοδεύεται από UUID ιδιοκτήτη.",
+                field="beneficiary_unit_owner_uuid",
+            )
+            continue
+
+        include_flag = (
+            collection_mode == "common_charges"
+            if collection_mode is not None
+            else bool(c.flag("include_in_monthly_sheet", True))
+        )
 
         result.append(
             ExpenseBillRow(
@@ -584,11 +667,11 @@ def extract_expense_bills(
                 billing_year=b_year,
                 billing_month=b_month,
                 amount_base=amount_base,
-                apartment_name=c.text("apartment_name"),
-                allocation_profile_name=c.text("allocation_profile_name"),
+                apartment_name=apt_name,
+                allocation_profile_name=prof_name,
                 category=category,
                 payer_responsibility=responsibility,
-                include_in_monthly_sheet=bool(c.flag("include_in_monthly_sheet", True)),
+                include_in_monthly_sheet=include_flag,
                 track_settlement=bool(c.flag("track_settlement", False)),
                 bill_date=bill_date,
                 due_date=due_date,
@@ -601,6 +684,14 @@ def extract_expense_bills(
                 base_currency=(c.text("base_currency") or "EUR").upper(),
                 notes=c.text("notes"),
                 public_uuid=c.text("public_uuid"),
+                origin_type=origin_type,
+                collection_mode=collection_mode,
+                status=c.text("status") or "issued",
+                silo=c.text("silo") or "building",
+                beneficiary_type=beneficiary_type,
+                beneficiary_unit_owner_uuid=ben_owner_uuid,
+                allocation_profile_uuid=prof_uuid,
+                apartment_uuid=apt_uuid,
             )
         )
     return result
@@ -726,6 +817,26 @@ def extract_payments(
         else:
             target_type = "common_charge_assessment"
 
+        alloc_target_uuid = c.text("allocation_target_uuid")
+        exp_alloc_uuid = c.text("expense_allocation_uuid")
+        if alloc_target_uuid and exp_alloc_uuid and alloc_target_uuid != exp_alloc_uuid:
+            c.warn(
+                "dual_payment_target",
+                "Η πληρωμή δεν μπορεί να έχει διαφορετικούς στόχους UUID.",
+                field="expense_allocation_uuid",
+            )
+            continue
+        ben_raw = normalize_text(c.text("beneficiary_type") or "")
+        ben_type = _BENEFICIARY_TYPE_ALIASES.get(ben_raw) if ben_raw else None
+        ben_owner_uuid = c.text("beneficiary_unit_owner_uuid")
+        if ben_type == "building" and ben_owner_uuid is not None:
+            c.warn(
+                "ambiguous_beneficiary",
+                "Ο δικαιούχος κτηρίου δεν μπορεί να συνοδεύεται από UUID ιδιοκτήτη.",
+                field="beneficiary_unit_owner_uuid",
+            )
+            continue
+
         result.append(
             PaymentRow(
                 building_address=b_addr,
@@ -749,6 +860,10 @@ def extract_payments(
                 receipt_printed=receipt_printed,
                 notes=notes,
                 public_uuid=pub_uuid,
+                allocation_target_uuid=alloc_target_uuid,
+                expense_allocation_uuid=exp_alloc_uuid,
+                beneficiary_type=ben_type,
+                beneficiary_unit_owner_uuid=ben_owner_uuid,
             )
         )
     return result

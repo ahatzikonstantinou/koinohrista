@@ -1,27 +1,30 @@
-"""Pure-Python ISO/IEC 18004 QR Code (Byte mode, ECC-L, V1-V12) SVG renderer.
-
-Zero external dependencies; produces crisp inline ``<svg>`` markup for TOTP URIs.
-"""
+"""Pure-Python ISO/IEC 18004 byte-mode QR renderer for TOTP and EPC transfers."""
 
 from __future__ import annotations
 
 from html import escape
 
-# Version -> (g1_blocks, g1_data, g2_blocks, g2_data, ec_per_block, align_centers)
-_VERSION_SPECS: dict[int, tuple[int, int, int, int, int, tuple[int, ...]]] = {
-    1: (1, 19, 0, 0, 7, ()),
-    2: (1, 34, 0, 0, 10, (6, 18)),
-    3: (1, 55, 0, 0, 15, (6, 22)),
-    4: (1, 80, 0, 0, 20, (6, 26)),
-    5: (1, 108, 0, 0, 26, (6, 30)),
-    6: (2, 68, 0, 0, 18, (6, 34)),
-    7: (2, 78, 0, 0, 20, (6, 22, 38)),
-    8: (2, 97, 0, 0, 24, (6, 24, 42)),
-    9: (2, 116, 0, 0, 30, (6, 26, 46)),
-    10: (2, 68, 2, 69, 18, (6, 28, 50)),
-    11: (4, 81, 0, 0, 20, (6, 30, 54)),
-    12: (2, 92, 2, 93, 24, (6, 32, 58)),
+_FORMAT_LEVEL = {"L": 0b01, "M": 0b00}
+# (group 1 block count, data words per block, group 2 count, group 2 data words, ECC words per block)
+_BLOCK_SPECS: dict[str, tuple[tuple[int, int, int, int, int], ...]] = {
+    "L": (
+        (1, 19, 0, 0, 7), (1, 34, 0, 0, 10), (1, 55, 0, 0, 15),
+        (1, 80, 0, 0, 20), (1, 108, 0, 0, 26), (2, 68, 0, 0, 18),
+        (2, 78, 0, 0, 20), (2, 97, 0, 0, 24), (2, 116, 0, 0, 30),
+        (2, 68, 2, 69, 18), (4, 81, 0, 0, 20), (2, 92, 2, 93, 24),
+    ),
+    "M": (
+        (1, 16, 0, 0, 10), (1, 28, 0, 0, 16), (1, 44, 0, 0, 26),
+        (2, 32, 0, 0, 18), (2, 43, 0, 0, 24), (4, 27, 0, 0, 16),
+        (4, 31, 0, 0, 18), (2, 38, 2, 39, 22), (3, 36, 2, 37, 22),
+        (4, 43, 1, 44, 26), (1, 50, 4, 51, 30), (6, 36, 2, 37, 22),
+        (8, 37, 1, 38, 22),
+    ),
 }
+_ALIGNMENT_CENTERS = (
+    (), (6, 18), (6, 22), (6, 26), (6, 30), (6, 34), (6, 22, 38),
+    (6, 24, 42), (6, 26, 46), (6, 28, 50), (6, 30, 54), (6, 32, 58), (6, 34, 62),
+)
 _MASK_FNS = (
     lambda r, c: (r + c) % 2 == 0,
     lambda r, c: r % 2 == 0,
@@ -60,9 +63,10 @@ def _rs_remainder(data: list[int], degree: int) -> list[int]:
     return res
 
 
-def _select_version_and_encode(payload: bytes) -> tuple[int, list[int]]:
+def _select_version_and_encode(payload: bytes, ecc: str) -> tuple[int, list[int]]:
     n = len(payload)
-    for ver, (g1_n, g1_d, g2_n, g2_d, ec_len, _) in _VERSION_SPECS.items():
+    specs = _BLOCK_SPECS[ecc]
+    for ver, (g1_n, g1_d, g2_n, g2_d, ec_len) in enumerate(specs, start=1):
         total_data = g1_n * g1_d + g2_n * g2_d
         cc_bits = 8 if ver < 10 else 16
         if 4 + cc_bits + n * 8 > total_data * 8:
@@ -85,7 +89,7 @@ def _select_version_and_encode(payload: bytes) -> tuple[int, list[int]]:
         out = [blk[i] for i in range(max(g1_d, g2_d)) for blk in blocks if i < len(blk)]
         out.extend(ec[i] for i in range(ec_len) for ec in eccs)
         return ver, out
-    raise ValueError("QR payload exceeds maximum supported capacity (V12 ECC-L).")
+    raise ValueError(f"QR payload exceeds maximum supported capacity (V{len(specs)} ECC-{ecc}).")
 
 
 def _build_function_grid(version: int) -> tuple[list[list[int]], list[list[bool]]]:
@@ -102,8 +106,8 @@ def _build_function_grid(version: int) -> tuple[list[list[int]], list[list[bool]
             for dc in range(-1, 8):
                 dist = max(abs(dr - 3), abs(dc - 3))
                 set_fn(r0 + dr, c0 + dc, 1 if dist in (0, 1, 3) else 0)
-    for cr in _VERSION_SPECS[version][5]:
-        for cc in _VERSION_SPECS[version][5]:
+    for cr in _ALIGNMENT_CENTERS[version - 1]:
+        for cc in _ALIGNMENT_CENTERS[version - 1]:
             if not func[cr][cc]:
                 for dr in range(-2, 3):
                     for dc in range(-2, 3):
@@ -149,29 +153,26 @@ def _place_codewords(grid: list[list[int]], func: list[list[bool]], codewords: l
         col -= 2
 
 
-def _apply_format_and_mask(base: list[list[int]], func: list[list[bool]], mask: int) -> list[list[int]]:
+def _apply_format_and_mask(
+    base: list[list[int]], func: list[list[bool]], mask: int, ecc: str,
+) -> list[list[int]]:
     size, pred = len(base), _MASK_FNS[mask]
     grid = [
         [base[r][c] ^ (1 if (not func[r][c] and pred(r, c)) else 0) for c in range(size)]
         for r in range(size)
     ]
-    fmt_data = (0b01 << 3) | mask  # ECC-L = 01
+    fmt_data = (_FORMAT_LEVEL[ecc] << 3) | mask
     rem = fmt_data
     for _ in range(10):
         rem = (rem << 1) ^ ((rem >> 9) * 0x537)
     fmt_bits = ((fmt_data << 10) | rem) ^ 0x5412
-    for i in range(15):
+    top_left = (
+        (0, 8), (1, 8), (2, 8), (3, 8), (4, 8), (5, 8), (7, 8), (8, 8),
+        (8, 7), (8, 5), (8, 4), (8, 3), (8, 2), (8, 1), (8, 0),
+    )
+    for i, (row, col) in enumerate(top_left):
         bit = (fmt_bits >> i) & 1
-        if i < 6:
-            grid[i][8] = bit
-        elif i == 6:
-            grid[7][8] = bit
-        elif i == 7:
-            grid[8][8] = bit
-        elif i == 8:
-            grid[8][7] = bit
-        else:
-            grid[8][14 - i] = bit
+        grid[row][col] = bit
         if i < 8:
             grid[8][size - 1 - i] = bit
         else:
@@ -203,24 +204,26 @@ def _penalty_score(grid: list[list[int]]) -> int:
     return score + int(abs(dark * 100 / (size * size) - 50) // 5) * 10
 
 
-def build_qr_matrix(data: str) -> list[list[int]]:
+def build_qr_matrix(data: str, *, ecc: str = "L") -> list[list[int]]:
     """Encode a UTF-8 string into an ISO/IEC 18004 QR Code module matrix."""
     if not isinstance(data, str) or not data:
         raise ValueError("QR data must be a non-empty string.")
-    version, codewords = _select_version_and_encode(data.encode("utf-8"))
+    if ecc not in _BLOCK_SPECS:
+        raise ValueError("Unsupported QR error correction level.")
+    version, codewords = _select_version_and_encode(data.encode("utf-8"), ecc)
     base_grid, func = _build_function_grid(version)
     _place_codewords(base_grid, func, codewords)
-    return min(
-        (_apply_format_and_mask(base_grid, func, m) for m in range(8)),
-        key=_penalty_score,
-    )
+    candidates = (_apply_format_and_mask(base_grid, func, mask, ecc) for mask in range(8))
+    return min(candidates, key=_penalty_score)
 
 
-def render_qr_svg(data: str, *, quiet_zone: int = 4, title: str = "2FA QR Code") -> str:
+def render_qr_svg(
+    data: str, *, quiet_zone: int = 4, title: str = "2FA QR Code", ecc: str = "L",
+) -> str:
     """Render ``data`` as a crisp standalone inline ``<svg>`` QR code (zero external deps)."""
     if quiet_zone < 0:
         raise ValueError("quiet_zone must be non-negative.")
-    matrix = build_qr_matrix(data)
+    matrix = build_qr_matrix(data, ecc=ecc)
     size = len(matrix)
     total = size + 2 * quiet_zone
     paths: list[str] = []

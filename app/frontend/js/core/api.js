@@ -37,6 +37,10 @@ export function fetchTenantPortal({ buildingUuid = null, leaseUuid = null, year 
   return apiGet("/api/v2/ui/portal/tenant", { building_uuid: buildingUuid, lease_uuid: leaseUuid, year, month }, options);
 }
 
+export function previewTenantPaymentInstructions(query, options = {}) {
+  return apiGet("/api/v2/ui/portal/tenant/payment-instructions", query, options);
+}
+
 export function switchWorkspace({ targetRole, buildingUuid = null, screen = "units" }, options = {}) {
   return apiPost("/api/v2/ui/workspace/switch", { target_role: targetRole, building_uuid: buildingUuid, screen }, options);
 }
@@ -101,6 +105,21 @@ export function unpauseSupplyAccount(accountUuid, options = {}) {
   return apiPost(`/api/v2/ingestion/supply-accounts/${encodeURIComponent(accountUuid)}/unpause`, {}, options);
 }
 
+export {
+  confirmMoveInOilSettlement,
+  confirmMoveOutOilSettlement,
+  createReserveFundEntry,
+  deleteReserveFundEntry,
+  fetchOilSettlement,
+  fetchOilSettlements,
+  fetchReserveFundEntries,
+  fetchReserveFundSummary,
+  previewMoveInOilSettlement,
+  previewMoveOutOilSettlement,
+  updateOilSettlement,
+  updateReserveFundEntry,
+} from "./_api_buildings_leases.js";
 export * from "./_api_buildings_leases.js";
 export * from "./_api_ledger.js";
 export * from "./_api_onboarding_settings.js";
+export * from "./_api_rent.js";

@@ -7,7 +7,6 @@ enforce 3-Silo RBAC + Zero Enumeration (HTTP 404) via `SiloPolicyEngine`.
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from decimal import Decimal
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
@@ -21,6 +20,7 @@ from app.iam.dependencies import (
     get_building_repository,
     get_current_actor,
     get_iam_repository,
+    get_rent_repository,
     get_silo_policy_engine,
     require_silo_access,
 )
@@ -52,12 +52,14 @@ from app.pdf_generator import (
 from app.repositories.iam_interfaces import IAMRepositoryPort
 from app.repositories.interfaces import BuildingRepositoryPort, LedgerRepositoryPort
 from app.repositories.ledger_repo import SQLAlchemyLedgerRepository
+from app.repositories.rent_interfaces import RentRepositoryPort
 from app.routers._data_io_helpers import (
     ImportCommitRequest,
     ImportCommitResponse,
     ImportPreviewResponse,
     StagedPreviewEntry,
     StagedPreviewStore,
+    WorkbookScopeOptions,
     commit_result_to_response,
     importer_http_exception,
     is_iban_step_up_warning,
@@ -67,6 +69,7 @@ from app.routers._data_io_helpers import (
     resolve_commit_step_up,
     resolve_export_scope_for_actor,
     resolve_theme_param,
+    workbook_scope_options,
 )
 from app.routers._data_io_pdf import (
     load_doorbells_document,
@@ -106,12 +109,36 @@ def get_staged_preview_store() -> StagedPreviewStore:
     return _DEFAULT_STAGED_STORE
 
 
+@router.get("/data-exchange/options")
+def get_workbook_options(
+    response: Response,
+    actor: Annotated[ActorContext, Depends(get_current_actor)],
+    iam_repo: Annotated[IAMRepositoryPort, Depends(get_iam_repository)],
+    building_repo: Annotated[BuildingRepositoryPort, Depends(get_building_repository)],
+    policy: Annotated[SiloPolicyEngine, Depends(get_silo_policy_engine)],
+    building_uuid: str | None = Query(default=None),
+) -> dict[Literal["organization", "building"], WorkbookScopeOptions]:
+    """Return workbook options for the active role and the requested workspace building."""
+    response.headers["Cache-Control"] = "no-store"
+    scopes = {"organization": None}
+    if building_uuid:
+        scopes["building"] = building_uuid
+    now = datetime.now(timezone.utc)
+    return {
+        key: workbook_scope_options(
+            actor, building_uuid=target, building_repo=building_repo, iam_repo=iam_repo, policy=policy, now=now,
+        )
+        for key, target in scopes.items()
+    }
+
+
 @router.get("/export/xlsx")
 def export_xlsx(
     actor: Annotated[ActorContext, Depends(get_current_actor)],
     iam_repo: Annotated[IAMRepositoryPort, Depends(get_iam_repository)],
     building_repo: Annotated[BuildingRepositoryPort, Depends(get_building_repository)],
     ledger_repo: Annotated[LedgerRepositoryPort, Depends(get_ledger_repository)],
+    rent_repo: Annotated[RentRepositoryPort, Depends(get_rent_repository)],
     policy: Annotated[SiloPolicyEngine, Depends(get_silo_policy_engine)],
     crypto: Annotated[FieldCryptoService | None, Depends(get_optional_crypto_service)],
     theme: str | None = Query(default=None),
@@ -122,6 +149,7 @@ def export_xlsx(
     year: int | None = Query(default=None, ge=1900, le=2200),
     month: int | None = Query(default=None, ge=1, le=12),
     include_inactive: bool = Query(default=True),
+    lang: str = Query(default="el"),
 ) -> Response:
     """Export Silo-scoped organization/building/unit data as a canonical styled `.xlsx` workbook."""
     try:
@@ -149,15 +177,19 @@ def export_xlsx(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
+    if not scope.effective_sheets():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
     exporter = ExcelExporter(theme=resolved_theme, crypto_service=crypto)
     xlsx_bytes = exporter.export_organization_to_xlsx(
         building_repo,
         ledger_repo,
         org_id,
+        rent_repo=rent_repo,
         scope=scope,
         theme=resolved_theme,
         crypto_service=crypto,
         organization_uuid=org_uuid,
+        lang=lang,
     )
     return Response(
         content=xlsx_bytes,
@@ -182,6 +214,7 @@ def import_preview(
     building_uuid: str | None = Form(default=None),
     default_building_address: str | None = Form(default=None),
     mapping_overrides: str | None = Form(default=None),
+    create_owner_users: bool = Form(default=False),
 ) -> ImportPreviewResponse:
     """Parse an uploaded `.xlsx`/`.ods`/`.xls` file (10MB guard) and return a 10-min TTL Dry-Run Preview."""
     eff_mode = (request.query_params.get("mode") or mode).strip().lower()
@@ -204,6 +237,7 @@ def import_preview(
             import_strategy=eff_strategy,
             target_building_uuid=eff_bld_uuid,
             step_up_2fa_verified=False,
+            create_owner_users=create_owner_users,
         )
         auth_ctx = authorize_import_actor(actor, scope, iam_repo=iam_repo, building_repo=building_repo, now=now)
         raw_wb = read_spreadsheet(file.file, filename=file.filename or "workbook.xlsx")
@@ -283,6 +317,7 @@ def import_commit(
     eff_mode = payload.mode if payload is not None else mode
     eff_strategy = payload.import_strategy if payload is not None else import_strategy
     eff_bld_uuid = payload.building_uuid if payload is not None else building_uuid
+    create_owner_users = payload.create_owner_users if payload is not None else False
     eff_default_addr = payload.default_building_address if payload is not None else default_building_address
     eff_overrides = payload.mapping_overrides if payload is not None else None
     eff_totp = payload.totp_code if (payload is not None and payload.totp_code is not None) else totp_code
@@ -297,6 +332,7 @@ def import_commit(
             import_strategy=eff_strategy,
             target_building_uuid=eff_bld_uuid,
             step_up_2fa_verified=False,
+            create_owner_users=create_owner_users,
         )
         auth_ctx = authorize_import_actor(actor, initial_scope, iam_repo=iam_repo, building_repo=building_repo, now=now)
         SubscriptionPolicyGuard().check_write_access(auth_ctx.org, as_of=now)
@@ -433,15 +469,14 @@ def get_building_doorbells_pdf(
 def get_lease_receipt_pdf(
     lease_uuid: str,
     actor: Annotated[ActorContext, Depends(get_current_actor)],
-    _decision: Annotated[PolicyDecision, Depends(require_silo_access(DataSilo.TENANCY_SILO, AccessMode.READ))],
     iam_repo: Annotated[IAMRepositoryPort, Depends(get_iam_repository)],
     building_repo: Annotated[BuildingRepositoryPort, Depends(get_building_repository)],
     ledger_repo: Annotated[LedgerRepositoryPort, Depends(get_ledger_repository)],
+    rent_repo: Annotated[RentRepositoryPort, Depends(get_rent_repository)],
+    policy_engine: Annotated[SiloPolicyEngine, Depends(get_silo_policy_engine)],
     year: int | None = Query(default=None, ge=1900, le=2200),
     month: int | None = Query(default=None, ge=1, le=12),
     lang: str = Query(default="el"),
-    rent_paid_amount: Decimal | None = Query(default=None, ge=0),
-    previous_rent_paid: Decimal = Query(default=Decimal("0.00"), ge=0),
     format: Literal["pdf", "html"] = Query(default="pdf"),
 ) -> Response:
     """Render a tenant/lease payment receipt as PDF (or HTML)."""
@@ -450,8 +485,8 @@ def get_lease_receipt_pdf(
         doc_data = load_lease_receipt_document(
             lease_uuid=lease_uuid, org_id=org_id, actor=actor,
             iam_repo=iam_repo, building_repo=building_repo, ledger_repo=ledger_repo,
+            rent_repo=rent_repo, policy_engine=policy_engine,
             year=year, month=month, lang=lang,
-            rent_paid_amount=rent_paid_amount, previous_rent_paid=previous_rent_paid,
         )
     except SiloAccessDeniedError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found") from exc

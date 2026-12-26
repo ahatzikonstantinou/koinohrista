@@ -21,6 +21,10 @@ export function createBuilding(payload, options = {}) {
   return apiPost("/api/v2/buildings", payload, options);
 }
 
+export function previewBuildingJurisdiction(payload, options = {}) {
+  return apiPost("/api/v2/buildings/jurisdiction/preview", payload, options);
+}
+
 export function updateBuilding(buildingUuid, payload, options = {}) {
   return apiPatch(`/api/v2/buildings/${encodeURIComponent(buildingUuid)}`, payload, options);
 }
@@ -40,6 +44,22 @@ export function updateAllocationProfile(buildingUuid, profileUuid, payload, opti
 export function deleteAllocationProfile(buildingUuid, profileUuid, options = {}) {
   return apiDelete(
     `/api/v2/buildings/${encodeURIComponent(buildingUuid)}/allocation-profiles/${encodeURIComponent(profileUuid)}`,
+    options,
+  );
+}
+
+export function fetchProfileSubmeters(buildingUuid, profileUuid, options = {}) {
+  return apiGet(
+    `/api/v2/buildings/${encodeURIComponent(buildingUuid)}/allocation-profiles/${encodeURIComponent(profileUuid)}/submeters`,
+    {},
+    options,
+  );
+}
+
+export function createProfileSubmeter(buildingUuid, profileUuid, payload, options = {}) {
+  return apiPost(
+    `/api/v2/buildings/${encodeURIComponent(buildingUuid)}/allocation-profiles/${encodeURIComponent(profileUuid)}/submeters`,
+    payload,
     options,
   );
 }
@@ -132,6 +152,133 @@ export function deleteOilBalance(buildingUuid, balanceUuid, options = {}) {
   );
 }
 
+// ---------------------------------------------------------------------------
+// Oil Tank Move-In / Move-Out Settlements & Building Reserve Fund
+// ---------------------------------------------------------------------------
+
+export function previewMoveInOilSettlement(buildingUuid, payload, options = {}) {
+  return apiPost(
+    `/api/v2/buildings/${encodeURIComponent(buildingUuid)}/oil-settlements/move-in/preview`,
+    payload,
+    options,
+  );
+}
+
+export function confirmMoveInOilSettlement(buildingUuid, payload, options = {}) {
+  return apiPost(
+    `/api/v2/buildings/${encodeURIComponent(buildingUuid)}/oil-settlements/move-in`,
+    payload,
+    { ...options, idempotencyKey: options.idempotencyKey ?? true },
+  );
+}
+
+export function previewMoveOutOilSettlement(buildingUuid, payload, options = {}) {
+  return apiPost(
+    `/api/v2/buildings/${encodeURIComponent(buildingUuid)}/oil-settlements/move-out/preview`,
+    payload,
+    options,
+  );
+}
+
+export function confirmMoveOutOilSettlement(buildingUuid, payload, options = {}) {
+  return apiPost(
+    `/api/v2/buildings/${encodeURIComponent(buildingUuid)}/oil-settlements/move-out`,
+    payload,
+    { ...options, idempotencyKey: options.idempotencyKey ?? true },
+  );
+}
+
+export function fetchOilSettlements(
+  buildingUuid,
+  { leaseUuid = null, apartmentUuid = null, settlementType = null, status = null } = {},
+  options = {},
+) {
+  return apiGet(
+    `/api/v2/buildings/${encodeURIComponent(buildingUuid)}/oil-settlements`,
+    {
+      lease_uuid: leaseUuid,
+      apartment_uuid: apartmentUuid,
+      settlement_type: settlementType,
+      status,
+    },
+    options,
+  );
+}
+
+export function fetchOilSettlement(buildingUuid, settlementUuid, options = {}) {
+  return apiGet(
+    `/api/v2/buildings/${encodeURIComponent(buildingUuid)}/oil-settlements/${encodeURIComponent(settlementUuid)}`,
+    {},
+    options,
+  );
+}
+
+export function updateOilSettlement(buildingUuid, settlementUuid, payload, options = {}) {
+  return apiPatch(
+    `/api/v2/buildings/${encodeURIComponent(buildingUuid)}/oil-settlements/${encodeURIComponent(settlementUuid)}`,
+    payload,
+    options,
+  );
+}
+
+export function fetchReserveFundSummary(
+  buildingUuid,
+  { asOfDate = null, targetMinimumBalance = null } = {},
+  options = {},
+) {
+  return apiGet(
+    `/api/v2/buildings/${encodeURIComponent(buildingUuid)}/reserve-fund`,
+    { as_of_date: asOfDate, target_minimum_balance: targetMinimumBalance },
+    options,
+  );
+}
+
+export function fetchReserveFundEntries(
+  buildingUuid,
+  { entryType = null, sourceType = null, currency = null } = {},
+  options = {},
+) {
+  return apiGet(
+    `/api/v2/buildings/${encodeURIComponent(buildingUuid)}/reserve-fund/entries`,
+    { entry_type: entryType, source_type: sourceType, currency },
+    options,
+  );
+}
+
+export function createReserveFundEntry(buildingUuid, payload, options = {}) {
+  return apiPost(
+    `/api/v2/buildings/${encodeURIComponent(buildingUuid)}/reserve-fund/entries`,
+    payload,
+    options,
+  );
+}
+
+export function updateReserveFundEntry(buildingUuid, entryUuid, payload, options = {}) {
+  return apiPatch(
+    `/api/v2/buildings/${encodeURIComponent(buildingUuid)}/reserve-fund/entries/${encodeURIComponent(entryUuid)}`,
+    payload,
+    options,
+  );
+}
+
+export function deleteReserveFundEntry(
+  buildingUuid,
+  entryUuid,
+  { forceManualOverride = false } = {},
+  options = {},
+) {
+  return apiDelete(
+    `/api/v2/buildings/${encodeURIComponent(buildingUuid)}/reserve-fund/entries/${encodeURIComponent(entryUuid)}`,
+    {
+      ...options,
+      params: {
+        ...(options.params || {}),
+        force_manual_override: forceManualOverride ? "true" : undefined,
+      },
+    },
+  );
+}
+
 export function fetchBuildingTasks(buildingUuid, { status = null } = {}, options = {}) {
   return apiGet(
     `/api/v2/buildings/${encodeURIComponent(buildingUuid)}/tasks`,
@@ -179,7 +326,15 @@ export function renewLease(leaseUuid, payload, options = {}) {
   return apiPost(`/api/v2/leases/${encodeURIComponent(leaseUuid)}/renew`, payload, options);
 }
 
-export function terminateLease(leaseUuid, payload = {}, options = {}) {
+export function previewLeaseSettlement(leaseUuid, payload, options = {}) {
+  return apiPost(`/api/v2/leases/${encodeURIComponent(leaseUuid)}/settlement/preview`, payload, options);
+}
+
+export function recordLeaseDepositReceipt(leaseUuid, payload, options = {}) {
+  return apiPost(`/api/v2/leases/${encodeURIComponent(leaseUuid)}/deposit/receipts`, payload, options);
+}
+
+export function terminateLease(leaseUuid, payload, options = {}) {
   return apiPost(`/api/v2/leases/${encodeURIComponent(leaseUuid)}/terminate`, payload, options);
 }
 

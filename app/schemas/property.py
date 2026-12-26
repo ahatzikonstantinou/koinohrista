@@ -21,16 +21,51 @@ from pydantic import BaseModel, ConfigDict, Field
 # ---------------------------------------------------------------------------
 
 
-class BuildingCreateRequest(BaseModel):
-    """Request payload for ``POST /api/v2/buildings``."""
-
+class BuildingJurisdictionInput(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
+
+    city: str | None = Field(default=None, max_length=120)
+    postal_code: str | None = Field(default=None, max_length=32)
+    country_code: str | None = Field(default=None, min_length=2, max_length=8)
+    subdivision: str | None = Field(default=None, max_length=64)
+    locality: str | None = Field(default=None, max_length=128)
+    time_zone: str | None = Field(default=None, max_length=64)
+
+
+class BuildingJurisdictionOut(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    country_code: str
+    subdivision: str | None
+    locality: str | None
+    time_zone: str
+    base_currency: str
+    jurisdiction_source: str
+    jurisdiction_effective_from: date
+    policy_version: str
+
+
+class BuildingJurisdictionChoice(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    subdivision: str | None
+    locality: str | None
+
+
+class BuildingJurisdictionPreviewOut(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    jurisdiction: BuildingJurisdictionOut | None
+    choices: list[BuildingJurisdictionChoice]
+    exception_countries: tuple[str, ...]
+
+
+class BuildingCreateRequest(BuildingJurisdictionInput):
+    """Request payload for ``POST /api/v2/buildings``."""
 
     name: str = Field(..., min_length=1, max_length=200)
     address: str | None = Field(default=None, max_length=300)
-    city: str | None = Field(default=None, max_length=120)
-    postal_code: str | None = Field(default=None, max_length=32)
-    country_code: str = Field(default="GR", min_length=2, max_length=8)
+    expected_jurisdiction: BuildingJurisdictionOut | None = None
     has_oil_tank: bool = False
     reserve_fund_target: Decimal | None = Field(default=None, ge=Decimal("0"))
     oil_tank_length_cm: Decimal | None = Field(default=None, gt=Decimal("0"))
@@ -64,7 +99,7 @@ class BuildingUpdateRequest(BaseModel):
     current_password: str | None = Field(default=None, max_length=256)
 
 
-class BuildingOut(BaseModel):
+class BuildingOut(BuildingJurisdictionOut):
     """Public Building representation (UUID-only, masked IBAN)."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -74,7 +109,6 @@ class BuildingOut(BaseModel):
     address: str | None = None
     city: str | None = None
     postal_code: str | None = None
-    country_code: str
     has_oil_tank: bool
     reserve_fund_target: Decimal | None = None
     oil_tank_length_cm: Decimal | None = None
@@ -86,20 +120,29 @@ class BuildingOut(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Allocation Profiles & Shares (1000‰)
+# Allocation Profiles, Shares (1000‰) & Submeter Participants
 # ---------------------------------------------------------------------------
+
+AllocationMethodLiteral = Literal["per_mill", "per_occupant", "per_sqm", "per_sqft", "equal", "submeter"]
+DefaultCollectionModeLiteral = Literal["common_charges", "standalone"]
 
 
 class AllocationProfileShareInput(BaseModel):
-    """Single apartment share (or metered reading) within an allocation profile."""
+    """Single apartment share within a non-submeter allocation profile."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     apartment_uuid: str = Field(..., min_length=1, max_length=64)
-    share_value: Decimal | None = Field(default=None, ge=Decimal("0"))
-    previous_reading: Decimal | None = Field(default=None, ge=Decimal("0"))
-    current_reading: Decimal | None = Field(default=None, ge=Decimal("0"))
-    rollover_max: Decimal | None = Field(default=None, gt=Decimal("0"))
+    share_value: Decimal = Field(..., ge=Decimal("0"))
+
+
+class SubmeterParticipantInput(BaseModel):
+    """Single apartment participation entry within a ``submeter`` allocation profile."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    apartment_uuid: str = Field(..., min_length=1, max_length=64)
+    is_active: bool = True
 
 
 class AllocationProfileCreateRequest(BaseModel):
@@ -108,10 +151,12 @@ class AllocationProfileCreateRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     name: str = Field(..., min_length=1, max_length=150)
-    allocation_method: Literal["per_mill", "per_occupant", "per_sqm", "per_sqft", "equal", "metered"] = "per_mill"
-    closed_unit_owner_pct: Decimal = Field(default=Decimal("100.00"), ge=Decimal("0"), le=Decimal("100"))
+    allocation_method: AllocationMethodLiteral = "per_mill"
+    default_collection_mode: DefaultCollectionModeLiteral = "common_charges"
+    closed_unit_owner_pct: Decimal | None = Field(default=None, ge=Decimal("0"), le=Decimal("100"))
     is_default: bool = False
     shares: list[AllocationProfileShareInput] = Field(default_factory=list)
+    participants: list[SubmeterParticipantInput] = Field(default_factory=list)
 
 
 class AllocationProfileUpdateRequest(BaseModel):
@@ -120,10 +165,12 @@ class AllocationProfileUpdateRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     name: str | None = Field(default=None, min_length=1, max_length=150)
-    allocation_method: Literal["per_mill", "per_occupant", "per_sqm", "per_sqft", "equal", "metered"] | None = None
+    allocation_method: AllocationMethodLiteral | None = None
+    default_collection_mode: DefaultCollectionModeLiteral | None = None
     closed_unit_owner_pct: Decimal | None = Field(default=None, ge=Decimal("0"), le=Decimal("100"))
     is_default: bool | None = None
     shares: list[AllocationProfileShareInput] | None = None
+    participants: list[SubmeterParticipantInput] | None = None
 
 
 class AllocationProfileShareOut(BaseModel):
@@ -134,9 +181,34 @@ class AllocationProfileShareOut(BaseModel):
     apartment_uuid: str
     apartment_name: str | None = None
     share_value: Decimal
-    previous_reading: Decimal | None = None
-    current_reading: Decimal | None = None
+
+
+class SubmeterParticipantOut(BaseModel):
+    """Public submeter participant representation."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    apartment_uuid: str
+    apartment_name: str | None = None
+    is_active: bool = True
+
+
+class SubmeterOut(BaseModel):
+    """Public physical submeter representation with optional initial reading baseline."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    public_uuid: str
+    profile_uuid: str
+    apartment_uuid: str
+    meter_label: str | None = None
+    unit_of_measure: str
     rollover_max: Decimal | None = None
+    installed_at: date
+    retired_at: date | None = None
+    is_active: bool = True
+    initial_reading: Decimal | None = None
+    initial_reading_date: date | None = None
 
 
 class AllocationProfileOut(BaseModel):
@@ -146,10 +218,12 @@ class AllocationProfileOut(BaseModel):
 
     public_uuid: str
     name: str
-    allocation_method: str
+    allocation_method: AllocationMethodLiteral
+    default_collection_mode: DefaultCollectionModeLiteral = "common_charges"
     closed_unit_owner_pct: Decimal
     is_default: bool
     shares: list[AllocationProfileShareOut] = Field(default_factory=list)
+    participants: list[SubmeterParticipantOut] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -274,6 +348,7 @@ class OilPurchaseCreateRequest(BaseModel):
     supplier_name: str | None = Field(default=None, max_length=200)
     invoice_number: str | None = Field(default=None, max_length=100)
     notes: str | None = Field(default=None, max_length=500)
+    allocation_profile_uuid: str | None = Field(default=None, min_length=1, max_length=64)
 
 
 class OilPurchaseUpdateRequest(BaseModel):
@@ -288,6 +363,7 @@ class OilPurchaseUpdateRequest(BaseModel):
     supplier_name: str | None = Field(default=None, max_length=200)
     invoice_number: str | None = Field(default=None, max_length=100)
     notes: str | None = Field(default=None, max_length=500)
+    allocation_profile_uuid: str | None = Field(default=None, min_length=1, max_length=64)
 
 
 class OilPurchaseOut(BaseModel):
@@ -342,6 +418,341 @@ class OilTankBalanceOut(BaseModel):
     estimated_value: Decimal | None = None
     notes: str | None = None
     created_at: datetime | None = None
+
+
+# ---------------------------------------------------------------------------
+# Heating Oil Move-In / Move-Out Settlements & Building Reserve Fund
+# ---------------------------------------------------------------------------
+
+OilSettlementValuationMethodLiteral = Literal["fifo_layers", "weighted_average", "manual"]
+OilSettlementTypeLiteral = Literal["move_in", "move_out"]
+OilSettlementDirectionLiteral = Literal["charge", "refund"]
+OilSettlementStatusLiteral = Literal["confirmed", "settled", "void"]
+OilDebtTargetTypeLiteral = Literal["expense_allocation", "common_charge_assessment", "specific_bill"]
+ReserveEntryTypeLiteral = Literal["contribution", "withdrawal", "replenishment", "offset_recovery"]
+ReservePartyTypeLiteral = Literal["building", "owner", "tenant"]
+
+
+class OilMoveInPreviewRequest(BaseModel):
+    """Request payload for previewing a Move-In oil tank settlement."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    lease_uuid: str = Field(..., min_length=1, max_length=64)
+    settlement_date: date
+    level_cm: Decimal | None = Field(default=None, ge=Decimal("0"))
+    remaining_liters: Decimal | None = Field(default=None, ge=Decimal("0"))
+    share_pct: Decimal | None = Field(default=None, ge=Decimal("0"), le=Decimal("100"))
+    allocation_profile_uuid: str | None = Field(default=None, min_length=1, max_length=64)
+    valuation_method: OilSettlementValuationMethodLiteral = "fifo_layers"
+    unit_price: Decimal | None = Field(default=None, gt=Decimal("0"))
+    fallback_unit_price: Decimal | None = Field(default=None, gt=Decimal("0"))
+    override_gross_amount: Decimal | None = Field(default=None, ge=Decimal("0"))
+    charge_category: str = Field(default="oil", min_length=1, max_length=64)
+    due_date: date | None = None
+    notes: str | None = Field(default=None, max_length=500)
+
+
+class OilMoveInConfirmRequest(OilMoveInPreviewRequest):
+    """Request payload for confirming a reviewed Move-In oil tank settlement."""
+
+    preview_fingerprint: str = Field(..., min_length=1, max_length=128)
+
+
+class OilMoveOutPreviewRequest(BaseModel):
+    """Request payload for previewing a Move-Out oil tank settlement."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    lease_uuid: str = Field(..., min_length=1, max_length=64)
+    settlement_date: date
+    level_cm: Decimal | None = Field(default=None, ge=Decimal("0"))
+    remaining_liters: Decimal | None = Field(default=None, ge=Decimal("0"))
+    share_pct: Decimal | None = Field(default=None, ge=Decimal("0"), le=Decimal("100"))
+    move_in_date: date | None = None
+    default_share_pct: Decimal | None = Field(default=None, ge=Decimal("0"), le=Decimal("100"))
+    allocation_profile_uuid: str | None = Field(default=None, min_length=1, max_length=64)
+    valuation_method: OilSettlementValuationMethodLiteral = "fifo_layers"
+    unit_price: Decimal | None = Field(default=None, gt=Decimal("0"))
+    fallback_unit_price: Decimal | None = Field(default=None, gt=Decimal("0"))
+    override_gross_amount: Decimal | None = Field(default=None, ge=Decimal("0"))
+    charge_category: str = Field(default="oil", min_length=1, max_length=64)
+    due_date: date | None = None
+    allow_offset: bool = True
+    prioritize_oil_debts: bool = True
+    selected_offsets: dict[str, Decimal] | None = None
+    notes: str | None = Field(default=None, max_length=500)
+
+
+class OilMoveOutConfirmRequest(OilMoveOutPreviewRequest):
+    """Request payload for confirming a reviewed Move-Out oil tank settlement."""
+
+    preview_fingerprint: str = Field(..., min_length=1, max_length=128)
+
+
+class OilSettlementUpdateRequest(BaseModel):
+    """Request payload for updating or manually overriding an oil tank settlement."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    settlement_date: date | None = None
+    level_cm: Decimal | None = Field(default=None, ge=Decimal("0"))
+    remaining_liters: Decimal | None = Field(default=None, ge=Decimal("0"))
+    share_pct: Decimal | None = Field(default=None, ge=Decimal("0"), le=Decimal("100"))
+    move_in_date: date | None = None
+    default_share_pct: Decimal | None = Field(default=None, ge=Decimal("0"), le=Decimal("100"))
+    allocation_profile_uuid: str | None = Field(default=None, min_length=1, max_length=64)
+    valuation_method: OilSettlementValuationMethodLiteral | None = None
+    unit_price: Decimal | None = Field(default=None, gt=Decimal("0"))
+    fallback_unit_price: Decimal | None = Field(default=None, gt=Decimal("0"))
+    override_gross_amount: Decimal | None = Field(default=None, ge=Decimal("0"))
+    gross_amount: Decimal | None = Field(default=None, ge=Decimal("0"))
+    offset_amount: Decimal | None = Field(default=None, ge=Decimal("0"))
+    net_amount: Decimal | None = Field(default=None, ge=Decimal("0"))
+    effective_unit_price: Decimal | None = Field(default=None, ge=Decimal("0"))
+    allow_offset: bool | None = None
+    prioritize_oil_debts: bool | None = None
+    selected_offsets: dict[str, Decimal] | None = None
+    due_date: date | None = None
+    status: OilSettlementStatusLiteral | None = None
+    notes: str | None = Field(default=None, max_length=500)
+    manual_override: bool = False
+
+
+class OilSettlementValuationLayerOut(BaseModel):
+    """Purchase layer (N -> N-1) included in an oil settlement valuation."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    purchase_date: date | None = None
+    liters_used: Decimal
+    unit_price: Decimal
+    layer_tank_value: Decimal
+    share_pct: Decimal
+    share_source: str
+    tenant_liters: Decimal
+    tenant_amount: Decimal
+
+
+class OilDebtOffsetApplicationOut(BaseModel):
+    """Applied portion of a Move-Out refund against an open BUILDING_SILO debt."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    target_type: OilDebtTargetTypeLiteral
+    target_uuid: str | None = None
+    origin_type: str
+    due_date: date
+    original_outstanding: Decimal
+    applied_amount: Decimal
+    remaining_outstanding: Decimal
+    description: str = ""
+
+
+class OilSettlementEligibleDebtOut(BaseModel):
+    """Open BUILDING_SILO obligation eligible for Move-Out offset."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    target_type: OilDebtTargetTypeLiteral
+    target_uuid: str
+    expense_bill_uuid: str | None = None
+    lease_payer_uuid: str | None = None
+    payer_name: str
+    origin_type: str
+    due_date: date
+    outstanding_amount: Decimal
+    currency: str
+    description: str = ""
+
+
+class OilSettlementPreviewPayerOut(BaseModel):
+    """Per-payer split and offset breakdown in an oil settlement preview."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    lease_payer_uuid: str | None = None
+    payer_name: str
+    split_pct: Decimal
+    gross_amount: Decimal
+    offset_amount: Decimal
+    net_amount: Decimal
+    currency: str
+    due_date: date | None = None
+    offsets: list[OilDebtOffsetApplicationOut] = Field(default_factory=list)
+
+
+class OilSettlementPlannedReserveMovementOut(BaseModel):
+    """Planned reserve-fund movement for a Move-Out settlement preview."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    entry_date: date
+    entry_type: Literal["withdrawal", "offset_recovery"]
+    source_type: Literal["oil_move_out", "oil_move_out_offset"]
+    party_type: ReservePartyTypeLiteral
+    amount: Decimal
+    currency: str
+    description: str = ""
+
+
+class OilSettlementPreviewOut(BaseModel):
+    """Read-only Move-In or Move-Out oil tank settlement preview."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    building_uuid: str
+    apartment_uuid: str
+    lease_uuid: str
+    settlement_type: OilSettlementTypeLiteral
+    direction: OilSettlementDirectionLiteral
+    settlement_date: date
+    currency: str
+    level_cm: Decimal | None = None
+    remaining_liters: Decimal
+    valuation_method: str
+    effective_unit_price: Decimal
+    tank_total_value: Decimal
+    effective_share_pct: Decimal
+    gross_amount: Decimal
+    offset_amount: Decimal
+    net_amount: Decimal
+    layers: list[OilSettlementValuationLayerOut] = Field(default_factory=list)
+    payers: list[OilSettlementPreviewPayerOut] = Field(default_factory=list)
+    reserve_movements: list[OilSettlementPlannedReserveMovementOut] = Field(default_factory=list)
+    eligible_debts: list[OilSettlementEligibleDebtOut] = Field(default_factory=list)
+    fingerprint: str
+
+
+class ReserveFundEntryCreateRequest(BaseModel):
+    """Request payload for creating a manual building reserve-fund entry."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    entry_date: date
+    entry_type: ReserveEntryTypeLiteral
+    amount: Decimal = Field(..., gt=Decimal("0"))
+    party_type: ReservePartyTypeLiteral = "building"
+    apartment_uuid: str | None = Field(default=None, min_length=1, max_length=64)
+    lease_uuid: str | None = Field(default=None, min_length=1, max_length=64)
+    lease_payer_uuid: str | None = Field(default=None, min_length=1, max_length=64)
+    description: str = Field(default="", max_length=500)
+    notes: str | None = Field(default=None, max_length=1000)
+    manual_override: bool = True
+
+
+class ReserveFundEntryUpdateRequest(BaseModel):
+    """Request payload for updating a building reserve-fund entry."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    entry_date: date | None = None
+    entry_type: ReserveEntryTypeLiteral | None = None
+    amount: Decimal | None = Field(default=None, gt=Decimal("0"))
+    party_type: ReservePartyTypeLiteral | None = None
+    description: str | None = Field(default=None, max_length=500)
+    notes: str | None = Field(default=None, max_length=1000)
+    manual_override: bool | None = None
+    force_manual_override: bool = False
+
+
+class ReserveFundEntryOut(BaseModel):
+    """Public building reserve-fund ledger entry representation."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    public_uuid: str
+    building_uuid: str
+    apartment_uuid: str | None = None
+    lease_uuid: str | None = None
+    lease_payer_uuid: str | None = None
+    settlement_uuid: str | None = None
+    entry_date: date
+    entry_type: str
+    party_type: str
+    source_type: str
+    currency: str
+    amount: Decimal
+    manual_override: bool
+    description: str
+    notes: str | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+class ReserveFundBalanceOut(BaseModel):
+    """Calculated building reserve-fund balance breakdown."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    initial_reserve_fund: Decimal
+    total_contributions: Decimal
+    total_withdrawals: Decimal
+    closing_balance: Decimal
+    owner_portion_balance: Decimal
+    tenant_portion_balance: Decimal
+    building_portion_balance: Decimal
+    target_minimum_balance: Decimal | None = None
+    replenishment_needed: Decimal
+    entries_processed: int
+
+
+class ReserveFundSummaryOut(BaseModel):
+    """Building reserve-fund summary with balance and ledger entries."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    building_uuid: str
+    currency: str
+    balance: ReserveFundBalanceOut
+    entries: list[ReserveFundEntryOut] = Field(default_factory=list)
+
+
+class OilSettlementPayerOut(BaseModel):
+    """Persisted per-payer breakdown for an oil tank settlement."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    public_uuid: str
+    lease_payer_uuid: str | None = None
+    payer_name: str
+    split_pct: Decimal
+    gross_amount: Decimal
+    offset_amount: Decimal
+    net_amount: Decimal
+    offset_details: list[OilDebtOffsetApplicationOut] = Field(default_factory=list)
+
+
+class OilSettlementOut(BaseModel):
+    """Persisted Move-In or Move-Out oil tank settlement representation."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    public_uuid: str
+    building_uuid: str
+    apartment_uuid: str
+    lease_uuid: str
+    balance_uuid: str | None = None
+    expense_bill_uuid: str | None = None
+    settlement_type: OilSettlementTypeLiteral
+    settlement_date: date
+    currency: str
+    valuation_method: str
+    remaining_liters: Decimal
+    effective_unit_price: Decimal
+    tank_total_value: Decimal
+    share_pct: Decimal
+    gross_amount: Decimal
+    offset_amount: Decimal
+    net_amount: Decimal
+    status: str
+    manual_override: bool
+    desync_warning: str | None = None
+    notes: str | None = None
+    payers: list[OilSettlementPayerOut] = Field(default_factory=list)
+    reserve_entries: list[ReserveFundEntryOut] = Field(default_factory=list)
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
 
 
 # ---------------------------------------------------------------------------

@@ -5,38 +5,57 @@ Zero SQLAlchemy, zero FastAPI, and zero Starlette imports.
 
 from __future__ import annotations
 
+from collections import defaultdict
+from collections.abc import Sequence
 from datetime import date, datetime
 from decimal import Decimal
 
 from app.countries import EffectiveConfig
 from app.domain.building import (
     BuildingRecord,
-    LeasePayerRecord,
-    LeaseRecord,
     OilPurchaseRecord,
     OilTankBalanceRecord,
+    ReserveFundEntryRecord,
 )
 from app.domain.ledger import (
     CommonChargeStatementRecord,
     ExpenseBillRecord,
-    PaymentAllocationRecord,
     PaymentRecord,
+    ProviderPaymentRecord,
 )
 from app.engines import (
     EngineValidationError,
+    ReserveFundBalanceResult,
+    calculate_reserve_fund_balance,
     convert_tank_cm_to_liters,
     quantize_money,
-    resolve_payment_credit,
-    split_tenant_liability,
     valuate_oil_inventory,
-    zero_if_dust,
 )
+from app.engines._common import currency_minor_units
 from app.presenters._dashboard_models import DashboardKpiCard, OilSummaryCard
 from app.presenters._helpers import BuildingSiloScope
 from app.presenters.context import SiloName
+from app.repositories.interfaces import FinanceLedgerRepositoryPort
+from app.schemas.rent import RentChargeOut, RentCurrencyTotalsOut
 
 _ZERO = Decimal("0.00")
 _HUNDRED = Decimal("100")
+
+
+def build_reserve_fund_summary(
+    *,
+    building: BuildingRecord,
+    entries: Sequence[ReserveFundEntryRecord],
+    as_of_date: date | None = None,
+    target_minimum_balance: Decimal | None = None,
+) -> ReserveFundBalanceResult:
+    """Compute the live building reserve-fund balance via ``escrow_deposit_engine``."""
+    return calculate_reserve_fund_balance(
+        building.initial_reserve_fund if building.initial_reserve_fund is not None else _ZERO,
+        entries,
+        as_of_date=as_of_date,
+        target_minimum_balance=target_minimum_balance,
+    )
 
 
 def build_oil_summary_card(
@@ -161,88 +180,184 @@ def _valuate_oil_snapshot(
     return _ZERO, None
 
 
+def evaluate_unpaid_provider_bills(
+    *,
+    all_bills: Sequence[ExpenseBillRecord],
+    provider_payments: Sequence[ProviderPaymentRecord],
+    scope: BuildingSiloScope,
+    year: int,
+    month: int,
+    currency: str,
+) -> tuple[Decimal, int]:
+    """Compute unpaid provider payables strictly separate from tenant/owner receivables."""
+    if scope.effective_role == "tenant":
+        return _ZERO, 0
+
+    pp_by_bill: dict[int, list[ProviderPaymentRecord]] = defaultdict(list)
+    for pp in provider_payments:
+        pp_by_bill[pp.expense_bill_id].append(pp)
+
+    total_unpaid = quantize_money(Decimal("0"), currency=currency)
+    count = 0
+    for bill in all_bills:
+        if bill.id is None or bill.status != "issued" or (bill.billing_year, bill.billing_month) > (year, month):
+            continue
+        if "OWNERSHIP_SILO" in scope.allowed_silos and "BUILDING_SILO" not in scope.allowed_silos:
+            if bill.apartment_id not in scope.visible_apartment_ids:
+                continue
+        elif bill.silo != "building":
+            continue
+
+        b_cur = bill.base_currency or currency
+        zero_b = quantize_money(Decimal("0"), currency=b_cur)
+        amt_base = quantize_money(bill.amount_base, currency=b_cur)
+        bps = pp_by_bill.get(bill.id, [])
+        if bps:
+            bill_eff_cur = bill.currency_original if bill.amount_original is not None else b_cur
+            net_eff = sum((-p.amount if p.reverses_id is not None else p.amount for p in bps), Decimal("0"))
+            fx = bill.exchange_rate_to_base if bill.exchange_rate_to_base is not None else Decimal("1")
+            net_base = quantize_money(
+                net_eff * fx if bill.amount_original is not None and bill_eff_cur != b_cur else net_eff,
+                currency=b_cur,
+            )
+            bal = max(zero_b, quantize_money(amt_base - max(zero_b, net_base), currency=b_cur))
+        elif bill.provider_paid_date is not None:
+            bal = zero_b
+        else:
+            bal = amt_base
+
+        if bal > zero_b:
+            count += 1
+            if b_cur == currency:
+                total_unpaid = quantize_money(total_unpaid + bal, currency=currency)
+    return total_unpaid, count
+
+
+def evaluate_credit_and_advance_totals(
+    *,
+    finance_repo: FinanceLedgerRepositoryPort | None,
+    org_id: int,
+    building_id: int,
+    scope: BuildingSiloScope,
+    my_payer_ids: frozenset[int],
+    payment_by_id: dict[int, PaymentRecord],
+    currency: str,
+) -> tuple[Decimal | None, Decimal | None, int]:
+    """Sum free credits (excluding restricted/unverified) and issued earmarked advances separately."""
+    if finance_repo is None:
+        return None, None, 0
+
+    zero_c = quantize_money(Decimal("0"), currency=currency)
+    is_tenant = scope.effective_role == "tenant"
+    has_bld = "BUILDING_SILO" in scope.allowed_silos
+    has_own = "OWNERSHIP_SILO" in scope.allowed_silos
+
+    def _rel_visible(rel) -> bool:
+        if rel.building_id != building_id or rel.apartment_id not in scope.visible_apartment_ids:
+            return False
+        if is_tenant:
+            return rel.payer_responsibility == "tenant" and rel.lease_payer_id in my_payer_ids
+        if rel.silo == "building":
+            return has_bld or has_own
+        return has_own
+
+    free_total = zero_c
+    sources = [
+        src for src in finance_repo.list_credit_sources(organization_id=org_id, include_restricted=False)
+        if src.id is not None and not src.is_restricted and src.currency == currency and _rel_visible(src.relationship)
+    ]
+    sources = [
+        src for src in sources
+        if src.payment_id is None
+        or (
+            src.payment_id in payment_by_id
+            and payment_by_id[src.payment_id].verification_status == "verified"
+        )
+    ]
+    if sources:
+        used_by_src: dict[int, Decimal] = defaultdict(Decimal)
+        for entry in finance_repo.list_credit_entries(
+            organization_id=org_id, credit_source_ids=[s.id for s in sources if s.id is not None]
+        ):
+            if entry.entry_type in ("application", "refund", "reversal"):
+                used_by_src[entry.credit_source_id] += entry.amount
+        for src in sources:
+            assert src.id is not None
+            avail = max(zero_c, quantize_money(src.original_amount - used_by_src.get(src.id, zero_c), currency=currency))
+            free_total = quantize_money(free_total + avail, currency=currency)
+
+    earmarked_total = zero_c
+    earmarked_count = 0
+    for adv in finance_repo.list_advance_requests(
+        organization_id=org_id, building_id=building_id, status="issued"
+    ):
+        if adv.id is None:
+            continue
+        for comm in finance_repo.list_advance_commitments(organization_id=org_id, advance_request_id=adv.id):
+            if comm.currency != currency or not _rel_visible(comm.relationship):
+                continue
+            amt = quantize_money(comm.collected_amount, decimals=currency_minor_units(comm.currency))
+            if amt > zero_c:
+                earmarked_total = quantize_money(earmarked_total + amt, currency=currency)
+                earmarked_count += 1
+    return free_total, earmarked_total, earmarked_count
+
+
 def compose_dashboard_kpis(
     *,
     scope: BuildingSiloScope,
     currency: str,
     year: int,
     month: int,
-    period_start: date,
-    period_end: date,
     all_bills: list[ExpenseBillRecord],
     stmt_by_id: dict[int, CommonChargeStatementRecord],
-    occ_leases: tuple[LeaseRecord, ...],
-    payers_by_lease: dict[int, list[LeasePayerRecord]],
-    my_payer_ids: frozenset[int],
-    payment_by_id: dict[int, PaymentRecord],
-    all_allocations: list[PaymentAllocationRecord],
+    rent_kpis: tuple[DashboardKpiCard, ...],
+    base_rent_due: Decimal,
     unpaid_cc_total: Decimal,
     unpaid_cc_count: int,
     unpaid_spec_total: Decimal,
     unpaid_spec_count: int,
     pending_pmt_total: Decimal,
     pending_pmt_count: int,
+    unpaid_provider_total: Decimal = _ZERO,
+    unpaid_provider_count: int = 0,
+    free_credit_total: Decimal | None = None,
+    earmarked_advance_total: Decimal | None = None,
+    earmarked_advance_count: int = 0,
 ) -> tuple[DashboardKpiCard, ...]:
     """Assemble Bento KPI cards scoped strictly to the actor's allowed Silos."""
     if scope.effective_role == "tenant":
         return _compose_tenant_kpis(
             scope=scope,
             currency=currency,
-            year=year,
-            month=month,
-            period_start=period_start,
-            period_end=period_end,
-            occ_leases=occ_leases,
-            payers_by_lease=payers_by_lease,
-            my_payer_ids=my_payer_ids,
-            payment_by_id=payment_by_id,
-            all_allocations=all_allocations,
+            rent_kpis=rent_kpis,
+            base_rent_due=base_rent_due,
             unpaid_cc_total=unpaid_cc_total,
             unpaid_cc_count=unpaid_cc_count,
             unpaid_spec_total=unpaid_spec_total,
             unpaid_spec_count=unpaid_spec_count,
+            free_credit_total=free_credit_total,
+            earmarked_advance_total=earmarked_advance_total,
+            earmarked_advance_count=earmarked_advance_count,
         )
 
-    cards: list[DashboardKpiCard] = []
-    if "OWNERSHIP_SILO" in scope.allowed_silos:
-        active_leases = [
-            ls
-            for ls in occ_leases
-            if ls.is_active
-            and not ls.is_owner_occupied
-            and ls.apartment_id in scope.visible_apartment_ids
-            and ls.start_date <= period_end
-            and (ls.end_date is None or ls.end_date >= period_start)
-        ]
-        rent_expected, rent_collected = _compute_rent_totals(
-            leases=active_leases, year=year, month=month, payment_by_id=payment_by_id, all_allocations=all_allocations
-        )
-        rent_unpaid = max(_ZERO, zero_if_dust(rent_expected - rent_collected))
-        cards.extend(
-            [
-                DashboardKpiCard(
-                    id="rent_expected", label_key="dashboard.kpi.rent_expected", silo="OWNERSHIP_SILO",
-                    value=rent_expected, currency=currency, secondary_value=rent_collected,
-                    secondary_label_key="dashboard.kpi.rent_collected", is_read_only=scope.is_read_only,
-                    route="#leases", guide_id="kpi-rent-expected",
-                ),
-                DashboardKpiCard(
-                    id="rent_unpaid", label_key="dashboard.kpi.rent_unpaid", silo="OWNERSHIP_SILO",
-                    value=rent_unpaid, currency=currency, tone="danger" if rent_unpaid > _ZERO else "success",
-                    is_read_only=scope.is_read_only, route="#payments", guide_id="kpi-rent-unpaid",
-                ),
-            ]
-        )
+    cards = list(rent_kpis)
 
     if "OWNERSHIP_SILO" not in scope.allowed_silos and "BUILDING_SILO" in scope.allowed_silos:
         monthly_bills = [
-            b for b in all_bills if b.billing_year == year and b.billing_month == month and b.include_in_monthly_sheet
+            b
+            for b in all_bills
+            if b.billing_year == year
+            and b.billing_month == month
+            and b.collection_mode == "common_charges"
+            and b.status != "void"
+            and b.silo == "building"
         ]
-        monthly_total = quantize_money(sum((b.amount_base for b in monthly_bills), _ZERO), decimals=2)
+        monthly_total = quantize_money(sum((b.amount_base for b in monthly_bills), _ZERO), currency=currency)
         if monthly_total == _ZERO:
             cur_stmt = next((s for s in stmt_by_id.values() if s.year == year and s.month == month), None)
             if cur_stmt is not None and cur_stmt.total_amount > _ZERO:
-                monthly_total = quantize_money(cur_stmt.total_amount, decimals=2)
+                monthly_total = quantize_money(cur_stmt.total_amount, currency=currency)
         cards.append(
             DashboardKpiCard(
                 id="monthly_common_charges", label_key="dashboard.kpi.monthly_common_charges",
@@ -273,6 +388,35 @@ def compose_dashboard_kpis(
         )
     )
 
+    cards.append(
+        DashboardKpiCard(
+            id="unpaid_provider_bills", label_key="expenses.filter_unpaid_provider",
+            silo=spec_silo, value=unpaid_provider_total, currency=currency, count=unpaid_provider_count,
+            tone="warning" if unpaid_provider_total > _ZERO else "success",
+            is_read_only=scope.is_read_only if spec_silo == "OWNERSHIP_SILO" else not scope.building_silo_write,
+            route="#expenses", guide_id="kpi-unpaid-provider-bills",
+        )
+    )
+
+    if free_credit_total is not None:
+        cards.append(
+            DashboardKpiCard(
+                id="free_credit_available", label_key="tenant_portal.free_credit_label",
+                silo=spec_silo, value=free_credit_total, currency=currency,
+                tone="success" if free_credit_total > _ZERO else "neutral",
+                is_read_only=True, route="#payments", guide_id="kpi-free-credit-available",
+            )
+        )
+    if earmarked_advance_total is not None:
+        cards.append(
+            DashboardKpiCard(
+                id="earmarked_advances", label_key="tenant_portal.earmarked_advances_title",
+                silo="BUILDING_SILO", value=earmarked_advance_total, currency=currency, count=earmarked_advance_count,
+                tone="neutral",
+                is_read_only=True, route="#expenses", guide_id="kpi-earmarked-advances",
+            )
+        )
+
     if not scope.is_read_only:
         rev_silo: SiloName = "OWNERSHIP_SILO" if "OWNERSHIP_SILO" in scope.allowed_silos else "BUILDING_SILO"
         cards.append(
@@ -286,87 +430,74 @@ def compose_dashboard_kpis(
     return tuple(cards)
 
 
-def _compute_rent_totals(
+def build_rent_kpis(
     *,
-    leases: list[LeaseRecord],
-    year: int,
-    month: int,
-    payment_by_id: dict[int, PaymentRecord],
-    all_allocations: list[PaymentAllocationRecord],
-) -> tuple[Decimal, Decimal]:
-    lease_ids = {ls.id for ls in leases if ls.id is not None}
-    expected = quantize_money(sum((ls.monthly_rent for ls in leases), _ZERO), decimals=2)
-    collected = _ZERO
-    for alloc in all_allocations:
-        if alloc.target_type != "rent" or alloc.billing_year != year or alloc.billing_month != month:
-            continue
-        pmt = payment_by_id.get(alloc.payment_id)
-        if pmt is not None and pmt.lease_id in lease_ids and resolve_payment_credit(pmt).is_verified:
-            collected = quantize_money(collected + alloc.allocated_amount, decimals=2)
-    return expected, collected
+    scope: BuildingSiloScope,
+    currency: str,
+    charges: tuple[RentChargeOut, ...],
+    totals: tuple[RentCurrencyTotalsOut, ...],
+    cash: dict[str, Decimal],
+) -> tuple[tuple[DashboardKpiCard, ...], Decimal]:
+    """Render the common rent projection by currency, with separate cash receipts."""
+    is_tenant = scope.effective_role == "tenant"
+    silo: SiloName = "TENANCY_SILO" if is_tenant else "OWNERSHIP_SILO"
+    route = "/portal/tenant" if is_tenant else "#leases"
+    unpaid_id = "my_rent_due" if is_tenant else "rent_unpaid"
+    historical: dict[str, Decimal] = defaultdict(Decimal)
+    for charge in charges:
+        for payer in charge.payers:
+            historical[charge.currency] += sum(
+                (entry.amount for entry in payer.settlements if entry.settlement_type == "historical"), _ZERO,
+            )
+
+    by_currency = {total.currency: total for total in totals}
+    base_total = by_currency.get(currency)
+    cards = []
+    for code in sorted((by_currency.keys() | cash.keys()) or {currency}):
+        total = by_currency.get(code) or RentCurrencyTotalsOut(
+            currency=code, amount_due=_ZERO, verified_paid=_ZERO, pending_payment=_ZERO, settled=_ZERO,
+            outstanding=_ZERO, credit=_ZERO, overdue=_ZERO, earlier_outstanding=_ZERO, earlier_overdue=_ZERO,
+        )
+        suffix = "" if code == currency else f":{code}"
+        metrics = (
+            ("rent_expected", total.amount_due, "neutral", total.verified_paid, "rent_ledger.verified_paid"),
+            (unpaid_id, total.outstanding, "danger" if total.outstanding else "success",
+             total.overdue, "dashboard.kpi.rent_overdue"),
+            ("rent_earlier_outstanding", total.earlier_outstanding, "neutral",
+             total.earlier_overdue, "rent_ledger.earlier_overdue"),
+            ("rent_settled", total.settled, "neutral", historical[code], "dashboard.kpi.rent_historical"),
+            ("rent_pending", total.pending_payment, "warning" if total.pending_payment else "neutral", None, None),
+            ("rent_cash_received", cash.get(code, _ZERO), "neutral", None, None),
+        )
+        cards.extend(
+            DashboardKpiCard(
+                id=f"{key}{suffix}", label_key=f"dashboard.kpi.{key}", silo=silo,
+                value=value, currency=code, tone=tone, secondary_value=secondary,
+                secondary_label_key=secondary_label, is_read_only=scope.is_read_only,
+                route=route, guide_id=f"kpi-{key.replace('_', '-')}",
+            )
+            for key, value, tone, secondary, secondary_label in metrics
+        )
+    base_due = base_total.outstanding + base_total.earlier_outstanding if base_total else _ZERO
+    return tuple(cards), base_due
 
 
 def _compose_tenant_kpis(
     *,
     scope: BuildingSiloScope,
     currency: str,
-    year: int,
-    month: int,
-    period_start: date,
-    period_end: date,
-    occ_leases: tuple[LeaseRecord, ...],
-    payers_by_lease: dict[int, list[LeasePayerRecord]],
-    my_payer_ids: frozenset[int],
-    payment_by_id: dict[int, PaymentRecord],
-    all_allocations: list[PaymentAllocationRecord],
+    rent_kpis: tuple[DashboardKpiCard, ...],
+    base_rent_due: Decimal,
     unpaid_cc_total: Decimal,
     unpaid_cc_count: int,
     unpaid_spec_total: Decimal,
     unpaid_spec_count: int,
+    free_credit_total: Decimal | None = None,
+    earmarked_advance_total: Decimal | None = None,
+    earmarked_advance_count: int = 0,
 ) -> tuple[DashboardKpiCard, ...]:
-    rent_due_total = _ZERO
-    for ls in occ_leases:
-        if (
-            ls.id is None
-            or not ls.is_active
-            or ls.is_owner_occupied
-            or ls.start_date > period_end
-            or (ls.end_date is not None and ls.end_date < period_start)
-        ):
-            continue
-        lease_expected = quantize_money(ls.monthly_rent, decimals=2)
-        active_payers = [p for p in payers_by_lease.get(ls.id, []) if p.is_active]
-        lease_payer_ids = {p.id for p in active_payers if p.id is not None}
-        if my_payer_ids and (my_payer_ids & lease_payer_ids) and lease_expected > _ZERO:
-            try:
-                shares = split_tenant_liability(lease_expected, ls, active_payers, charge_category="rent")
-                if any(s.lease_payer_id is not None for s in shares):
-                    lease_expected = quantize_money(
-                        sum((s.amount_due for s in shares if s.lease_payer_id in my_payer_ids), _ZERO),
-                        decimals=2,
-                    )
-            except EngineValidationError:
-                pass
-
-        lease_paid = _ZERO
-        for alloc in all_allocations:
-            if alloc.target_type != "rent" or alloc.billing_year != year or alloc.billing_month != month:
-                continue
-            pmt = payment_by_id.get(alloc.payment_id)
-            if pmt is None or pmt.lease_id != ls.id or not resolve_payment_credit(pmt).is_verified:
-                continue
-            if my_payer_ids:
-                eff_payer_id = alloc.lease_payer_id if alloc.lease_payer_id is not None else pmt.lease_payer_id
-                if eff_payer_id is not None and eff_payer_id not in my_payer_ids:
-                    continue
-            lease_paid = quantize_money(lease_paid + alloc.allocated_amount, decimals=2)
-
-        rent_due_total = quantize_money(
-            rent_due_total + max(_ZERO, zero_if_dust(lease_expected - lease_paid)), decimals=2
-        )
-
-    total_balance = quantize_money(unpaid_cc_total + rent_due_total + unpaid_spec_total, decimals=2)
-    return (
+    total_balance = quantize_money(unpaid_cc_total + base_rent_due + unpaid_spec_total, currency=currency)
+    cards = [
         DashboardKpiCard(
             id="my_total_balance_due", label_key="dashboard.kpi.my_total_balance_due",
             silo="TENANCY_SILO", value=total_balance, currency=currency,
@@ -379,16 +510,30 @@ def _compose_tenant_kpis(
             tone="danger" if unpaid_cc_total > _ZERO else "success", is_read_only=True,
             route="/portal/tenant", guide_id="kpi-my-common-charges",
         ),
-        DashboardKpiCard(
-            id="my_rent_due", label_key="dashboard.kpi.my_rent_due",
-            silo="TENANCY_SILO", value=rent_due_total, currency=currency,
-            tone="danger" if rent_due_total > _ZERO else "success", is_read_only=scope.is_read_only,
-            route="/portal/tenant", guide_id="kpi-my-rent",
-        ),
+        *rent_kpis,
         DashboardKpiCard(
             id="my_specific_bills_due", label_key="dashboard.kpi.my_specific_bills_due",
             silo="TENANCY_SILO", value=unpaid_spec_total, currency=currency, count=unpaid_spec_count,
             tone="warning" if unpaid_spec_total > _ZERO else "success", is_read_only=scope.is_read_only,
             route="/portal/tenant", guide_id="kpi-my-specific-bills",
         ),
-    )
+    ]
+    if free_credit_total is not None and free_credit_total > _ZERO:
+        cards.append(
+            DashboardKpiCard(
+                id="my_free_credit_available", label_key="tenant_portal.free_credit_label",
+                silo="TENANCY_SILO", value=free_credit_total, currency=currency,
+                tone="success", is_read_only=True, route="/portal/tenant",
+                guide_id="kpi-my-free-credit",
+            )
+        )
+    if earmarked_advance_total is not None and earmarked_advance_total > _ZERO:
+        cards.append(
+            DashboardKpiCard(
+                id="my_earmarked_advances", label_key="tenant_portal.earmarked_advances_title",
+                silo="TENANCY_SILO", value=earmarked_advance_total, currency=currency,
+                count=earmarked_advance_count, tone="neutral", is_read_only=True,
+                route="/portal/tenant", guide_id="kpi-my-earmarked-advances",
+            )
+        )
+    return tuple(cards)

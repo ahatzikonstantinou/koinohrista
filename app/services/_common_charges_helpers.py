@@ -26,14 +26,12 @@ from app.domain.ledger import (
     CommonChargeAssessmentRecord,
     CommonChargeStatementRecord,
     ExpenseBillRecord,
-    PaymentAllocationRecord,
 )
 from app.engines._billing_rules import validate_period_bounds
 from app.engines._common import EngineValidationError, quantize_money, to_decimal
 from app.iam.interfaces import ActorContext, SiloAccessDeniedError
 from app.iam.policy_engine import AccessMode, DataSilo, PolicyDecision, PolicyTarget, SiloPolicyEngine
 from app.repositories.iam_interfaces import IAMRepositoryPort
-from app.repositories.interfaces import BuildingRepositoryPort, LedgerRepositoryPort
 from app.services._property_auth import authorize_silo, normalize_uuid_or_404
 
 _ZERO_MONEY = Decimal("0.00")
@@ -253,69 +251,6 @@ def resolve_effective_config(building: BuildingRecord, user: IamUserRecord) -> E
         building.country_code,
         building_overrides=building_overrides,
         user_locale=user_locale,
-    )
-
-
-def load_building_calculation_inputs(
-    *,
-    org_id: int,
-    building: BuildingRecord,
-    user: IamUserRecord,
-    year: int,
-    month: int,
-    building_repo: BuildingRepositoryPort,
-    ledger_repo: LedgerRepositoryPort,
-) -> BuildingCalculationInputs:
-    """Load apartments, leases, profiles, owners, payers, and active monthly-sheet bills."""
-    assert building.id is not None
-    effective_config = resolve_effective_config(building, user)
-    apartments = tuple(building_repo.list_apartments_for_building(building.id, organization_id=org_id, active_only=True))
-    if not apartments:
-        raise CommonChargesValidationError("Building has no active apartments.")
-
-    leases_list: list[LeaseRecord] = []
-    owners_list: list[UnitOwnerRecord] = []
-    active_payers_list: list[LeasePayerRecord] = []
-    all_payers_list: list[LeasePayerRecord] = []
-    seen_lease_ids: set[int] = set()
-
-    for apt in apartments:
-        if apt.id is None:
-            continue
-        owners_list.extend(building_repo.list_unit_owners_for_apartment(apt.id, organization_id=org_id, active_only=False))
-        for lease in building_repo.list_leases_for_apartment(apt.id, organization_id=org_id):
-            leases_list.append(lease)
-            if lease.id is not None and lease.id not in seen_lease_ids:
-                seen_lease_ids.add(lease.id)
-                lease_all_payers = building_repo.list_lease_payers(lease.id, organization_id=org_id, active_only=False)
-                all_payers_list.extend(lease_all_payers)
-                if lease.is_active:
-                    active_payers_list.extend(p for p in lease_all_payers if p.is_active)
-
-    profiles = tuple(building_repo.list_allocation_profiles_for_building(building.id, organization_id=org_id))
-    bills = tuple(
-        b
-        for b in ledger_repo.list_expense_bills(
-            building.id,
-            billing_year=year,
-            billing_month=month,
-            include_in_monthly_sheet=True,
-            organization_id=org_id,
-        )
-        if b.verification_status != "rejected"
-    )
-    return BuildingCalculationInputs(
-        effective_config=effective_config,
-        apartments=apartments,
-        leases=tuple(leases_list),
-        profiles=profiles,
-        unit_owners=tuple(owners_list),
-        lease_payers=tuple(active_payers_list),
-        bills=bills,
-        apt_uuid_by_id={a.id: a.public_uuid for a in apartments if a.id is not None},
-        lease_uuid_by_id={l.id: l.public_uuid for l in leases_list if l.id is not None},
-        payer_uuid_by_id={p.id: p.public_uuid for p in all_payers_list if p.id is not None},
-        owner_uuid_by_id={o.id: o.public_uuid for o in owners_list if o.id is not None},
     )
 
 

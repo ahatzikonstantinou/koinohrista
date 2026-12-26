@@ -280,8 +280,8 @@ export async function mount({ root, store, navigate }) {
         ]
       : [];
 
-    const toolbar = createEl("section", { className: "view-toolbar", "data-guide-id": "dashboard-header" }, [
-      createEl("div", {}, [
+    const toolbar = createEl("section", { className: "page-header", "data-guide-id": "dashboard-header" }, [
+      createEl("div", { className: "page-header-main" }, [
         createEl("h1", { text: t("nav.dashboard") }),
         createEl("div", { className: "cluster text-sm text-secondary" }, [
           createEl("span", { text: `${data.building_name} · ${periodLabel}` }),
@@ -291,7 +291,7 @@ export async function mount({ root, store, navigate }) {
           }),
         ]),
       ]),
-      headerActions.length > 0 ? createEl("div", { className: "cluster" }, headerActions) : null,
+      headerActions.length > 0 ? createEl("div", { className: "page-header-actions" }, headerActions) : null,
     ]);
 
     const kpiGrid = createEl(

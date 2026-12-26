@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -17,6 +17,25 @@ from pydantic import BaseModel, ConfigDict, Field
 # ---------------------------------------------------------------------------
 # Expense Bills & 1-to-N Split
 # ---------------------------------------------------------------------------
+
+
+class ExpenseAllocationOut(BaseModel):
+    """Per-payer or per-owner split of a tracked expense bill (UUID-only)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    public_uuid: str
+    lease_payer_uuid: str | None = None
+    unit_owner_uuid: str | None = None
+    payer_responsibility: str
+    payer_name: str
+    share_pct: Decimal
+    currency: str
+    amount_due: Decimal
+    paid_amount: Decimal
+    balance_due: Decimal
+    status: str
+    due_date: date | None = None
 
 
 class ExpenseBillCreate(BaseModel):
@@ -27,6 +46,7 @@ class ExpenseBillCreate(BaseModel):
     building_uuid: str = Field(..., min_length=1, max_length=64)
     apartment_uuid: str | None = Field(default=None, min_length=1, max_length=64)
     allocation_profile_uuid: str | None = Field(default=None, min_length=1, max_length=64)
+    lease_uuid: str | None = Field(default=None, min_length=1, max_length=64)
     title: str = Field(..., min_length=1, max_length=200)
     category: str = Field(default="general", min_length=1, max_length=64)
     billing_year: int = Field(..., ge=2000, le=2100)
@@ -34,6 +54,8 @@ class ExpenseBillCreate(BaseModel):
     amount_base: Decimal = Field(..., gt=Decimal("0"))
     currency: str = Field(default="EUR", min_length=3, max_length=3)
     payer_responsibility: Literal["tenant", "owner", "shared"] = "tenant"
+    collection_mode: Literal["common_charges", "standalone"] | None = None
+    status: Literal["draft", "issued"] = "issued"
     bill_type: Literal["common_charge", "specific_bill"] = "common_charge"
     include_in_monthly_sheet: bool = True
     bill_date: date | None = None
@@ -50,12 +72,14 @@ class ExpenseBillUpdate(BaseModel):
 
     apartment_uuid: str | None = Field(default=None, min_length=1, max_length=64)
     allocation_profile_uuid: str | None = Field(default=None, min_length=1, max_length=64)
+    lease_uuid: str | None = Field(default=None, min_length=1, max_length=64)
     title: str | None = Field(default=None, min_length=1, max_length=200)
     category: str | None = Field(default=None, min_length=1, max_length=64)
     billing_year: int | None = Field(default=None, ge=2000, le=2100)
     billing_month: int | None = Field(default=None, ge=1, le=12)
     amount_base: Decimal | None = Field(default=None, gt=Decimal("0"))
     payer_responsibility: Literal["tenant", "owner", "shared"] | None = None
+    collection_mode: Literal["common_charges", "standalone"] | None = None
     bill_type: Literal["common_charge", "specific_bill"] | None = None
     include_in_monthly_sheet: bool | None = None
     bill_date: date | None = None
@@ -63,6 +87,7 @@ class ExpenseBillUpdate(BaseModel):
     reminder_start_date: date | None = None
     provider_paid_date: date | None = None
     notes: str | None = Field(default=None, max_length=2000)
+    manual_override: bool | None = None
 
 
 class ExpenseBillOut(BaseModel):
@@ -74,6 +99,7 @@ class ExpenseBillOut(BaseModel):
     building_uuid: str
     apartment_uuid: str | None = None
     allocation_profile_uuid: str | None = None
+    lease_uuid: str | None = None
     title: str
     category: str
     billing_year: int
@@ -81,14 +107,22 @@ class ExpenseBillOut(BaseModel):
     amount_base: Decimal
     currency: str
     payer_responsibility: str
+    collection_mode: Literal["common_charges", "standalone"] = "common_charges"
+    status: Literal["draft", "issued", "void"] = "issued"
+    silo: Literal["building", "ownership"] = "building"
     bill_type: str
     include_in_monthly_sheet: bool
+    entry_direction: Literal["charge", "refund"] = "charge"
+    origin_type: str = "manual"
+    manual_override: bool = False
+    desync_warning: str | None = None
     bill_date: date | None = None
     due_date: date | None = None
     reminder_start_date: date | None = None
     provider_paid_date: date | None = None
     has_receipt: bool = False
     notes: str | None = None
+    allocations: list[ExpenseAllocationOut] = Field(default_factory=list)
     created_at: datetime | None = None
 
 
@@ -273,7 +307,7 @@ class CommonChargeManualAdjustmentResponse(BaseModel):
 
 
 class PaymentCreate(BaseModel):
-    """Request payload for recording a payment (rent, common_charges, or mixed)."""
+    """Record a payment using one target, explicit allocations, or automatic allocation."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -286,8 +320,27 @@ class PaymentCreate(BaseModel):
     currency: str = Field(default="EUR", min_length=3, max_length=3)
     payment_date: date
     payment_method: str = Field(default="bank_transfer", min_length=1, max_length=64)
+    target_type: Literal["common_charge_assessment", "specific_bill", "rent", "mixed"] = "mixed"
+    target_uuid: str | None = Field(default=None, min_length=1, max_length=64)
+    selected_amounts: dict[str, Annotated[Decimal, Field(gt=0)]] | None = Field(default=None, min_length=1)
+    credit_amount: Decimal = Field(default=Decimal("0"), ge=0)
+    year: int | None = Field(default=None, ge=2000, le=2100)
+    month: int | None = Field(default=None, ge=1, le=12)
     reference_code: str | None = Field(default=None, max_length=128)
     notes: str | None = Field(default=None, max_length=2000)
+
+
+class PaymentUpdate(BaseModel):
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    amount_base: Decimal | None = Field(default=None, gt=0)
+    payment_date: date | None = None
+    payment_method: str | None = Field(default=None, max_length=40)
+    reference_code: str | None = Field(default=None, max_length=128)
+    notes: str | None = Field(default=None, max_length=2000)
+
+
 
 
 class PaymentVerify(BaseModel):
@@ -313,10 +366,14 @@ class PaymentAllocationOut(BaseModel):
 
     public_uuid: str
     payment_uuid: str
+    payment_domain: Literal["common_charges", "private_bill", "rent"]
+    target_uuid: str | None = None
     assessment_uuid: str | None = None
     expense_bill_uuid: str | None = None
     allocated_amount: Decimal
     target_kind: str
+    billing_year: int | None = None
+    billing_month: int | None = None
 
 
 class PaymentOut(BaseModel):
@@ -332,6 +389,7 @@ class PaymentOut(BaseModel):
     unit_owner_uuid: str | None = None
     amount_base: Decimal
     currency: str
+    payment_domain: Literal["common_charges", "private_bill", "rent", "combined"]
     payment_date: date
     payment_method: str
     verification_status: str

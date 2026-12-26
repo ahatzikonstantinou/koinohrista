@@ -9,9 +9,45 @@ from __future__ import annotations
 
 from datetime import date
 from decimal import Decimal
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+
+from app.domain.rent import LeaseChangePreview
+
+
+class LeaseBillingCycle(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
+
+    unit: Literal["month", "week"]
+    interval: int = Field(ge=1)
+    anchor_day: int = Field(ge=1, le=31)
+
+    @model_validator(mode="after")
+    def valid_anchor(self) -> "LeaseBillingCycle":
+        if self.unit == "week" and self.anchor_day > 7:
+            raise ValueError("A weekly anchor day must be between 1 and 7")
+        return self
+
+
+class LeaseTermFields(BaseModel):
+    """Strict contractual rent-term fields shared by lifecycle requests."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    effective_from: date | None = None
+    billing_cycle: Literal["monthly", "weekly"] | LeaseBillingCycle | None = None
+    due_day: int | None = Field(default=None, ge=1, le=31)
+    proration_strategy: Literal["actual_days", "full_period"] | None = None
+    clause_code: str | None = Field(default=None, min_length=1, max_length=80)
+
+
+def _validate_date_interval(model: BaseModel) -> BaseModel:
+    start = getattr(model, "start_date", None)
+    end = getattr(model, "end_date", None)
+    if start is not None and end is not None and end < start:
+        raise ValueError("end_date must be on or after start_date")
+    return model
 
 
 class LeasePayerCreateRequest(BaseModel):
@@ -27,6 +63,8 @@ class LeasePayerCreateRequest(BaseModel):
     split_type: Literal["percentage", "fixed_amount"] = "percentage"
     split_value: Decimal = Field(..., ge=Decimal("0"))
     grace_days: int = Field(default=0, ge=0, le=90)
+    valid_from: date | None = None
+    valid_to: date | None = None
 
 
 class LeasePayerUpdateRequest(BaseModel):
@@ -42,6 +80,8 @@ class LeasePayerUpdateRequest(BaseModel):
     split_type: Literal["percentage", "fixed_amount"] | None = None
     split_value: Decimal | None = Field(default=None, ge=Decimal("0"))
     grace_days: int | None = Field(default=None, ge=0, le=90)
+    effective_from: date | None = None
+    valid_to: date | None = None
 
 
 class LeasePayerOut(BaseModel):
@@ -59,9 +99,12 @@ class LeasePayerOut(BaseModel):
     split_type: str
     split_value: Decimal
     grace_days: int
+    valid_from: date | None = None
+    valid_to: date | None = None
+    is_active: bool
 
 
-class LeaseCreateRequest(BaseModel):
+class LeaseCreateRequest(LeaseTermFields):
     """Request payload for ``POST /api/v2/leases``."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -74,9 +117,16 @@ class LeaseCreateRequest(BaseModel):
     currency: str = Field(default="EUR", min_length=3, max_length=8)
     notes: str | None = Field(default=None, max_length=500)
     payers: list[LeasePayerCreateRequest] = Field(default_factory=list)
+    coverage_from: date | None = None
+
+    @model_validator(mode="after")
+    def valid_dates(self) -> "LeaseCreateRequest":
+        if self.effective_from is not None and self.effective_from != self.start_date:
+            raise ValueError("The initial term must take effect on start_date")
+        return _validate_date_interval(self)  # type: ignore[return-value]
 
 
-class LeaseUpdateRequest(BaseModel):
+class LeaseUpdateRequest(LeaseTermFields):
     """Request payload for ``PATCH /api/v2/leases/{lease_uuid}``."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -87,9 +137,15 @@ class LeaseUpdateRequest(BaseModel):
     deposit_amount: Decimal | None = Field(default=None, ge=Decimal("0"))
     currency: str | None = Field(default=None, min_length=3, max_length=8)
     notes: str | None = Field(default=None, max_length=500)
+    confirmed_preview: LeaseChangePreview | None = None
+    dry_run: bool = False
+
+    @model_validator(mode="after")
+    def valid_dates(self) -> "LeaseUpdateRequest":
+        return _validate_date_interval(self)  # type: ignore[return-value]
 
 
-class LeaseRenewRequest(BaseModel):
+class LeaseRenewRequest(LeaseTermFields):
     """Request payload for ``POST /api/v2/leases/{lease_uuid}/renew``."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -97,15 +153,63 @@ class LeaseRenewRequest(BaseModel):
     new_end_date: date
     new_monthly_rent: Decimal | None = Field(default=None, ge=Decimal("0"))
     notes: str | None = Field(default=None, max_length=500)
+    confirmed_preview: LeaseChangePreview | None = None
+    dry_run: bool = False
+
+    @model_validator(mode="after")
+    def valid_effective_date(self) -> "LeaseRenewRequest":
+        if self.effective_from is not None and self.effective_from > self.new_end_date:
+            raise ValueError("effective_from must be on or before new_end_date")
+        return self
 
 
-class LeaseTerminateRequest(BaseModel):
-    """Request payload for ``POST /api/v2/leases/{lease_uuid}/terminate``."""
+class LeaseSettlementDeductionRequest(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    category: Literal["unpaid_rent", "unpaid_utilities", "damages", "cleaning", "other"]
+    description: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
+    amount: Decimal = Field(gt=0, lt=10**10, decimal_places=4)
+    charge_payer_uuid: str | None = Field(default=None, min_length=1, max_length=64)
+
+    @model_validator(mode="after")
+    def valid_target(self) -> "LeaseSettlementDeductionRequest":
+        if (self.category == "unpaid_rent") != (self.charge_payer_uuid is not None):
+            raise ValueError("Only rent deductions require a payer share")
+        return self
+
+
+class LeaseSettlementRequest(BaseModel):
+    """The same financial inputs are submitted for preview and confirmation."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     termination_date: date
     notes: str | None = Field(default=None, max_length=500)
+    deductions: tuple[LeaseSettlementDeductionRequest, ...] = Field(default=(), max_length=500)
+    allow_rent_offset: bool = False
+
+    @model_validator(mode="after")
+    def explicit_rent_offset(self) -> "LeaseSettlementRequest":
+        if not self.allow_rent_offset and any(item.charge_payer_uuid for item in self.deductions):
+            raise ValueError("Rent deductions require explicit offset approval")
+        return self
+
+
+class LeaseTerminateRequest(LeaseSettlementRequest):
+    preview_fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class LeaseDepositReceiptRequest(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    amount: Decimal = Field(gt=0, lt=10**10, decimal_places=4)
+    received_on: date = Field(gt=date.min)
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
+
+
+class LeaseDepositReceiptOut(LeaseDepositReceiptRequest):
+    public_uuid: str
+    currency: str
 
 
 class LeaseOut(BaseModel):

@@ -31,6 +31,10 @@ class IamOrganizationRecord:
     max_buildings: int | None = None
     max_units: int | None = None
     billing_customer_id: str | None = None
+    property_country_code: str = "GR"
+    property_subdivision: str | None = None
+    property_time_zone: str = "Europe/Athens"
+    allow_multi_country: bool = False
     created_at: datetime | None = None
     updated_at: datetime | None = None
 

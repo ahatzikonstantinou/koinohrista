@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import uuid
+from dataclasses import replace
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -23,11 +24,17 @@ from app.domain.building import (
 )
 from app.domain.iam import IamUserRecord, IamUserRoleRecord
 from app.domain.ledger import (
+    AdvanceCommitmentRecord,
+    AdvanceRequestRecord,
     CommonChargeAssessmentRecord,
+    CreditEntryRecord,
+    CreditSourceRecord,
     ExpenseBillRecord,
+    FinancialRelationshipKey,
     PaymentAllocationRecord,
     PaymentRecord,
 )
+from app.domain.rent import PaymentProfileRecord, RentChargeBeneficiaryRecord, RentChargePayerRecord, RentChargeRecord
 from app.engines import EngineValidationError, ModuleDisabledError
 from app.iam.crypto import FieldCryptoService
 from app.iam.interfaces import ActorContext, SiloAccessDeniedError
@@ -44,8 +51,10 @@ from app.presenters import (
     TrustBannerViewModel,
 )
 from app.repositories.building_repo import SQLAlchemyBuildingRepository
+from app.repositories.finance_repo import SQLAlchemyFinanceRepository
 from app.repositories.iam_repo import SQLAlchemyIAMRepository
 from app.repositories.ledger_repo import SQLAlchemyLedgerRepository
+from app.repositories.rent_repo import SQLAlchemyRentRepository
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 PRESENTERS_DIR = ROOT_DIR / "app" / "presenters"
@@ -53,6 +62,8 @@ FORBIDDEN_PREFIXES = ("sqlalchemy", "fastapi", "starlette", "app.db", "app.datab
 AS_OF = datetime(2026, 3, 15, 10, 0, tzinfo=timezone.utc)
 TEST_MASTER_KEY = "unit-test-master-key-for-koinohrista-v2"
 VALID_IBAN = "GR1601101250000000012300695"
+OWNER_IBAN = "DE89370400440532013000"
+CO_OWNER_IBAN = "FR1420041010050500013M02606"
 
 
 def _iter_presenter_files() -> list[Path]:
@@ -90,6 +101,7 @@ def _setup_presenters(db_session: Session, *, crypto: FieldCryptoService | None 
     iam_repo = SQLAlchemyIAMRepository(db_session)
     b_repo = SQLAlchemyBuildingRepository(db_session)
     l_repo = SQLAlchemyLedgerRepository(db_session)
+    f_repo = SQLAlchemyFinanceRepository(db_session)
     policy = SiloPolicyEngine(iam_repo, b_repo)
     auth = LocalBuiltInAuthProvider.for_testing(iam_repo)
     portal_presenter = TenantPortalPresenter(
@@ -97,6 +109,8 @@ def _setup_presenters(db_session: Session, *, crypto: FieldCryptoService | None 
         building_repo=b_repo,
         ledger_repo=l_repo,
         policy_engine=policy,
+        rent_repo=SQLAlchemyRentRepository(db_session),
+        finance_repo=f_repo,
         crypto_service=crypto,
     )
     oil_presenter = HeatingOilWhatIfPresenter(
@@ -104,14 +118,15 @@ def _setup_presenters(db_session: Session, *, crypto: FieldCryptoService | None 
         building_repo=b_repo,
         policy_engine=policy,
     )
-    return iam_repo, b_repo, l_repo, policy, auth, portal_presenter, oil_presenter
+    return iam_repo, b_repo, l_repo, f_repo, policy, auth, portal_presenter, oil_presenter
 
 
 def _build_portal_and_oil_world(db_session: Session, org_id: int, org_uuid: str):
     crypto = FieldCryptoService(TEST_MASTER_KEY)
-    iam_repo, b_repo, l_repo, policy, auth, portal_p, oil_p = _setup_presenters(
+    iam_repo, b_repo, l_repo, f_repo, policy, auth, portal_p, oil_p = _setup_presenters(
         db_session, crypto=crypto
     )
+    rent_repo = SQLAlchemyRentRepository(db_session)
 
     bld = b_repo.create_building(
         BuildingRecord(
@@ -220,8 +235,8 @@ def _build_portal_and_oil_world(db_session: Session, org_id: int, org_uuid: str)
         for u in (admin_u, owner1_u, t1_u, co_t3a_u, co_t3b_u, staff_u, agent_u, acc_u, dual_u, no_tank_t_u)
     )
 
-    # Owners: owner1 owns apt1; owner2 (non-user) owns apt2 & apt3
-    b_repo.create_unit_owner(
+    # Owners for the rental destinations and the closed-unit heat allocation.
+    owner1 = b_repo.create_unit_owner(
         UnitOwnerRecord(
             organization_id=org_id,
             apartment_id=apt1.id,
@@ -229,6 +244,8 @@ def _build_portal_and_oil_world(db_session: Session, org_id: int, org_uuid: str)
             user_id=owner1_u.id,
             ownership_type="full_ownership",
             ownership_share_pct=Decimal("100.00"),
+            payout_iban_encrypted=crypto.encrypt_iban(OWNER_IBAN),
+            payout_iban_hmac=crypto.compute_iban_hmac(OWNER_IBAN),
         )
     )
     b_repo.create_unit_owner(
@@ -240,6 +257,25 @@ def _build_portal_and_oil_world(db_session: Session, org_id: int, org_uuid: str)
             ownership_share_pct=Decimal("100.00"),
         )
     )
+    co_owners = tuple(b_repo.create_unit_owner(UnitOwnerRecord(
+        organization_id=org_id, apartment_id=apt3.id, owner_name=name,
+        ownership_share_pct=share, payout_iban_encrypted=crypto.encrypt_iban(iban),
+        payout_iban_hmac=crypto.compute_iban_hmac(iban),
+    )) for name, share, iban in (
+        ("Συνιδιοκτήτης Α", Decimal("60"), OWNER_IBAN),
+        ("Συνιδιοκτήτης Β", Decimal("40"), CO_OWNER_IBAN),
+    ))
+    for domain, building, owner in (
+        ("common_charges", bld, None), ("private_bill", bld, None), ("rent", None, owner1),
+        *[("rent", None, owner) for owner in co_owners],
+    ):
+        rent_repo.create_payment_profile(PaymentProfileRecord(
+            organization_id=org_id, payment_domain=domain, currency="EUR", method="bank_transfer",
+            building_id=building.id if building else None, unit_owner_id=owner.id if owner else None,
+            beneficiary_name=owner.owner_name if owner else building.beneficiary_name,
+            destination_hmac=owner.payout_iban_hmac if owner else building.iban_hmac,
+            approved_by_user_id=admin_u.id, approved_at=AS_OF,
+        ))
 
     # Leases:
     # - apt1 has an inactive old lease (must not leak!) + active lease1 (dual_u + t1_u)
@@ -345,6 +381,24 @@ def _build_portal_and_oil_world(db_session: Session, org_id: int, org_uuid: str)
         )
     )
     assert lp1.id and lp3_a.id and lp3_b.id and lp_nt.id and lp_dual.id
+    charge1, charge3, charge_nt = (rent_repo.create_rent_charge(RentChargeRecord(
+        organization_id=org_id, lease_id=lease.id, period_start=date(2026, 3, 1),
+        period_end=date(2026, 4, 1), contractual_amount=lease.monthly_rent, amount_due=lease.monthly_rent,
+        due_date=date(2026, 3, 12),
+    )) for lease in (lease1, lease3, lease_nt))
+    shares = {}
+    for charge, payer, amount, grace_days in (
+        (charge1, lp1, "600", 3), (charge3, lp3_a, "250", 0), (charge3, lp3_b, "250", 0), (charge_nt, lp_nt, "400", 0),
+    ):
+        shares[payer.id] = rent_repo.create_charge_payer(RentChargePayerRecord(
+            organization_id=org_id, rent_charge_id=charge.id, payer_id=payer.id,
+            amount_responsible=Decimal(amount), grace_days=grace_days,
+        ))
+    for charge, owner, amount in ((charge1, owner1, "600"), (charge3, co_owners[0], "300"), (charge3, co_owners[1], "200")):
+        rent_repo.create_charge_beneficiary(RentChargeBeneficiaryRecord(
+            organization_id=org_id, rent_charge_id=charge.id, beneficiary_id=owner.id,
+            amount_expected=Decimal(amount), ownership_right="full_ownership",
+        ))
 
     # Roles
     iam_repo.grant_user_role(
@@ -425,6 +479,8 @@ def _build_portal_and_oil_world(db_session: Session, org_id: int, org_uuid: str)
             provider_name="CleanCo",
             provider_paid_date=date(2026, 3, 5),
             include_in_monthly_sheet=True,
+            status="issued",
+            issued_at=AS_OF,
         )
     )
     l_repo.create_assessment(
@@ -481,7 +537,7 @@ def _build_portal_and_oil_world(db_session: Session, org_id: int, org_uuid: str)
             bill_date=date(2026, 3, 3),
         )
     )
-    l_repo.create_expense_bill(
+    tenant_bill = l_repo.create_expense_bill(
         ExpenseBillRecord(
             organization_id=org_id,
             building_id=bld.id,
@@ -492,9 +548,11 @@ def _build_portal_and_oil_world(db_session: Session, org_id: int, org_uuid: str)
             amount_base=Decimal("60.00"),
             category="repair",
             payer_responsibility="tenant",
-            include_in_monthly_sheet=False,
-            track_settlement=True,
+            collection_mode="standalone",
+            status="issued",
+            issued_at=AS_OF,
             bill_date=date(2026, 3, 4),
+            payment_reference_code="RF18 5390 0754 7034",
         )
     )
 
@@ -571,6 +629,7 @@ def _build_portal_and_oil_world(db_session: Session, org_id: int, org_uuid: str)
             lease_payer_id=lp3_b.id,
             payment_date=date(2026, 3, 6),
             amount_base=Decimal("250.00"),
+            payment_domain="rent",
             verification_status="verified",
         )
     )
@@ -580,6 +639,8 @@ def _build_portal_and_oil_world(db_session: Session, org_id: int, org_uuid: str)
             organization_id=org_id,
             payment_id=pmt_t3b.id,
             target_type="rent",
+            payment_domain="rent",
+            rent_charge_payer_id=shares[lp3_b.id].id,
             lease_payer_id=lp3_b.id,
             billing_year=2026,
             billing_month=3,
@@ -625,12 +686,19 @@ def _build_portal_and_oil_world(db_session: Session, org_id: int, org_uuid: str)
         "iam_repo": iam_repo,
         "b_repo": b_repo,
         "l_repo": l_repo,
+        "f_repo": f_repo,
+        "rent_repo": rent_repo,
+        "auth": auth,
+        "approver_id": admin_u.id,
         "portal_p": portal_p,
         "oil_p": oil_p,
         "bld": bld,
         "bld_no_tank": bld_no_tank,
         "apts": {"apt1": apt1, "apt2": apt2, "apt3": apt3, "apt_nt": apt_no_tank},
         "leases": {"lease1": lease1, "lease3": lease3, "lease_nt": lease_nt},
+        "payers": {"lp1": lp1, "lp3a": lp3_a, "lp3b": lp3_b},
+        "owners": {"owner1": owner1, "co_owners": co_owners},
+        "tenant_bill": tenant_bill,
         "actors": actors,
     }
 
@@ -652,27 +720,33 @@ def test_tenant_portal_trust_banner_iban_lock_copy_helpers_and_pdfs(
         assert vm.lease_uuid == lease1.public_uuid
         assert vm.apartment_name == "Α1"
 
-        # Trust Banner (Anti-Phishing)
         tb = vm.trust_banner
         assert isinstance(tb, TrustBannerViewModel)
-        assert tb.beneficiary_name == "Διαχείριση Ευδόξου 26"
         assert tb.building_name == "Ευδόξου 26"
-        assert tb.iban_lock_verified is True
-        assert tb.iban_masked == FieldCryptoService.mask_iban(VALID_IBAN)
+        assert tb.iban_lock_verified is False
+        assert tb.iban_masked is None
         assert tb.is_first_payment is False
         assert tb.last_payment_amount == Decimal("700.00")
         assert tb.last_payment_date == date(2026, 3, 4)
         assert tb.last_payment_currency == "EUR"
 
-        # Copy-Helpers (verified IBAN + exact total due + payment reference)
         ch = vm.copy_helpers
         assert isinstance(ch, CopyHelpersViewModel)
-        assert ch.iban_display == VALID_IBAN
-        assert ch.can_copy_iban is True
-        assert ch.amount_due == Decimal("700.00")  # 600 rent + 100 CC (owner specific_bill excluded!)
-        assert ch.can_copy_amount is True
-        assert ch.currency == "EUR"
-        assert "Ευδόξου 26" in ch.payment_reference and "Α1" in ch.payment_reference and "2026-03" in ch.payment_reference
+        assert ch.iban_display is None and not ch.can_copy_iban and not ch.can_copy_amount
+        assert ch.payment_reference == ""
+        common, rent = vm.payment_instructions
+        assert (common.payment_domain, common.amount_due, common.iban_display) == (
+            "common_charges", Decimal("100"), VALID_IBAN,
+        )
+        assert (rent.payment_domain, rent.amount_due, rent.iban_display) == ("rent", Decimal("600"), OWNER_IBAN)
+        assert common.status == rent.status == "ready"
+        assert common.beneficiary_name == "Διαχείριση Ευδόξου 26"
+        assert rent.beneficiary_name == "Νίκος Ιδιοκτήτης"
+        assert rent.iban_masked == FieldCryptoService.mask_iban(OWNER_IBAN)
+        assert common.payer_uuid == rent.payer_uuid == sc["payers"]["lp1"].public_uuid
+        assert common.payment_reference != rent.payment_reference
+        assert not rent.is_overdue and not vm.has_overdue
+        assert vm.total_balance_due == Decimal("700")
 
         # PDF Links & Read-Only Breakdown
         assert vm.receipt_pdf_url.startswith(f"/api/v2/leases/{lease1.public_uuid}/pdf/receipt?")
@@ -690,8 +764,8 @@ def test_tenant_portal_trust_banner_iban_lock_copy_helpers_and_pdfs(
         assert vm.workspace_switcher.return_to_management_url is None
 
 
-def test_tenant_portal_tampered_iban_missing_crypto_and_owner_fallback(
-    db_session: Session, default_org
+def test_tenant_portal_verifies_approved_iban_and_grace_window(
+    db_session: Session, default_org, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     assert default_org.id is not None
     sc = _build_portal_and_oil_world(db_session, default_org.id, default_org.public_uuid)
@@ -700,45 +774,36 @@ def test_tenant_portal_tampered_iban_missing_crypto_and_owner_fallback(
     crypto: FieldCryptoService = sc["crypto"]
     portal_p: TenantPortalPresenter = sc["portal_p"]
 
-    # 1. Tampered HMAC -> iban_lock_verified=False and iban_display=None (anti-phishing protection!)
-    tampered_hmac = "0" * 64
-    from dataclasses import replace
-
-    b_repo.update_building(replace(bld, iban_hmac=tampered_hmac))
+    # Keep the approved fingerprint pinned and replace only the encrypted field.
+    b_repo.update_building(replace(bld, iban_encrypted=crypto.encrypt_iban(CO_OWNER_IBAN)))
     vm_tampered = portal_p.present(sc["actors"]["t1"], year=2026, month=3, as_of=AS_OF)
-    assert vm_tampered.trust_banner.iban_lock_verified is False
-    assert vm_tampered.trust_banner.iban_masked is None
-    assert vm_tampered.copy_helpers.iban_display is None
-    assert vm_tampered.copy_helpers.can_copy_iban is False
+    common, rent = vm_tampered.payment_instructions
+    assert common.status == "unverified_destination" and common.iban_display is None
+    assert rent.status == "ready" and rent.iban_display == OWNER_IBAN
 
-    # 2. Missing crypto_service -> cannot verify or expose IBAN
-    b_repo.update_building(replace(bld, iban_hmac=crypto.compute_iban_hmac(VALID_IBAN)))
+    monkeypatch.delenv("KOINOHRISTA_MASTER_KEY", raising=False)
     no_crypto_presenter = TenantPortalPresenter(
         iam_repo=sc["iam_repo"],
         building_repo=b_repo,
         ledger_repo=sc["l_repo"],
         policy_engine=SiloPolicyEngine(sc["iam_repo"], b_repo),
-        crypto_service=None,
+        rent_repo=sc["rent_repo"],
     )
     vm_nocrypto = no_crypto_presenter.present(sc["actors"]["t1"], year=2026, month=3, as_of=AS_OF)
     assert vm_nocrypto.trust_banner.iban_lock_verified is False
     assert vm_nocrypto.copy_helpers.iban_display is None
+    assert {row.status for row in vm_nocrypto.payment_instructions} == {"unverified_destination"}
 
-    # 3. Building IBAN unset -> fallback to active operational owner payout IBAN when single owner
-    b_repo.update_building(replace(bld, beneficiary_name=None, iban_encrypted=None, iban_hmac=None))
-    apt1_owner = b_repo.list_unit_owners_for_apartment(sc["apts"]["apt1"].id, organization_id=default_org.id)[0]
-    owner_iban = "GR9608100010000001234567890"
-    b_repo.update_unit_owner(
-        replace(
-            apt1_owner,
-            payout_iban_encrypted=crypto.encrypt_iban(owner_iban),
-            payout_iban_hmac=crypto.compute_iban_hmac(owner_iban),
-        )
+    b_repo.update_building(replace(bld, includes_utilities=False))
+    vm = portal_p.present(
+        sc["actors"]["t1"], year=2026, month=3, as_of=datetime(2026, 3, 15, 23, tzinfo=timezone.utc),
     )
-    vm_fallback = portal_p.present(sc["actors"]["t1"], year=2026, month=3, as_of=AS_OF)
-    assert vm_fallback.trust_banner.beneficiary_name == "Νίκος Ιδιοκτήτης"
-    assert vm_fallback.trust_banner.iban_lock_verified is True
-    assert vm_fallback.copy_helpers.iban_display == owner_iban
+    rent, = vm.payment_instructions
+    assert vm.reference_date == date(2026, 3, 16)
+    assert rent.is_overdue and rent.due_date == date(2026, 3, 12)
+    assert vm.has_overdue and vm.overdue_amount == Decimal("600")
+    assert vm.trust_banner.iban_lock_verified and vm.copy_helpers.iban_display == OWNER_IBAN
+    assert vm.copy_helpers.amount_due == Decimal("600")
 
 
 def test_tenant_portal_co_tenant_first_payment_switcher_and_zero_dead_ui(
@@ -758,6 +823,14 @@ def test_tenant_portal_co_tenant_first_payment_switcher_and_zero_dead_ui(
     assert vm_a.common_charges_balance_due == Decimal("25.00")
     assert vm_a.specific_bills_balance_due == Decimal("30.00")
     assert vm_a.total_balance_due == Decimal("305.00")
+    rent_a = [row for row in vm_a.payment_instructions if row.payment_domain == "rent"]
+    assert {(row.iban_display, row.amount_due) for row in rent_a} == {
+        (OWNER_IBAN, Decimal("150")), (CO_OWNER_IBAN, Decimal("100")),
+    }
+    assert {row.payer_uuid for row in vm_a.payment_instructions} == {sc["payers"]["lp3a"].public_uuid}
+    private_bill, = (row for row in vm_a.payment_instructions if row.payment_domain == "private_bill")
+    assert private_bill.rf_reference == "RF18539007547034"
+    assert private_bill.iban_display == VALID_IBAN and private_bill.amount_due == Decimal("30")
     assert vm_a.accessibility.ui_language == "en"
     assert "lang=en" in vm_a.receipt_pdf_url
 
@@ -768,6 +841,8 @@ def test_tenant_portal_co_tenant_first_payment_switcher_and_zero_dead_ui(
     assert vm_b.trust_banner.last_payment_date == date(2026, 3, 6)
     assert vm_b.rent_balance_due == Decimal("0.00")
     assert vm_b.total_balance_due == Decimal("55.00")  # 25 CC + 30 specific_bill
+    assert {row.payment_domain for row in vm_b.payment_instructions} == {"common_charges", "private_bill"}
+    assert {row.payer_uuid for row in vm_b.payment_instructions} == {sc["payers"]["lp3b"].public_uuid}
 
     # Multi-role user switched to 'tenant' sees return_to_management_url == '/'
     vm_dual = portal_p.present(sc["actors"]["dual_tenant"], year=2026, month=3, as_of=AS_OF)
@@ -782,6 +857,8 @@ def test_tenant_portal_co_tenant_first_payment_switcher_and_zero_dead_ui(
     assert vm_nt.unpaid_period_assessments == ()
     assert vm_nt.common_charges_balance_due == Decimal("0.00")
     assert vm_nt.total_balance_due == Decimal("400.00")
+    rent_nt, = vm_nt.payment_instructions
+    assert rent_nt.status == "missing_destination" and rent_nt.iban_display is None
 
 
 def test_tenant_portal_strict_silo_and_frozen_models(
@@ -816,6 +893,351 @@ def test_tenant_portal_strict_silo_and_frozen_models(
         vm.total_balance_due = Decimal("0.00")  # type: ignore[misc]
     with pytest.raises(ValidationError):
         vm.trust_banner.iban_lock_verified = False  # type: ignore[misc]
+
+
+def test_tenant_portal_uses_private_bill_scope_and_rejects_ambiguous_destinations(
+    db_session: Session, default_org,
+) -> None:
+    sc = _build_portal_and_oil_world(db_session, default_org.id, default_org.public_uuid)
+    owner = sc["owners"]["co_owners"][0]
+    rent_repo = sc["rent_repo"]
+    profile = PaymentProfileRecord(
+        organization_id=default_org.id, payment_domain="private_bill", currency="USD", method="bank_transfer",
+        unit_owner_id=owner.id, beneficiary_name=owner.owner_name, destination_hmac=owner.payout_iban_hmac,
+        approved_by_user_id=sc["approver_id"], approved_at=AS_OF,
+    )
+    rent_repo.create_payment_profile(profile)
+
+    def private_instruction():
+        vm = sc["portal_p"].present(sc["actors"]["co_t3a"], year=2026, month=3, as_of=AS_OF)
+        row, = (row for row in vm.payment_instructions if row.payment_domain == "private_bill")
+        return row
+
+    assert private_instruction().status == "ready"
+    # Adding an EUR profile on a co-owner must NOT hijack a building-beneficiary bill,
+    # while an unpinned unit_owner-beneficiary bill with two approved co-owner EUR profiles is ambiguous.
+    rent_repo.create_payment_profile(replace(profile, public_uuid=str(uuid.uuid4()), currency="EUR"))
+    assert private_instruction().status == "ready"
+
+    bill = sc["tenant_bill"]
+    owner_bill = replace(
+        bill,
+        silo="ownership",
+        beneficiary_type="unit_owner",
+        beneficiary_unit_owner_id=owner.id,
+    )
+    sc["l_repo"].update_expense_bill(owner_bill)
+    assert private_instruction().status == "ready"
+    rent_repo.create_payment_profile(PaymentProfileRecord(
+        organization_id=default_org.id, payment_domain="private_bill", currency="EUR", method="epc_sct",
+        unit_owner_id=owner.id, beneficiary_name="Conflicting Beneficiary", destination_hmac=owner.payout_iban_hmac,
+        approved_by_user_id=sc["approver_id"], approved_at=AS_OF,
+    ))
+    ambiguous = private_instruction()
+    assert ambiguous.status == "ambiguous_destination"
+    assert ambiguous.iban_display is None and ambiguous.rf_reference is None
+
+    sc["l_repo"].update_expense_bill(replace(owner_bill, payment_reference_code="RF00539007547034"))
+    invalid = private_instruction()
+    assert invalid.status == "invalid_reference"
+    assert invalid.iban_display is None and invalid.rf_reference is None
+
+
+def test_tenant_portal_resolves_appointed_collector_in_the_issued_currency(
+    db_session: Session, default_org,
+) -> None:
+    sc = _build_portal_and_oil_world(db_session, default_org.id, default_org.public_uuid)
+    rent_repo = sc["rent_repo"]
+    lease, payer = sc["leases"]["lease3"], sc["payers"]["lp3a"]
+    owner_a, collector = sc["owners"]["co_owners"]
+    charge = rent_repo.create_rent_charge(RentChargeRecord(
+        organization_id=default_org.id, lease_id=lease.id, currency="USD",
+        period_start=date(2026, 2, 1), period_end=date(2026, 3, 1),
+        contractual_amount=Decimal("101.01"), amount_due=Decimal("101.01"),
+        due_date=date(2026, 2, 28),
+    ))
+    rent_repo.create_charge_payer(RentChargePayerRecord(
+        organization_id=default_org.id, rent_charge_id=charge.id, payer_id=payer.id,
+        amount_responsible=Decimal("50.51"), grace_days=20,
+    ))
+    for owner, amount in ((owner_a, "61.01"), (collector, "40")):
+        rent_repo.create_charge_beneficiary(RentChargeBeneficiaryRecord(
+            organization_id=default_org.id, rent_charge_id=charge.id, beneficiary_id=owner.id,
+            amount_expected=Decimal(amount), ownership_right="full_ownership",
+            beneficiary_snapshot={"collector_uuid": collector.public_uuid},
+        ))
+
+    def usd_instruction():
+        vm = sc["portal_p"].present(sc["actors"]["co_t3a"], year=2026, month=2, as_of=AS_OF)
+        row, = vm.payment_instructions
+        assert not vm.has_overdue and vm.overdue_amount == Decimal("0")
+        return row
+
+    missing = usd_instruction()
+    assert missing.currency == "USD"
+    assert missing.status == "missing_destination" and missing.iban_display is None
+    rent_repo.create_payment_profile(PaymentProfileRecord(
+        organization_id=default_org.id, payment_domain="rent", currency="USD", method="bank_transfer",
+        unit_owner_id=collector.id, beneficiary_name=collector.owner_name, destination_hmac=collector.payout_iban_hmac,
+        approved_by_user_id=sc["approver_id"], approved_at=AS_OF,
+    ))
+    ready = usd_instruction()
+    assert ready.amount_due == Decimal("50.51") and ready.status == "ready"
+    assert ready.beneficiary_uuid == collector.public_uuid and ready.iban_display == CO_OWNER_IBAN
+    assert not ready.is_overdue
+
+
+def test_tenant_portal_requires_unambiguous_magic_link_payer_scope(db_session: Session, default_org) -> None:
+    sc = _build_portal_and_oil_world(db_session, default_org.id, default_org.public_uuid)
+    lease = sc["leases"]["lease3"]
+    payer = sc["payers"]["lp3a"]
+    foreign_payer = sc["payers"]["lp1"]
+
+    def present_link(permissions):
+        auth = sc["auth"]
+        link = auth.issue_magic_link(
+            organization_uuid=default_org.public_uuid, scope_type="lease", scope_id=lease.id,
+            permissions={"role": "tenant", "actions": ["read"], **permissions}, as_of=AS_OF,
+        )
+        return sc["portal_p"].present(auth.resolve_magic_link(link.raw_token, as_of=AS_OF), year=2026, month=3, as_of=AS_OF)
+
+    for permissions in ({}, {"lease_payer_uuid": foreign_payer.public_uuid},
+                        {"lease_payer_id": payer.id, "lease_payer_uuid": sc["payers"]["lp3b"].public_uuid}):
+        with pytest.raises(SiloAccessDeniedError):
+            present_link(permissions)
+    vm = present_link({"lease_payer_uuid": payer.public_uuid})
+    assert {row.payer_uuid for row in vm.payment_instructions} == {payer.public_uuid}
+    assert vm.trust_banner.is_first_payment
+
+
+def test_tenant_portal_roommates_opposite_balances_credits_advances_and_reversals(
+    db_session: Session, default_org,
+) -> None:
+    """Two roommates on one lease with opposite balances stay strictly isolated across credits, advances, bills, and reversals."""
+    assert default_org.id is not None
+    from app.domain.building import OilTankBalanceRecord, OilTankSettlementPayerRecord, OilTankSettlementRecord
+    from app.presenters._portal_payments import PaymentInstructionPreview
+
+    sc = _build_portal_and_oil_world(db_session, default_org.id, default_org.public_uuid)
+    b_repo: SQLAlchemyBuildingRepository = sc["b_repo"]
+    l_repo: SQLAlchemyLedgerRepository = sc["l_repo"]
+    f_repo: SQLAlchemyFinanceRepository = sc["f_repo"]
+    bld: BuildingRecord = sc["bld"]
+    apt3: ApartmentRecord = sc["apts"]["apt3"]
+    lease3: LeaseRecord = sc["leases"]["lease3"]
+    lp3a: LeasePayerRecord = sc["payers"]["lp3a"]
+    lp3b: LeasePayerRecord = sc["payers"]["lp3b"]
+    owner_a = sc["owners"]["co_owners"][0]
+    assert bld.id and apt3.id and lease3.id and lp3a.id and lp3b.id and owner_a.id
+
+    # Draft standalone bill must NOT leak into either roommate's portal or preview
+    draft_bill = l_repo.create_expense_bill(
+        ExpenseBillRecord(
+            organization_id=default_org.id,
+            building_id=bld.id,
+            apartment_id=apt3.id,
+            title="Πρόχειρη Δαπάνη",
+            billing_year=2026,
+            billing_month=3,
+            amount_base=Decimal("90.00"),
+            payer_responsibility="tenant",
+            collection_mode="standalone",
+            status="draft",
+            bill_date=date(2026, 3, 5),
+        )
+    )
+
+    # Relationships for roommate A vs roommate B
+    rel_a_bld = FinancialRelationshipKey(
+        organization_id=default_org.id, building_id=bld.id, apartment_id=apt3.id,
+        payer_responsibility="tenant", payer_role="lease_payer", silo="building",
+        beneficiary_type="building", beneficiary_id=bld.id, currency="EUR",
+        lease_id=lease3.id, lease_payer_id=lp3a.id,
+    )
+    rel_a_owner_usd = FinancialRelationshipKey(
+        organization_id=default_org.id, building_id=bld.id, apartment_id=apt3.id,
+        payer_responsibility="tenant", payer_role="lease_payer", silo="ownership",
+        beneficiary_type="unit_owner", beneficiary_id=owner_a.id, currency="USD",
+        lease_id=lease3.id, lease_payer_id=lp3a.id,
+    )
+    rel_b_bld = FinancialRelationshipKey(
+        organization_id=default_org.id, building_id=bld.id, apartment_id=apt3.id,
+        payer_responsibility="tenant", payer_role="lease_payer", silo="building",
+        beneficiary_type="building", beneficiary_id=bld.id, currency="EUR",
+        lease_id=lease3.id, lease_payer_id=lp3b.id,
+    )
+
+    # Roommate A: EUR 40 free credit minus EUR 10 refund = EUR 30, EUR 15 restricted, USD 25 free on owner bucket
+    src_a_free = f_repo.create_credit_source(CreditSourceRecord(
+        organization_id=default_org.id, relationship=rel_a_bld, source_type="opening_balance",
+        original_amount=Decimal("40.00"), currency="EUR", effective_date=date(2026, 3, 1),
+    ))
+    assert src_a_free.id is not None
+    f_repo.create_credit_entry(CreditEntryRecord(
+        organization_id=default_org.id, credit_source_id=src_a_free.id, entry_type="refund",
+        amount=Decimal("10.00"), currency="EUR", effective_date=date(2026, 3, 2),
+    ))
+    f_repo.create_credit_source(CreditSourceRecord(
+        organization_id=default_org.id, relationship=rel_a_bld, source_type="opening_balance",
+        original_amount=Decimal("15.00"), currency="EUR", effective_date=date(2026, 3, 1), is_restricted=True,
+    ))
+    f_repo.create_credit_source(CreditSourceRecord(
+        organization_id=default_org.id, relationship=rel_a_owner_usd, source_type="opening_balance",
+        original_amount=Decimal("25.00"), currency="USD", effective_date=date(2026, 3, 1),
+    ))
+
+    # Pending payment cannot create a credit source; reversed-payment credit MUST NOT be exposed
+    pending_pmt = l_repo.create_payment(PaymentRecord(
+        organization_id=default_org.id, building_id=bld.id, apartment_id=apt3.id,
+        lease_id=lease3.id, lease_payer_id=lp3a.id, payment_date=date(2026, 3, 7),
+        amount_base=Decimal("99.00"), verification_status="pending_review",
+    ))
+    assert pending_pmt.id is not None
+    with pytest.raises(ValueError, match="verified"):
+        f_repo.create_credit_source(CreditSourceRecord(
+            organization_id=default_org.id, relationship=rel_a_bld, source_type="overpayment",
+            original_amount=Decimal("99.00"), currency="EUR", effective_date=date(2026, 3, 7),
+            payment_id=pending_pmt.id,
+        ))
+    rev_src_pmt = l_repo.create_payment(PaymentRecord(
+        organization_id=default_org.id, building_id=bld.id, apartment_id=apt3.id,
+        lease_id=lease3.id, lease_payer_id=lp3a.id, payment_date=date(2026, 3, 7),
+        amount_base=Decimal("55.00"), payment_domain="common_charges", verification_status="verified",
+    ))
+    assert rev_src_pmt.id is not None
+    f_repo.create_credit_source(CreditSourceRecord(
+        organization_id=default_org.id, relationship=rel_a_bld, source_type="overpayment",
+        original_amount=Decimal("55.00"), currency="EUR", effective_date=date(2026, 3, 7),
+        payment_id=rev_src_pmt.id,
+    ))
+    l_repo.create_payment(PaymentRecord(
+        organization_id=default_org.id, building_id=bld.id, apartment_id=apt3.id,
+        lease_id=lease3.id, lease_payer_id=lp3a.id, payment_date=date(2026, 3, 8),
+        amount_base=Decimal("55.00"), payment_domain="common_charges", verification_status="verified",
+        reverses_payment_id=rev_src_pmt.id,
+    ))
+
+    # Reversed payment on roommate B MUST NOT appear as receipt or last verified payment
+    rev_orig = l_repo.create_payment(PaymentRecord(
+        organization_id=default_org.id, building_id=bld.id, apartment_id=apt3.id,
+        lease_id=lease3.id, lease_payer_id=lp3b.id, payment_date=date(2026, 3, 8),
+        amount_base=Decimal("77.00"), payment_domain="common_charges", verification_status="verified",
+    ))
+    assert rev_orig.id is not None
+    l_repo.create_payment(PaymentRecord(
+        organization_id=default_org.id, building_id=bld.id, apartment_id=apt3.id,
+        lease_id=lease3.id, lease_payer_id=lp3b.id, payment_date=date(2026, 3, 9),
+        amount_base=Decimal("77.00"), payment_domain="common_charges", verification_status="verified",
+        reverses_payment_id=rev_orig.id,
+    ))
+
+    # Draft advance request (hidden) + Issued advance request (scoped per roommate)
+    draft_adv = f_repo.create_advance_request(AdvanceRequestRecord(
+        organization_id=default_org.id, building_id=bld.id, title="Πρόχειρη Προκαταβολή",
+        purpose_type="oil_purchase", total_requested=Decimal("500.00"), currency="EUR", status="draft",
+    ))
+    assert draft_adv.id is not None
+    f_repo.upsert_advance_commitment(AdvanceCommitmentRecord(
+        organization_id=default_org.id, advance_request_id=draft_adv.id, relationship=rel_a_bld,
+        requested_amount=Decimal("250.00"), collected_amount=Decimal("0.00"), currency="EUR",
+    ))
+
+    issued_adv = f_repo.create_advance_request(AdvanceRequestRecord(
+        organization_id=default_org.id, building_id=bld.id, title="Προκαταβολή Πετρελαίου",
+        purpose_type="oil_purchase", total_requested=Decimal("200.00"), currency="EUR",
+        status="issued", issued_at=AS_OF,
+    ))
+    assert issued_adv.id is not None
+    adv_a = f_repo.upsert_advance_commitment(AdvanceCommitmentRecord(
+        organization_id=default_org.id, advance_request_id=issued_adv.id, relationship=rel_a_bld,
+        requested_amount=Decimal("120.00"), collected_amount=Decimal("120.00"), currency="EUR",
+    ))
+    adv_b = f_repo.upsert_advance_commitment(AdvanceCommitmentRecord(
+        organization_id=default_org.id, advance_request_id=issued_adv.id, relationship=rel_b_bld,
+        requested_amount=Decimal("80.00"), collected_amount=Decimal("20.00"), currency="EUR",
+    ))
+
+    # Multi-payer oil settlement: roommate A MUST NOT see whole-lease gross/net totals
+    bal = b_repo.record_oil_tank_balance(OilTankBalanceRecord(
+        organization_id=default_org.id, building_id=bld.id, measurement_type="move_out",
+        measured_at=datetime(2026, 3, 1, 9, 0, tzinfo=timezone.utc), liters=Decimal("200.00"),
+    ))
+    assert bal.id is not None
+    oil_s = b_repo.create_oil_tank_settlement(OilTankSettlementRecord(
+        organization_id=default_org.id, building_id=bld.id, apartment_id=apt3.id,
+        lease_id=lease3.id, oil_tank_balance_id=bal.id, settlement_type="move_out",
+        settlement_date=date(2026, 3, 1), remaining_liters=Decimal("200.00"),
+        share_pct=Decimal("20.00"), gross_amount=Decimal("200.00"),
+        offset_amount=Decimal("10.00"), net_amount=Decimal("190.00"), currency="EUR", status="confirmed",
+    ))
+    assert oil_s.id is not None
+    b_repo.replace_oil_tank_settlement_payers(oil_s.id, (
+        OilTankSettlementPayerRecord(
+            organization_id=default_org.id, settlement_id=oil_s.id, lease_payer_id=lp3a.id,
+            payer_name="Άλεξ Α", split_pct=Decimal("60.0000"), gross_amount=Decimal("120.00"),
+            offset_amount=Decimal("10.00"), net_amount=Decimal("110.00"),
+        ),
+        OilTankSettlementPayerRecord(
+            organization_id=default_org.id, settlement_id=oil_s.id, lease_payer_id=lp3b.id,
+            payer_name="Μάριος Β", split_pct=Decimal("40.0000"), gross_amount=Decimal("80.00"),
+            offset_amount=Decimal("0.00"), net_amount=Decimal("80.00"),
+        ),
+    ), organization_id=default_org.id)
+
+    vm_a = sc["portal_p"].present(sc["actors"]["co_t3a"], year=2026, month=3, as_of=AS_OF)
+    vm_b = sc["portal_p"].present(sc["actors"]["co_t3b"], year=2026, month=3, as_of=AS_OF)
+
+    # Draft bill hidden from both roommates
+    assert draft_bill.public_uuid not in {b.bill_uuid for b in vm_a.specific_bills}
+    assert draft_bill.public_uuid not in {b.bill_uuid for b in vm_b.specific_bills}
+    assert draft_bill.public_uuid not in {i.target_uuid for i in vm_a.payment_instructions}
+
+    # Roommate A credits (isolated EUR + USD, pending credit excluded) & advance
+    assert vm_a.free_credit_total == Decimal("30.00")
+    assert vm_a.restricted_credit_total == Decimal("15.00")
+    assert vm_a.earmarked_advance_collected_total == Decimal("120.00")
+    assert {(c.currency, c.beneficiary_type, c.free_credit_available, c.restricted_credit_amount) for c in vm_a.credit_summaries} == {
+        ("EUR", "building", Decimal("30.00"), Decimal("15.00")),
+        ("USD", "unit_owner", Decimal("25.00"), Decimal("0.00")),
+    }
+    assert [a.advance_commitment_uuid for a in vm_a.earmarked_advances] == [adv_a.public_uuid]
+    assert vm_a.earmarked_advances[0].remaining_requested == Decimal("0.00")
+    assert vm_a.payment_receipts == ()
+
+    # Roommate B sees zero credits, only own advance, and NO reversed payment in trust banner
+    assert vm_b.credit_summaries == ()
+    assert vm_b.free_credit_total == Decimal("0.00")
+    assert vm_b.restricted_credit_total == Decimal("0.00")
+    assert [a.advance_commitment_uuid for a in vm_b.earmarked_advances] == [adv_b.public_uuid]
+    assert vm_b.earmarked_advances[0].remaining_requested == Decimal("60.00")
+    assert vm_b.earmarked_advance_collected_total == Decimal("20.00")
+    assert vm_b.trust_banner.last_payment_amount == Decimal("250.00")
+    assert vm_b.trust_banner.last_payment_date == date(2026, 3, 6)
+    assert len(vm_b.payment_receipts) == 1
+
+    # Multi-payer oil settlement masks whole-lease totals
+    assert len(vm_a.oil_settlements) == 1
+    assert vm_a.oil_settlements[0].gross_amount == Decimal("120.00")
+    assert vm_a.oil_settlements[0].net_amount == Decimal("110.00")
+    assert len(vm_b.oil_settlements) == 1
+    assert vm_b.oil_settlements[0].gross_amount == Decimal("80.00")
+    assert vm_b.oil_settlements[0].net_amount == Decimal("80.00")
+
+    # Zero Enumeration: roommate A cannot preview roommate B's target/payer or draft bill
+    with pytest.raises(SiloAccessDeniedError):
+        sc["portal_p"].present(
+            sc["actors"]["co_t3a"], year=2026, month=3, as_of=AS_OF,
+            payment_preview=PaymentInstructionPreview(
+                "private_bill", sc["tenant_bill"].public_uuid, lp3b.public_uuid, Decimal("10.00"),
+            ),
+        )
+    with pytest.raises(SiloAccessDeniedError):
+        sc["portal_p"].present(
+            sc["actors"]["co_t3a"], year=2026, month=3, as_of=AS_OF,
+            payment_preview=PaymentInstructionPreview(
+                "private_bill", draft_bill.public_uuid, lp3a.public_uuid, Decimal("10.00"),
+            ),
+        )
 
 
 def test_heating_oil_whatif_bidirectional_and_closed_unit_allocation_without_db_writes(

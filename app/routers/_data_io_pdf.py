@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
+from dataclasses import replace
 from decimal import Decimal
 from typing import Any
 
@@ -15,7 +16,7 @@ from app.domain.building import (
     LeaseRecord,
     UnitOwnerRecord,
 )
-from app.domain.ledger import CommonChargeAssessmentRecord, PaymentAllocationRecord
+from app.domain.ledger import CommonChargeAssessmentRecord, PaymentAllocationRecord, PaymentRecord
 from app.engines._common import quantize_money
 from app.engines._split_ledger_payers import PayerLiabilityShare, split_tenant_liability
 from app.engines.billing_cycle_engine import ApartmentMonthlyBreakdown, build_monthly_actual_statement
@@ -35,11 +36,109 @@ from app.pdf_generator import (
     ReceiptDocumentData,
     UtilitiesTableDocumentData,
 )
+from app._pdf_blocks import OilTankChargeItem, OilTankChargeLayer, PaymentTargetItem
+from app._pdf_i18n import format_period_text
 from app.repositories.iam_interfaces import IAMRepositoryPort
 from app.repositories.interfaces import BuildingRepositoryPort, LedgerRepositoryPort
+from app.repositories.rent_interfaces import RentRepositoryPort
+from app.presenters._portal_payments import resolve_tenant_payer_ids
+from app.routers._data_io_rent_receipts import load_rent_receipt_document
 from app.services.template_service import resolve_effective_document_template
 
 _ZERO = Decimal("0.00")
+
+
+def _decimal_snapshot(value: Any, default: Decimal = _ZERO) -> Decimal:
+    """Parse a settlement snapshot number without leaking malformed data into HTML."""
+    try:
+        return Decimal(str(value)) if value is not None else default
+    except Exception:
+        return default
+
+
+def _date_snapshot(value: Any, fallback: date | None = None) -> date | None:
+    if not value:
+        return fallback
+    try:
+        return date.fromisoformat(str(value)[:10])
+    except ValueError:
+        return fallback
+
+
+def _load_lease_oil_tank_charge(
+    *,
+    lease: LeaseRecord,
+    building: BuildingRecord,
+    building_repo: BuildingRepositoryPort,
+    ledger_repo: LedgerRepositoryPort,
+    org_id: int,
+    selected_payer_id: int | None,
+) -> OilTankChargeItem | None:
+    """Project the latest confirmed Move-In/Move-Out settlement into PDF data.
+
+    The valuation snapshot is the immutable source for N, N-1 layers. Payment
+    status is read from the settlement bill allocation for the selected payer,
+    so a receipt never inherits another roommate's payment state.
+    """
+    if lease.id is None or building.id is None:
+        return None
+    settlements = building_repo.list_oil_tank_settlements(
+        organization_id=org_id, lease_id=lease.id, status="confirmed"
+    )
+    if not settlements:
+        return None
+    settlement = max(settlements, key=lambda row: (row.settlement_date, row.id or 0))
+    snapshot = settlement.valuation_snapshot or {}
+    raw_layers = snapshot.get("layers") or []
+    layers: list[OilTankChargeLayer] = []
+    for index, raw in enumerate(raw_layers):
+        if not isinstance(raw, dict):
+            continue
+        layers.append(
+            OilTankChargeLayer(
+                label=f"N-{index}" if index else "N",
+                measurement_date=_date_snapshot(raw.get("purchase_date"), settlement.settlement_date),
+                liters=_decimal_snapshot(raw.get("tenant_liters"), _decimal_snapshot(raw.get("liters_used"))),
+                unit_price=_decimal_snapshot(raw.get("unit_price")),
+                share_pct=_decimal_snapshot(raw.get("share_pct"), settlement.share_pct),
+                amount=_decimal_snapshot(raw.get("tenant_amount")),
+            )
+        )
+    payer = next(
+        (row for row in settlement.payers if selected_payer_id is not None and row.lease_payer_id == selected_payer_id),
+        None,
+    )
+    gross = payer.gross_amount if payer is not None else settlement.gross_amount
+    offset = payer.offset_amount if payer is not None else settlement.offset_amount
+    amount = settlement.net_amount if settlement.settlement_type == "move_out" else gross
+    paid = _ZERO
+    if settlement.expense_bill_id is not None:
+        allocations = ledger_repo.list_expense_allocations(
+            organization_id=org_id,
+            expense_bill_id=settlement.expense_bill_id,
+            lease_id=lease.id,
+            lease_payer_id=selected_payer_id,
+        )
+        paid = quantize_money(sum((row.amount_paid for row in allocations), _ZERO), decimals=2)
+    balance = quantize_money(max(amount - paid, _ZERO), decimals=2)
+    status_key = "status_paid" if balance <= _ZERO else ("status_partially_paid" if paid > _ZERO else "status_unpaid")
+    measurement_date = _date_snapshot(snapshot.get("settlement_date"), settlement.settlement_date)
+    return OilTankChargeItem(
+        measurement_date=measurement_date or settlement.settlement_date,
+        level_cm=_decimal_snapshot(snapshot.get("level_cm")) if snapshot.get("level_cm") is not None else None,
+        liters=settlement.remaining_liters,
+        unit_price=settlement.effective_unit_price,
+        share_pct=settlement.share_pct,
+        charge_amount=amount,
+        reference_label=settlement.settlement_type,
+        settlement_type=settlement.settlement_type,
+        gross_amount=gross,
+        offset_amount=offset,
+        paid_amount=paid,
+        balance_amount=balance,
+        payment_status=status_key,
+        layers=tuple(layers),
+    )
 
 
 def resolve_org_id_or_404(iam_repo: IAMRepositoryPort, actor: ActorContext) -> int:
@@ -148,7 +247,9 @@ def load_utilities_table_document(
         bld.id,
         billing_year=eff_year,
         billing_month=eff_month,
-        include_in_monthly_sheet=True,
+        collection_mode="common_charges",
+        status="issued",
+        silo="building",
         organization_id=org_id,
     )
     stmt_result = build_monthly_actual_statement(
@@ -263,7 +364,9 @@ def _load_lease_period_context(
         bld.id,
         billing_year=eff_year,
         billing_month=eff_month,
-        include_in_monthly_sheet=True,
+        collection_mode="common_charges",
+        status="issued",
+        silo="building",
         organization_id=org_id,
     )
 
@@ -348,58 +451,31 @@ def load_lease_receipt_document(
     iam_repo: IAMRepositoryPort,
     building_repo: BuildingRepositoryPort,
     ledger_repo: LedgerRepositoryPort,
+    rent_repo: RentRepositoryPort,
+    policy_engine: SiloPolicyEngine,
     year: int | None,
     month: int | None,
     lang: str,
-    rent_paid_amount: Decimal | None,
-    previous_rent_paid: Decimal,
 ) -> ReceiptDocumentData:
-    """Build `ReceiptDocumentData` for a lease and billing period."""
-    ctx = _load_lease_period_context(
-        lease_uuid=lease_uuid, org_id=org_id, actor=actor,
-        iam_repo=iam_repo, building_repo=building_repo, ledger_repo=ledger_repo,
-        year=year, month=month,
+    """Load a lease-period receipt from its own issued rent charges."""
+    lease = building_repo.get_lease_by_uuid(lease_uuid, organization_id=org_id)
+    if lease is None or lease.id is None:
+        raise SiloAccessDeniedError("Target not found.")
+    apt = building_repo.get_apartment_by_id(lease.apartment_id, organization_id=org_id)
+    bld = building_repo.get_building_by_id(apt.building_id, organization_id=org_id) if apt is not None else None
+    if bld is None or bld.id is None or not bld.is_active or apt is None or apt.id is None:
+        raise SiloAccessDeniedError("Target not found.")
+    period = _resolve_period_for_building(ledger_repo, bld.id, org_id, year, month)
+    document = load_rent_receipt_document(
+        lease=lease, apartment=apt, building=bld, actor=actor, iam_repo=iam_repo,
+        building_repo=building_repo, ledger_repo=ledger_repo, rent_repo=rent_repo,
+        policy_engine=policy_engine, period=period, lang=lang,
     )
-    bld: BuildingRecord = ctx["building"]
-    apt: ApartmentRecord = ctx["apartment"]
-    eff_year: int = ctx["year"]
-    eff_month: int = ctx["month"]
-
-    resolved_rent_paid = rent_paid_amount
-    if resolved_rent_paid is None and bld.id is not None and apt.id is not None:
-        rent_sum = _ZERO
-        found_rent = False
-        for pmt in ledger_repo.list_payments(
-            bld.id, apartment_id=apt.id, verification_status="verified", organization_id=org_id
-        ):
-            if pmt.id is None:
-                continue
-            for alloc in ledger_repo.list_allocations_for_payment(pmt.id, organization_id=org_id):
-                if alloc.target_type == "rent" and alloc.billing_year == eff_year and alloc.billing_month == eff_month:
-                    rent_sum += quantize_money(alloc.allocated_amount, decimals=2)
-                    found_rent = True
-        if found_rent:
-            resolved_rent_paid = rent_sum
-
-    unit_owner: UnitOwnerRecord | None = ctx["unit_owner"]
-    tpl = resolve_effective_document_template(
-        iam_repo,
-        organization_id=org_id,
-        template_key="receipt",
-        lang=lang,
-        building_id=bld.id,
-        owner_user_id=unit_owner.user_id if unit_owner is not None else None,
+    oil_charge = _load_lease_oil_tank_charge(
+        lease=lease, building=bld, building_repo=building_repo, ledger_repo=ledger_repo,
+        org_id=org_id, selected_payer_id=document.lease_payer.id if document.lease_payer else None,
     )
-    return ReceiptDocumentData(
-        building=bld, apartment=apt, year=eff_year, month=eff_month,
-        lease=ctx["lease"], lease_payer=ctx["lease_payer"], unit_owner=unit_owner,
-        payer_share=ctx["payer_share"], apartment_breakdown=ctx["apartment_breakdown"],
-        assessment=ctx["assessment"], period_balance=ctx["period_balance"],
-        rent_paid_amount=resolved_rent_paid, previous_rent_paid=previous_rent_paid, lang=lang,
-        custom_title=tpl.custom_title if tpl is not None else None,
-        custom_body=tpl.custom_body if tpl is not None else None,
-        custom_css=tpl.custom_css if tpl is not None else None,
-    )
+    return replace(document, oil_tank_charge=oil_charge) if oil_charge is not None else document
 
 
 def load_lease_notice_document(
@@ -438,6 +514,11 @@ def load_lease_notice_document(
         custom_title=tpl.custom_title if tpl is not None else None,
         custom_body=tpl.custom_body if tpl is not None else None,
         custom_css=tpl.custom_css if tpl is not None else None,
+        oil_tank_charge=_load_lease_oil_tank_charge(
+            lease=ctx["lease"], building=bld, building_repo=building_repo,
+            ledger_repo=ledger_repo, org_id=org_id,
+            selected_payer_id=ctx["lease_payer"].id if ctx["lease_payer"] is not None else None,
+        ),
     )
 
 
@@ -462,12 +543,13 @@ def load_payment_receipt_document(
     iam_repo: IAMRepositoryPort,
     building_repo: BuildingRepositoryPort,
     ledger_repo: LedgerRepositoryPort,
+    rent_repo: RentRepositoryPort,
     policy_engine: SiloPolicyEngine,
     lang: str,
 ) -> ReceiptDocumentData:
     """Load Silo-authorized ``ReceiptDocumentData`` for a single payment (tenant or owner)."""
     pmt = ledger_repo.get_payment_by_uuid(payment_uuid.strip(), organization_id=org_id)
-    if pmt is None or pmt.id is None:
+    if pmt is None or pmt.id is None or pmt.verification_status != "verified":
         raise SiloAccessDeniedError("Target not found.")
     bld = building_repo.get_building_by_id(pmt.building_id, organization_id=org_id)
     apt = building_repo.get_apartment_by_id(pmt.apartment_id, organization_id=org_id)
@@ -480,83 +562,182 @@ def load_payment_receipt_document(
         if pmt.lease_id is not None
         else None
     )
+    if pmt.lease_id is not None and lease is None:
+        raise SiloAccessDeniedError("Target not found.")
+    if pmt.payment_domain == "rent":
+        if lease is None:
+            raise SiloAccessDeniedError("Target not found.")
+        return load_rent_receipt_document(
+            lease=lease, apartment=apt, building=bld, actor=actor, iam_repo=iam_repo,
+            building_repo=building_repo, ledger_repo=ledger_repo, rent_repo=rent_repo, policy_engine=policy_engine,
+            payment=pmt, allocations=allocs, lang=lang,
+        )
 
-    is_ownership_silo = any(a.target_type == "rent" for a in allocs) or (
-        pmt.lease_id is not None and pmt.payer_type != "owner" and not allocs
+    payer_history = (
+        building_repo.list_lease_payers(lease.id, organization_id=org_id, active_only=False)
+        if lease is not None and lease.id is not None else []
     )
-    if not is_ownership_silo:
-        for a in allocs:
-            if a.target_type == "specific_bill" and a.expense_bill_id is not None:
-                bill = ledger_repo.get_expense_bill_by_id(a.expense_bill_id, organization_id=org_id)
-                if bill is None or not bill.include_in_monthly_sheet:
-                    is_ownership_silo = True
-                    break
+    payer = next((p for p in payer_history if p.id == pmt.lease_payer_id), None)
+    if pmt.lease_payer_id is not None and payer is None:
+        raise SiloAccessDeniedError("Target not found.")
 
     own_target = PolicyTarget(building_uuid=bld.public_uuid, apartment_uuid=apt.public_uuid)
     bld_target = PolicyTarget(building_uuid=bld.public_uuid)
     norm_role = actor.active_role.strip().lower()
-    allowed = _can_read_silo(policy_engine, actor, DataSilo.OWNERSHIP_SILO, own_target)
-    if not allowed and lease is not None and pmt.payer_type != "owner":
-        ten_target = PolicyTarget(building_uuid=bld.public_uuid, apartment_uuid=apt.public_uuid, lease_uuid=lease.public_uuid)
-        allowed = _can_read_silo(policy_engine, actor, DataSilo.TENANCY_SILO, ten_target)
-    if not allowed and not is_ownership_silo and norm_role not in {"unit_owner", "co_owner", "property_manager", "tenant", "co_tenant"}:
-        allowed = _can_read_silo(policy_engine, actor, DataSilo.BUILDING_SILO, bld_target)
+    if pmt.payment_domain == "combined":
+        try:
+            policy_engine.evaluate_dual_silo(actor, own_target, AccessMode.READ)
+            allowed = True
+        except SiloAccessDeniedError:
+            allowed = False
+        if not allowed and lease is not None and pmt.payer_type != "owner":
+            ten_target = PolicyTarget(building_uuid=bld.public_uuid, apartment_uuid=apt.public_uuid, lease_uuid=lease.public_uuid)
+            if _can_read_silo(policy_engine, actor, DataSilo.TENANCY_SILO, ten_target):
+                user = iam_repo.get_user_by_uuid(actor.user_uuid) if actor.user_uuid is not None else None
+                payer_ids = resolve_tenant_payer_ids(actor, payer_history, user_id=user.id if user else None)
+                allowed = pmt.lease_payer_id in payer_ids
+    else:
+        allowed = _can_read_silo(policy_engine, actor, DataSilo.OWNERSHIP_SILO, own_target)
+        if not allowed and lease is not None and pmt.payer_type != "owner":
+            ten_target = PolicyTarget(building_uuid=bld.public_uuid, apartment_uuid=apt.public_uuid, lease_uuid=lease.public_uuid)
+            if _can_read_silo(policy_engine, actor, DataSilo.TENANCY_SILO, ten_target):
+                user = iam_repo.get_user_by_uuid(actor.user_uuid) if actor.user_uuid is not None else None
+                payer_ids = resolve_tenant_payer_ids(actor, payer_history, user_id=user.id if user else None)
+                allowed = pmt.lease_payer_id in payer_ids
+        if not allowed and pmt.payment_domain == "common_charges" and norm_role not in {"unit_owner", "co_owner", "property_manager", "tenant", "co_tenant"}:
+            allowed = _can_read_silo(policy_engine, actor, DataSilo.BUILDING_SILO, bld_target)
     if not allowed:
         raise SiloAccessDeniedError("Target not found.")
+    _check_non_rent_receipt_allocations(ledger_repo, pmt, allocs)
 
     alloc_period = next((a for a in allocs if a.billing_year is not None and a.billing_month is not None), None)
     eff_year = alloc_period.billing_year if alloc_period and alloc_period.billing_year else pmt.payment_date.year
     eff_month = alloc_period.billing_month if alloc_period and alloc_period.billing_month else pmt.payment_date.month
-    rent_paid = quantize_money(sum((a.allocated_amount for a in allocs if a.target_type == "rent"), _ZERO), decimals=2)
-
-    if lease is not None:
-        ctx = _load_lease_period_context(
-            lease_uuid=lease.public_uuid, org_id=org_id, actor=actor,
-            iam_repo=iam_repo, building_repo=building_repo, ledger_repo=ledger_repo,
-            year=eff_year, month=eff_month,
-        )
-        unit_owner_ctx: UnitOwnerRecord | None = ctx["unit_owner"]
-        tpl = resolve_effective_document_template(
-            iam_repo,
-            organization_id=org_id,
-            template_key="receipt",
-            lang=lang,
-            building_id=bld.id,
-            owner_user_id=unit_owner_ctx.user_id if unit_owner_ctx is not None else None,
-        )
-        return ReceiptDocumentData(
-            building=ctx["building"], apartment=ctx["apartment"], year=eff_year, month=eff_month,
-            lease=ctx["lease"], lease_payer=ctx["lease_payer"], unit_owner=unit_owner_ctx,
-            payer_share=ctx["payer_share"], apartment_breakdown=ctx["apartment_breakdown"],
-            assessment=ctx["assessment"], period_balance=ctx["period_balance"],
-            rent_paid_amount=rent_paid, issue_date=pmt.payment_date, lang=lang,
-            custom_title=tpl.custom_title if tpl is not None else None,
-            custom_body=tpl.custom_body if tpl is not None else None,
-            custom_css=tpl.custom_css if tpl is not None else None,
-        )
-
     owners = [
         o for o in building_repo.list_unit_owners_for_apartment(apt.id, organization_id=org_id, active_only=False)
         if o.ownership_type != "bare_ownership"
     ]
-    unit_owner = next((o for o in owners if pmt.unit_owner_id is not None and o.id == pmt.unit_owner_id), owners[0] if owners else None)
-    stmt_rec = ledger_repo.get_statement_by_period(bld.id, eff_year, eff_month, organization_id=org_id)
-    matched_assess = None
-    if stmt_rec is not None and stmt_rec.id is not None:
-        assess_list = ledger_repo.list_assessments_for_statement(stmt_rec.id, organization_id=org_id)
-        alloc_assess_ids = {a.common_charge_assessment_id for a in allocs if a.common_charge_assessment_id is not None}
-        matched_assess = next(
-            (a for a in assess_list if a.apartment_id == apt.id and (a.id in alloc_assess_ids or not alloc_assess_ids)),
-            None,
-        )
-    prev_carryover = _compute_previous_carryovers(ledger_repo, bld.id, org_id, eff_year, eff_month).get(apt.id, _ZERO)
-    cur_charge = matched_assess.amount_due if matched_assess is not None else quantize_money(pmt.amount_base, decimals=2)
-    paid_amt = matched_assess.amount_paid if matched_assess is not None else quantize_money(pmt.amount_base, decimals=2)
+    unit_owner = next((o for o in owners if o.id == pmt.unit_owner_id), None)
+    if pmt.unit_owner_id is not None and unit_owner is None:
+        raise SiloAccessDeniedError("Target not found.")
+    if unit_owner is None:
+        unit_owner = next((o for o in owners if o.is_active), None)
+    tpl = resolve_effective_document_template(
+        iam_repo, organization_id=org_id, template_key="receipt", lang=lang, building_id=bld.id,
+        owner_user_id=unit_owner.user_id if unit_owner is not None else None,
+    )
+    payment_targets = _build_payment_target_items(ledger_repo, bld, pmt, allocs, org_id, lang)
+    total_allocated = sum((a.allocated_amount for a in allocs), _ZERO)
+    surplus_credit = max(pmt.amount_base - total_allocated, _ZERO)
     return ReceiptDocumentData(
         building=bld, apartment=apt, year=eff_year, month=eff_month,
-        unit_owner=unit_owner, assessment=matched_assess,
+        lease=lease, lease_payer=payer, unit_owner=unit_owner,
         period_balance=calculate_period_balance(
-            previous_carryover=prev_carryover, current_period_charges=cur_charge, verified_payments=paid_amt
+            previous_carryover=_ZERO, current_period_charges=pmt.amount_base,
+            verified_payments=pmt.amount_base, currency=pmt.base_currency,
         ),
-        rent_paid_amount=_ZERO, issue_date=pmt.payment_date, lang=lang,
+        rent_paid_amount=_ZERO, issue_date=pmt.payment_date, currency=pmt.base_currency, lang=lang,
+        custom_title=tpl.custom_title if tpl is not None else None,
+        custom_body=tpl.custom_body if tpl is not None else None,
+        custom_css=tpl.custom_css if tpl is not None else None,
+        surplus_credit_amount=surplus_credit,
+        payment_targets=payment_targets,
     )
+
+
+def _build_payment_target_items(
+    ledger_repo: LedgerRepositoryPort,
+    bld: BuildingRecord,
+    payment: PaymentRecord,
+    allocations: list[PaymentAllocationRecord],
+    org_id: int,
+    lang: str,
+) -> tuple[PaymentTargetItem, ...]:
+    items: list[PaymentTargetItem] = []
+    for line in allocations:
+        if line.allocated_amount <= _ZERO:
+            continue
+        p_text = (
+            format_period_text(line.billing_year, line.billing_month, bld.rent_period_type, lang)
+            if line.billing_year is not None and line.billing_month is not None
+            else ""
+        )
+        if line.target_type in ("expense_bill", "specific_bill") and line.expense_bill_id is not None:
+            bill = ledger_repo.get_expense_bill_by_id(line.expense_bill_id, organization_id=org_id)
+            if bill is None or (bill.apartment_id is not None and bill.apartment_id != payment.apartment_id):
+                continue
+            items.append(
+                PaymentTargetItem(
+                    target_type="standalone",
+                    description=bill.title,
+                    period_text=p_text,
+                    applied_amount=line.allocated_amount,
+                    currency=payment.base_currency,
+                )
+            )
+        elif line.target_type == "advance_request_payer":
+            items.append(
+                PaymentTargetItem(
+                    target_type="advance",
+                    description=p_text or ("Προκαταβολή" if lang == "el" else "Advance"),
+                    period_text=p_text,
+                    applied_amount=line.allocated_amount,
+                    currency=payment.base_currency,
+                )
+            )
+        else:
+            t_type = "rent" if line.payment_domain == "rent" else "common_charges"
+            items.append(
+                PaymentTargetItem(
+                    target_type=t_type,
+                    description=p_text or t_type,
+                    period_text=p_text,
+                    applied_amount=line.allocated_amount,
+                    currency=payment.base_currency,
+                )
+            )
+    return tuple(items)
+
+
+def _check_non_rent_receipt_allocations(
+    ledger_repo: LedgerRepositoryPort, payment: PaymentRecord, allocations: list[PaymentAllocationRecord],
+) -> None:
+    org_id = payment.organization_id
+    assessment_ids = {line.common_charge_assessment_id for line in allocations} - {None}
+    assessments = {}
+    if assessment_ids:
+        for stmt in ledger_repo.list_statements_for_building(payment.building_id, organization_id=org_id):
+            if stmt.id is not None:
+                assessments.update({
+                    a.id: a for a in ledger_repo.list_assessments_for_statement(stmt.id, organization_id=org_id)
+                    if a.id in assessment_ids
+                })
+    allowed_domains = (
+        {"common_charges", "private_bill", "rent"}
+        if payment.payment_domain == "combined"
+        else {payment.payment_domain}
+    )
+    for line in allocations:
+        if (
+            line.payment_domain not in allowed_domains or line.lease_payer_id != payment.lease_payer_id
+            or line.unit_owner_id != payment.unit_owner_id
+        ):
+            raise SiloAccessDeniedError("Target not found.")
+        if line.common_charge_assessment_id is not None:
+            assessment = assessments.get(line.common_charge_assessment_id)
+            if (
+                assessment is None or assessment.apartment_id != payment.apartment_id
+                or assessment.lease_payer_id != line.lease_payer_id or assessment.unit_owner_id != line.unit_owner_id
+                or (assessment.payer_responsibility == "tenant" and assessment.lease_id != payment.lease_id)
+            ):
+                raise SiloAccessDeniedError("Target not found.")
+        if line.expense_bill_id is not None:
+            bill = ledger_repo.get_expense_bill_by_id(line.expense_bill_id, organization_id=org_id)
+            if bill is None or bill.building_id != payment.building_id:
+                raise SiloAccessDeniedError("Target not found.")
+            if bill.apartment_id is not None and bill.apartment_id != payment.apartment_id:
+                raise SiloAccessDeniedError("Target not found.")
+            if line.expense_allocation_id is not None:
+                ea = ledger_repo.get_expense_allocation_by_id(line.expense_allocation_id, organization_id=org_id)
+                if ea is None or ea.expense_bill_id != bill.id or ea.apartment_id != payment.apartment_id:
+                    raise SiloAccessDeniedError("Target not found.")

@@ -44,9 +44,13 @@ from app.presenters._units_models import (
     SpecificBillPayerSettlementItem,
     StatementExpenseBreakdownLine,
     UnitCardViewModel,
+    UnitCapabilitiesViewModel,
+    UnitCategoryBreakdownItem,
     UnitOwnerSummaryItem,
+    UnitPayerBalanceSummary,
     UnitQuickActionViewModel,
     UnitRentSummaryViewModel,
+    UnitRentCycleViewModel,
     UnitsListViewModel,
     UnitSortMode,
     UnitSummaryItem,
@@ -55,7 +59,12 @@ from app.presenters._units_models import (
 from app.presenters._units_settlements import UnitFinancialSnapshot, evaluate_unit_financials
 from app.presenters.context import SiloName
 from app.repositories.iam_interfaces import IAMRepositoryPort
-from app.repositories.interfaces import BuildingRepositoryPort, LedgerRepositoryPort
+from app.repositories.interfaces import (
+    BuildingRepositoryPort,
+    FinanceLedgerRepositoryPort,
+    LedgerRepositoryPort,
+)
+from app.repositories.rent_interfaces import RentRepositoryPort
 
 _ZERO = Decimal("0.00")
 _VALID_SORTS: frozenset[str] = frozenset({"default", "overdue_first", "balance_desc", "name"})
@@ -70,9 +79,13 @@ __all__ = [
     "SpecificBillPayerSettlementItem",
     "StatementExpenseBreakdownLine",
     "UnitCardViewModel",
+    "UnitCapabilitiesViewModel",
+    "UnitCategoryBreakdownItem",
     "UnitOwnerSummaryItem",
+    "UnitPayerBalanceSummary",
     "UnitQuickActionViewModel",
     "UnitRentSummaryViewModel",
+    "UnitRentCycleViewModel",
     "UnitSortMode",
     "UnitSummaryItem",
     "UnitsListViewModel",
@@ -90,11 +103,15 @@ class UnitsPresenter:
         building_repo: BuildingRepositoryPort,
         ledger_repo: LedgerRepositoryPort,
         policy_engine: SiloPolicyEngine,
+        rent_repo: RentRepositoryPort,
+        finance_repo: FinanceLedgerRepositoryPort | None = None,
     ) -> None:
         self._iam_repo = iam_repo
         self._building_repo = building_repo
         self._ledger_repo = ledger_repo
         self._policy_engine = policy_engine
+        self._rent_repo = rent_repo
+        self._finance_repo = finance_repo
 
     def present_units_list(
         self,
@@ -193,6 +210,7 @@ class UnitsPresenter:
             bundle = load_building_ledger_bundle(
                 building_repo=self._building_repo,
                 ledger_repo=self._ledger_repo,
+                rent_repo=self._rent_repo,
                 org_id=org.id,
                 user=user,
                 building=building,
@@ -202,6 +220,7 @@ class UnitsPresenter:
                 all_apartments=scope.visible_apartments,
                 all_leases=all_occ_leases,
                 leases_by_apt=leases_by_apt,
+                ownership_apt_ids=ownership_apt_ids,
                 profiles=(),
                 year=target_year,
                 month=target_month,
@@ -247,8 +266,8 @@ class UnitsPresenter:
             total_sb = quantize_money(sum((it.specific_bills_balance_due or _ZERO for it in items), _ZERO), decimals=2)
             rent_vals = [it.rent_balance_due for it in items if it.rent_balance_due is not None]
             if rent_vals:
-                total_rent = quantize_money(sum(rent_vals, _ZERO), decimals=2)
-            total_bal = quantize_money(sum((it.total_balance_due or _ZERO for it in items), _ZERO), decimals=2)
+                total_rent = quantize_money(sum(rent_vals, _ZERO), currency=currency)
+            total_bal = quantize_money(sum((it.total_balance_due or _ZERO for it in items), _ZERO), currency=currency)
 
         return UnitsListViewModel(
             organization_uuid=org.public_uuid,
@@ -389,6 +408,7 @@ class UnitsPresenter:
         bundle = load_building_ledger_bundle(
             building_repo=self._building_repo,
             ledger_repo=self._ledger_repo,
+            rent_repo=self._rent_repo,
             org_id=org.id,
             user=user,
             building=building,
@@ -398,6 +418,7 @@ class UnitsPresenter:
             all_apartments=all_building_apts,
             all_leases=all_building_leases,
             leases_by_apt={apt.id: apt_leases},
+            ownership_apt_ids=frozenset({apt.id}) if has_unit_ownership else frozenset(),
             profiles=profiles,
             year=target_year,
             month=target_month,
@@ -405,6 +426,7 @@ class UnitsPresenter:
             period_end=period_end,
             ref_date=ref_date,
             currency=currency,
+            finance_repo=self._finance_repo,
         )
 
         owner_ref_date = period_end if period_end < ref_date else ref_date
@@ -427,6 +449,14 @@ class UnitsPresenter:
                     valid_from=o.valid_from,
                     valid_to=o.valid_to,
                     preferred_currency=o.preferred_currency,
+                    can_manage_payment_profile=(
+                        not actor.is_magic_link and not base_card_kwargs["is_read_only"] and o.is_active
+                        and (
+                            actor.active_role in {"org_admin", "property_manager"}
+                            or (actor.active_role in {"unit_owner", "co_owner"} and user is not None
+                                and o.user_id == user.id)
+                        )
+                    ),
                 )
                 for o in active_owners
             )
@@ -441,6 +471,10 @@ class UnitsPresenter:
             has_unit_ownership=has_unit_ownership,
             ledger_repo=self._ledger_repo,
             include_breakdown=True,
+            can_pay_rent=(
+                not base_card_kwargs["is_read_only"] and not actor.is_magic_link
+                and (scope.effective_role == "tenant" or (has_unit_ownership and not actor_is_bare))
+            ),
         )
         display_payer = self._resolve_display_payer_name(
             occ=occ,
@@ -457,6 +491,11 @@ class UnitsPresenter:
             bare_ownership_excluded=bare_excluded,
             owners=owner_items,
             rent_summary=snap.rent_summary,
+            rent_cycles=snap.rent_summary.cycles if snap.rent_summary is not None else (),
+            category_breakdown=self._category_breakdown(snap=snap, currency=currency),
+            capabilities=self._capabilities(scope=scope, has_unit_ownership=has_unit_ownership, snap=snap),
+            quick_rent_targets=snap.quick_rent_targets,
+            payer_balances=snap.payer_balances,
             unpaid_period_assessments=snap.unpaid_assessments,
             settled_period_assessments=snap.settled_assessments,
             specific_bills=snap.specific_bills,
@@ -521,7 +560,64 @@ class UnitsPresenter:
             status=status,
             is_read_only=self._is_unit_read_only(apt=apt, scope=bundle.scope),
             quick_action=snap.quick_action,
+            category_breakdown=self._category_breakdown(snap=snap, currency=bundle.currency),
+            capabilities=self._capabilities(
+                scope=bundle.scope, has_unit_ownership=has_unit_ownership, snap=snap
+            ),
             route=route,
+        )
+
+    @staticmethod
+    def _category_breakdown(
+        *, snap: UnitFinancialSnapshot, currency: str
+    ) -> tuple[UnitCategoryBreakdownItem, ...]:
+        common = (*snap.unpaid_assessments, *snap.settled_assessments)
+        common_due = sum((item.amount_due for item in common), _ZERO)
+        common_paid = sum((item.amount_paid for item in common), _ZERO)
+        common_pending = sum((item.pending_review_amount for item in common), _ZERO)
+        bills = snap.specific_bills
+        bill_due = sum((item.amount_due for item in bills), _ZERO)
+        bill_paid = sum((item.amount_paid for item in bills), _ZERO)
+        bill_pending = sum((item.pending_review_amount for item in bills), _ZERO)
+        rent = snap.rent_summary
+        rent_item = UnitCategoryBreakdownItem(
+            category="rent",
+            amount_due=rent.amount_due if rent else _ZERO,
+            amount_paid=rent.amount_paid if rent else _ZERO,
+            pending_review_amount=rent.pending_review_amount if rent else _ZERO,
+            balance_due=snap.rent_due or _ZERO,
+            item_count=len(rent.cycles) if rent else 0,
+            can_record_payment=bool(rent and rent.can_record_payment),
+            currency=rent.currency if rent else currency,
+        )
+        return (
+            rent_item,
+            UnitCategoryBreakdownItem(
+                category="common_charges", amount_due=common_due, amount_paid=common_paid,
+                pending_review_amount=common_pending, balance_due=snap.common_charges_due,
+                item_count=len(common), can_record_payment=any(i.can_record_payment for i in common),
+                currency=currency,
+            ),
+            UnitCategoryBreakdownItem(
+                category="specific_bills", amount_due=bill_due, amount_paid=bill_paid,
+                pending_review_amount=bill_pending, balance_due=snap.specific_bills_due,
+                item_count=len(bills), can_record_payment=any(i.can_record_payment for i in bills),
+                currency=currency,
+            ),
+        )
+
+    @staticmethod
+    def _capabilities(
+        *, scope: BuildingSiloScope, has_unit_ownership: bool, snap: UnitFinancialSnapshot
+    ) -> UnitCapabilitiesViewModel:
+        can_record = bool(
+            snap.quick_action is not None
+            or (snap.rent_summary is not None and snap.rent_summary.can_record_payment)
+        )
+        return UnitCapabilitiesViewModel(
+            can_record_payment=can_record and not scope.is_read_only,
+            can_view_lease=snap.rent_summary is not None,
+            can_view_ownership=has_unit_ownership,
         )
 
     @staticmethod

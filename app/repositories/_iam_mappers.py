@@ -38,6 +38,10 @@ ORGANIZATION_FIELDS = (
     "max_buildings",
     "max_units",
     "billing_customer_id",
+    "property_country_code",
+    "property_subdivision",
+    "property_time_zone",
+    "allow_multi_country",
 )
 
 USER_FIELDS = (

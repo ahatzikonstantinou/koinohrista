@@ -22,6 +22,7 @@ from app.domain.building import AllocationProfileRecord, ApartmentRecord, LeaseR
 from app.engines._common import (
     EngineValidationError,
     allocate_with_largest_remainder,
+    currency_minor_units,
     quantize_money,
     to_decimal,
 )
@@ -36,7 +37,11 @@ SUPPORTED_ALLOCATION_METHODS: frozenset[str] = frozenset(
     {"per_mill", "per_occupant", "per_sqm", "per_sqft", "equal"}
 )
 
-_BILL_TYPE_ALIASES: dict[str, Literal["estimate", "settlement"]] = {
+_BILL_TYPE_ALIASES: dict[str, Literal["initial", "estimate", "settlement"]] = {
+    "αρχική": "initial",
+    "αρχικη": "initial",
+    "initial": "initial",
+    "baseline": "initial",
     "έναντι": "estimate",
     "εναντι": "estimate",
     "enanti": "estimate",
@@ -142,7 +147,7 @@ class MeteredUtilityAllocationResult:
 
     bill_date: date
     bill_type: str
-    normalized_bill_type: Literal["estimate", "settlement"]
+    normalized_bill_type: Literal["initial", "estimate", "settlement"]
     reference_bill_date: date | None
     amount: Decimal
     deltas_by_unit: Mapping[str, Decimal]
@@ -151,6 +156,7 @@ class MeteredUtilityAllocationResult:
     charges_by_unit: Mapping[str, Decimal]
     reading_id: str | int | None = None
     replaced_units: tuple[str, ...] = ()
+    rolled_over_units: tuple[str, ...] = ()
 
 
 def _validate_period(year: int, month: int) -> date:
@@ -483,14 +489,14 @@ def allocate_expense(
     )
 
 
-def _normalize_meter_bill_type(bill_type: str) -> Literal["estimate", "settlement"]:
+def _normalize_meter_bill_type(bill_type: str) -> Literal["initial", "estimate", "settlement"]:
     if not isinstance(bill_type, str) or not bill_type.strip():
         raise EngineValidationError(f"Invalid metered utility bill_type: {bill_type!r}")
     normalized = _BILL_TYPE_ALIASES.get(bill_type.strip().lower())
     if normalized is None:
         raise EngineValidationError(
             f"Unsupported metered utility bill_type {bill_type!r}; "
-            "expected 'Έναντι'/'estimate' or 'Εκκαθαριστικός'/'settlement'"
+            "expected 'Αρχική'/'initial', 'Έναντι'/'estimate' or 'Εκκαθαριστικός'/'settlement'"
         )
     return normalized
 
@@ -499,18 +505,24 @@ def allocate_metered_utility(
     readings: Sequence[MeteredUtilityReading],
     *,
     zero_consumption_fallback: Literal["zero", "equal", "error"] = "zero",
+    rollover_max_by_unit: Mapping[str, Decimal | int | str | float | None] | None = None,
+    currency: str | None = None,
 ) -> tuple[MeteredUtilityAllocationResult, ...]:
-    """Allocate metered-utility bills (gas, water, electricity, heating) using submeter readings (§2.7).
+    """Allocate metered-utility bills (gas, water, electricity, heating) using submeter readings (§2.7, §9.3).
 
     Readings are processed chronologically by ``bill_date`` (stable tie-break by input order):
-    - Reading 0 (initial reference reading): deltas, shares, and charges are zero.
+    - Reading 0 (initial reference reading): must have zero amount; deltas, shares, and charges are zero.
+    - ``Αρχική`` (``initial``): allowed only as reading 0.
     - ``Έναντι`` (``estimate``): delta relative to immediately preceding reading ``k - 1``.
     - ``Εκκαθαριστικός`` (``settlement``): delta relative to the most recent prior
       ``Εκκαθαριστικός`` reading ``j < k`` (or reading 0 if none exists).
-    - Meter replacements (``replacements_by_unit``) seamlessly bridge broken-meter resets
-      (e.g. new meter starting at ``0``) across both ``estimate`` and ``settlement`` bills
-      via monotonic cumulative offsets.
-    - Charges are reconciled to the exact cent via ``allocate_with_largest_remainder``.
+    - Continuity is checked per physical meter before choosing the reference base:
+      - Rollover wrap-around (when ``rollover_max_by_unit[unit]`` is configured) computes
+        ``rollover_max - previous + current`` (e.g. ``9998 -> 5`` with limit ``10000`` = ``7``).
+      - Meter replacements (``replacements_by_unit``) seamlessly bridge broken-meter resets
+        (and optional old-meter rollover when ``rollover_max`` is configured) across both
+        ``estimate`` and ``settlement`` bills via monotonic cumulative offsets.
+    - Charges are reconciled to the exact currency minor unit via ``allocate_with_largest_remainder``.
     """
     if not readings:
         return ()
@@ -520,6 +532,9 @@ def allocate_metered_utility(
             f"Unsupported zero_consumption_fallback: {zero_consumption_fallback!r}"
         )
 
+    money_decimals = currency_minor_units(currency) if currency is not None else 2
+    zero_money = quantize_money(0, decimals=money_decimals)
+
     ordered = [r for _, r in sorted(enumerate(readings), key=lambda pair: (pair[1].bill_date, pair[0]))]
 
     unit_keys = tuple(ordered[0].readings_by_unit.keys())
@@ -527,8 +542,25 @@ def allocate_metered_utility(
         raise EngineValidationError("Metered utility readings must include at least one unit")
     expected_key_set = set(unit_keys)
 
+    rollover_limits: dict[str, Decimal | None] = {u: None for u in unit_keys}
+    if rollover_max_by_unit is not None:
+        unknown_rollover = set(rollover_max_by_unit.keys()) - expected_key_set
+        if unknown_rollover:
+            raise EngineValidationError(
+                f"rollover_max_by_unit contains unknown units: {sorted(unknown_rollover)}"
+            )
+        for unit, raw_limit in rollover_max_by_unit.items():
+            if raw_limit is None:
+                continue
+            limit = to_decimal(raw_limit, field_name=f"rollover_max_by_unit[{unit}]")
+            if limit <= 0:
+                raise EngineValidationError(
+                    f"rollover_max for unit '{unit}' must be positive, got {limit}"
+                )
+            rollover_limits[unit] = limit
+
     parsed_meters: list[dict[str, Decimal]] = []
-    normalized_types: list[Literal["estimate", "settlement"]] = []
+    normalized_types: list[Literal["initial", "estimate", "settlement"]] = []
 
     for idx, rec in enumerate(ordered):
         if set(rec.readings_by_unit.keys()) != expected_key_set:
@@ -546,6 +578,10 @@ def allocate_metered_utility(
                 "Meter replacement cannot be specified on the initial baseline reading"
             )
         norm_type = _normalize_meter_bill_type(rec.bill_type)
+        if idx > 0 and norm_type == "initial":
+            raise EngineValidationError(
+                f"Initial baseline reading on {rec.bill_date} can only be the first chronological reading"
+            )
         normalized_types.append(norm_type)
 
         meters: dict[str, Decimal] = {}
@@ -554,6 +590,12 @@ def allocate_metered_utility(
             if val < 0:
                 raise EngineValidationError(
                     f"Submeter reading for unit '{unit}' at {rec.bill_date} must be non-negative"
+                )
+            limit = rollover_limits[unit]
+            if limit is not None and val > limit:
+                raise EngineValidationError(
+                    f"Submeter reading ({val}) for unit '{unit}' at {rec.bill_date} "
+                    f"exceeds rollover_max ({limit})"
                 )
             meters[unit] = val
         parsed_meters.append(meters)
@@ -565,9 +607,14 @@ def allocate_metered_utility(
 
     for idx, rec in enumerate(ordered):
         norm_type = normalized_types[idx]
-        amount_q = quantize_money(rec.amount, decimals=2)
+        amount_q = quantize_money(rec.amount, decimals=money_decimals)
 
         if idx == 0:
+            if amount_q != 0:
+                raise EngineValidationError(
+                    f"Initial baseline reading on {rec.bill_date} must have zero amount, got {amount_q}; "
+                    "cannot allocate a bill without a baseline reading"
+                )
             effective_meters.append(dict(parsed_meters[0]))
             results.append(
                 MeteredUtilityAllocationResult(
@@ -579,9 +626,10 @@ def allocate_metered_utility(
                     deltas_by_unit={u: Decimal("0") for u in unit_keys},
                     total_delta=Decimal("0"),
                     shares_pct_by_unit={u: _ZERO_PCT for u in unit_keys},
-                    charges_by_unit={u: _ZERO_MONEY for u in unit_keys},
+                    charges_by_unit={u: zero_money for u in unit_keys},
                     reading_id=rec.reading_id,
                     replaced_units=(),
+                    rolled_over_units=(),
                 )
             )
             if norm_type == "settlement":
@@ -589,39 +637,61 @@ def allocate_metered_utility(
             continue
 
         replaced_units: list[str] = []
+        rolled_over_units: list[str] = []
         for unit in unit_keys:
-            if unit not in rec.replacements_by_unit:
-                continue
-            repl = rec.replacements_by_unit[unit]
             prev_raw = parsed_meters[idx - 1][unit]
             cur_raw = parsed_meters[idx][unit]
-            new_init = to_decimal(
-                repl.new_initial_reading,
-                field_name=f"replacements[{idx}][{unit}].new_initial_reading",
-            )
-            if new_init < 0:
-                raise EngineValidationError(
-                    f"new_initial_reading for unit '{unit}' on {rec.bill_date} must be non-negative"
+            limit = rollover_limits[unit]
+
+            if unit in rec.replacements_by_unit:
+                repl = rec.replacements_by_unit[unit]
+                new_init = to_decimal(
+                    repl.new_initial_reading,
+                    field_name=f"replacements[{idx}][{unit}].new_initial_reading",
                 )
-            if cur_raw < new_init:
-                raise EngineValidationError(
-                    f"New meter reading ({cur_raw}) cannot be less than new_initial_reading "
-                    f"({new_init}) for unit '{unit}' on {rec.bill_date}"
-                )
-            if repl.old_final_reading is not None:
-                old_final = to_decimal(
-                    repl.old_final_reading,
-                    field_name=f"replacements[{idx}][{unit}].old_final_reading",
-                )
-                if old_final < prev_raw:
+                if new_init < 0:
                     raise EngineValidationError(
-                        f"old_final_reading ({old_final}) cannot be less than previous reading "
-                        f"({prev_raw}) for unit '{unit}' on {rec.bill_date}"
+                        f"new_initial_reading for unit '{unit}' on {rec.bill_date} must be non-negative"
                     )
-            else:
-                old_final = prev_raw
-            cumulative_offsets[unit] += old_final - new_init
-            replaced_units.append(unit)
+                if cur_raw < new_init:
+                    raise EngineValidationError(
+                        f"New meter reading ({cur_raw}) cannot be less than new_initial_reading "
+                        f"({new_init}) for unit '{unit}' on {rec.bill_date}"
+                    )
+                if repl.old_final_reading is not None:
+                    old_final = to_decimal(
+                        repl.old_final_reading,
+                        field_name=f"replacements[{idx}][{unit}].old_final_reading",
+                    )
+                    if old_final < 0:
+                        raise EngineValidationError(
+                            f"old_final_reading for unit '{unit}' on {rec.bill_date} must be non-negative"
+                        )
+                    if limit is not None and old_final > limit:
+                        raise EngineValidationError(
+                            f"old_final_reading ({old_final}) exceeds rollover_max ({limit}) "
+                            f"for unit '{unit}' on {rec.bill_date}"
+                        )
+                    if old_final < prev_raw:
+                        if limit is None:
+                            raise EngineValidationError(
+                                f"old_final_reading ({old_final}) cannot be less than previous reading "
+                                f"({prev_raw}) for unit '{unit}' on {rec.bill_date}"
+                            )
+                        cumulative_offsets[unit] += limit
+                        rolled_over_units.append(unit)
+                else:
+                    old_final = prev_raw
+                cumulative_offsets[unit] += old_final - new_init
+                replaced_units.append(unit)
+            elif cur_raw < prev_raw:
+                if limit is None:
+                    raise EngineValidationError(
+                        f"Negative consumption delta for unit '{unit}' on {rec.bill_date}: "
+                        f"{cur_raw} < {prev_raw}"
+                    )
+                cumulative_offsets[unit] += limit
+                rolled_over_units.append(unit)
 
         effective_meters.append(
             {u: parsed_meters[idx][u] + cumulative_offsets[u] for u in unit_keys}
@@ -652,7 +722,7 @@ def allocate_metered_utility(
                 u: quantize_money((deltas[u] / total_delta) * _HUNDRED, decimals=4)
                 for u in unit_keys
             }
-            charges = allocate_with_largest_remainder(amount_q, deltas, decimals=2)
+            charges = allocate_with_largest_remainder(amount_q, deltas, decimals=money_decimals)
         else:
             if zero_consumption_fallback == "error" and amount_q != 0:
                 raise EngineValidationError(
@@ -665,10 +735,12 @@ def allocate_metered_utility(
                     u: quantize_money(_HUNDRED / Decimal(len(unit_keys)), decimals=4)
                     for u in unit_keys
                 }
-                charges = allocate_with_largest_remainder(amount_q, equal_weights, decimals=2)
+                charges = allocate_with_largest_remainder(
+                    amount_q, equal_weights, decimals=money_decimals
+                )
             else:
                 shares_pct = {u: _ZERO_PCT for u in unit_keys}
-                charges = {u: _ZERO_MONEY for u in unit_keys}
+                charges = {u: zero_money for u in unit_keys}
 
         results.append(
             MeteredUtilityAllocationResult(
@@ -683,6 +755,7 @@ def allocate_metered_utility(
                 charges_by_unit=charges,
                 reading_id=rec.reading_id,
                 replaced_units=tuple(replaced_units),
+                rolled_over_units=tuple(rolled_over_units),
             )
         )
 

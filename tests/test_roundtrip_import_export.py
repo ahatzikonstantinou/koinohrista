@@ -4,11 +4,19 @@ import io
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from uuid import uuid4
 
 import openpyxl
 import pytest
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.countries import CountryRegistry
+from app.database import Base, create_db_engine
+from app.db.models import (
+    Apartment, Building, CommonChargeAssessment, DepositMovement, ExpenseAllocation, IamOrganization,
+    Lease, LeasePayer, OilPurchase, OilTankSettlement, Payment, PaymentAllocation,
+)
 from app.domain.building import (
     AllocationProfileRecord,
     AllocationProfileShareRecord,
@@ -18,11 +26,16 @@ from app.domain.building import (
     LeaseRecord,
     OilPurchaseRecord,
     OilTankBalanceRecord,
+    ReserveFundEntryRecord,
     UnitOwnerRecord,
 )
 from app.domain.iam import IamUserRecord, IamUserRoleRecord
-from app.domain.ledger import ExpenseBillRecord, PaymentAllocationRecord, PaymentRecord
-from app.exporter import ExcelExporter
+from app.domain.ledger import CommonChargeAssessmentRecord, ExpenseBillRecord, PaymentAllocationRecord, PaymentRecord
+from app.domain.rent import (
+    DepositMovementRecord, LeaseRentTermRecord, RentChargeBeneficiaryRecord, RentChargePayerRecord,
+    RentChargeRecord, RentSettlementRecord,
+)
+from app.exporter import ExcelExporter, ExportScope
 from app.iam.crypto import FieldCryptoService
 from app.iam.interfaces import ActorContext
 from app.importer import (
@@ -46,6 +59,12 @@ from app.importer import (
 from app.repositories.building_repo import SQLAlchemyBuildingRepository
 from app.repositories.iam_repo import SQLAlchemyIAMRepository
 from app.repositories.ledger_repo import SQLAlchemyLedgerRepository
+from app.repositories.rent_repo import SQLAlchemyRentRepository
+from app.importer._service_guards import ImportValidationError
+from app.importer.schema import OIL_LEDGER_SHEETS, RENT_LEDGER_SHEETS, SHEET_RENT_CHARGE_PAYERS, SHEET_TITLES_EN
+from app.services.oil_service import OilService
+from app.services.oil_settlement_service import OilSettlementService
+from app.services.rent_billing_service import RentBillingService
 
 
 def _make_crypto() -> FieldCryptoService:
@@ -225,6 +244,7 @@ def _seed_rich_building(
             amount_base=Decimal("100.0000"),
             payer_responsibility="tenant",
             include_in_monthly_sheet=True,
+            status="issued",
             bill_date=date(2025, 3, 5),
         )
     )
@@ -244,11 +264,17 @@ def _seed_rich_building(
         )
     )
     assert pmt1.id is not None
+    statement = l_repo.get_or_create_statement(bld.id, 2025, 3, organization_id=org_id)
+    assessment = l_repo.create_assessment(CommonChargeAssessmentRecord(
+        organization_id=org_id, statement_id=statement.id, apartment_id=apt1.id,
+        lease_id=lease1.id, lease_payer_id=lp1.id, amount_due=Decimal("60.0000"),
+    ))
     l_repo.create_payment_allocation(
         PaymentAllocationRecord(
             organization_id=org_id,
             payment_id=pmt1.id,
             target_type="common_charge_assessment",
+            common_charge_assessment_id=assessment.id,
             lease_payer_id=lp1.id,
             billing_year=2025,
             billing_month=3,
@@ -398,7 +424,7 @@ def test_full_roundtrip_export_parse_replace_scope_parity_and_iban_preservation(
     parsed = CanonicalExcelAdapter().parse_file(xlsx_bytes, filename="roundtrip.xlsx")
     assert not parsed.has_errors
     assert len(parsed.bundle.buildings) == 1
-    assert parsed.bundle.buildings[0].iban_masked == "GR16*******************0695"
+    assert parsed.bundle.buildings[0].iban_masked is None
     assert len(parsed.bundle.apartments) == 2
     assert len(parsed.bundle.owners) == 2
     assert len(parsed.bundle.allocation_shares) == 4
@@ -800,3 +826,987 @@ def test_atomic_rollback_preserves_existing_data_on_mid_commit_failure(
     assert len(l_repo.list_expense_bills(reloaded.id, organization_id=default_org.id)) == 1
     assert len(l_repo.list_payments(reloaded.id, organization_id=default_org.id)) == 1
     assert len(iam_repo.list_audit_logs(default_org.id, action="workbook_import_commit")) == 0
+
+
+def _export_rent_workbook(session, org_id):
+    return ExcelExporter().export_organization_to_xlsx(
+        SQLAlchemyBuildingRepository(session), SQLAlchemyLedgerRepository(session), org_id,
+        rent_repo=SQLAlchemyRentRepository(session), lang="en",
+    )
+
+
+@pytest.fixture
+def oil_workbooks():
+    engine = create_db_engine("sqlite://")
+    try:
+        Base.metadata.create_all(engine)
+        with Session(engine) as source:
+            org = IamOrganization(name="Heating oil")
+            source.add(org)
+            source.flush()
+            org_id = org.id
+            seed = _seed_rich_building(source, org_id=org_id, crypto=_make_crypto())
+            buildings = SQLAlchemyBuildingRepository(source)
+            ledger = SQLAlchemyLedgerRepository(source)
+            iam = SQLAlchemyIAMRepository(source)
+            actor = _workbook_admin(source, org)
+            oil = OilService(building_repo=buildings, ledger_repo=ledger, iam_repo=iam)
+            service = OilSettlementService(building_repo=buildings, ledger_repo=ledger, iam_repo=iam)
+            building, apartment, lease = seed["building"], seed["apt1"], seed["lease1"]
+            payer = buildings.list_lease_payers(lease.id, organization_id=org_id)[0]
+            buildings.update_lease_payer(replace(payer, split_value=Decimal("60")), organization_id=org_id)
+            buildings.create_lease_payer(LeasePayerRecord(
+                organization_id=org_id, lease_id=lease.id, payer_name="Roommate",
+                payer_role="roommate", charge_category="oil", split_value=Decimal("40"),
+            ))
+            purchase = oil.create_oil_purchase(
+                actor, building.public_uuid, purchase_date=date(2025, 4, 1),
+                liters=Decimal("100"), price_per_liter=Decimal("1.5"),
+            )
+            oil_share = next(row for row in purchase.allocations if row.apartment_id == apartment.id)
+            assert oil_share.expense_bill_id is not None
+            move_in = dict(lease_uuid=lease.public_uuid, settlement_date=date(2025, 4, 2),
+                           remaining_liters=Decimal("150"), share_pct=Decimal("60"))
+            preview = service.preview_move_in(actor, building.public_uuid, **move_in)
+            incoming = service.confirm_move_in(actor, building.public_uuid, preview_fingerprint=preview.fingerprint, **move_in)
+            bill = ledger.get_expense_bill_by_uuid(incoming.expense_bill_uuid, organization_id=org_id)
+            split = next(row for row in ledger.list_expense_allocations(
+                organization_id=org_id, expense_bill_id=bill.id,
+            ) if row.lease_payer_id == payer.id)
+            payment = ledger.create_payment(PaymentRecord(
+                organization_id=org_id, building_id=building.id, apartment_id=apartment.id,
+                lease_id=lease.id, lease_payer_id=payer.id, payment_domain="private_bill",
+                payment_date=date(2025, 4, 2), amount_base=Decimal("11"),
+            ))
+            ledger.create_payment_allocation(PaymentAllocationRecord(
+                organization_id=org_id, payment_id=payment.id, payment_domain="private_bill",
+                target_type="specific_bill", expense_bill_id=bill.id, expense_allocation_id=split.id,
+                lease_payer_id=payer.id, billing_year=2025, billing_month=4, allocated_amount=Decimal("10"),
+            ))
+            ledger.update_expense_allocation_settlement(
+                split.public_uuid, amount_paid=Decimal("10"), status="partially_paid", organization_id=org_id,
+            )
+            buildings.create_reserve_fund_entry(ReserveFundEntryRecord(
+                organization_id=org_id, building_id=building.id, apartment_id=apartment.id,
+                lease_id=lease.id, lease_payer_id=payer.id, oil_tank_settlement_id=incoming.settlement.id,
+                payment_id=payment.id, entry_date=payment.payment_date, entry_type="contribution",
+                source_type="oil_move_in", amount=Decimal("10"),
+            ))
+            statement = ledger.get_or_create_statement(building.id, 2025, 4, organization_id=org_id)
+            assessment = ledger.create_assessment(CommonChargeAssessmentRecord(
+                organization_id=org_id, statement_id=statement.id, apartment_id=apartment.id,
+                lease_id=lease.id, lease_payer_id=payer.id, amount_due=Decimal("25"),
+                due_date=date(2025, 4, 3),
+            ))
+            move_out = dict(lease_uuid=lease.public_uuid, settlement_date=date(2025, 4, 30),
+                            remaining_liters=Decimal("400"), selected_offsets={
+                                assessment.public_uuid: Decimal("15"), split.public_uuid: Decimal("20"),
+                            })
+            preview = service.preview_move_out(actor, building.public_uuid, **move_out)
+            assert preview.offset_amount > 0
+            assert len(preview.layers) == 2
+            outgoing = service.confirm_move_out(
+                actor, building.public_uuid, preview_fingerprint=preview.fingerprint, **move_out,
+            )
+            service.update_settlement(
+                actor, building.public_uuid, outgoing.settlement.public_uuid, manual_override=True,
+                notes="Manual adjustment",
+            )
+            source.commit()
+            exporter = ExcelExporter()
+            kwargs = dict(rent_repo=SQLAlchemyRentRepository(source))
+            yield {
+                lang: exporter.export_organization_to_xlsx(buildings, ledger, org_id, lang=lang, **kwargs)
+                for lang in ("el", "en")
+            }, exporter.export_organization_to_xlsx(
+                buildings, ledger, org_id, scope=ExportScope(silo="BUILDING_SILO"), **kwargs,
+            ), exporter.export_organization_to_xlsx(
+                buildings, ledger, org_id,
+                scope=ExportScope(year=2025, month=4, sections=frozenset({"oil_tank_settlements"})),
+                lang="en", **kwargs,
+            )
+    finally:
+        engine.dispose()
+
+
+def test_oil_workbook_restores_links_and_replays(db_session, default_org, second_org, oil_workbooks):
+    workbooks, restricted, section = oil_workbooks
+    expected = CanonicalExcelAdapter().parse_file(workbooks["en"])
+    assert not expected.has_errors, expected.warnings
+    assert not CanonicalExcelAdapter().parse_file(restricted).bundle.oil_ledger_row_count
+    selected = CanonicalExcelAdapter().parse_file(section)
+    assert not selected.has_errors
+    assert len(selected.bundle.oil_tank_settlements) == 2
+    assert selected.bundle.oil_ledger_row_count == 2
+    workbook = openpyxl.load_workbook(io.BytesIO(workbooks["el"]))
+    assert {"Sheet1", "Sheet2"}.isdisjoint(workbook.sheetnames)
+    assert all("Helper" not in str(cell.value) for ws in workbook for cell in ws[1])
+    assert set(OIL_LEDGER_SHEETS).issubset(workbook.sheetnames)
+
+    # Occupy the source IDs in another organization before restoring the workbook.
+    _seed_rich_building(db_session, org_id=second_org.id, crypto=_make_crypto())
+    actor = _workbook_admin(db_session, default_org)
+    importer = WorkbookImportService(db_session)
+    for lang in ("el", "en"):
+        parsed = CanonicalExcelAdapter().parse_file(workbooks[lang])
+        assert not parsed.has_errors, parsed.warnings
+        bundle = parsed.bundle
+        preview = importer.preview(bundle, actor, existing_warnings=parsed.warnings)
+        assert preview.can_commit, preview.warnings
+        result = importer.commit(bundle, actor, preview_token=preview.preview_token)
+        assert sum(result.oil_ledger_created.values()) == (bundle.oil_ledger_row_count if lang == "el" else 0)
+        restored = CanonicalExcelAdapter().parse_file(_export_rent_workbook(db_session, default_org.id))
+        assert not restored.has_errors, restored.warnings
+        for field, _ in OIL_LEDGER_SHEETS.values():
+            assert getattr(restored.bundle, field) == getattr(expected.bundle, field), field
+
+    outgoing = db_session.scalar(select(OilTankSettlement).where(OilTankSettlement.settlement_type == "move_out"))
+    assert outgoing.manual_override
+    assert len(outgoing.payers) == 2
+    assert {detail["target_type"] for payer in outgoing.payers for detail in payer.offset_details} == {
+        "common_charge_assessment", "expense_allocation",
+    }
+    layers = outgoing.valuation_snapshot["layers"]
+    assert all(db_session.get(OilPurchase, row["purchase_id"]).organization_id == default_org.id for row in layers)
+    line = db_session.scalar(select(PaymentAllocation).where(PaymentAllocation.payment_domain == "private_bill"))
+    assert db_session.get(ExpenseAllocation, line.expense_allocation_id).lease_payer_id == line.lease_payer_id
+    assert line.allocated_amount == Decimal("10")
+    assert line.payment.amount_base == Decimal("11")
+    offset = next(detail for payer in outgoing.payers for detail in payer.offset_details
+                  if detail["target_type"] == "common_charge_assessment")
+    assessment = db_session.get(CommonChargeAssessment, offset["target_id"])
+    assert assessment.public_uuid == offset["target_uuid"]
+    assert assessment.amount_paid == Decimal("15")
+    oil = OilSettlementService(
+        building_repo=SQLAlchemyBuildingRepository(db_session), ledger_repo=SQLAlchemyLedgerRepository(db_session),
+        iam_repo=SQLAlchemyIAMRepository(db_session),
+    )
+    building = db_session.get(Building, outgoing.building_id)
+    oil.update_settlement(actor, building.public_uuid, outgoing.public_uuid, status="void")
+    assert assessment.amount_paid == 0
+    assert db_session.get(ExpenseAllocation, line.expense_allocation_id).amount_paid == Decimal("10")
+
+
+def test_oil_workbook_rejects_bad_scope_and_rolls_back(db_session, default_org, second_org, oil_workbooks):
+    workbooks, _, _ = oil_workbooks
+    bundle = CanonicalExcelAdapter().parse_file(workbooks["en"]).bundle
+    admin = _workbook_admin(db_session, default_org)
+    other = _seed_rich_building(db_session, org_id=second_org.id, crypto=_make_crypto())
+    service = WorkbookImportService(db_session)
+    allocations = bundle.oil_purchase_allocations
+    out_of_scope = replace(bundle, oil_purchase_allocations=(
+        replace(allocations[0], apartment_uuid=other["apt1"].public_uuid), *allocations[1:],
+    ))
+    assert not service.preview(out_of_scope, admin).can_commit
+    entries = bundle.reserve_fund_entries
+    invalid = replace(bundle, reserve_fund_entries=(replace(entries[0], amount=Decimal("-1")), *entries[1:]))
+    with pytest.raises(ImportValidationError):
+        service.commit(invalid, admin, skip_preview_token=True)
+    assert db_session.scalar(select(func.count()).select_from(Building).where(
+        Building.organization_id == default_org.id,
+    )) == 0
+
+
+@pytest.fixture
+def rent_workbook():
+    engine = create_db_engine("sqlite://")
+    try:
+        Base.metadata.create_all(engine)
+        with Session(engine) as source:
+            org = IamOrganization(name="Source")
+            source.add(org)
+            source.flush()
+            org_id = org.id
+            repo = SQLAlchemyRentRepository(source)
+            buildings = SQLAlchemyBuildingRepository(source)
+            ledger = SQLAlchemyLedgerRepository(source)
+            user, _ = _make_user_with_role(
+                SQLAlchemyIAMRepository(source), org_id=org_id, org_uuid=org.public_uuid,
+                email="source-admin@example.com", role="org_admin",
+            )
+            building = buildings.create_building(BuildingRecord(
+                organization_id=org_id, name="Rental", address="1 The Street", base_currency="KWD",
+            ))
+            unit = buildings.create_apartment(ApartmentRecord(
+                organization_id=org_id, building_id=building.id, name="A1",
+            ))
+            owner = buildings.create_unit_owner(UnitOwnerRecord(
+                organization_id=org_id, apartment_id=unit.id, owner_name="Owner",
+            ))
+            start = date(2026, 1, 1)
+            end = date(2026, 2, 1)
+            issued = datetime(2026, 1, 1, 8, tzinfo=timezone.utc)
+            lease = buildings.create_lease(LeaseRecord(
+                organization_id=org_id, apartment_id=unit.id, tenant_name="Payer One", start_date=start,
+                monthly_rent=Decimal("600.125"), currency="KWD", deposit_amount=Decimal("250.777"),
+            ))
+            term = repo.create_rent_term(LeaseRentTermRecord(
+                organization_id=org_id, lease_id=lease.id, monthly_amount=lease.monthly_rent,
+                valid_from=start, coverage_from=start, coverage_to=end, currency="KWD",
+                snapshot={"policy": "test", "lease_id": lease.id},
+            ))
+            charge = repo.create_rent_charge(RentChargeRecord(
+                organization_id=org_id, lease_id=lease.id, rent_term_id=term.id, period_start=start,
+                period_end=end, contractual_amount=lease.monthly_rent, amount_due=lease.monthly_rent,
+                issued_at=issued, due_date=start, currency=lease.currency,
+            ))
+            repo.create_charge_beneficiary(RentChargeBeneficiaryRecord(
+                organization_id=org_id, rent_charge_id=charge.id, beneficiary_id=owner.id,
+                amount_expected=charge.amount_due, ownership_right=owner.ownership_type,
+            ))
+            shares = []
+            for name, role, percentage, amount in (
+                ("Payer One", "primary_tenant", "75", "450.124"),
+                ("Payer Two", "roommate", "25", "150.001"),
+            ):
+                payer = buildings.create_lease_payer(LeasePayerRecord(
+                    organization_id=org_id, lease_id=lease.id, payer_name=name, payer_role=role,
+                    split_value=Decimal(percentage), preferred_currency="KWD", valid_from=start,
+                ))
+                shares.append(repo.create_charge_payer(RentChargePayerRecord(
+                    organization_id=org_id, rent_charge_id=charge.id, payer_id=payer.id,
+                    amount_responsible=Decimal(amount), allocation_value=payer.split_value, due_date=start,
+                )))
+            for share, status, value in (
+                (shares[0], "verified", "33.020"), (shares[0], "pending_review", "9.002"),
+                (shares[1], "rejected", "3.005"),
+            ):
+                amount = Decimal(value)
+                payment = ledger.create_payment(PaymentRecord(
+                    organization_id=org_id, building_id=building.id, apartment_id=unit.id, lease_id=lease.id,
+                    lease_payer_id=share.payer_id, payment_domain="rent", payment_date=start,
+                    amount_base=amount, amount_original=amount, base_currency="KWD", currency_original="KWD",
+                    verification_status=status,
+                ))
+                ledger.create_payment_allocation(PaymentAllocationRecord(
+                    organization_id=org_id, payment_id=payment.id, target_type="rent", payment_domain="rent",
+                    rent_charge_payer_id=share.id, lease_payer_id=share.payer_id, billing_year=2026,
+                    billing_month=1, allocated_amount=amount,
+                ))
+            repo.create_settlement(RentSettlementRecord(
+                organization_id=org_id, rent_charge_payer_id=shares[1].id, amount=Decimal("70.001"),
+                settlement_type="historical", reason="Historical settlement", effective_at=issued,
+                actor_user_id=user.id, target_uuid=charge.public_uuid,
+            ))
+            repo.create_deposit_movement(DepositMovementRecord(
+                organization_id=org_id, lease_id=lease.id, movement_type="receipt", amount=Decimal("200.003"),
+                currency="KWD", reason="Confirmed deposit", effective_at=issued, actor_user_id=user.id,
+            ))
+            repo.create_deposit_offset(RentSettlementRecord(
+                organization_id=org_id, rent_charge_payer_id=shares[0].id, amount=Decimal("7.001"),
+                settlement_type="deposit_offset", reason="Approved offset", effective_at=issued,
+                actor_user_id=user.id,
+            ), lease_id=lease.id)
+            source.commit()
+            return _export_rent_workbook(source, org_id)
+    finally:
+        engine.dispose()
+
+
+def _parse_rent_workbook(workbook):
+    parsed = CanonicalExcelAdapter().parse_file(workbook, filename="rent.xlsx")
+    assert not parsed.has_errors, parsed.warnings
+    return parsed.bundle
+
+
+def _workbook_admin(session, org, role="org_admin"):
+    _, actor = _make_user_with_role(
+        SQLAlchemyIAMRepository(session), org_id=org.id, org_uuid=org.public_uuid,
+        email=f"{role}-{org.id}@example.com", role=role,
+    )
+    session.commit()
+    return actor
+
+
+def test_rent_workbook_roundtrip_into_empty_database_and_replay(db_session, default_org, rent_workbook, monkeypatch):
+    actor = _workbook_admin(db_session, default_org)
+    bundle = _parse_rent_workbook(rent_workbook)
+    service = WorkbookImportService(db_session)
+    for pass_number in (1, 2):
+        preview = service.preview(bundle, actor)
+        assert preview.can_commit, preview.warnings
+        assert preview.counts["rent_payments"] == 3
+        result = service.commit(bundle, actor, preview_token=preview.preview_token)
+        assert result.payments_created == (3 if pass_number == 1 else 0)
+        exported = _parse_rent_workbook(_export_rent_workbook(db_session, default_org.id))
+        for field, _ in RENT_LEDGER_SHEETS.values():
+            assert sorted(getattr(exported, field), key=lambda row: row.public_uuid) == sorted(
+                getattr(bundle, field), key=lambda row: row.public_uuid,
+            ), field
+
+    lease = db_session.scalar(select(Lease))
+    assert lease.deposit_amount == Decimal("250.777")
+    assert db_session.scalar(select(func.count()).select_from(LeasePayer)) == 2
+    assert db_session.scalars(select(Payment.amount_base).where(Payment.verification_status == "verified")).all() == [
+        Decimal("33.020"),
+    ]
+    repo = SQLAlchemyRentRepository(db_session)
+    assert repo.get_confirmed_deposit_balance(organization_id=default_org.id, lease_id=lease.id) == Decimal("193.002")
+    config = CountryRegistry.resolve("GR", contract_category="residential", reference_date=lease.start_date)
+    monkeypatch.setattr("app.services.rent_billing_service.resolve_property_time_zone", lambda _: timezone.utc)
+    billing = RentBillingService(repo, SQLAlchemyBuildingRepository(db_session)).generate_missing(
+        default_org.id, lease.public_uuid, config=config, now=datetime(2026, 1, 15, tzinfo=timezone.utc),
+    )
+    assert not billing.created
+    assert len(repo.list_rent_charges(default_org.id, lease_id=lease.id)) == 1
+
+
+def test_rent_import_rejects_missing_uuid_and_respects_silos(db_session, default_org, second_org, rent_workbook):
+    bundle = _parse_rent_workbook(rent_workbook)
+    actor = _workbook_admin(db_session, default_org)
+    building_admin = _workbook_admin(db_session, default_org, role="building_admin")
+    other_actor = _workbook_admin(db_session, second_org)
+    service = WorkbookImportService(db_session)
+    assert not service.preview(bundle, building_admin).can_commit
+    with pytest.raises(ImportAuthorizationError, match=ZERO_ENUMERATION_ERROR_MSG):
+        service.commit(bundle, building_admin, skip_preview_token=True)
+
+    workbook = openpyxl.load_workbook(io.BytesIO(rent_workbook))
+    workbook[SHEET_TITLES_EN[SHEET_RENT_CHARGE_PAYERS]].cell(2, 2, "bad-uuid")
+    contents = io.BytesIO()
+    workbook.save(contents)
+    invalid = CanonicalExcelAdapter().parse_file(contents.getvalue(), filename="invalid.xlsx")
+    assert any(warning.code == "invalid_uuid" for warning in invalid.warnings)
+
+    missing_target = WorkbookBundle(rent_charge_payers=(replace(bundle.rent_charge_payers[0],
+        rent_charge_uuid=str(uuid4()),
+    ),))
+    assert not service.preview(missing_target, actor).can_commit
+    with pytest.raises(ImportValidationError):
+        service.commit(missing_target, actor, skip_preview_token=True)
+    service.commit(bundle, actor, skip_preview_token=True)
+    assert not service.preview(WorkbookBundle(rent_charges=bundle.rent_charges), other_actor).can_commit
+
+    replacement = ImportScope(import_strategy="replace_scope")
+    assert not service.preview(WorkbookBundle(), actor, scope=replacement).can_commit
+    with pytest.raises(ImportValidationError):
+        service.commit(WorkbookBundle(), actor, scope=replacement, skip_preview_token=True)
+
+
+def test_invalid_deposit_balance_rolls_back_rent_and_property_rows(db_session, default_org, rent_workbook):
+    bundle = _parse_rent_workbook(rent_workbook)
+    actor = _workbook_admin(db_session, default_org)
+    service = WorkbookImportService(db_session)
+    insufficient = replace(bundle, deposit_movements=tuple(
+        replace(row, amount=Decimal("1.001")) if row.movement_type == "receipt" else row
+        for row in bundle.deposit_movements
+    ))
+    with pytest.raises(ImportValidationError, match="επιβεβαιωμένο υπόλοιπο"):
+        service.commit(insufficient, actor, skip_preview_token=True)
+    for model in (Building, Apartment, Lease, LeasePayer, Payment, DepositMovement):
+        assert db_session.scalar(select(func.count()).select_from(model)) == 0
+    assert SQLAlchemyIAMRepository(db_session).list_audit_logs(default_org.id, action="workbook_import_commit") == []
+
+    service.commit(bundle, actor, skip_preview_token=True)
+    replay_with_changed_status = WorkbookBundle(rent_payments=(replace(
+        next(row for row in bundle.rent_payments if row.verification_status == "pending_review"),
+        verification_status="verified",
+    ),))
+    with pytest.raises(ImportValidationError, match="διαφορετικά στοιχεία"):
+        service.commit(replay_with_changed_status, actor, skip_preview_token=True)
+    assert db_session.scalar(select(func.count()).select_from(Payment).where(
+        Payment.verification_status == "verified",
+    )) == 1
+
+
+def test_rent_allocation_and_cycle_conflicts_leave_ledger_unchanged(db_session, default_org, rent_workbook):
+    bundle = _parse_rent_workbook(rent_workbook)
+    actor = _workbook_admin(db_session, default_org)
+    service = WorkbookImportService(db_session)
+    service.commit(bundle, actor, skip_preview_token=True)
+
+    with pytest.raises(ImportValidationError, match="ποσό της είσπραξης"):
+        duplicates = WorkbookBundle(rent_payment_allocations=(replace(
+            bundle.rent_payment_allocations[0], public_uuid=str(uuid4()),
+        ),))
+        service.commit(duplicates, actor, skip_preview_token=True)
+
+    with pytest.raises(ImportValidationError, match="διπλό κύκλο χρέωσης"):
+        duplicate_cycle = WorkbookBundle(rent_charges=(replace(bundle.rent_charges[0], public_uuid=str(uuid4())),))
+        service.commit(duplicate_cycle, actor, skip_preview_token=True)
+
+    assert _parse_rent_workbook(_export_rent_workbook(db_session, default_org.id)).rent_payment_allocations == (
+        bundle.rent_payment_allocations
+    )
+
+
+def test_finance_ledger_import_submeters_advances_credits_and_guards(db_session, default_org, second_org):
+    from app.db.models.building import MeterReadingSnapshot, Submeter, SubmeterParticipant
+    from app.db.models.ledger import AdvanceRequest, AdvanceSettlement, CreditEntry, CreditSource
+    from app.importer.schema import (
+        AdvanceRequestRow,
+        AdvanceSettlementRow,
+        CreditEntryRow,
+        CreditSourceRow,
+        MeterReadingRow,
+    )
+
+    seeded = _seed_rich_building(db_session, org_id=default_org.id, crypto=_make_crypto())
+    actor = _workbook_admin(db_session, default_org)
+    bld_admin = _workbook_admin(db_session, default_org, role="building_admin")
+    bld = seeded["building"]
+    apt1 = seeded["apt1"]
+    lease1 = seeded["lease1"]
+    oil_p = seeded["oil_p"]
+    b_repo = SQLAlchemyBuildingRepository(db_session)
+    l_repo = SQLAlchemyLedgerRepository(db_session)
+    lp1 = b_repo.list_lease_payers(lease1.id, organization_id=default_org.id)[0]
+    stmt = l_repo.get_statement_by_period(bld.id, 2025, 3, organization_id=default_org.id)
+    assessment = l_repo.list_assessments_for_statement(stmt.id, organization_id=default_org.id)[0]
+
+    prof_uuid = str(uuid4())
+    sm_uuid = str(uuid4())
+    rd_uuid = str(uuid4())
+    adv_uuid = str(uuid4())
+    adv_settle_uuid = str(uuid4())
+    cs_uuid = str(uuid4())
+    ce_uuid = str(uuid4())
+
+    bundle = WorkbookBundle(
+        allocation_shares=(
+            AllocationShareRow(
+                building_address=bld.address,
+                profile_name="Φυσικό Αέριο",
+                apartment_name=apt1.name,
+                share_value=Decimal("0"),
+                profile_code="gas",
+                allocation_method="submeter",
+                default_collection_mode="standalone",
+                profile_public_uuid=prof_uuid,
+                is_submeter_participant=True,
+                submeter_uuid=sm_uuid,
+                submeter_label="GAS-A1",
+                initial_reading=Decimal("100.5000"),
+            ),
+        ),
+        meter_readings=(
+            MeterReadingRow(
+                public_uuid=rd_uuid,
+                submeter_uuid=sm_uuid,
+                profile_uuid=prof_uuid,
+                apartment_uuid=apt1.public_uuid,
+                expense_bill_uuid=None,
+                reading_type="initial",
+                reading_value=Decimal("100.5000"),
+                reading_date=date(2025, 1, 1),
+            ),
+        ),
+        advance_requests=(
+            AdvanceRequestRow(
+                public_uuid=adv_uuid,
+                building_uuid=bld.public_uuid,
+                allocation_profile_uuid=None,
+                title="Προκαταβολή Πετρελαίου",
+                status="settled",
+                currency="EUR",
+                total_amount=Decimal("600.0000"),
+                billing_year=2025,
+                billing_month=2,
+                due_date=date(2025, 2, 1),
+            ),
+        ),
+        advance_settlements=(
+            AdvanceSettlementRow(
+                public_uuid=adv_settle_uuid,
+                advance_request_uuid=adv_uuid,
+                expense_bill_uuid=None,
+                oil_purchase_uuid=oil_p.public_uuid,
+                currency="EUR",
+                actual_amount=Decimal("600.0000"),
+                collected_amount=Decimal("600.0000"),
+                settled_date=date(2025, 2, 10),
+            ),
+        ),
+        credit_sources=(
+            CreditSourceRow(
+                public_uuid=cs_uuid,
+                building_uuid=bld.public_uuid,
+                apartment_uuid=apt1.public_uuid,
+                lease_uuid=lease1.public_uuid,
+                lease_payer_uuid=lp1.public_uuid,
+                unit_owner_uuid=None,
+                silo="building",
+                beneficiary_type="building",
+                beneficiary_unit_owner_uuid=None,
+                source_type="overpayment",
+                currency="EUR",
+                amount=Decimal("50.0000"),
+                effective_date=date(2025, 3, 1),
+            ),
+        ),
+        credit_entries=(
+            CreditEntryRow(
+                public_uuid=ce_uuid,
+                credit_source_uuid=cs_uuid,
+                entry_type="application",
+                target_type="common_charge_assessment",
+                target_uuid=assessment.public_uuid,
+                currency="EUR",
+                amount=Decimal("20.0000"),
+                effective_date=date(2025, 3, 15),
+            ),
+        ),
+    )
+
+    service = WorkbookImportService(db_session)
+    for _ in (1, 2):
+        preview = service.preview(bundle, actor)
+        assert preview.can_commit, preview.warnings
+        service.commit(bundle, actor, preview_token=preview.preview_token)
+
+    assert db_session.scalar(select(func.count()).select_from(Submeter)) == 1
+    assert db_session.scalar(select(func.count()).select_from(SubmeterParticipant)) == 1
+    assert db_session.scalar(select(func.count()).select_from(MeterReadingSnapshot)) == 1
+    assert db_session.scalar(select(func.count()).select_from(OilPurchase)) == 1
+    assert db_session.scalar(select(func.count()).select_from(AdvanceRequest)) == 1
+    assert db_session.scalar(select(func.count()).select_from(AdvanceSettlement)) == 1
+    assert db_session.scalar(select(func.count()).select_from(CreditSource)) == 1
+    assert db_session.scalar(select(func.count()).select_from(CreditEntry)) == 1
+
+    # Destructive replace_scope is blocked when §9 history exists
+    with pytest.raises(ImportValidationError):
+        service.commit(
+            WorkbookBundle(), actor,
+            scope=ImportScope(import_strategy="replace_scope"),
+            skip_preview_token=True,
+        )
+
+    # Overdraft credit entry is rejected and rolled back
+    overdraft = WorkbookBundle(
+        credit_entries=(
+            CreditEntryRow(
+                public_uuid=str(uuid4()),
+                credit_source_uuid=cs_uuid,
+                entry_type="application",
+                target_type="common_charge_assessment",
+                target_uuid=assessment.public_uuid,
+                currency="EUR",
+                amount=Decimal("40.0000"),
+                effective_date=date(2025, 3, 20),
+            ),
+        ),
+    )
+    with pytest.raises(ImportValidationError):
+        service.commit(overdraft, actor, skip_preview_token=True)
+    assert db_session.scalar(select(func.count()).select_from(CreditEntry)) == 1
+
+    # Building admin cannot import dual-silo inter-silo settlements
+    from app.importer.schema import InterSiloSettlementRow
+    inter_bundle = WorkbookBundle(
+        inter_silo_settlements=(
+            InterSiloSettlementRow(
+                public_uuid=str(uuid4()),
+                building_uuid=bld.public_uuid,
+                apartment_uuid=apt1.public_uuid,
+                credit_source_uuid=cs_uuid,
+                source_silo="building",
+                target_silo="ownership",
+                target_type="common_charge_assessment",
+                target_uuid=assessment.public_uuid,
+                currency="EUR",
+                amount=Decimal("5.0000"),
+                settlement_date=date(2025, 3, 20),
+            ),
+        ),
+    )
+    with pytest.raises(ImportAuthorizationError, match=ZERO_ENUMERATION_ERROR_MSG):
+        service.commit(inter_bundle, bld_admin, skip_preview_token=True)
+
+    # Stale preview token triggers 409 when finance state changes between preview and commit
+    p_stale = service.preview(WorkbookBundle(), actor)
+    service.commit(
+        WorkbookBundle(
+            credit_entries=(
+                CreditEntryRow(
+                    public_uuid=str(uuid4()),
+                    credit_source_uuid=cs_uuid,
+                    entry_type="refund",
+                    target_type=None,
+                    target_uuid=None,
+                    currency="EUR",
+                    amount=Decimal("10.0000"),
+                    effective_date=date(2025, 3, 22),
+                ),
+            ),
+        ),
+        actor,
+        skip_preview_token=True,
+    )
+    with pytest.raises(StalePreviewTokenError):
+        service.commit(WorkbookBundle(), actor, preview_token=p_stale.preview_token)
+
+
+def test_finance_ledger_export_parse_fresh_db_roundtrip_el_en_and_replay(tmp_path) -> None:
+    """Full §9 finance export -> CanonicalExcelAdapter -> empty DB double-import parity in EL/EN."""
+    from app.database import _run_alembic_upgrade_head
+    from app.db.models.building import MeterReadingSnapshot, Submeter, SubmeterParticipant
+    from app.db.models.ledger import (
+        AdvanceRequest,
+        AdvanceSettlement,
+        CreditEntry,
+        CreditSource,
+        ExpenseAllocation,
+        InterSiloSettlement,
+    )
+    from app.domain.building import (
+        MeterReadingSnapshotRecord,
+        SubmeterParticipantRecord,
+        SubmeterRecord,
+    )
+    from app.domain.ledger import (
+        AdvanceRequestRecord,
+        AdvanceSettlementRecord,
+        CreditEntryRecord,
+        CreditSourceRecord,
+        ExpenseAllocationRecord,
+        FinancialRelationshipKey,
+        ReceivableTargetRef,
+    )
+    from app.importer.schema import FINANCE_LEDGER_SHEETS
+    from app.repositories.finance_repo import SQLAlchemyFinanceRepository
+
+    src_eng = create_db_engine(f"sqlite:///{(tmp_path / 'fin_src.db').as_posix()}")
+    dst_engines = {
+        lang: create_db_engine(f"sqlite:///{(tmp_path / f'fin_dst_{lang}.db').as_posix()}")
+        for lang in ("el", "en")
+    }
+    try:
+        _run_alembic_upgrade_head(src_eng)
+        for eng in dst_engines.values():
+            _run_alembic_upgrade_head(eng)
+
+        with Session(src_eng) as s:
+            org = IamOrganization(name="Finance Roundtrip Org")
+            s.add(org)
+            s.flush()
+            org_id = org.id
+            iam = SQLAlchemyIAMRepository(s)
+            br = SQLAlchemyBuildingRepository(s)
+            lr = SQLAlchemyLedgerRepository(s)
+            rr = SQLAlchemyRentRepository(s)
+            fr = SQLAlchemyFinanceRepository(s)
+            admin, _ = _make_user_with_role(
+                iam, org_id=org_id, org_uuid=org.public_uuid,
+                email="fin-src@example.com", role="org_admin",
+            )
+            bld = br.create_building(BuildingRecord(
+                organization_id=org_id, name="Ευδόξου 26", address="Ευδόξου 26", base_currency="EUR",
+            ))
+            apt = br.create_apartment(ApartmentRecord(
+                organization_id=org_id, building_id=bld.id, name="4ος",
+            ))
+            owner = br.create_unit_owner(UnitOwnerRecord(
+                organization_id=org_id, apartment_id=apt.id, owner_name="Αντώνης",
+                ownership_share_pct=Decimal("100.0000"), ownership_type="full_ownership",
+            ))
+            start, end = date(2026, 1, 1), date(2026, 2, 1)
+            issued_dt = datetime(2026, 1, 1, 8, tzinfo=timezone.utc)
+            lease = br.create_lease(LeaseRecord(
+                organization_id=org_id, apartment_id=apt.id, tenant_name="Μαρία",
+                start_date=start, monthly_rent=Decimal("500.0000"), currency="EUR",
+            ))
+            payer = br.create_lease_payer(LeasePayerRecord(
+                organization_id=org_id, lease_id=lease.id, payer_name="Μαρία",
+                payer_role="primary_tenant", split_value=Decimal("100"), valid_from=start,
+            ))
+            # Submeter profile + meter + frozen initial baseline + frozen bill reading + standalone allocation
+            gas_prof = br.create_allocation_profile(AllocationProfileRecord(
+                organization_id=org_id, building_id=bld.id, name="Φυσικό Αέριο", code="natural_gas",
+                allocation_method="submeter", default_collection_mode="standalone",
+                closed_unit_owner_pct=Decimal("0.0000"),
+            ))
+            meter = br.create_submeter(SubmeterRecord(
+                organization_id=org_id, building_id=bld.id, apartment_id=apt.id,
+                profile_id=gas_prof.id, meter_code="GAS-4", unit="h",
+                initial_reading=Decimal("10.0000"), initial_reading_date=date(2025, 11, 1),
+            ))
+            br.create_meter_reading_snapshot(MeterReadingSnapshotRecord(
+                organization_id=org_id, building_id=bld.id, apartment_id=apt.id,
+                meter_id=meter.id, reading_date=date(2025, 11, 1),
+                current_reading=Decimal("10.0000"), reading_type="initial", unit="h", is_frozen=True,
+            ))
+            br.replace_submeter_participants(
+                gas_prof.id,
+                [SubmeterParticipantRecord(apartment_id=apt.id, profile_id=gas_prof.id, meter_id=meter.id)],
+                organization_id=org_id, building_id=bld.id,
+            )
+            gas_bill = lr.create_expense_bill(ExpenseBillRecord(
+                organization_id=org_id, building_id=bld.id, allocation_profile_id=gas_prof.id,
+                title="Φυσικό Αέριο 01/2026", billing_year=2026, billing_month=1,
+                amount_base=Decimal("120.0000"), collection_mode="standalone", status="issued",
+                silo="building", beneficiary_type="building", bill_date=date(2026, 1, 18),
+            ))
+            br.create_meter_reading_snapshot(MeterReadingSnapshotRecord(
+                organization_id=org_id, building_id=bld.id, apartment_id=apt.id,
+                meter_id=meter.id, expense_bill_id=gas_bill.id, reading_date=date(2026, 1, 18),
+                current_reading=Decimal("25.0000"), reading_type="settlement", unit="h", is_frozen=True,
+            ))
+            gas_alloc = lr.create_expense_allocation(ExpenseAllocationRecord(
+                organization_id=org_id, building_id=bld.id, expense_bill_id=gas_bill.id,
+                apartment_id=apt.id, lease_id=lease.id, lease_payer_id=payer.id,
+                payer_responsibility="tenant", payer_name="Μαρία", collection_mode="standalone",
+                beneficiary_type="building", share_pct=Decimal("100.0000"), currency="EUR",
+                amount_due=Decimal("120.0000"), amount_paid=Decimal("0.0000"), status="unpaid",
+            ))
+
+            # Advance request + settlement linked to one OilPurchase
+            oil_p = br.create_oil_purchase(OilPurchaseRecord(
+                organization_id=org_id, building_id=bld.id, purchase_date=date(2026, 1, 10),
+                liters=Decimal("500.0000"), price_per_liter=Decimal("1.2000"),
+                total_cost=Decimal("600.0000"), billing_year=2026, billing_month=1,
+            ))
+            adv = fr.create_advance_request(AdvanceRequestRecord(
+                organization_id=org_id, building_id=bld.id, title="Προκαταβολή Πετρελαίου",
+                status="settled", currency="EUR", total_requested=Decimal("600.0000"),
+                issued_at=issued_dt, due_date=date(2026, 1, 5), settled_at=datetime(2026, 1, 10, 12, tzinfo=timezone.utc),
+                oil_purchase_id=oil_p.id, created_by_user_id=admin.id,
+            ))
+            fr.create_advance_settlement(AdvanceSettlementRecord(
+                organization_id=org_id, building_id=bld.id, advance_request_id=adv.id,
+                oil_purchase_id=oil_p.id, currency="EUR",
+                actual_total_amount=Decimal("600.0000"), collected_total_amount=Decimal("550.0000"),
+                settled_at=datetime(2026, 1, 10, 12, tzinfo=timezone.utc), recorded_by_user_id=admin.id,
+            ))
+
+            # Rent charge + payer + beneficiary (ownership silo target)
+            term = rr.create_rent_term(LeaseRentTermRecord(
+                organization_id=org_id, lease_id=lease.id, monthly_amount=Decimal("500.0000"),
+                valid_from=start, coverage_from=start, coverage_to=end, currency="EUR",
+                snapshot={"policy": "test"},
+            ))
+            charge = rr.create_rent_charge(RentChargeRecord(
+                organization_id=org_id, lease_id=lease.id, rent_term_id=term.id,
+                period_start=start, period_end=end, contractual_amount=Decimal("500.0000"),
+                amount_due=Decimal("500.0000"), issued_at=issued_dt, due_date=start, currency="EUR",
+            ))
+            rr.create_charge_beneficiary(RentChargeBeneficiaryRecord(
+                organization_id=org_id, rent_charge_id=charge.id, beneficiary_id=owner.id,
+                amount_expected=Decimal("500.0000"), ownership_right="full_ownership",
+            ))
+            rcp = rr.create_charge_payer(RentChargePayerRecord(
+                organization_id=org_id, rent_charge_id=charge.id, payer_id=payer.id,
+                amount_responsible=Decimal("500.0000"), allocation_value=Decimal("100"), due_date=start,
+            ))
+
+            # Building credit (80) - same-silo entry (15 -> gas_alloc) - inter-silo (30 -> rent) = 35 available
+            rel_bld = FinancialRelationshipKey(
+                organization_id=org_id, building_id=bld.id, apartment_id=apt.id,
+                payer_responsibility="tenant", payer_role="primary_tenant", silo="building",
+                beneficiary_type="building", beneficiary_id=bld.id, currency="EUR",
+                lease_id=lease.id, lease_payer_id=payer.id,
+            )
+            cs_bld = fr.create_credit_source(CreditSourceRecord(
+                organization_id=org_id, relationship=rel_bld, source_type="overpayment",
+                original_amount=Decimal("80.0000"), currency="EUR", effective_date=date(2026, 1, 19),
+            ))
+            fr.create_credit_entry(CreditEntryRecord(
+                organization_id=org_id, credit_source_id=cs_bld.id, entry_type="application",
+                amount=Decimal("15.0000"), currency="EUR", effective_date=date(2026, 1, 20),
+                target=ReceivableTargetRef(
+                    target_type="expense_allocation", target_id=gas_alloc.id,
+                    target_uuid=gas_alloc.public_uuid, currency="EUR",
+                ),
+                recorded_by_user_id=admin.id,
+            ))
+            ce_b2o = fr.create_credit_entry(
+                CreditEntryRecord(
+                    organization_id=org_id, credit_source_id=cs_bld.id, entry_type="application",
+                    amount=Decimal("30.0000"), currency="EUR", effective_date=date(2026, 1, 21),
+                    target=ReceivableTargetRef(
+                        target_type="rent_charge_payer", target_id=rcp.id,
+                        target_uuid=rcp.public_uuid, currency="EUR",
+                    ),
+                    counterpart_ref=str(uuid4()), recorded_by_user_id=admin.id,
+                ),
+                allow_inter_silo=True,
+            )
+            s.add(InterSiloSettlement(
+                organization_id=org_id, building_id=bld.id, apartment_id=apt.id,
+                counterpart_group_uuid=ce_b2o.counterpart_ref, payer_responsibility="tenant",
+                lease_id=lease.id, lease_payer_id=payer.id,
+                from_silo="building", to_silo="ownership",
+                from_beneficiary_type="building", to_beneficiary_type="unit_owner",
+                to_beneficiary_unit_owner_id=owner.id, credit_entry_id=ce_b2o.id,
+                currency="EUR", amount=Decimal("30.0000"), effective_date=date(2026, 1, 21),
+                cash_status="pending", recorded_by_user_id=admin.id,
+            ))
+
+            # Ownership credit (100) - inter-silo (25 -> gas_alloc, cash settled) = 75 available
+            rel_own = FinancialRelationshipKey(
+                organization_id=org_id, building_id=bld.id, apartment_id=apt.id,
+                payer_responsibility="tenant", payer_role="primary_tenant", silo="ownership",
+                beneficiary_type="unit_owner", beneficiary_id=owner.id, currency="EUR",
+                lease_id=lease.id, lease_payer_id=payer.id,
+            )
+            cs_own = fr.create_credit_source(CreditSourceRecord(
+                organization_id=org_id, relationship=rel_own, source_type="third_party_expense",
+                original_amount=Decimal("100.0000"), currency="EUR", effective_date=date(2026, 1, 15),
+            ))
+            ce_o2b = fr.create_credit_entry(
+                CreditEntryRecord(
+                    organization_id=org_id, credit_source_id=cs_own.id, entry_type="application",
+                    amount=Decimal("25.0000"), currency="EUR", effective_date=date(2026, 1, 22),
+                    target=ReceivableTargetRef(
+                        target_type="expense_allocation", target_id=gas_alloc.id,
+                        target_uuid=gas_alloc.public_uuid, currency="EUR",
+                    ),
+                    counterpart_ref=str(uuid4()), recorded_by_user_id=admin.id,
+                ),
+                allow_inter_silo=True,
+            )
+            s.add(InterSiloSettlement(
+                organization_id=org_id, building_id=bld.id, apartment_id=apt.id,
+                counterpart_group_uuid=ce_o2b.counterpart_ref, payer_responsibility="tenant",
+                lease_id=lease.id, lease_payer_id=payer.id,
+                from_silo="ownership", to_silo="building",
+                from_beneficiary_type="unit_owner", from_beneficiary_unit_owner_id=owner.id,
+                to_beneficiary_type="building", credit_entry_id=ce_o2b.id,
+                currency="EUR", amount=Decimal("25.0000"), effective_date=date(2026, 1, 22),
+                cash_status="settled", cash_settled_at=datetime(2026, 1, 22, 15, tzinfo=timezone.utc),
+                recorded_by_user_id=admin.id,
+            ))
+            s.commit()
+
+            # Secondary KWD building verifying non-EUR CreditEntry roundtrip currency preservation
+            bld_kwd = br.create_building(BuildingRecord(
+                organization_id=org_id, name="KWD Unit", address="1 Kuwait St", base_currency="KWD",
+            ))
+            apt_kwd = br.create_apartment(ApartmentRecord(
+                organization_id=org_id, building_id=bld_kwd.id, name="K1",
+            ))
+            own_kwd = br.create_unit_owner(UnitOwnerRecord(
+                organization_id=org_id, apartment_id=apt_kwd.id, owner_name="K Owner",
+            ))
+            ls_kwd = br.create_lease(LeaseRecord(
+                organization_id=org_id, apartment_id=apt_kwd.id, tenant_name="K Tenant",
+                start_date=start, monthly_rent=Decimal("300.125"), currency="KWD",
+            ))
+            lp_kwd = br.create_lease_payer(LeasePayerRecord(
+                organization_id=org_id, lease_id=ls_kwd.id, payer_name="K Tenant",
+                preferred_currency="KWD", valid_from=start,
+            ))
+            term_kwd = rr.create_rent_term(LeaseRentTermRecord(
+                organization_id=org_id, lease_id=ls_kwd.id, monthly_amount=Decimal("300.125"),
+                valid_from=start, coverage_from=start, coverage_to=end, currency="KWD",
+                snapshot={"policy": "test"},
+            ))
+            ch_kwd = rr.create_rent_charge(RentChargeRecord(
+                organization_id=org_id, lease_id=ls_kwd.id, rent_term_id=term_kwd.id,
+                period_start=start, period_end=end, contractual_amount=Decimal("300.125"),
+                amount_due=Decimal("300.125"), issued_at=issued_dt, due_date=start, currency="KWD",
+            ))
+            rr.create_charge_beneficiary(RentChargeBeneficiaryRecord(
+                organization_id=org_id, rent_charge_id=ch_kwd.id, beneficiary_id=own_kwd.id,
+                amount_expected=Decimal("300.125"), ownership_right="full_ownership",
+            ))
+            rcp_kwd = rr.create_charge_payer(RentChargePayerRecord(
+                organization_id=org_id, rent_charge_id=ch_kwd.id, payer_id=lp_kwd.id,
+                amount_responsible=Decimal("300.125"), allocation_value=Decimal("100"), due_date=start,
+            ))
+            rel_kwd = FinancialRelationshipKey(
+                organization_id=org_id, building_id=bld_kwd.id, apartment_id=apt_kwd.id,
+                payer_responsibility="tenant", payer_role="primary_tenant", silo="ownership",
+                beneficiary_type="unit_owner", beneficiary_id=own_kwd.id, currency="KWD",
+                lease_id=ls_kwd.id, lease_payer_id=lp_kwd.id,
+            )
+            cs_kwd = fr.create_credit_source(CreditSourceRecord(
+                organization_id=org_id, relationship=rel_kwd, source_type="opening_balance",
+                original_amount=Decimal("50.250"), currency="KWD", effective_date=date(2026, 1, 2),
+            ))
+            fr.create_credit_entry(CreditEntryRecord(
+                organization_id=org_id, credit_source_id=cs_kwd.id, entry_type="application",
+                amount=Decimal("10.125"), currency="KWD", effective_date=date(2026, 1, 3),
+                target=ReceivableTargetRef(
+                    target_type="rent_charge_payer", target_id=rcp_kwd.id,
+                    target_uuid=rcp_kwd.public_uuid, currency="KWD",
+                ),
+                recorded_by_user_id=admin.id,
+            ))
+            s.commit()
+
+            exporter = ExcelExporter()
+            exports = {
+                lang: exporter.export_organization_to_xlsx(
+                    br, lr, org_id, rent_repo=rr, finance_repo=fr, lang=lang,
+                )
+                for lang in ("el", "en")
+            }
+            bld_scoped = CanonicalExcelAdapter().parse_file(
+                exporter.export_organization_to_xlsx(
+                    br, lr, org_id, rent_repo=rr, finance_repo=fr,
+                    scope=ExportScope(silo="BUILDING_SILO"), lang="en",
+                )
+            ).bundle
+            assert not bld_scoped.inter_silo_settlements
+            assert all(cs.silo == "building" for cs in bld_scoped.credit_sources)
+            ten_scoped = CanonicalExcelAdapter().parse_file(
+                exporter.export_organization_to_xlsx(
+                    br, lr, org_id, rent_repo=rr, finance_repo=fr,
+                    scope=ExportScope(silo="TENANCY_SILO"), lang="en",
+                )
+            ).bundle
+            assert not ten_scoped.inter_silo_settlements
+            assert not ten_scoped.credit_sources
+
+            expected_cs_bld_uuid = cs_bld.public_uuid
+            expected_cs_own_uuid = cs_own.public_uuid
+            expected_cs_kwd_uuid = cs_kwd.public_uuid
+            expected_linked_entry_uuids = {ce_b2o.public_uuid, ce_o2b.public_uuid}
+            expected_bundle = CanonicalExcelAdapter().parse_file(exports["en"]).bundle
+
+        for lang, xlsx_bytes in exports.items():
+            parsed = CanonicalExcelAdapter().parse_file(xlsx_bytes, filename=f"fin_{lang}.xlsx")
+            assert not parsed.has_errors, parsed.warnings
+            with Session(dst_engines[lang]) as d:
+                org = IamOrganization(name=f"Finance Dst {lang}")
+                d.add(org)
+                d.flush()
+                actor = _workbook_admin(d, org)
+                svc = WorkbookImportService(d)
+                for pass_no in (1, 2):
+                    preview = svc.preview(parsed.bundle, actor, existing_warnings=parsed.warnings)
+                    assert preview.can_commit, preview.warnings
+                    svc.commit(parsed.bundle, actor, preview_token=preview.preview_token)
+
+                assert d.scalar(select(func.count()).select_from(Submeter)) == 1
+                assert d.scalar(select(func.count()).select_from(SubmeterParticipant)) == 1
+                assert d.scalar(select(func.count()).select_from(MeterReadingSnapshot)) == 2
+                assert d.scalar(select(func.count()).select_from(OilPurchase)) == 1
+                assert d.scalar(select(func.count()).select_from(AdvanceRequest)) == 1
+                assert d.scalar(select(func.count()).select_from(AdvanceSettlement)) == 1
+                assert d.scalar(select(func.count()).select_from(ExpenseAllocation)) == 1
+                assert d.scalar(select(func.count()).select_from(CreditSource)) == 3
+                assert d.scalar(select(func.count()).select_from(CreditEntry)) == 4
+                assert d.scalar(select(func.count()).select_from(InterSiloSettlement)) == 2
+
+                d_fin = SQLAlchemyFinanceRepository(d)
+                b_src = d_fin.get_credit_source_by_uuid(expected_cs_bld_uuid, organization_id=org.id)
+                o_src = d_fin.get_credit_source_by_uuid(expected_cs_own_uuid, organization_id=org.id)
+                k_src = d_fin.get_credit_source_by_uuid(expected_cs_kwd_uuid, organization_id=org.id)
+                assert d_fin.get_credit_source_available_balance(b_src.id, organization_id=org.id) == Decimal("35.0000")
+                assert d_fin.get_credit_source_available_balance(o_src.id, organization_id=org.id) == Decimal("75.0000")
+                assert d_fin.get_credit_source_available_balance(k_src.id, organization_id=org.id) == Decimal("40.1250")
+
+                iss_rows = d.scalars(select(InterSiloSettlement)).all()
+                assert {r.cash_status for r in iss_rows} == {"pending", "settled"}
+                assert {d.get(CreditEntry, r.credit_entry_id).public_uuid for r in iss_rows} == expected_linked_entry_uuids
+
+                re_xlsx = ExcelExporter().export_organization_to_xlsx(
+                    SQLAlchemyBuildingRepository(d), SQLAlchemyLedgerRepository(d), org.id,
+                    rent_repo=SQLAlchemyRentRepository(d), finance_repo=d_fin, lang="en",
+                )
+                re_bundle = CanonicalExcelAdapter().parse_file(re_xlsx).bundle
+                for field, _ in FINANCE_LEDGER_SHEETS.values():
+                    if field == "submeter_participants":
+                        assert len(getattr(re_bundle, field)) == len(getattr(expected_bundle, field))
+                        assert {(r.profile_uuid, r.apartment_uuid, r.is_active) for r in getattr(re_bundle, field)} == {
+                            (r.profile_uuid, r.apartment_uuid, r.is_active) for r in getattr(expected_bundle, field)
+                        }
+                    else:
+                        assert sorted(getattr(re_bundle, field), key=lambda r: r.public_uuid) == sorted(
+                            getattr(expected_bundle, field), key=lambda r: r.public_uuid
+                        ), (lang, field)
+    finally:
+        src_eng.dispose()
+        for eng in dst_engines.values():
+            eng.dispose()

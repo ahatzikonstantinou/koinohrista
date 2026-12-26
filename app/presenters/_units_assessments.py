@@ -9,7 +9,13 @@ from datetime import date
 from decimal import Decimal
 from typing import Literal
 
-from app.domain.building import ApartmentRecord, LeasePayerRecord, LeaseRecord, UnitOwnerRecord
+from app.domain.building import (
+    AllocationProfileRecord,
+    ApartmentRecord,
+    LeasePayerRecord,
+    LeaseRecord,
+    UnitOwnerRecord,
+)
 from app.domain.ledger import CommonChargeAssessmentRecord, CommonChargeStatementRecord, ExpenseBillRecord
 from app.engines import (
     EngineValidationError,
@@ -18,7 +24,7 @@ from app.engines import (
     quantize_money,
     zero_if_dust,
 )
-from app.engines._billing_rules import classify_bill_group, index_profiles
+from app.engines._billing_rules import index_profiles
 from app.presenters._units_loader import BuildingLedgerBundle
 from app.presenters._units_models import (
     SettlementStatus,
@@ -68,6 +74,20 @@ def _resolve_assessment_payer_name(
     return None
 
 
+def _classify_display_group(
+    bill: ExpenseBillRecord,
+    profile: AllocationProfileRecord | None,
+) -> tuple[int, Literal["general", "heating"]]:
+    if bill.origin_type in ("oil_purchase", "oil_move_in", "oil_move_out"):
+        return 2, "heating"
+    prof_code = (profile.code or "").strip().lower() if profile is not None else ""
+    if prof_code in ("heating", "oil"):
+        return 2, "heating"
+    if prof_code == "elevator":
+        return 1, "general"
+    return 0, "general"
+
+
 def build_statement_expense_breakdown(
     *,
     stmt: CommonChargeStatementRecord,
@@ -82,8 +102,9 @@ def build_statement_expense_breakdown(
     stmt_bills = [
         b
         for b in ctx.all_bills
-        if b.include_in_monthly_sheet
-        and not b.track_settlement
+        if b.collection_mode == "common_charges"
+        and b.silo == "building"
+        and b.status == "issued"
         and (
             (stmt.id is not None and b.common_charge_statement_id == stmt.id)
             or (
@@ -141,7 +162,8 @@ def build_statement_expense_breakdown(
                     StatementExpenseBreakdownLine(
                         bill_uuid=ln.bill.public_uuid,
                         title=ln.bill.title,
-                        category=ln.bill.category,
+                        origin_type=ln.bill.origin_type,
+                        collection_mode="common_charges",
                         display_group=ln.display_group,
                         bill_total_amount=quantize_money(ln.bill.amount_base, decimals=2),
                         apartment_share_amount=quantize_money(eff_amt, decimals=2),
@@ -163,7 +185,7 @@ def build_statement_expense_breakdown(
     ranked: list[tuple[int, int, Literal["general", "heating"], ExpenseBillRecord]] = []
     for idx, b in enumerate(stmt_bills):
         prof = profiles_by_id.get(b.allocation_profile_id) if b.allocation_profile_id is not None else None
-        rank, grp, _ = classify_bill_group(b, prof)
+        rank, grp = _classify_display_group(b, prof)
         ranked.append((rank, idx, grp, b))
     ranked.sort(key=lambda item: (item[0], item[1]))
 
@@ -171,7 +193,8 @@ def build_statement_expense_breakdown(
         StatementExpenseBreakdownLine(
             bill_uuid=b.public_uuid,
             title=b.title,
-            category=b.category,
+            origin_type=b.origin_type,
+            collection_mode="common_charges",
             display_group=grp,
             bill_total_amount=quantize_money(b.amount_base, decimals=2),
             apartment_share_amount=quantize_money(b.amount_base, decimals=2)

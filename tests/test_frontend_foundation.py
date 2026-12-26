@@ -7,8 +7,17 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
+import subprocess
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from queue import Queue
+from threading import Thread
+
+import pytest
 
 from app.presenters.context import _NAV_SPECS_BY_ROLE, _ROLE_SHELL_MAP
 
@@ -17,6 +26,201 @@ FRONTEND_DIR = ROOT_DIR / "app" / "frontend"
 LOCALES_DIR = FRONTEND_DIR / "locales"
 TOKENS_CSS = FRONTEND_DIR / "css" / "tokens.css"
 UTILS_JS = FRONTEND_DIR / "js" / "utils.js"
+
+
+def test_currency_inputs_and_formatting_in_mobile_browser(tmp_path: Path) -> None:
+    firefox = shutil.which("firefox")
+    browser = next((path for name in ("chromium", "chromium-browser", "chrome", "msedge")
+                    if (path := shutil.which(name))), None)
+    if os.name == "nt":
+        program_files = Path(os.environ["ProgramFiles"])
+        firefox_path = program_files / "Mozilla Firefox/firefox.exe"
+        firefox = firefox or (str(firefox_path) if firefox_path.is_file() else None)
+        chrome = program_files / "Google/Chrome/Application/chrome.exe"
+        edge = Path(os.environ["ProgramFiles(x86)"]) / "Microsoft/Edge/Application/msedge.exe"
+        browser = browser or next((str(path) for path in (chrome, edge) if path.is_file()), None)
+    if not (firefox or browser):
+        pytest.skip("Firefox or Chromium is required for the native input event checks")
+
+    page = f"""<!doctype html>
+<html lang="el"><meta charset="utf-8">
+<link rel="stylesheet" href="/css/tokens.css">
+<link rel="stylesheet" href="/css/base.css">
+<link rel="stylesheet" href="/css/workspace.css">
+<body>
+  <input id="eur" inputmode="decimal" data-currency="EUR">
+  <input id="jpy" inputmode="decimal" data-currency="JPY">
+  <input id="kwd" inputmode="decimal" data-currency="KWD">
+  <input id="default-amount" inputmode="decimal">
+  <input id="override" inputmode="decimal" data-currency="KWD" data-currency-decimals="4"
+    step="0.0025" min="-0.0040" max="0.0040">
+  <table class="data-table"><thead><tr><th></th></tr></thead>
+    <tbody><tr><td data-label="EUR"></td></tr></tbody></table>
+  <script>
+    const report = (message) => fetch("/result", {{ method: "POST", body: String(message) }});
+    window.addEventListener("error", (event) => report(event.message || event.target.src), true);
+    window.addEventListener("unhandledrejection", (event) => report(event.reason));
+  </script>
+  <script type="module">
+    import {{ formatCurrency, formatDecimalDisplay, parseDecimalInput }} from "/js/utils.js";
+    import {{ bindGlobalNumericAndCurrencyEnhancements }} from "/js/_shell_enhancements.js";
+    import {{ registerLocaleDictionary, setLanguage }} from "/js/core/i18n.js";
+    import {{ store }} from "/js/core/store.js";
+    const byId = (id) => document.getElementById(id);
+    const check = (actual, expected, label) => {{
+      if (actual !== expected) throw new Error(label + ": " + actual + " !== " + expected);
+    }};
+    const paste = (input, text) => {{
+      input.select();
+      const clipboardData = new DataTransfer();
+      clipboardData.setData("text/plain", text);
+      const event = new ClipboardEvent("paste", {{ clipboardData, bubbles: true, cancelable: true }});
+      if (event.clipboardData?.getData("text/plain") !== text) {{
+        Object.defineProperty(event, "clipboardData", {{ value: clipboardData }});
+      }}
+      input.dispatchEvent(event);
+    }};
+    const type = (input, text) => {{
+      input.dispatchEvent(new InputEvent("beforeinput", {{ bubbles: true }}));
+      input.value = text;
+      input.dispatchEvent(new InputEvent("input", {{ bubbles: true }}));
+    }};
+    const step = (input, key, shiftKey = false) => {{
+      input.dispatchEvent(new KeyboardEvent("keydown", {{ key, shiftKey, bubbles: true }}));
+    }};
+    try {{
+      bindGlobalNumericAndCurrencyEnhancements();
+      const eur = byId("eur"), jpy = byId("jpy"), kwd = byId("kwd"), override = byId("override");
+      for (const [locale, separator] of [["el", ","], ["en", "."]]) {{
+        registerLocaleDictionary(locale, {{ meta: {{ dir: "ltr" }} }});
+        await setLanguage(locale, {{ hydrate: false }});
+        check(formatCurrency("12.34", "JPY", locale).includes(separator), false, "JPY precision");
+        check(formatCurrency("12", "EUR", locale).includes("12" + separator + "00"), true, "EUR precision");
+        check(formatCurrency("12", "KWD", locale).includes("12" + separator + "000"), true, "KWD precision");
+        check(formatCurrency("1.2345", "KWD", locale, {{ decimals: 4 }}).includes("1" + separator + "2345"),
+          true, "explicit precision");
+        store.applyUiContext({{ base_currency: "JPY" }});
+        const defaultAmount = byId("default-amount");
+        paste(defaultAmount, "10");
+        step(defaultAmount, "ArrowUp");
+        check(defaultAmount.value, "11", "workspace currency default");
+        check(defaultAmount.parentElement.querySelector(".currency-input-suffix").textContent,
+          new Intl.NumberFormat(locale, {{ style: "currency", currency: "JPY" }})
+            .formatToParts(0).find((part) => part.type === "currency").value, "updated currency suffix");
+        paste(jpy, formatCurrency("1234", "JPY", locale));
+        check(jpy.value, "1234", "pasted grouped integer");
+        type(jpy, "1234.1");
+        check(jpy.value, "1234", "JPY rejects fractional typing");
+        step(jpy, "ArrowUp");
+        check(jpy.value, "1235", "JPY keyboard step");
+        paste(eur, formatCurrency("1234.56", "EUR", locale));
+        check(eur.value, "1234" + separator + "56", "pasted EUR");
+        paste(eur, "12" + separator + "345");
+        check(eur.value, "1234" + separator + "56", "excess pasted precision");
+        paste(eur, "1" + (separator === "," ? "." : ",") + "234");
+        check(eur.value, "1234" + separator + "56", "ambiguous paste never changes amount");
+        paste(eur, "99 USD");
+        check(eur.value, "1234" + separator + "56", "mismatched currency paste");
+        type(eur, "1" + (separator === "," ? "." : ",") + "23");
+        check(eur.value, "1" + separator + "23", "alternate decimal key");
+        paste(kwd, "1.234");
+        check(kwd.value, "1" + separator + "234", "pasted canonical decimal");
+        const large = "9007199254740993.125";
+        check(formatDecimalDisplay(large, locale, {{ decimals: 3, useGrouping: false }}),
+          "9007199254740993" + separator + "125", "ungrouped decimal for editable fields");
+        paste(kwd, formatCurrency(large, "KWD", locale));
+        check(parseDecimalInput(kwd.value), large, "exact pasted large amount");
+        kwd.parentElement.querySelector("button").dispatchEvent(new PointerEvent("pointerdown"));
+        check(JSON.stringify({{ amount: parseDecimalInput(kwd.value) }}),
+          '{{"amount":"9007199254740993.126"}}', "pointer step and API string");
+        paste(override, "0");
+        step(override, "ArrowDown", true);
+        check(parseDecimalInput(override.value), "-0.0040", "shift step and lower bound");
+        step(override, "ArrowUp", true);
+        check(parseDecimalInput(override.value), "0.0040", "shift step and upper bound");
+      }}
+      check(innerWidth < 768, true, "mobile viewport");
+      check(getComputedStyle(document.querySelector("thead")).display, "none", "table-to-card");
+      check(kwd.parentElement.getBoundingClientRect().right <= innerWidth, true, "input fits viewport");
+      window.focus();
+      kwd.focus();
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+      const wrapper = kwd.parentElement;
+      check(document.activeElement, kwd, "keyboard focus");
+      if (document.hasFocus()) {{
+        check(getComputedStyle(wrapper.querySelector(".numeric-step-btns")).pointerEvents,
+          "auto", "focus steppers");
+      }} else {{
+        // Headless windows can route input to the focused element while the document remains inactive.
+        const baseStyle = [...document.styleSheets].find((sheet) => sheet.href?.endsWith("/css/base.css"));
+        const focusRule = [...baseStyle.cssRules].find((rule) =>
+          rule.selectorText === ".numeric-input-wrap:focus-within .numeric-step-btns");
+        check(focusRule?.style.pointerEvents, "auto", "focus steppers style");
+      }}
+      await report("passed");
+    }} catch (error) {{
+      await report(error.message);
+    }}
+  </script>
+</body></html>"""
+    results: Queue[str] = Queue()
+
+    class CurrencyFixtureHandler(SimpleHTTPRequestHandler):
+        extensions_map = {**SimpleHTTPRequestHandler.extensions_map, ".js": "text/javascript"}
+
+        def do_GET(self) -> None:
+            if self.path != "/":
+                super().do_GET()
+                return
+            body = page.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            if self.path != "/result":
+                self.send_error(404)
+                return
+            result = self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8")
+            self.send_response(204)
+            self.end_headers()
+            results.put(result)
+
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    browser_environment = dict(os.environ)
+    if firefox:
+        (profile / "user.js").write_text(
+            'user_pref("network.proxy.type", 0);\n'
+            'user_pref("network.manage-offline-status", false);\n',
+            encoding="utf-8",
+        )
+        browser_environment.update(MOZ_HEADLESS_WIDTH="540", MOZ_HEADLESS_HEIGHT="760")
+        command = [firefox, "-headless", "-no-remote", "-profile", str(profile)]
+    else:
+        command = [browser, "--headless", "--no-first-run", "--no-default-browser-check",
+                   "--disable-background-networking", "--window-size=540,760", f"--user-data-dir={profile}"]
+
+    with ThreadingHTTPServer(
+        ("127.0.0.1", 0), partial(CurrencyFixtureHandler, directory=FRONTEND_DIR),
+    ) as server:
+        worker = Thread(target=server.serve_forever)
+        worker.start()
+        try:
+            with subprocess.Popen(
+                [*command, f"http://127.0.0.1:{server.server_port}/"], env=browser_environment,
+            ) as child:
+                try:
+                    result = results.get(timeout=60)
+                finally:
+                    if child.poll() is None:
+                        child.terminate()
+        finally:
+            server.shutdown()
+            worker.join()
+    assert result == "passed", result
 
 
 def _flatten_keys(obj: dict, prefix: str = "") -> dict[str, object]:
@@ -101,6 +305,30 @@ def test_locales_exist_and_have_exact_key_parity() -> None:
         "heating_oil_whatif.invalid_decimal",
     }
     assert oil_calculator_keys.issubset(el_flat.keys())
+
+    finance_v2_keys = {
+        "finance_v2.section_title",
+        "finance_v2.provider_payments_title",
+        "finance_v2.provider_payment_source",
+        "finance_v2.submeter_label",
+        "finance_v2.submeter_rollover_limit",
+        "finance_v2.collection_mode_label",
+        "finance_v2.payer_credit_title",
+        "finance_v2.payer_credit_reserved",
+        "finance_v2.manual_offset_title",
+        "finance_v2.advances_title",
+        "finance_v2.receipt_allocation_fifo",
+        "finance_v2.receipt_surplus_preview",
+        "finance_v2.aria_payer_card",
+        "finance_v2.aria_status_badge",
+        "finance_v2.error_unauthorized_silo",
+        "finance_v2.error_currency_mismatch",
+        "finance_v2.error_insufficient_credit",
+        "finance_v2.error_double_settlement",
+        "finance_v2.error_amount_exceeds_balance",
+    }
+    assert finance_v2_keys.issubset(el_flat.keys())
+    assert finance_v2_keys.issubset(en_flat.keys())
 
 
 def test_locales_cover_presenter_shells_roles_and_navigation() -> None:
@@ -303,6 +531,9 @@ def test_design_system_stylesheets_logical_properties_and_no_frameworks() -> Non
         ".undo-toast",
         "@media (max-width: 47.9375rem)",
         "@media (min-width: 64rem)",
+        ".progress-track",
+        "overflow-wrap: anywhere",
+        "@media (prefers-reduced-motion: reduce)",
     ):
         assert token in workspace_css, f"Missing {token!r} in workspace.css"
 
@@ -315,8 +546,57 @@ def test_design_system_stylesheets_logical_properties_and_no_frameworks() -> Non
         ".copy-helper-btn",
         '[data-copied="true"]',
         ".pwa-install-card",
+        ".portal-payment-qr",
+        "aspect-ratio: 1",
+        "object-fit: contain",
+        "@media (max-width: 47.9375rem)",
     ):
         assert token in portal_css, f"Missing {token!r} in portal.css"
+
+    assert ".portal-payment-qr" in portal_css
+    assert "inline-size: min(12rem, 100%)" in portal_css
+
+
+def test_step17_oil_expense_reserve_i18n_and_mobile_card_contract() -> None:
+    el_data = json.loads((LOCALES_DIR / "el.json").read_text(encoding="utf-8"))
+    en_data = json.loads((LOCALES_DIR / "en.json").read_text(encoding="utf-8"))
+    el_flat = _flatten_keys(el_data)
+    en_flat = _flatten_keys(en_data)
+
+    required_keys = {
+        "expenses.col_allocations",
+        "expenses.entry_direction_charge",
+        "expenses.entry_direction_refund",
+        "expenses.manual_override_badge",
+        "expenses.desync_warning",
+        "oil_settlement.title_move_in",
+        "oil_settlement.title_move_out",
+        "oil_settlement.method_fifo_layers",
+        "oil_settlement.layers_title",
+        "oil_settlement.payers_title",
+        "oil_settlement.reserve_movements_title",
+        "oil_settlement.manual_override_warning",
+        "reserve_fund.title",
+        "reserve_fund.manual_override_warning",
+        "reserve_fund.col_date",
+        "reserve_fund.col_status",
+        "reserve_fund.source_type_oil_move_out_offset",
+    }
+    assert required_keys.issubset(el_flat)
+    assert required_keys.issubset(en_flat)
+    for key in required_keys:
+        assert el_flat[key].strip() and en_flat[key].strip()
+
+    workspace_css = (FRONTEND_DIR / "css" / "workspace.css").read_text(encoding="utf-8")
+    for token in (
+        ".data-table td[data-label]::before",
+        "@media (max-width: 47.9375rem)",
+        ".data-table tr",
+        ".data-table .badge",
+        "overflow-wrap: anywhere",
+        "white-space: normal",
+    ):
+        assert token in workspace_css, f"Missing responsive table contract token: {token!r}"
 
 
 def test_core_js_modules_exist_pure_es6_dag_and_cohesion_limits() -> None:

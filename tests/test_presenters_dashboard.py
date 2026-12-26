@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import uuid
+from dataclasses import replace
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -23,11 +24,17 @@ from app.domain.building import (
 )
 from app.domain.iam import IamEmergencyDelegationRecord, IamUserRecord, IamUserRoleRecord
 from app.domain.ledger import (
+    AdvanceCommitmentRecord,
+    AdvanceRequestRecord,
     CommonChargeAssessmentRecord,
+    CreditSourceRecord,
     ExpenseBillRecord,
+    FinancialRelationshipKey,
     PaymentAllocationRecord,
     PaymentRecord,
+    ProviderPaymentRecord,
 )
+from app.domain.rent import RentChargePayerRecord, RentChargeRecord, RentSettlementRecord
 from app.engines import EngineValidationError
 from app.iam.interfaces import ActorContext, SiloAccessDeniedError
 from app.iam.local_provider import LocalBuiltInAuthProvider
@@ -38,9 +45,13 @@ from app.presenters import (
     DashboardViewModel,
     OilSummaryCard,
 )
+from app.presenters.rent_presenter import RentPresenter
 from app.repositories.building_repo import SQLAlchemyBuildingRepository
+from app.repositories.finance_repo import SQLAlchemyFinanceRepository
 from app.repositories.iam_repo import SQLAlchemyIAMRepository
 from app.repositories.ledger_repo import SQLAlchemyLedgerRepository
+from app.repositories.rent_repo import SQLAlchemyRentRepository
+from app.schemas.rent import RentWindow
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 PRESENTERS_DIR = ROOT_DIR / "app" / "presenters"
@@ -89,9 +100,24 @@ def _setup_repos(db_session: Session):
         building_repo=building_repo,
         ledger_repo=ledger_repo,
         policy_engine=policy_engine,
+        rent_repo=SQLAlchemyRentRepository(db_session),
+        finance_repo=SQLAlchemyFinanceRepository(db_session),
     )
     auth = LocalBuiltInAuthProvider.for_testing(iam_repo)
     return iam_repo, building_repo, ledger_repo, presenter, auth
+
+
+def _issue_rent(repo, lease, start, end, splits, *, currency="EUR", grace=0):
+    amount = sum((Decimal(value) for _, value in splits), Decimal(0))
+    charge = repo.create_rent_charge(RentChargeRecord(
+        organization_id=lease.organization_id, lease_id=lease.id,
+        period_start=start, period_end=end, contractual_amount=amount, amount_due=amount,
+        currency=currency, due_date=start,
+    ))
+    return tuple(repo.create_charge_payer(RentChargePayerRecord(
+        organization_id=lease.organization_id, rent_charge_id=charge.id, payer_id=payer.id,
+        amount_responsible=Decimal(value), grace_days=grace,
+    )) for payer, value in splits)
 
 
 def _build_full_scenario(db_session: Session, org_id: int, org_uuid: str):
@@ -255,14 +281,16 @@ def _build_full_scenario(db_session: Session, org_id: int, org_uuid: str):
         ExpenseBillRecord(
             organization_id=org_id, building_id=building.id, title="ΔΕΗ Κοινοχρήστων",
             billing_year=2026, billing_month=6, amount_base=Decimal("120.00"),
-            bill_date=date(2026, 6, 5), include_in_monthly_sheet=True,
+            bill_date=date(2026, 6, 5), collection_mode="common_charges", status="issued", silo="building",
+            issued_at=AS_OF,
         )
     )
     l_repo.create_expense_bill(
         ExpenseBillRecord(
             organization_id=org_id, building_id=building.id, title="Καθαρισμός Ιουνίου",
             billing_year=2026, billing_month=6, amount_base=Decimal("80.00"),
-            bill_date=date(2026, 6, 8), include_in_monthly_sheet=True,
+            bill_date=date(2026, 6, 8), collection_mode="common_charges", status="issued", silo="building",
+            issued_at=AS_OF,
         )
     )
 
@@ -359,9 +387,10 @@ def _build_full_scenario(db_session: Session, org_id: int, org_uuid: str):
         ExpenseBillRecord(
             organization_id=org_id, building_id=building.id, apartment_id=apt1.id,
             title="Επισκευή Μπάνιου Α1", payer_responsibility="owner",
-            include_in_monthly_sheet=False, track_settlement=True,
+            collection_mode="standalone", status="issued", silo="ownership",
+            beneficiary_type="unit_owner", beneficiary_unit_owner_id=own1_a1.id,
             billing_year=2026, billing_month=6, bill_date=date(2026, 6, 2),
-            due_date=date(2026, 6, 10), amount_base=Decimal("200.00"),
+            due_date=date(2026, 6, 10), amount_base=Decimal("200.00"), issued_at=AS_OF,
         )
     )
     # 2. Tenant specific bill on apt2 (100 EUR unpaid, split 50/50 between lp2a and lp2b)
@@ -369,9 +398,9 @@ def _build_full_scenario(db_session: Session, org_id: int, org_uuid: str):
         ExpenseBillRecord(
             organization_id=org_id, building_id=building.id, apartment_id=apt2.id,
             title="Καθαρισμός Κουφωμάτων Β1", payer_responsibility="tenant",
-            include_in_monthly_sheet=False, track_settlement=True,
+            collection_mode="standalone", status="issued", silo="building",
             billing_year=2026, billing_month=6, bill_date=date(2026, 6, 5),
-            due_date=date(2026, 6, 20), amount_base=Decimal("100.00"),
+            due_date=date(2026, 6, 20), amount_base=Decimal("100.00"), issued_at=AS_OF,
         )
     )
     assert sb_owner_apt1.id is not None and sb_tenant_apt2.id is not None
@@ -407,20 +436,25 @@ def _build_full_scenario(db_session: Session, org_id: int, org_uuid: str):
             expense_bill_id=sb_owner_apt1.id, unit_owner_id=own1_a1.id, allocated_amount=Decimal("120.00"),
         )
     )
+    rent_repo = SQLAlchemyRentRepository(db_session)
+    june, july = date(2026, 6, 1), date(2026, 7, 1)
+    rent_a1, = _issue_rent(rent_repo, lease1, june, july, [(lp1, "600")])
+    rent_b1 = _issue_rent(rent_repo, lease2, june, july, [(lp2a, "400"), (lp2b, "400")])
+
     # C. Pending review rent payment (600 EUR) on apt1 -> OWNERSHIP_SILO only!
     pmt_rent_pending = l_repo.create_payment(
         PaymentRecord(
             organization_id=org_id, building_id=building.id, apartment_id=apt1.id,
             lease_id=lease1.id, lease_payer_id=lp1.id, payer_type="tenant",
             payment_date=date(2026, 6, 12), amount_base=Decimal("600.00"),
-            verification_status="pending_review", reference_code="RENT-A1-PEND",
+            verification_status="pending_review", reference_code="RENT-A1-PEND", payment_domain="rent",
         )
     )
     assert pmt_rent_pending.id is not None
     l_repo.create_payment_allocation(
         PaymentAllocationRecord(
             organization_id=org_id, payment_id=pmt_rent_pending.id, target_type="rent",
-            lease_payer_id=lp1.id, billing_year=2026, billing_month=6, allocated_amount=Decimal("600.00"),
+            payment_domain="rent", rent_charge_payer_id=rent_a1.id, allocated_amount=Decimal("600.00"),
         )
     )
     # D. Pending review common-charge payment (50 EUR) on apt2 -> BUILDING_SILO only!
@@ -439,21 +473,18 @@ def _build_full_scenario(db_session: Session, org_id: int, org_uuid: str):
             common_charge_assessment_id=a2a_may.id, lease_payer_id=lp2a.id, allocated_amount=Decimal("50.00"),
         )
     )
-    # E. Verified rent payment (800 EUR) on apt2 for 2026-06
-    pmt_rent_verified = l_repo.create_payment(
-        PaymentRecord(
+    # E. Verified rent payments (800 EUR) on apt2 for 2026-06
+    for rent_share in rent_b1:
+        pmt_rent_verified = l_repo.create_payment(PaymentRecord(
             organization_id=org_id, building_id=building.id, apartment_id=apt2.id,
-            lease_id=lease2.id, payer_type="tenant", payment_date=date(2026, 6, 3),
-            amount_base=Decimal("800.00"), verification_status="verified", reference_code="RENT-B1-OK",
-        )
-    )
-    assert pmt_rent_verified.id is not None
-    l_repo.create_payment_allocation(
-        PaymentAllocationRecord(
+            lease_id=lease2.id, lease_payer_id=rent_share.payer_id,
+            payer_type="co_tenant", payment_date=date(2026, 6, 3),
+            amount_base=Decimal("400.00"), verification_status="verified", payment_domain="rent",
+        ))
+        l_repo.create_payment_allocation(PaymentAllocationRecord(
             organization_id=org_id, payment_id=pmt_rent_verified.id, target_type="rent",
-            billing_year=2026, billing_month=6, allocated_amount=Decimal("800.00"),
-        )
-    )
+            payment_domain="rent", rent_charge_payer_id=rent_share.id, allocated_amount=Decimal("400.00"),
+        ))
 
     # Oil purchase + tank balance
     b_repo.create_oil_purchase(
@@ -485,6 +516,8 @@ def _build_full_scenario(db_session: Session, org_id: int, org_uuid: str):
         "building": building,
         "apts": (apt1, apt2, apt3),
         "leases": (lease1, lease2),
+        "payers": (lp1, lp2a, lp2b),
+        "rent_a1": rent_a1,
         "bills": {
             "rem_active": rem_active, "rem_future": rem_future, "rem_paid": rem_paid,
             "sb_owner_apt1": sb_owner_apt1, "sb_tenant_apt2": sb_tenant_apt2,
@@ -681,6 +714,86 @@ def test_tenant_co_tenant_and_magic_link_tenancy_silo_isolation(
     assert k_t2a["my_total_balance_due"].value == Decimal("100.00")
 
 
+def test_rent_dashboard_matches_lease_history_and_groups_receipts_by_payment_date(
+    db_session: Session, default_org,
+) -> None:
+    sc = _build_full_scenario(db_session, default_org.id, default_org.public_uuid)
+    lease, _ = sc["leases"]
+    payer, *_ = sc["payers"]
+    rent_repo = SQLAlchemyRentRepository(db_session)
+    buildings = sc["building_repo"]
+    ledger = sc["ledger_repo"]
+    apr, may, june, july = (date(2026, month, 1) for month in range(4, 8))
+    earlier, = _issue_rent(rent_repo, lease, may, june, [(payer, "500")])
+    _issue_rent(rent_repo, lease, apr, may, [(payer, "97.123")], currency="KWD")
+    current = sc["rent_a1"]
+    for share, kind, amount in ((earlier, "historical", "200"), (current, "historical", "100"),
+                                (current, "correction", "-25")):
+        rent_repo.create_settlement(RentSettlementRecord(
+            organization_id=default_org.id, rent_charge_payer_id=share.id,
+            settlement_type=kind, amount=Decimal(amount), reason="Review", effective_at=AS_OF,
+        ))
+    for verification, splits in (("verified", [(earlier, "40"), (current, "60")]),
+                                  ("rejected", [(current, "300")])):
+        payment = ledger.create_payment(PaymentRecord(
+            organization_id=default_org.id, building_id=sc["building"].id, apartment_id=lease.apartment_id,
+            lease_id=lease.id, lease_payer_id=payer.id, payment_date=june.replace(day=10),
+            payment_domain="rent", verification_status=verification,
+            amount_base=sum((Decimal(amount) for _, amount in splits), Decimal(0)),
+        ))
+        for share, amount in splits:
+            ledger.create_payment_allocation(PaymentAllocationRecord(
+                organization_id=default_org.id, payment_id=payment.id, payment_domain="rent",
+                target_type="rent", rent_charge_payer_id=share.id, allocated_amount=Decimal(amount),
+            ))
+    lease = buildings.update_lease(
+        replace(lease, monthly_rent=Decimal("950")), organization_id=default_org.id,
+    )
+    _issue_rent(rent_repo, lease, july, date(2026, 8, 1), [(payer, "950")], grace=4)
+    history = RentPresenter(rent_repo, buildings).history(
+        lease, as_of=AS_OF.date(), visible_payer_ids=None, can_pay=False,
+        window=RentWindow(window_start=june, window_end=july),
+    )
+
+    def kpis(actor_key, month):
+        view = sc["presenter"].present(
+            sc["actors"][actor_key], building_uuid=sc["building"].public_uuid,
+            year=2026, month=month, as_of=AS_OF,
+        )
+        return {card.id: card for card in view.kpis}
+
+    cards = kpis("owner1", 6)
+    eur, kwd = history.totals
+    assert cards["rent_expected"].value == eur.amount_due == Decimal("600")
+    assert cards["rent_expected"].secondary_value == eur.verified_paid == Decimal("60")
+    assert cards["rent_cash_received"].value == Decimal("100")
+    assert cards["rent_pending"].value == eur.pending_payment == Decimal("600")
+    assert cards["rent_settled"].value == eur.settled == Decimal("75")
+    assert cards["rent_settled"].secondary_value == Decimal("100")
+    assert cards["rent_unpaid"].value == eur.outstanding == Decimal("465")
+    assert cards["rent_unpaid"].secondary_value == eur.overdue == Decimal("465")
+    assert cards["rent_earlier_outstanding"].value == eur.earlier_outstanding == Decimal("260")
+    assert cards["rent_earlier_outstanding"].secondary_value == eur.earlier_overdue
+    assert cards["rent_earlier_outstanding:KWD"].currency == "KWD"
+    assert cards["rent_earlier_outstanding:KWD"].value == kwd.earlier_outstanding == Decimal("97.123")
+
+    prior = kpis("owner1", 5)
+    assert prior["rent_expected"].value == Decimal("500")
+    assert prior["rent_expected"].secondary_value == Decimal("40")
+    assert prior["rent_cash_received"].value == Decimal("0")
+    assert kpis("owner1", 7)["rent_expected"].value == Decimal("950")
+    tenant = kpis("t1", 6)
+    assert tenant["my_rent_due"].value == eur.outstanding
+    assert tenant["my_total_balance_due"].value == (
+        tenant["my_common_charges_due"].value + tenant["my_specific_bills_due"].value
+        + eur.outstanding + eur.earlier_outstanding
+    )
+    co_tenant = kpis("t2a", 6)
+    assert co_tenant["rent_expected"].value == Decimal("400")
+    assert co_tenant["rent_cash_received"].value == Decimal("400")
+    assert all(card.currency == "EUR" for card in co_tenant.values())
+
+
 def test_charge_category_restricted_payer_sees_zero_for_other_category(
     db_session: Session, default_org
 ) -> None:
@@ -706,12 +819,15 @@ def test_charge_category_restricted_payer_sees_zero_for_other_category(
     util_u = iam_repo.create_user(IamUserRecord(email="util_payer@example.com"))
     assert opeka_u.id is not None and util_u.id is not None
 
-    b_repo.create_lease_payer(
+    rent_payer = b_repo.create_lease_payer(
         LeasePayerRecord(
             organization_id=default_org.id, lease_id=lease.id, payer_name="ΟΠΕΚΑ",
             user_id=opeka_u.id, payer_role="third_party", charge_category="rent",
             split_value=Decimal("100.00"),
         )
+    )
+    _issue_rent(
+        SQLAlchemyRentRepository(db_session), lease, date(2026, 6, 1), date(2026, 7, 1), [(rent_payer, "600")],
     )
     b_repo.create_lease_payer(
         LeasePayerRecord(
@@ -724,8 +840,9 @@ def test_charge_category_restricted_payer_sees_zero_for_other_category(
         ExpenseBillRecord(
             organization_id=default_org.id, building_id=bld.id, apartment_id=apt.id,
             title="Ειδική Δαπάνη", payer_responsibility="tenant",
-            include_in_monthly_sheet=False, track_settlement=True,
-            billing_year=2026, billing_month=6, bill_date=date(2026, 6, 5), amount_base=Decimal("90.00"),
+            collection_mode="standalone", status="issued", silo="building",
+            billing_year=2026, billing_month=6, bill_date=date(2026, 6, 5),
+            amount_base=Decimal("90.00"), issued_at=AS_OF,
         )
     )
     for uid in (opeka_u.id, util_u.id):
@@ -891,3 +1008,126 @@ def test_cross_org_unknown_and_unauthorized_raise_silo_denied_and_models_frozen(
         DashboardKpiCard(
             id="x", label_key="k", silo="BUILDING_SILO", value=Decimal("1.00"), unknown="nope"  # type: ignore[call-arg]
         )
+
+
+def test_dashboard_separates_providers_credits_advances_and_blocks_admin_without_ownership(
+    db_session: Session, default_org
+) -> None:
+    assert default_org.id is not None
+    sc = _build_full_scenario(db_session, default_org.id, default_org.public_uuid)
+    presenter: DashboardPresenter = sc["presenter"]
+    bld: BuildingRecord = sc["building"]
+    apt1, apt2, _ = sc["apts"]
+    lease1, _ = sc["leases"]
+    lp1, *_ = sc["payers"]
+    l_repo: SQLAlchemyLedgerRepository = sc["ledger_repo"]
+    f_repo = SQLAlchemyFinanceRepository(db_session)
+
+    # Bill with partial provider payment (70 paid + 30 paid + 30 reversed -> 130 unpaid on 200 bill)
+    provider_bill = l_repo.create_expense_bill(
+        ExpenseBillRecord(
+            organization_id=default_org.id, building_id=bld.id, title="Gas Provider Bill",
+            billing_year=2026, billing_month=6, amount_base=Decimal("200.00"),
+            collection_mode="common_charges", status="issued", silo="building", issued_at=AS_OF,
+        )
+    )
+    l_repo.record_provider_payment(ProviderPaymentRecord(
+        organization_id=default_org.id, building_id=bld.id, expense_bill_id=provider_bill.id,
+        payment_date=date(2026, 6, 10), amount=Decimal("70.00"),
+    ))
+    pp_dup = l_repo.record_provider_payment(ProviderPaymentRecord(
+        organization_id=default_org.id, building_id=bld.id, expense_bill_id=provider_bill.id,
+        payment_date=date(2026, 6, 11), amount=Decimal("30.00"),
+    ))
+    l_repo.record_provider_payment(ProviderPaymentRecord(
+        organization_id=default_org.id, building_id=bld.id, expense_bill_id=provider_bill.id,
+        payment_date=date(2026, 6, 12), amount=Decimal("30.00"), reverses_id=pp_dup.id,
+    ))
+    # Draft standalone bill MUST be excluded from unpaid_specific_bills
+    l_repo.create_expense_bill(
+        ExpenseBillRecord(
+            organization_id=default_org.id, building_id=bld.id, apartment_id=apt2.id,
+            title="Draft Hidden Bill", billing_year=2026, billing_month=6,
+            amount_base=Decimal("500.00"), collection_mode="standalone", status="draft", silo="building",
+        )
+    )
+    # Combined pending_review payment MUST be hidden from building_admin without ownership AND single-silo owner
+    pmt_combined = l_repo.create_payment(PaymentRecord(
+        organization_id=default_org.id, building_id=bld.id, apartment_id=apt1.id,
+        lease_id=lease1.id, lease_payer_id=lp1.id, payment_date=date(2026, 6, 14),
+        payment_domain="combined", amount_base=Decimal("451.04"), verification_status="pending_review",
+    ))
+
+    # Free credit (18) vs restricted credit (10) vs unverified-payment credit (99) vs earmarked advance (200)
+    rel_bld_p1 = FinancialRelationshipKey(
+        organization_id=default_org.id, building_id=bld.id, apartment_id=apt1.id,
+        payer_responsibility="tenant", payer_role="primary_tenant", silo="building",
+        beneficiary_type="building", beneficiary_id=bld.id, currency="EUR",
+        lease_id=lease1.id, lease_payer_id=lp1.id,
+    )
+    f_repo.create_credit_source(CreditSourceRecord(
+        organization_id=default_org.id, relationship=rel_bld_p1, source_type="overpayment",
+        original_amount=Decimal("18.00"), effective_date=date(2026, 6, 1), currency="EUR",
+    ))
+    f_repo.create_credit_source(CreditSourceRecord(
+        organization_id=default_org.id, relationship=rel_bld_p1, source_type="opening_balance",
+        original_amount=Decimal("10.00"), effective_date=date(2026, 6, 1), currency="EUR", is_restricted=True,
+    ))
+    unver_pmt = l_repo.create_payment(PaymentRecord(
+        organization_id=default_org.id, building_id=bld.id, apartment_id=apt1.id,
+        lease_id=lease1.id, lease_payer_id=lp1.id, payment_date=date(2026, 6, 2),
+        amount_base=Decimal("99.00"), verification_status="verified",
+    ))
+    f_repo.create_credit_source(CreditSourceRecord(
+        organization_id=default_org.id, relationship=rel_bld_p1, source_type="overpayment",
+        original_amount=Decimal("99.00"), effective_date=date(2026, 6, 2), currency="EUR",
+        payment_id=unver_pmt.id,
+    ))
+    l_repo.update_payment_verification(unver_pmt.public_uuid, "pending_review", organization_id=default_org.id)
+    adv_issued = f_repo.create_advance_request(AdvanceRequestRecord(
+        organization_id=default_org.id, building_id=bld.id, title="Oil Advance",
+        purpose_type="oil_purchase", total_requested=Decimal("300.00"), status="issued", issued_at=AS_OF,
+    ))
+    f_repo.upsert_advance_commitment(AdvanceCommitmentRecord(
+        organization_id=default_org.id, advance_request_id=adv_issued.id, relationship=rel_bld_p1,
+        requested_amount=Decimal("300.00"), collected_amount=Decimal("200.00"),
+    ))
+    adv_draft = f_repo.create_advance_request(AdvanceRequestRecord(
+        organization_id=default_org.id, building_id=bld.id, title="Draft Advance",
+        purpose_type="repair", total_requested=Decimal("500.00"), status="draft",
+    ))
+    f_repo.upsert_advance_commitment(AdvanceCommitmentRecord(
+        organization_id=default_org.id, advance_request_id=adv_draft.id, relationship=rel_bld_p1,
+        requested_amount=Decimal("500.00"), collected_amount=Decimal("500.00"),
+    ))
+
+    # building_admin without ownership
+    vm_admin = presenter.present(
+        sc["actors"]["admin"], building_uuid=bld.public_uuid, year=2026, month=6, as_of=AS_OF
+    )
+    k_admin = {k.id: k for k in vm_admin.kpis}
+    # Provider payable: 120 + 80 + 300(rem_active) + 90(paid)? Wait: existing bills: 120+80+100(sb_tenant_apt2)+130(provider_bill)=430!
+    assert k_admin["unpaid_provider_bills"].value == Decimal("430.00")
+    # Uncollected receivables stay strictly separate (May 40+50 + Jun 70+30 = 190 CC; sb_tenant_apt2 = 100, draft 500 excluded!)
+    assert k_admin["unpaid_common_charges"].value == Decimal("190.00")
+    assert k_admin["unpaid_specific_bills"].value == Decimal("100.00")
+    assert k_admin["free_credit_available"].value == Decimal("18.00")
+    assert k_admin["earmarked_advances"].value == Decimal("200.00")
+    assert k_admin["earmarked_advances"].count == 1
+    assert pmt_combined.public_uuid not in {a.entity_uuid for a in vm_admin.pending_actions}
+    assert sc["bills"]["sb_owner_apt1"].public_uuid not in {a.entity_uuid for a in vm_admin.pending_actions}
+
+    # Single-silo owner also MUST NOT see combined payment
+    vm_owner = presenter.present(
+        sc["actors"]["owner1"], building_uuid=bld.public_uuid, year=2026, month=6, as_of=AS_OF
+    )
+    assert pmt_combined.public_uuid not in {a.entity_uuid for a in vm_owner.pending_actions}
+
+    # Tenant sees ONLY their own free credit & earmarked advance (never provider payables!)
+    vm_t1 = presenter.present(
+        sc["actors"]["t1"], building_uuid=bld.public_uuid, year=2026, month=6, as_of=AS_OF
+    )
+    k_t1 = {k.id: k for k in vm_t1.kpis}
+    assert "unpaid_provider_bills" not in k_t1
+    assert k_t1["my_free_credit_available"].value == Decimal("18.00")
+    assert k_t1["my_earmarked_advances"].value == Decimal("200.00")

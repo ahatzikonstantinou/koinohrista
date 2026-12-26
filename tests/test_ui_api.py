@@ -25,13 +25,16 @@ from app.domain.iam import IamUserRecord, IamUserRoleRecord
 from app.domain.ledger import (
     CommonChargeAssessmentRecord,
     CommonChargeStatementRecord,
+    ExpenseAllocationRecord,
     ExpenseBillRecord,
 )
+from app.domain.rent import PaymentProfileRecord, RentChargeBeneficiaryRecord, RentChargePayerRecord, RentChargeRecord
 from app.iam import MAGIC_LINK_HEADER_NAME, SESSION_COOKIE_NAME, LocalBuiltInAuthProvider
 from app.repositories import (
     SQLAlchemyBuildingRepository,
     SQLAlchemyIAMRepository,
     SQLAlchemyLedgerRepository,
+    SQLAlchemyRentRepository,
 )
 
 
@@ -192,7 +195,7 @@ def _seed_ui_world(db_session: Session, default_org, second_org) -> dict:
     )
     assert owner1.id is not None
 
-    b_repo.create_unit_owner(
+    unit_owner = b_repo.create_unit_owner(
         UnitOwnerRecord(
             organization_id=org1_id,
             apartment_id=apt1.id,
@@ -290,10 +293,14 @@ def _seed_ui_world(db_session: Session, default_org, second_org) -> dict:
             amount_base=Decimal("200.00"),
             category="general",
             bill_date=date(2026, 3, 2),
-            include_in_monthly_sheet=True,
+            collection_mode="common_charges",
+            status="issued",
+            issued_at=datetime(2026, 3, 2, tzinfo=timezone.utc),
+            silo="building",
+            beneficiary_type="building",
         )
     )
-    l_repo.create_assessment(
+    assessment = l_repo.create_assessment(
         CommonChargeAssessmentRecord(
             organization_id=org1_id,
             statement_id=stmt.id,
@@ -315,7 +322,7 @@ def _seed_ui_world(db_session: Session, default_org, second_org) -> dict:
             due_date=date(2026, 3, 20),
         )
     )
-    l_repo.create_expense_bill(
+    specific_bill = l_repo.create_expense_bill(
         ExpenseBillRecord(
             organization_id=org1_id,
             building_id=b1.id,
@@ -326,8 +333,11 @@ def _seed_ui_world(db_session: Session, default_org, second_org) -> dict:
             amount_base=Decimal("45.00"),
             category="plumbing",
             payer_responsibility="tenant",
-            include_in_monthly_sheet=False,
-            track_settlement=True,
+            collection_mode="standalone",
+            status="issued",
+            issued_at=datetime(2026, 3, 10, tzinfo=timezone.utc),
+            silo="building",
+            beneficiary_type="building",
             bill_date=date(2026, 3, 10),
             due_date=date(2026, 3, 25),
         )
@@ -346,6 +356,10 @@ def _seed_ui_world(db_session: Session, default_org, second_org) -> dict:
         "b2_apts": b2_apts,
         "apt_other": apt_other,
         "lease1": lease1,
+        "payer1": payer1,
+        "unit_owner": unit_owner,
+        "assessment": assessment,
+        "specific_bill": specific_bill,
         "b1_admin": b1_admin,
         "b1_admin_tok": b1_admin_tok,
         "b2_admin_tok": b2_admin_tok,
@@ -752,9 +766,10 @@ def test_ui_tenant_portal_endpoint_silo_trust_banner_and_zero_enumeration(
         crypto = FieldCryptoService(master_key)
         b_repo = SQLAlchemyBuildingRepository(db_session)
         iban_plain = "GR1601101250000000012300695"
+        rent_iban = "DE89370400440532013000"
         from dataclasses import replace
 
-        b_repo.update_building(
+        building = b_repo.update_building(
             replace(
                 world["b1"],
                 beneficiary_name="Διαχείριση Ευδόξου 26",
@@ -763,24 +778,105 @@ def test_ui_tenant_portal_endpoint_silo_trust_banner_and_zero_enumeration(
             ),
             organization_id=world["org1"].id,
         )
+        unit_owner = b_repo.update_unit_owner(replace(
+            world["unit_owner"],
+            payout_iban_encrypted=crypto.encrypt_iban(rent_iban),
+            payout_iban_hmac=crypto.compute_iban_hmac(rent_iban),
+        ))
+        rent = SQLAlchemyRentRepository(db_session)
+        org_id = default_org.id
+        charge = rent.create_rent_charge(RentChargeRecord(
+            organization_id=org_id, lease_id=world["lease1"].id,
+            period_start=date(2026, 3, 1), period_end=date(2026, 4, 1),
+            contractual_amount=Decimal("600"), amount_due=Decimal("600"),
+        ))
+        rent.create_charge_payer(RentChargePayerRecord(
+            organization_id=org_id, rent_charge_id=charge.id, payer_id=world["payer1"].id,
+            amount_responsible=Decimal("600"),
+        ))
+        rent.create_charge_beneficiary(RentChargeBeneficiaryRecord(
+            organization_id=org_id, rent_charge_id=charge.id, beneficiary_id=unit_owner.id,
+            amount_expected=Decimal("600"), ownership_right="full_ownership",
+        ))
+        for domain, target_fields in (
+            ("common_charges", {"building_id": building.id, "destination_hmac": building.iban_hmac}),
+            ("rent", {"unit_owner_id": unit_owner.id, "destination_hmac": unit_owner.payout_iban_hmac}),
+        ):
+            rent.create_payment_profile(PaymentProfileRecord(
+                organization_id=org_id, payment_domain=domain, currency="EUR",
+                method="epc_sct" if domain == "rent" else "bank_transfer",
+                beneficiary_name=domain, approved_by_user_id=world["b1_admin"].id,
+                approved_at=datetime(2026, 3, 1, tzinfo=timezone.utc), **target_fields,
+            ))
+        static_png = (
+            "iVBORw0KGgoAAAANSUhEUgAAABkAAAAZCAAAAADhgtq/"
+            "AAAAD0lEQVR4nGNgGAWjYDAAAAKKAAHFdYj5AAAAAElFTkSuQmCC"
+        )
+        rent.create_payment_profile(PaymentProfileRecord(
+            organization_id=org_id, payment_domain="common_charges", currency="EUR", method="iris_static",
+            building_id=building.id, destination_hmac=building.iban_hmac, beneficiary_name="common_charges",
+            static_qr_encrypted=crypto.encrypt_field(static_png), approved_by_user_id=world["b1_admin"].id,
+            approved_at=datetime(2026, 3, 1, tzinfo=timezone.utc),
+        ))
         db_session.commit()
 
-        # Magic link scoped to lease1 gets Trust Banner + IBAN Copy-Helpers + Zero Switcher
+        # A lease link exposes only its approved, domain-specific instructions.
         ml_resp = client.get(
             "/api/v2/ui/portal/tenant",
             params={"year": 2026, "month": 3},
             headers={MAGIC_LINK_HEADER_NAME: world["magic_tok"]},
         )
         assert ml_resp.status_code == 200
+        assert ml_resp.headers["Cache-Control"] == "no-store"
         ml_json = ml_resp.json()
         assert ml_json["visible_silos"] == ["TENANCY_SILO"]
-        assert ml_json["trust_banner"]["beneficiary_name"] == "Διαχείριση Ευδόξου 26"
-        assert ml_json["trust_banner"]["iban_lock_verified"] is True
+        assert ml_json["trust_banner"]["iban_lock_verified"] is False
         assert ml_json["trust_banner"]["is_first_payment"] is True
-        assert ml_json["copy_helpers"]["iban_display"] == iban_plain
-        assert ml_json["copy_helpers"]["can_copy_iban"] is True
+        assert ml_json["copy_helpers"]["iban_display"] is None
+        assert ml_json["copy_helpers"]["can_copy_iban"] is False
+        instructions = {row["payment_domain"]: row for row in ml_json["payment_instructions"]}
+        assert set(instructions) == {"common_charges", "rent", "private_bill"}
+        assert instructions["common_charges"]["iban_display"] == iban_plain
+        assert instructions["common_charges"]["epc_qr_svg"] is None
+        assert instructions["rent"]["iban_display"] == rent_iban
+        assert instructions["rent"]["epc_qr_svg"].startswith("<svg ")
+        assert instructions["rent"]["target_uuid"] == charge.public_uuid
+        assert instructions["private_bill"]["status"] == "missing_destination"
+        assert instructions["private_bill"]["iban_display"] is None
+        assert instructions["common_charges"]["iris_qr_png"] == static_png
+        assert all(row["payer_uuid"] == world["payer1"].public_uuid for row in instructions.values())
+        assert all("destination_hmac" not in row for row in instructions.values())
         assert Decimal(ml_json["total_balance_due"]) == Decimal("745.00")
         assert ml_json["workspace_switcher"]["show"] is False
+        assert ml_json["writable_payer_uuids"] == []
+
+        preview_url = "/api/v2/ui/portal/tenant/payment-instructions"
+        preview_query = {
+            "year": 2026, "month": 3, "lease_uuid": world["lease1"].public_uuid,
+            "payment_domain": "rent", "target_uuid": charge.public_uuid,
+            "payer_uuid": world["payer1"].public_uuid, "amount": "30.25",
+        }
+        magic_headers = {MAGIC_LINK_HEADER_NAME: world["magic_tok"]}
+        preview = client.get(preview_url, params=preview_query, headers=magic_headers)
+        assert preview.status_code == 200, preview.text
+        assert preview.headers["Cache-Control"] == "no-store"
+        smaller, = preview.json()
+        assert Decimal(smaller["amount_due"]) == Decimal("30.25")
+        for field in ("payer_uuid", "beneficiary_name", "iban_display", "payment_reference"):
+            assert smaller[field] == instructions["rent"][field]
+        assert smaller["epc_qr_svg"].startswith("<svg ")
+        assert smaller["epc_qr_svg"] != instructions["rent"]["epc_qr_svg"]
+        common, = client.get(preview_url, params={
+            **preview_query, "payment_domain": "common_charges",
+            "target_uuid": instructions["common_charges"]["target_uuid"],
+        }, headers=magic_headers).json()
+        assert common["iris_qr_png"] == static_png
+        assert common["epc_qr_svg"] is None
+        for params in ({"month": 2}, {"payer_uuid": str(uuid.uuid4())}, {"target_uuid": str(uuid.uuid4())}):
+            assert client.get(preview_url, params={**preview_query, **params}, headers=magic_headers).status_code == 404
+        for amount in ("600.01", "30.251", "0", "-1"):
+            assert client.get(preview_url, params={**preview_query, "amount": amount}, headers=magic_headers).status_code == 422
+        assert SQLAlchemyLedgerRepository(db_session).list_payments(building.id, organization_id=org_id) == []
 
         # Cross-building query -> 404 Zero Enumeration
         assert (
@@ -822,6 +918,7 @@ def test_ui_tenant_portal_endpoint_silo_trust_banner_and_zero_enumeration(
         )
         assert dual_resp.status_code == 200
         dual_json = dual_resp.json()
+        assert dual_json["writable_payer_uuids"] == [world["payer1"].public_uuid]
         assert dual_json["workspace_switcher"]["show"] is True
         assert dual_json["workspace_switcher"]["return_to_management_url"] == "/"
     finally:
@@ -920,183 +1017,285 @@ def test_ui_quick_payment_idempotency_silo_decimal_validation_and_audit_log(
     l_repo = SQLAlchemyLedgerRepository(db_session)
     iam_repo = SQLAlchemyIAMRepository(db_session)
 
-    # 1. Validation checks (422)
-    for bad_payload in (
-        {"apartment_uuid": world["apt1"].public_uuid, "amount": "0.00"},
-        {"apartment_uuid": world["apt1"].public_uuid, "amount": "-5.00"},
-        {"apartment_uuid": world["apt1"].public_uuid, "amount": True},
-        {"apartment_uuid": world["apt1"].public_uuid, "amount": "abc"},
-        {"apartment_uuid": world["apt1"].public_uuid, "amount": "10.00", "payment_method": "crypto"},
-        {
-            "apartment_uuid": world["apt1"].public_uuid,
-            "amount": "10.00",
-            "lease_payer_uuid": str(uuid.uuid4()),
-            "unit_owner_uuid": str(uuid.uuid4()),
-        },
-    ):
-        r = client.post(
-            "/api/v2/ui/payments/quick",
-            json=bad_payload,
-            headers=_bearer(world["b1_admin_tok"]),
-        )
-        assert r.status_code == 422
-
-    # Blank Idempotency-Key -> 422
-    assert (
-        client.post(
-            "/api/v2/ui/payments/quick",
-            json={"apartment_uuid": world["apt1"].public_uuid, "amount": "10.00"},
-            headers={**_bearer(world["b1_admin_tok"]), "Idempotency-Key": "   "},
-        ).status_code
-        == 422
-    )
-
-    # 2. Zero Enumeration (404): cross-silo (building_admin paying rent), cross-unit, cross-org, read-only magic link
-    assert (
-        client.post(
-            "/api/v2/ui/payments/quick",
-            json={
-                "apartment_uuid": world["apt1"].public_uuid,
-                "amount": "600.00",
-                "target_type": "rent",
-                "year": 2026,
-                "month": 3,
-            },
-            headers=_bearer(world["b1_admin_tok"]),
-        ).status_code
-        == 404
-    )
-    assert (
-        client.post(
-            "/api/v2/ui/payments/quick",
-            json={"apartment_uuid": world["apt2"].public_uuid, "amount": "50.00"},
-            headers=_bearer(world["owner1_tok"]),
-        ).status_code
-        == 404
-    )
-    assert (
-        client.post(
-            "/api/v2/ui/payments/quick",
-            json={"apartment_uuid": world["apt_other"].public_uuid, "amount": "50.00"},
-            headers=_bearer(world["b1_admin_tok"]),
-        ).status_code
-        == 404
-    )
-    assert (
-        client.post(
-            "/api/v2/ui/payments/quick",
-            json={"apartment_uuid": world["apt1"].public_uuid, "amount": "50.00"},
-            headers={MAGIC_LINK_HEADER_NAME: world["magic_tok"]},
-        ).status_code
-        == 404
-    )
-
-    # 3. Record mixed quick payment (100.00 assessment + 45.00 specific_bill) with Idempotency-Key
-    idem_headers = {**_bearer(world["b1_admin_tok"]), "Idempotency-Key": "quick-pay-apt1-001"}
-    quick_payload = {
+    endpoint = "/api/v2/ui/payments/quick"
+    assessment = world["assessment"]
+    admin = _bearer(world["b1_admin_tok"])
+    card_url = f"/api/v2/ui/units/{world['apt1'].public_uuid}"
+    payload = {
         "apartment_uuid": world["apt1"].public_uuid,
-        "amount": "145.00",
+        "amount": "100.00",
+        "target_type": "common_charge_assessment",
+        "target_uuid": assessment.public_uuid,
         "payment_date": "2026-03-21",
         "payment_method": "bank_transfer",
-        "target_type": "mixed",
         "year": 2026,
         "month": 3,
-        "reference_code": "RF-145",
     }
-    first = client.post("/api/v2/ui/payments/quick", json=quick_payload, headers=idem_headers)
-    assert first.status_code == 200
-    first_json = first.json()
-    assert first_json["idempotent_replay"] is False
-    assert first_json["idempotency_key"] == "quick-pay-apt1-001"
-    assert first_json["verification_status"] == "verified"
-    assert Decimal(first_json["amount"]) == Decimal("145.00")
-    assert [(a["target_type"], Decimal(a["allocated_amount"])) for a in first_json["allocations"]] == [
-        ("common_charge_assessment", Decimal("100.00")),
-        ("specific_bill", Decimal("45.00")),
-    ]
 
-    # Verify unit card balance is now 0.00 for building_admin and audit log exists
-    card_after = client.get(
-        f"/api/v2/ui/units/{world['apt1'].public_uuid}",
-        params={"year": 2026, "month": 3},
-        headers=_bearer(world["b1_admin_tok"]),
-    )
-    assert card_after.status_code == 200
-    assert Decimal(card_after.json()["total_balance_due"]) == Decimal("0.00")
-    assert card_after.json()["unpaid_period_assessments"] == []
+    for invalid in (
+        {"amount": 0}, {"amount": "-5.00"}, {"amount": True}, {"amount": "abc"},
+        {"amount": "1.001"}, {"amount": "145.00"}, {"payment_method": "crypto"},
+        {"target_type": "mixed"}, {"target_uuid": None}, {"target_uuid": " "},
+        {"selected_amounts": {world["specific_bill"].public_uuid: "45.00"}},
+        {"lease_payer_uuid": str(uuid.uuid4()), "unit_owner_uuid": str(uuid.uuid4())},
+    ):
+        result = client.post(endpoint, json={**payload, **invalid}, headers=admin)
+        assert result.status_code == 422, result.text
+    assert client.post(endpoint, json=payload, headers={**admin, "Idempotency-Key": " "}).status_code == 422
 
-    logs_after_first = iam_repo.list_audit_logs(world["org1"].id, action="quick_payment_recorded")
-    assert len(logs_after_first) == 1
-    assert logs_after_first[0].entity_uuid == first_json["payment_uuid"]
+    for changes, auth in (
+        ({"target_uuid": world["specific_bill"].public_uuid}, admin),
+        ({"target_type": "rent"}, admin),
+        ({"apartment_uuid": world["apt2"].public_uuid}, _bearer(world["owner1_tok"])),
+        ({"apartment_uuid": world["apt_other"].public_uuid}, admin),
+        ({"lease_payer_uuid": str(uuid.uuid4())}, admin),
+        ({}, {MAGIC_LINK_HEADER_NAME: world["magic_tok"]}),
+    ):
+        result = client.post(endpoint, json={**payload, **changes}, headers=auth)
+        assert result.status_code == 404, result.text
+    assert l_repo.list_payments(world["b1"].id, organization_id=world["org1"].id) == []
 
-    # 4. Idempotent replay (e.g. keepalive flush) returns identical payment_uuid without duplicate DB rows
-    replay = client.post("/api/v2/ui/payments/quick", json=quick_payload, headers=idem_headers)
-    assert replay.status_code == 200
-    replay_json = replay.json()
-    assert replay_json["idempotent_replay"] is True
-    assert replay_json["payment_uuid"] == first_json["payment_uuid"]
+    headers = {**admin, "Idempotency-Key": "quick-pay-apt1-001"}
+    assert client.get(card_url, params={"year": 2026, "month": 4}, headers=admin).json()["month"] == 4
+    first = client.post(endpoint, json=payload, headers=headers)
+    assert first.status_code == 200, first.text
+    saved = first.json()
+    assert saved["idempotent_replay"] is False
+    assert saved["idempotency_key"] == "quick-pay-apt1-001"
+    assert saved["verification_status"] == "verified"
+    allocation, = saved["allocations"]
+    assert allocation["target_uuid"] == assessment.public_uuid
+    assert allocation["billing_month"] == 3
+    assert Decimal(allocation["allocated_amount"]) == Decimal("100.00")
+
+    card = client.get(card_url, params={"year": 2026, "month": 3}, headers=admin).json()
+    assert Decimal(card["total_balance_due"]) == Decimal("45.00")
+    assert card["unpaid_period_assessments"] == []
+    assert client.post(endpoint, json=payload, headers=headers).json() == {**saved, "idempotent_replay": True}
+    assert client.post(endpoint, json={**payload, "amount": "50"}, headers=headers).status_code == 409
+    assert client.post(endpoint, json={**payload, "month": 4}, headers=headers).status_code == 409
     assert len(l_repo.list_payments(world["b1"].id, organization_id=world["org1"].id)) == 1
-    assert len(iam_repo.list_audit_logs(world["org1"].id, action="quick_payment_recorded")) == 1
+    log, = iam_repo.list_audit_logs(world["org1"].id, action="quick_payment_recorded")
+    assert log.entity_uuid == saved["payment_uuid"]
 
-    # 5. Reusing Idempotency-Key with a DIFFERENT payload -> 409 Conflict
-    conflict = client.post(
-        "/api/v2/ui/payments/quick",
-        json={**quick_payload, "amount": "150.00"},
-        headers=idem_headers,
+    # building-silo standalone bill: unit_owner cannot collect (404), building_admin succeeds (200)
+    bill_payload = {
+        **payload, "target_type": "specific_bill", "target_uuid": world["specific_bill"].public_uuid,
+        "lease_payer_uuid": world["payer1"].public_uuid, "amount": "45",
+    }
+    assert client.post(endpoint, json=bill_payload, headers=_bearer(world["owner1_tok"])).status_code == 404
+    bill_payment = client.post(endpoint, json=bill_payload, headers=admin)
+    assert bill_payment.status_code == 200, bill_payment.text
+    assert bill_payment.json()["allocations"][0]["target_uuid"] == world["specific_bill"].public_uuid
+
+
+def test_ui_quick_rent_requires_one_issued_charge_and_payer(
+    client: TestClient, db_session: Session, default_org, second_org,
+) -> None:
+    world = _seed_ui_world(db_session, default_org, second_org)
+    rent = SQLAlchemyRentRepository(db_session)
+    buildings = SQLAlchemyBuildingRepository(db_session)
+    lease = world["lease1"]
+    payer = world["payer1"]
+    other = buildings.create_lease_payer(LeasePayerRecord(
+        organization_id=default_org.id, lease_id=lease.id, payer_name="Second payer",
+        payer_role="co_tenant", split_value=Decimal("50"),
+    ))
+    charge = rent.create_rent_charge(RentChargeRecord(
+        organization_id=default_org.id, lease_id=lease.id, period_start=date(2026, 3, 1),
+        period_end=date(2026, 4, 1), contractual_amount=Decimal("600"), amount_due=Decimal("600"),
+    ))
+    for responsibility in (payer, other):
+        rent.create_charge_payer(RentChargePayerRecord(
+            organization_id=default_org.id, rent_charge_id=charge.id, payer_id=responsibility.id,
+            amount_responsible=Decimal("300"),
+        ))
+    rent.create_charge_beneficiary(RentChargeBeneficiaryRecord(
+        organization_id=default_org.id, rent_charge_id=charge.id, beneficiary_id=world["unit_owner"].id,
+        amount_expected=Decimal("600"), ownership_right="full_ownership", share_percentage=Decimal("100"),
+    ))
+    db_session.commit()
+
+    endpoint = "/api/v2/ui/payments/quick"
+    card_url = f"/api/v2/ui/units/{world['apt1'].public_uuid}"
+    period = {"year": 2026, "month": 3}
+    owner = _bearer(world["owner1_tok"])
+    data = {
+        **period, "apartment_uuid": world["apt1"].public_uuid, "amount": "50",
+        "payment_date": "2026-03-21", "target_type": "rent", "target_uuid": charge.public_uuid,
+    }
+    admin_card = client.get(card_url, params=period, headers=_bearer(world["b1_admin_tok"])).json()
+    assert admin_card["quick_rent_targets"] == []
+    owner_card = client.get(card_url, params=period, headers=owner).json()
+    assert {row["lease_payer_uuid"] for row in owner_card["quick_rent_targets"]} == {payer.public_uuid, other.public_uuid}
+    assert {row["charge_uuid"] for row in owner_card["quick_rent_targets"]} == {charge.public_uuid}
+    assert client.post(endpoint, json=data, headers=owner).status_code == 422
+    assert client.post(endpoint, json={**data, "target_uuid": lease.public_uuid}, headers=owner).status_code == 404
+
+    posted = client.post(endpoint, json={**data, "lease_payer_uuid": other.public_uuid}, headers=owner)
+    assert posted.status_code == 200, posted.text
+    assert posted.json()["allocations"][0]["target_uuid"] == charge.public_uuid
+    after = client.get(card_url, params=period, headers=owner).json()["quick_rent_targets"]
+    assert {row["lease_payer_uuid"]: Decimal(row["balance_due"]) for row in after} == {
+        payer.public_uuid: Decimal("300"), other.public_uuid: Decimal("250"),
+    }
+
+    tenant = _bearer(world["dual_tok"])
+    assert client.post("/api/v2/ui/workspace/switch", json={"target_role": "tenant"}, headers=tenant).status_code == 200
+    own_target, = client.get(card_url, params=period, headers=tenant).json()["quick_rent_targets"]
+    assert own_target["lease_payer_uuid"] == payer.public_uuid
+    assert client.post(endpoint, json={**data, "lease_payer_uuid": other.public_uuid}, headers=tenant).status_code == 404
+    assert client.post(endpoint, json=data, headers=tenant).status_code == 404
+    own_payload = {**data, "lease_payer_uuid": payer.public_uuid, "tenant_declaration": True}
+    assert client.post(endpoint, json=own_payload, headers=owner).status_code == 404
+    assert client.post(
+        endpoint, json=own_payload, headers={MAGIC_LINK_HEADER_NAME: world["magic_tok"]},
+    ).status_code == 404
+    request_headers = {**tenant, "Idempotency-Key": "tenant-rent-declaration"}
+    pending = client.post(endpoint, json=own_payload, headers=request_headers)
+    assert pending.status_code == 200, pending.text
+    assert pending.json()["verification_status"] == "pending_review"
+    pending_uuid = pending.json()["payment_uuid"]
+    replay = client.post(endpoint, json=own_payload, headers=request_headers)
+    assert replay.json() == {**pending.json(), "idempotent_replay": True}
+
+    portal_url = "/api/v2/ui/portal/tenant"
+    receipt_url = f"/api/v2/payments/{pending_uuid}/pdf/receipt"
+    pending_portal = client.get(portal_url, params=period, headers=tenant).json()
+    assert Decimal(pending_portal["pending_review_amount"]) == Decimal("50.00")
+    assert pending_portal["payment_receipts"] == []
+    assert client.get(receipt_url, params={"format": "html"}, headers=tenant).status_code == 404
+
+    confirmed = client.post(f"/api/v2/payments/{pending_uuid}/verify", json={}, headers=owner)
+    assert confirmed.status_code == 200, confirmed.text
+    assert client.get(receipt_url, params={"format": "html"}, headers=tenant).status_code == 200
+    other_receipt_url = f"/api/v2/payments/{posted.json()['payment_uuid']}/pdf/receipt"
+    assert client.get(other_receipt_url, params={"format": "html"}, headers=tenant).status_code == 404
+    verified_portal = client.get(portal_url, params=period, headers=tenant).json()
+    assert Decimal(verified_portal["pending_review_amount"]) == 0
+    receipt, = verified_portal["payment_receipts"]
+    assert receipt["payment_uuid"] == pending_uuid
+    assert receipt["receipt_pdf_url"].startswith(f"{receipt_url}?")
+    assert client.get(portal_url, params={**period, "month": 4}, headers=tenant).json()["payment_receipts"] == []
+
+
+def test_ui_uncollected_kind_filters_and_quick_advance_collection_api(
+    client: TestClient, db_session: Session, default_org, second_org,
+) -> None:
+    """Step 39: uncollected_kind filters and quick collection against an issued advance commitment."""
+    world = _seed_ui_world(db_session, default_org, second_org)
+    admin = _bearer(world["b1_admin_tok"])
+    tenant_headers = _bearer(world["dual_tok"])
+    assert client.post("/api/v2/ui/workspace/switch", json={"target_role": "tenant"}, headers=tenant_headers).status_code == 200
+    magic_headers = {MAGIC_LINK_HEADER_NAME: world["magic_tok"]}
+    b1_uuid = world["b1"].public_uuid
+    apt1_uuid = world["apt1"].public_uuid
+
+    # Create an issued standalone ExpenseAllocation for specific_bill so Uncollected lists it
+    l_repo = SQLAlchemyLedgerRepository(db_session)
+    sb = world["specific_bill"]
+    l_repo.create_expense_allocation(
+        ExpenseAllocationRecord(
+            organization_id=default_org.id,
+            building_id=world["b1"].id,
+            expense_bill_id=sb.id,
+            apartment_id=world["apt1"].id,
+            lease_id=world["lease1"].id,
+            lease_payer_id=world["payer1"].id,
+            payer_responsibility="tenant",
+            collection_mode="standalone",
+            beneficiary_type="building",
+            share_pct=Decimal("100.0000"),
+            amount_due=Decimal("45.00"),
+            amount_paid=Decimal("0.00"),
+            currency="EUR",
+            due_date=date(2026, 3, 25),
+        )
     )
-    assert conflict.status_code == 409
+    # apt2 is vacant so issuing a tenant advance falls back to apt2's operational owner
+    b_repo = SQLAlchemyBuildingRepository(db_session)
+    b_repo.create_unit_owner(
+        UnitOwnerRecord(
+            organization_id=default_org.id,
+            apartment_id=world["apt2"].id,
+            owner_name="Ιδιοκτήτης Α2",
+            ownership_type="full_ownership",
+            ownership_share_pct=Decimal("100.00"),
+        )
+    )
+    db_session.commit()
 
-    # 6. Owner1 records rent payment via OWNERSHIP_SILO -> settles rent
-    rent_resp = client.post(
-        "/api/v2/ui/payments/quick",
+    # Create & issue a 400 EUR advance across the 50/50 profile -> 200 EUR commitment per apartment
+    draft = client.post(
+        "/api/v2/expenses/advances",
+        headers=admin,
         json={
-            "apartment_uuid": world["apt1"].public_uuid,
-            "amount": "600.00",
-            "payment_date": "2026-03-22",
-            "target_type": "rent",
-            "target_uuid": world["lease1"].public_uuid,
-            "year": 2026,
-            "month": 3,
+            "building_uuid": b1_uuid,
+            "allocation_profile_uuid": world["heating_profile"].public_uuid,
+            "title": "Προκαταβολή Θέρμανσης",
+            "purpose_type": "oil_purchase",
+            "payer_responsibility": "tenant",
+            "total_requested": "400.00",
         },
-        headers={**_bearer(world["owner1_tok"]), "Idempotency-Key": "owner-rent-001"},
     )
-    assert rent_resp.status_code == 200
-    assert rent_resp.json()["verification_status"] == "verified"
-    owner_card = client.get(
-        f"/api/v2/ui/units/{world['apt1'].public_uuid}",
-        params={"year": 2026, "month": 3},
-        headers=_bearer(world["owner1_tok"]),
-    )
-    assert owner_card.status_code == 200
-    assert Decimal(owner_card.json()["rent_summary"]["balance_due"]) == Decimal("0.00")
-    assert owner_card.json()["rent_summary"]["status"] == "paid"
+    assert draft.status_code == 201, draft.text
+    adv_uuid = draft.json()["public_uuid"]
+    issued = client.post(f"/api/v2/expenses/advances/{adv_uuid}/issue", headers=admin, json={})
+    assert issued.status_code == 200, issued.text
+    c_apt1 = next(c for c in issued.json()["commitments"] if c["apartment_uuid"] == apt1_uuid)
 
-    # 7. Dual-user switched to tenant records self-reported payment -> pending_review
-    assert (
-        client.post(
-            "/api/v2/ui/workspace/switch",
-            json={"target_role": "tenant"},
-            headers=_bearer(world["dual_tok"]),
-        ).status_code
-        == 200
-    )
-    tenant_pmt = client.post(
-        "/api/v2/ui/payments/quick",
-        json={
-            "apartment_uuid": world["apt1"].public_uuid,
-            "amount": "50.00",
-            "target_type": "rent",
-            "year": 2026,
-            "month": 3,
-        },
-        headers={**_bearer(world["dual_tok"]), "Idempotency-Key": "tenant-pmt-001"},
-    )
-    assert tenant_pmt.status_code == 200
-    assert tenant_pmt.json()["verification_status"] == "pending_review"
-    portal_after = client.get(
-        "/api/v2/ui/portal/tenant",
-        params={"year": 2026, "month": 3},
-        headers=_bearer(world["dual_tok"]),
-    )
-    assert portal_after.status_code == 200
-    assert Decimal(portal_after.json()["pending_review_amount"]) == Decimal("50.00")
+    # Verify GET /api/v2/ui/payments uncollected_kind filtering
+    url = "/api/v2/ui/payments"
+    base_params = {"building_uuid": b1_uuid, "year": 2026, "month": 3}
+
+    r_all = client.get(url, params={**base_params, "uncollected_kind": "all"}, headers=admin)
+    assert r_all.status_code == 200, r_all.text
+    assert any(r["collection_mode"] == "common_charges" for r in r_all.json()["open_receivables"])
+    assert any(r["collection_mode"] == "standalone" for r in r_all.json()["open_receivables"])
+    assert len(r_all.json()["earmarked_advances"]) >= 1
+
+    r_cc = client.get(url, params={**base_params, "uncollected_kind": "common_charges"}, headers=admin)
+    assert r_cc.status_code == 200
+    assert all(r["collection_mode"] == "common_charges" for r in r_cc.json()["open_receivables"])
+    assert r_cc.json()["earmarked_advances"] == []
+
+    r_st = client.get(url, params={**base_params, "uncollected_kind": "standalone"}, headers=admin)
+    assert r_st.status_code == 200
+    assert all(r["collection_mode"] == "standalone" for r in r_st.json()["open_receivables"])
+    assert r_st.json()["earmarked_advances"] == []
+
+    r_adv = client.get(url, params={**base_params, "uncollected_kind": "advances"}, headers=admin)
+    assert r_adv.status_code == 200
+    assert r_adv.json()["open_receivables"] == []
+    assert any(a["advance_commitment_uuid"] == c_apt1["public_uuid"] for a in r_adv.json()["earmarked_advances"])
+
+    # Quick payment against advance commitment: partial collection, excess 422, idempotency replay, 404 guards
+    quick_url = "/api/v2/ui/payments/quick"
+    qp_payload = {
+        "apartment_uuid": apt1_uuid,
+        "amount": "120.00",
+        "payment_date": "2026-03-22",
+        "payment_method": "bank_transfer",
+        "target_type": "advance_commitment",
+        "target_uuid": c_apt1["public_uuid"],
+        "advance_request_uuid": adv_uuid,
+        "year": 2026,
+        "month": 3,
+    }
+    assert client.post(quick_url, json=qp_payload, headers=tenant_headers).status_code == 404
+    assert client.post(quick_url, json=qp_payload, headers=magic_headers).status_code == 404
+    excess_amount = str(Decimal(c_apt1["requested_amount"]) + Decimal("10.00"))
+    assert client.post(quick_url, json={**qp_payload, "amount": excess_amount}, headers=admin).status_code == 422
+
+    qp_headers = {**admin, "Idempotency-Key": "quick-adv-001"}
+    first = client.post(quick_url, json=qp_payload, headers=qp_headers)
+    assert first.status_code == 200, first.text
+    assert first.json()["idempotent_replay"] is False
+    assert Decimal(first.json()["amount"]) == Decimal("120.00")
+    assert first.json()["allocations"][0]["target_type"] == "advance_commitment"
+    assert first.json()["allocations"][0]["target_uuid"] == c_apt1["public_uuid"]
+
+    replay = client.post(quick_url, json=qp_payload, headers=qp_headers)
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["idempotent_replay"] is True
+    assert replay.json()["payment_uuid"] == first.json()["payment_uuid"]

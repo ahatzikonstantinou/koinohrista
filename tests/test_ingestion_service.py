@@ -603,9 +603,10 @@ def test_confirm_job_single_monthly_sheet_moves_file_links_statement_and_audits(
                 amount_base="89,40",
                 billing_year=2026,
                 billing_month=12,
-                category="electricity",
                 payer_responsibility="tenant",
-                include_in_monthly_sheet=True,
+                collection_mode="common_charges",
+                silo="building",
+                beneficiary_type="building",
                 allocation_profile_id=profile.id,
                 bill_date=date(2026, 12, 1),
                 due_date=date(2026, 12, 20),
@@ -635,9 +636,11 @@ def test_confirm_job_single_monthly_sheet_moves_file_links_statement_and_audits(
     assert receipt_abs.is_file()
     assert receipt_abs.suffix == ".pdf"
 
-    assert bill.common_charge_statement_id is not None
-    assert bill.include_in_monthly_sheet is True
-    assert bill.track_settlement is False
+    assert bill.common_charge_statement_id is None
+    assert bill.collection_mode == "common_charges"
+    assert bill.status == "draft"
+    assert bill.silo == "building"
+    assert bill.beneficiary_type == "building"
     assert bill.ingestion_source == "camera_ocr"
     assert bill.verification_status == "verified"
     assert bill.payment_reference_code == valid_rf
@@ -698,9 +701,9 @@ def test_confirm_job_1_to_n_split_within_building_silo_shares_receipt_and_audits
                 amount_base="80,00",
                 billing_year=2026,
                 billing_month=12,
-                category="cleaning",
                 payer_responsibility="tenant",
-                include_in_monthly_sheet=True,
+                collection_mode="common_charges",
+                silo="building",
                 provider_name="CleanPro",
             ),
             ConfirmBillLine(
@@ -708,9 +711,9 @@ def test_confirm_job_1_to_n_split_within_building_silo_shares_receipt_and_audits
                 amount_base="20.00",
                 billing_year=2026,
                 billing_month=12,
-                category="cleaning",
                 payer_responsibility="tenant",
-                include_in_monthly_sheet=False,
+                collection_mode="standalone",
+                silo="building",
                 apartment_id=apt_a1.id,
                 provider_name="CleanPro",
             ),
@@ -719,9 +722,9 @@ def test_confirm_job_1_to_n_split_within_building_silo_shares_receipt_and_audits
                 amount_base=Decimal("20.00"),
                 billing_year=2026,
                 billing_month=12,
-                category="cleaning",
                 payer_responsibility="owner",
-                include_in_monthly_sheet=False,
+                collection_mode="standalone",
+                silo="building",
                 apartment_id=apt_b2.id,
                 provider_name="CleanPro",
             ),
@@ -737,18 +740,18 @@ def test_confirm_job_1_to_n_split_within_building_silo_shares_receipt_and_audits
 
     common_bill, bill_a1, bill_b2 = split_res.created_bills
     assert common_bill.apartment_id is None
-    assert common_bill.include_in_monthly_sheet is True
-    assert common_bill.track_settlement is False
-    assert common_bill.common_charge_statement_id is not None
+    assert common_bill.collection_mode == "common_charges"
+    assert common_bill.status == "draft"
+    assert common_bill.common_charge_statement_id is None
 
     assert bill_a1.apartment_id == apt_a1.id
-    assert bill_a1.include_in_monthly_sheet is False
-    assert bill_a1.track_settlement is True
+    assert bill_a1.collection_mode == "standalone"
+    assert bill_a1.status == "draft"
     assert bill_a1.common_charge_statement_id is None
 
     assert bill_b2.apartment_id == apt_b2.id
-    assert bill_b2.include_in_monthly_sheet is False
-    assert bill_b2.track_settlement is True
+    assert bill_b2.collection_mode == "standalone"
+    assert bill_b2.status == "draft"
     assert bill_b2.common_charge_statement_id is None
 
     # All 3 bills point to the exact same moved receipt file
@@ -770,7 +773,7 @@ def test_confirm_job_decimal_mismatch_and_silo_isolation_guards(
     service, ingestion_repo, _, _ = _make_service(
         db_session, tmp_path, ocr_provider=DisabledOcrProvider(), with_building_repo=True
     )
-    b1, apt_a1, _, _ = _seed_building_with_apartments(db_session, default_org.id, name="Κτήριο 1")
+    b1, apt_a1, _, b1_profile = _seed_building_with_apartments(db_session, default_org.id, name="Κτήριο 1")
     b2, apt_other_bld, _, other_profile = _seed_building_with_apartments(
         db_session, default_org.id, name="Κτήριο 2"
     )
@@ -827,24 +830,23 @@ def test_confirm_job_decimal_mismatch_and_silo_isolation_guards(
         )
 
     # 4. Tracked specific_bill without apartment_id rejected
-    with pytest.raises(IngestionValidationError, match="require an apartment_id"):
+    with pytest.raises(IngestionValidationError, match="standalone lines require"):
         service.confirm_job(
             organization_id=default_org.id,
             job_uuid=upload_res.job.public_uuid,
             lines=[
                 ConfirmBillLine(
-                    title="Specific no apt",
+                    title="Standalone without target",
                     amount_base="50.00",
                     billing_year=2026,
                     billing_month=12,
-                    include_in_monthly_sheet=False,
-                    track_settlement=True,
+                    collection_mode="standalone",
                 ),
             ],
         )
 
-    # 5. Mutual exclusion: include_in_monthly_sheet=True + track_settlement=True rejected
-    with pytest.raises(IngestionValidationError, match="track_settlement=True"):
+    # 5. Mutual exclusion: apartment_id + allocation_profile_id rejected
+    with pytest.raises(IngestionValidationError, match="mutually exclusive"):
         service.confirm_job(
             organization_id=default_org.id,
             job_uuid=upload_res.job.public_uuid,
@@ -854,8 +856,9 @@ def test_confirm_job_decimal_mismatch_and_silo_isolation_guards(
                     amount_base="50.00",
                     billing_year=2026,
                     billing_month=12,
-                    include_in_monthly_sheet=True,
-                    track_settlement=True,
+                    collection_mode="standalone",
+                    apartment_id=apt_a1.id,
+                    allocation_profile_id=b1_profile.id,
                 ),
             ],
         )
@@ -871,7 +874,7 @@ def test_confirm_job_decimal_mismatch_and_silo_isolation_guards(
                     amount_base="50.00",
                     billing_year=2026,
                     billing_month=12,
-                    include_in_monthly_sheet=False,
+                    collection_mode="standalone",
                     apartment_id=apt_other_bld.id,
                 ),
             ],
@@ -925,7 +928,7 @@ def test_confirm_job_decimal_mismatch_and_silo_isolation_guards(
                     amount_base="30.00",
                     billing_year=2026,
                     billing_month=12,
-                    include_in_monthly_sheet=True,
+                    collection_mode="common_charges",
                 )
             ],
         )
@@ -939,7 +942,7 @@ def test_confirm_job_decimal_mismatch_and_silo_isolation_guards(
                     amount_base="30.00",
                     billing_year=2026,
                     billing_month=12,
-                    include_in_monthly_sheet=False,
+                    collection_mode="standalone",
                     apartment_id=apt_other_bld.id,
                 )
             ],
@@ -954,13 +957,16 @@ def test_confirm_job_decimal_mismatch_and_silo_isolation_guards(
                 amount_base="30.00",
                 billing_year=2026,
                 billing_month=12,
-                include_in_monthly_sheet=False,
+                collection_mode="standalone",
             )
         ],
     )
     assert apt_confirm.created_bills[0].building_id == b1.id
     assert apt_confirm.created_bills[0].apartment_id == apt_a1.id
-    assert apt_confirm.created_bills[0].track_settlement is True
+    assert apt_confirm.created_bills[0].collection_mode == "standalone"
+    assert apt_confirm.created_bills[0].status == "draft"
+    assert apt_confirm.created_bills[0].silo == "building"
+    assert apt_confirm.created_bills[0].beneficiary_type == "building"
 
 
 def test_confirm_job_after_ttl_prune_and_rollback_on_db_error(

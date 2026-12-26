@@ -14,7 +14,7 @@ import {
   updatePlatformOrganization,
   withButtonLock,
 } from "../core/api.js";
-import { t } from "../core/i18n.js";
+import { getLanguage, t } from "../core/i18n.js";
 import {
   bindCopyHelper,
   canWebShare,
@@ -104,55 +104,142 @@ function buildCopyLinkBanner(url, onDismiss) {
   ]);
 }
 
-function buildCreateDialog({ dialogHost, registerDialog, onDone, triggerBtn }) {
-  const nameIn = createEl("input", { type: "text", id: "platform-org-create-name", required: true, maxlength: "200" });
-  const emailIn = createEl("input", { type: "email", id: "platform-org-create-email", required: true, maxlength: "320" });
-  const grantIn = createEl("input", { type: "checkbox", id: "platform-org-create-grant", checked: true });
-  const statusSel = makeSelect(
-    "platform-org-create-status",
-    ["active", "trialing", "grace", "expired", "suspended"].map((status) => [status, t("settings.platform_status_" + status)]),
-    "active",
-  );
-  const buildingsIn = createEl("input", { type: "text", id: "platform-org-create-buildings", inputmode: "numeric" });
-  const unitsIn = createEl("input", { type: "text", id: "platform-org-create-units", inputmode: "numeric" });
-  const trialIn = createEl("input", { type: "date", id: "platform-org-create-trial" });
-  const graceIn = createEl("input", { type: "date", id: "platform-org-create-grace" });
-  const periodEndIn = createEl("input", { type: "date", id: "platform-org-create-period" });
-  const billingIdIn = createEl("input", { type: "text", id: "platform-org-create-billing-id", maxlength: "255" });
+function setJurisdictionChoices(select, choices, selected) {
+  const prompt = createEl("option", { value: "", disabled: true, text: t("onboarding.property_select") });
+  const options = choices.map(([value, text]) => createEl("option", { value, text }));
+  if (choices.length !== 1 && !choices.some(([value]) => value === "")) options.unshift(prompt);
+  setChildren(select, options);
+  select.value = choices.some(([value]) => value === selected) ? selected : choices.length === 1 ? choices[0][0] : "";
+  select.disabled = !choices.length;
+}
 
-  const body = [
-    fieldWrap("platform-org-create-name", "settings.platform_name_label", nameIn),
-    fieldWrap("platform-org-create-email", "settings.platform_email_label", emailIn),
-    createEl("div", { className: "field" }, [
-      createEl("label", { className: "row", for: "platform-org-create-grant" }, [
-        grantIn,
-        createEl("span", { text: t("settings.platform_grant_self_label") }),
+function buildJurisdictionFields(prefix, countries, org) {
+  const country = createEl("select", { id: prefix + "-country" });
+  const subdivision = createEl("select", { id: prefix + "-subdivision" });
+  const timeZone = createEl("select", { id: prefix + "-time-zone" });
+  const multiCountry = createEl("input", { type: "checkbox", id: prefix + "-multi-country", checked: org?.allow_multi_country });
+  const regionField = fieldWrap(subdivision.id, "onboarding.property_subdivision_label", subdivision);
+  const preview = createEl("p", { role: "status" });
+  const names = new Intl.DisplayNames([getLanguage()], { type: "region", fallback: "none" });
+  const countryOptions = countries.map(({ country_code: code, country_name: name }) => [
+    code, (code.length === 2 ? names.of(code) : null) ?? name,
+  ]);
+  const savedCountry = org?.property_country_code;
+  const savedRegion = org?.property_subdivision ?? "";
+  const savedZone = org?.property_time_zone;
+  if (savedCountry && !countryOptions.some(([code]) => code === savedCountry)) {
+    countryOptions.push([savedCountry, savedCountry]);
+  }
+  setJurisdictionChoices(country, countryOptions, savedCountry);
+
+  const activeRegions = () => countries.find(({ country_code }) => country_code === country.value)?.subdivisions ?? [];
+  const activeZones = () => activeRegions().find(({ subdivision: code }) => (code ?? "") === subdivision.value)?.time_zones ?? [];
+  function renderZones() {
+    const zones = [...activeZones()];
+    const savedScope = country.value === savedCountry && subdivision.value === savedRegion;
+    if (savedScope && !zones.includes(savedZone)) zones.push(savedZone);
+    setJurisdictionChoices(timeZone, zones.map((zone) => [zone, zone]), savedScope ? savedZone : undefined);
+  }
+  function renderRegions() {
+    const regions = activeRegions().map(({ subdivision: code }) => [code ?? "", code ?? t("settings.platform_country_default")]);
+    if (country.value === savedCountry && !regions.some(([code]) => code === savedRegion)) {
+      regions.push([savedRegion, savedRegion || t("settings.platform_country_default")]);
+    }
+    regionField.hidden = !regions.some(([code]) => code);
+    setJurisdictionChoices(subdivision, regions, country.value === savedCountry ? savedRegion : undefined);
+    renderZones();
+  }
+  function renderPreview() {
+    preview.textContent = t(multiCountry.checked ? "settings.platform_multi_country_enabled" : "settings.platform_multi_country_disabled");
+  }
+  country.addEventListener("change", renderRegions);
+  subdivision.addEventListener("change", renderZones);
+  multiCountry.addEventListener("change", renderPreview);
+  renderRegions();
+  renderPreview();
+
+  return {
+    fields: createEl("div", { className: "stack" }, [
+      createEl("div", { className: "modal-form-grid" }, [
+        fieldWrap(country.id, "onboarding.property_country_label", country),
+        regionField,
+        fieldWrap(timeZone.id, "onboarding.property_time_zone_label", timeZone),
+      ]),
+      createEl("label", { className: "row" }, [multiCountry, createEl("span", { text: t("settings.platform_multi_country_label") })]),
+      createEl("div", { className: "alert" }, [
+        createEl("strong", { text: t("settings.platform_jurisdiction_impact_title") }),
+        createEl("p", { text: t("settings.platform_jurisdiction_impact") }),
+        preview,
       ]),
     ]),
+    payload() {
+      const payload = {};
+      if (!org || multiCountry.checked !== org.allow_multi_country) payload.allow_multi_country = multiCountry.checked;
+      if (country.value === savedCountry && subdivision.value === savedRegion && timeZone.value === savedZone) return payload;
+      if (!country.value || !timeZone.value || !activeZones().includes(timeZone.value)) {
+        throw new Error(t("onboarding.jurisdiction_error_invalid"));
+      }
+      return {
+        ...payload,
+        property_country_code: country.value,
+        property_subdivision: subdivision.value || null,
+        property_time_zone: timeZone.value,
+      };
+    },
+  };
+}
+
+function buildOrganizationDialog({ dialogHost, org, countries, registerDialog, onDone, triggerBtn }) {
+  const prefix = org ? "platform-org-edit" : "platform-org-create";
+  const input = (suffix, attrs = {}) => createEl("input", { type: "text", id: `${prefix}-${suffix}`, ...attrs });
+  const field = (el, key) => fieldWrap(el.id, "settings.platform_" + key, el);
+  const nameIn = input("name", { required: true, maxlength: "200", value: org?.name });
+  const emailIn = input("email", { type: "email", required: true, maxlength: "320" });
+  const grantIn = input("grant", { type: "checkbox", checked: true });
+  const statusSel = makeSelect(`${prefix}-status`,
+    ["active", "trialing", "grace", "expired", "suspended"].map((status) => [status, t("settings.platform_status_" + status)]),
+    org?.subscription_status ?? "active",
+  );
+  const buildingsIn = input("buildings", { inputmode: "numeric", value: org?.max_buildings });
+  const unitsIn = input("units", { inputmode: "numeric", value: org?.max_units });
+  const trialIn = input("trial", { type: "date", value: toDateInputValue(org?.trial_ends_at) });
+  const graceIn = input("grace", { type: "date", value: toDateInputValue(org?.grace_ends_at) });
+  const periodEndIn = input("period", { type: "date", value: toDateInputValue(org?.current_period_ends_at) });
+  const billingIdIn = input("billing-id", { maxlength: "255", value: org?.billing_customer_id });
+  const jurisdiction = buildJurisdictionFields(prefix, countries, org);
+
+  const body = [
+    field(nameIn, "name_label"),
+    org
+      ? field(input("active", { readonly: true, value: t(org.is_active ? "settings.platform_active" : "settings.platform_inactive") }), "col_status")
+      : createEl("div", { className: "stack" }, [
+        field(emailIn, "email_label"),
+        createEl("label", { className: "row" }, [grantIn, createEl("span", { text: t("settings.platform_grant_self_label") })]),
+      ]),
+    jurisdiction.fields,
     createEl("div", { className: "modal-form-grid" }, [
-      fieldWrap("platform-org-create-status", "settings.platform_subscription_status_label", statusSel),
-      fieldWrap("platform-org-create-buildings", "settings.platform_max_buildings_label", buildingsIn),
-      fieldWrap("platform-org-create-units", "settings.platform_max_units_label", unitsIn),
-      fieldWrap("platform-org-create-trial", "settings.platform_trial_ends_label", trialIn),
-      fieldWrap("platform-org-create-grace", "settings.platform_grace_ends_label", graceIn),
-      fieldWrap("platform-org-create-period", "settings.platform_period_ends_label", periodEndIn),
+      field(statusSel, "subscription_status_label"),
+      field(buildingsIn, "max_buildings_label"),
+      field(unitsIn, "max_units_label"),
+      field(trialIn, "trial_ends_label"),
+      field(graceIn, "grace_ends_label"),
+      field(periodEndIn, "period_ends_label"),
     ]),
-    fieldWrap("platform-org-create-billing-id", "settings.platform_billing_customer_label", billingIdIn),
+    field(billingIdIn, "billing_customer_label"),
   ];
 
   const dialog = createFormDialog(dialogHost, {
-    id: "platform-org-create-dialog",
-    titleKey: "settings.platform_create_title",
-    submitKey: "settings.platform_create",
+    id: prefix + "-dialog",
+    titleKey: org ? "settings.platform_edit_title" : "settings.platform_create_title",
+    submitKey: org ? "actions.save" : "settings.platform_create",
     bodyChildren: body,
     onSubmit: async () => {
       const name = nameIn.value.trim();
-      const initial_admin_email = emailIn.value.trim();
-      if (!name || !initial_admin_email) throw new Error(t("settings.platform_invalid_form"));
+      const email = emailIn.value.trim();
+      if (!name || (!org && !email)) throw new Error(t("settings.platform_invalid_form"));
       const payload = {
         name,
-        initial_admin_email,
-        grant_self_org_admin: grantIn.checked,
+        ...jurisdiction.payload(),
         subscription_status: statusSel.value,
         max_buildings: parseOptionalNonNegativeInt(buildingsIn.value),
         max_units: parseOptionalNonNegativeInt(unitsIn.value),
@@ -161,71 +248,16 @@ function buildCreateDialog({ dialogHost, registerDialog, onDone, triggerBtn }) {
         current_period_ends_at: toIsoDateOrNull(periodEndIn.value),
         billing_customer_id: billingIdIn.value.trim() || null,
       };
-      const res = await createPlatformOrganization(payload);
+      if (org) {
+        await updatePlatformOrganization(org.organization_uuid, payload);
+        showToast(t("settings.platform_updated"), { variant: "success" });
+        await onDone();
+        return;
+      }
+      const res = await createPlatformOrganization({ ...payload, initial_admin_email: email, grant_self_org_admin: grantIn.checked });
       showToast(t("settings.platform_created"), { variant: "success" });
       const inviteUrl = res?.invite?.raw_token ? "/claim?token=" + encodeURIComponent(res.invite.raw_token) : null;
       await onDone(inviteUrl);
-    },
-  });
-  registerDialog(dialog);
-  dialog.open(triggerBtn);
-}
-
-function buildEditDialog({ dialogHost, org, registerDialog, onDone, triggerBtn }) {
-  const nameIn = createEl("input", { type: "text", id: "platform-org-edit-name", required: true, maxlength: "200", value: org.name });
-  const activeReadonly = createEl("input", {
-    type: "text",
-    id: "platform-org-edit-active",
-    readonly: true,
-    value: org.is_active ? t("settings.platform_active") : t("settings.platform_inactive"),
-  });
-  const statusSel = makeSelect(
-    "platform-org-edit-status",
-    ["active", "trialing", "grace", "expired", "suspended"].map((status) => [status, t("settings.platform_status_" + status)]),
-    org.subscription_status,
-  );
-  const buildingsIn = createEl("input", { type: "text", id: "platform-org-edit-buildings", inputmode: "numeric", value: org.max_buildings ?? "" });
-  const unitsIn = createEl("input", { type: "text", id: "platform-org-edit-units", inputmode: "numeric", value: org.max_units ?? "" });
-  const trialIn = createEl("input", { type: "date", id: "platform-org-edit-trial", value: toDateInputValue(org.trial_ends_at) });
-  const graceIn = createEl("input", { type: "date", id: "platform-org-edit-grace", value: toDateInputValue(org.grace_ends_at) });
-  const periodEndIn = createEl("input", { type: "date", id: "platform-org-edit-period", value: toDateInputValue(org.current_period_ends_at) });
-  const billingIdIn = createEl("input", { type: "text", id: "platform-org-edit-billing-id", maxlength: "255", value: org.billing_customer_id ?? "" });
-
-  const body = [
-    createEl("div", { className: "modal-form-grid" }, [
-      fieldWrap("platform-org-edit-name", "settings.platform_name_label", nameIn),
-      fieldWrap("platform-org-edit-active", "settings.platform_col_status", activeReadonly),
-      fieldWrap("platform-org-edit-status", "settings.platform_subscription_status_label", statusSel),
-      fieldWrap("platform-org-edit-buildings", "settings.platform_max_buildings_label", buildingsIn),
-      fieldWrap("platform-org-edit-units", "settings.platform_max_units_label", unitsIn),
-      fieldWrap("platform-org-edit-trial", "settings.platform_trial_ends_label", trialIn),
-      fieldWrap("platform-org-edit-grace", "settings.platform_grace_ends_label", graceIn),
-      fieldWrap("platform-org-edit-period", "settings.platform_period_ends_label", periodEndIn),
-    ]),
-    fieldWrap("platform-org-edit-billing-id", "settings.platform_billing_customer_label", billingIdIn),
-  ];
-
-  const dialog = createFormDialog(dialogHost, {
-    id: "platform-org-edit-dialog",
-    titleKey: "settings.platform_edit_title",
-    submitKey: "actions.save",
-    bodyChildren: body,
-    onSubmit: async () => {
-      const name = nameIn.value.trim();
-      if (!name) throw new Error(t("settings.platform_invalid_form"));
-      const payload = {
-        name,
-        subscription_status: statusSel.value,
-        max_buildings: parseOptionalNonNegativeInt(buildingsIn.value),
-        max_units: parseOptionalNonNegativeInt(unitsIn.value),
-        trial_ends_at: toIsoDateOrNull(trialIn.value),
-        grace_ends_at: toIsoDateOrNull(graceIn.value),
-        current_period_ends_at: toIsoDateOrNull(periodEndIn.value),
-        billing_customer_id: billingIdIn.value.trim() || null,
-      };
-      await updatePlatformOrganization(org.organization_uuid, payload);
-      showToast(t("settings.platform_updated"), { variant: "success" });
-      await onDone();
     },
   });
   registerDialog(dialog);
@@ -290,7 +322,7 @@ function buildReactivateDialog({ dialogHost, org, registerDialog, onDone, trigge
   registerDialog(dialog);
   dialog.open(triggerBtn);
 }
-function renderTable(orgs, { ctx, dialogHost, registerDialog, onDone }) {
+function renderTable(orgs, { ctx, countries, dialogHost, registerDialog, onDone }) {
   const rows = orgs.map((org) => {
     const isCurrent = org.organization_uuid === ctx.organization_uuid;
     const accessBtn = createEl("button", {
@@ -314,7 +346,7 @@ function renderTable(orgs, { ctx, dialogHost, registerDialog, onDone }) {
       type: "button",
       className: "btn btn-secondary",
       text: t("settings.platform_action_edit"),
-      onClick: () => buildEditDialog({ dialogHost, org, registerDialog, onDone, triggerBtn: editBtn }),
+      onClick: () => buildOrganizationDialog({ dialogHost, org, countries, registerDialog, onDone, triggerBtn: editBtn }),
     });
     const deleteBtn = createEl("button", {
       type: "button",
@@ -376,14 +408,15 @@ export function renderSettingsPlatformTab({ host, ctx, dialogHost, onRefresh }) 
       const res = await fetchPlatformOrganizations({ signal: controller.signal });
       if (controller.signal.aborted) return;
       const orgs = Array.isArray(res?.organizations) ? res.organizations : [];
+      const countries = res.property_jurisdiction_options;
       const createBtn = createEl("button", {
         type: "button",
         className: "btn btn-primary",
         text: t("settings.platform_create"),
-        onClick: () => buildCreateDialog({ dialogHost, registerDialog, onDone: reload, triggerBtn: createBtn }),
+        onClick: () => buildOrganizationDialog({ dialogHost, countries, registerDialog, onDone: reload, triggerBtn: createBtn }),
       });
       const body = orgs.length
-        ? renderTable(orgs, { ctx, dialogHost, registerDialog, onDone: reload })
+        ? renderTable(orgs, { ctx, countries, dialogHost, registerDialog, onDone: reload })
         : createEl("p", { className: "text-secondary", text: t("settings.platform_empty") });
       const nodes = [];
       if (inviteUrl) nodes.push(buildCopyLinkBanner(inviteUrl, () => load(null)));

@@ -89,10 +89,11 @@ class ConfirmBillLineIn(BaseModel):
     amount_base: Decimal | int | str | float
     billing_year: int = Field(..., ge=1900, le=2200)
     billing_month: int = Field(..., ge=1, le=12)
-    category: str = Field(default="general", min_length=1, max_length=40)
     payer_responsibility: Literal["tenant", "owner", "shared"] = "tenant"
-    include_in_monthly_sheet: bool = True
-    track_settlement: bool | None = None
+    collection_mode: Literal["common_charges", "standalone"] | None = None
+    silo: Literal["building", "ownership"] | None = None
+    beneficiary_type: Literal["building", "unit_owner"] = "building"
+    beneficiary_unit_owner_uuid: str | None = Field(default=None, max_length=64)
     apartment_uuid: str | None = Field(default=None, max_length=64)
     allocation_profile_uuid: str | None = Field(default=None, max_length=64)
     bill_date: date | None = None
@@ -133,7 +134,7 @@ class ConfirmIngestionRequest(BaseModel):
 
 
 class ConfirmedExpenseBillOut(BaseModel):
-    """Public UUID-only summary of an ``ExpenseBill`` created by confirming an ingestion job."""
+    """Public UUID-only summary of a draft ``ExpenseBill`` created by confirming an ingestion job."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -142,10 +143,12 @@ class ConfirmedExpenseBillOut(BaseModel):
     apartment_uuid: str | None = None
     allocation_profile_uuid: str | None = None
     title: str
-    category: str
     payer_responsibility: str
-    include_in_monthly_sheet: bool
-    track_settlement: bool
+    collection_mode: str
+    status: str
+    silo: str
+    beneficiary_type: str
+    beneficiary_unit_owner_uuid: str | None = None
     billing_year: int
     billing_month: int
     amount_base: Decimal
@@ -685,6 +688,7 @@ def resolve_confirm_lines(
     """Translate API UUID-based ``ConfirmBillLineIn`` entries into ``ConfirmBillLine`` DTOs."""
     apt_cache: dict[str, int] = {}
     prof_cache: dict[str, int] = {}
+    owner_cache: dict[str, int] = {}
     resolved: list[ConfirmBillLine] = []
 
     for line in lines_in:
@@ -708,16 +712,27 @@ def resolve_confirm_lines(
                 prof_cache[norm_prof] = prof.id
             prof_id = prof_cache[norm_prof]
 
+        beneficiary_owner_id: int | None = None
+        if line.beneficiary_unit_owner_uuid is not None and line.beneficiary_unit_owner_uuid.strip():
+            norm_owner = normalize_uuid_or_404(line.beneficiary_unit_owner_uuid)
+            if norm_owner not in owner_cache:
+                owner = building_repo.get_unit_owner_by_uuid(norm_owner, organization_id=org_id)
+                if owner is None or owner.id is None:
+                    raise SiloAccessDeniedError("Target not found.")
+                owner_cache[norm_owner] = owner.id
+            beneficiary_owner_id = owner_cache[norm_owner]
+
         resolved.append(
             ConfirmBillLine(
                 title=line.title,
                 amount_base=line.amount_base,
                 billing_year=line.billing_year,
                 billing_month=line.billing_month,
-                category=line.category,
                 payer_responsibility=line.payer_responsibility,
-                include_in_monthly_sheet=line.include_in_monthly_sheet,
-                track_settlement=line.track_settlement,
+                collection_mode=line.collection_mode,
+                silo=line.silo,
+                beneficiary_type=line.beneficiary_type,
+                beneficiary_unit_owner_id=beneficiary_owner_id,
                 apartment_id=apt_id,
                 allocation_profile_id=prof_id,
                 bill_date=line.bill_date,
@@ -823,6 +838,7 @@ def confirm_result_to_response(
     bld_cache: dict[int, BuildingRecord | None] = {}
     apt_cache: dict[int, ApartmentRecord | None] = {}
     prof_uuid_by_id: dict[int, str] = {}
+    owner_uuid_by_id: dict[int, str] = {}
 
     bills_out: list[ConfirmedExpenseBillOut] = []
     for bill in result.created_bills:
@@ -835,6 +851,16 @@ def confirm_result_to_response(
             ):
                 if prof.id is not None:
                     prof_uuid_by_id[prof.id] = prof.public_uuid
+            for apt_row in building_repo.list_apartments_for_building(
+                bill.building_id, organization_id=org_id, active_only=False
+            ):
+                if apt_row.id is None:
+                    continue
+                for owner in building_repo.list_unit_owners_for_apartment(
+                    apt_row.id, organization_id=org_id, active_only=False
+                ):
+                    if owner.id is not None:
+                        owner_uuid_by_id[owner.id] = owner.public_uuid
         bld = bld_cache[bill.building_id]
         building_uuid = bld.public_uuid if bld is not None else ""
 
@@ -852,6 +878,11 @@ def confirm_result_to_response(
             if bill.allocation_profile_id is not None
             else None
         )
+        beneficiary_owner_uuid = (
+            owner_uuid_by_id.get(bill.beneficiary_unit_owner_id)
+            if bill.beneficiary_unit_owner_id is not None
+            else None
+        )
         bills_out.append(
             ConfirmedExpenseBillOut(
                 expense_bill_uuid=bill.public_uuid,
@@ -859,10 +890,12 @@ def confirm_result_to_response(
                 apartment_uuid=apt_uuid,
                 allocation_profile_uuid=prof_uuid,
                 title=bill.title,
-                category=bill.category,
                 payer_responsibility=bill.payer_responsibility,
-                include_in_monthly_sheet=bill.include_in_monthly_sheet,
-                track_settlement=bill.track_settlement,
+                collection_mode=bill.collection_mode,
+                status=bill.status,
+                silo=bill.silo,
+                beneficiary_type=bill.beneficiary_type,
+                beneficiary_unit_owner_uuid=beneficiary_owner_uuid,
                 billing_year=bill.billing_year,
                 billing_month=bill.billing_month,
                 amount_base=bill.amount_base,

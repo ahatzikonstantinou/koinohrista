@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-import asyncio
-from collections.abc import Callable
 from contextlib import asynccontextmanager
+import math
 import os
 from pathlib import Path
 import time
@@ -12,6 +11,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from app.countries.registry import CountryRegistry
 from app.database import SessionLocal, init_database
 from app.iam.interfaces import SiloAccessDeniedError
 from app.iam.subscription_guard import SubscriptionRequiredError
@@ -29,71 +29,89 @@ from app.routers import (
     pages_router,
     payments_router,
     reports_router,
+    rent_router,
     settings_router,
     ui_router,
 )
-from app.services.supply_account_service import DuePollingRunReport, run_due_connector_polls
+from app.scheduler import (
+    DEFAULT_RENT_BILLING_BATCH_SIZE,
+    PeriodicJob,
+    build_indicator_jobs,
+    run_periodic_jobs,
+    run_scheduled_rent_billing,
+    run_scheduled_rent_reminders,
+)
+from app.services.supply_account_service import run_due_connector_polls
 
 logger = setup_logging()
 FRONTEND_DIR = Path(__file__).resolve().parent / "frontend"
-DEFAULT_SCHEDULER_INTERVAL_SECONDS: float = 900.0
+DEFAULT_BILL_CONNECTOR_INTERVAL_SECONDS = 900.0
+DEFAULT_RENT_BILLING_INTERVAL_SECONDS = 3600.0
+DEFAULT_RENT_REMINDER_INTERVAL_SECONDS = 3600.0
 
 
-def _is_bill_connector_scheduler_enabled() -> bool:
-    raw = (os.getenv("ENABLE_BILL_CONNECTOR_SCHEDULER") or "").strip().lower()
+def _scheduler_enabled(setting: str) -> bool:
+    raw = (os.getenv(setting) or "").strip().lower()
     return raw in {"1", "true", "yes", "on"}
 
 
-def _scheduler_interval_seconds() -> float:
-    raw = (os.getenv("BILL_CONNECTOR_SCHEDULER_INTERVAL_SECONDS") or "").strip()
-    if not raw:
-        return DEFAULT_SCHEDULER_INTERVAL_SECONDS
+def _scheduler_interval_seconds(setting: str, default: float) -> float:
+    raw = (os.getenv(setting) or "").strip()
     try:
         parsed = float(raw)
     except ValueError:
-        return DEFAULT_SCHEDULER_INTERVAL_SECONDS
-    return parsed if parsed > 0 else DEFAULT_SCHEDULER_INTERVAL_SECONDS
+        return default
+    return parsed if math.isfinite(parsed) and parsed > 0 else default
 
 
-def _run_scheduled_connector_polls() -> DuePollingRunReport:
-    return run_due_connector_polls(
+def _rent_billing_batch_size() -> int:
+    try:
+        size = int(os.getenv("RENT_BILLING_SCHEDULER_BATCH_SIZE", ""))
+    except ValueError:
+        return DEFAULT_RENT_BILLING_BATCH_SIZE
+    return size if size > 0 else DEFAULT_RENT_BILLING_BATCH_SIZE
+
+
+def _run_scheduled_connector_polls() -> None:
+    report = run_due_connector_polls(
         SessionLocal,
         ocr_provider=create_ocr_provider(),
     )
+    logger.info(
+        "Bill connector polling cycle finished",
+        extra={
+            "organizations_scanned": report.organizations_scanned,
+            "due_accounts_polled": report.due_accounts_polled,
+            "ingested_jobs_count": report.ingested_jobs_count,
+            "auto_paused_count": report.auto_paused_count,
+            "error_count": report.error_count,
+        },
+    )
 
 
-async def _bill_connector_scheduler_loop(
-    *,
-    stop_event: asyncio.Event,
-    semaphore: asyncio.Semaphore,
-    interval_seconds: float,
-    poll_fn: Callable[[], DuePollingRunReport],
-) -> None:
-    """Periodically poll mature supply accounts serially via ``asyncio.to_thread``."""
-    while not stop_event.is_set():
-        async with semaphore:
-            if stop_event.is_set():
-                break
-            try:
-                report = await asyncio.to_thread(poll_fn)
-                logger.info(
-                    "Bill connector polling cycle finished",
-                    extra={
-                        "organizations_scanned": report.organizations_scanned,
-                        "due_accounts_polled": report.due_accounts_polled,
-                        "ingested_jobs_count": report.ingested_jobs_count,
-                        "auto_paused_count": report.auto_paused_count,
-                        "error_count": report.error_count,
-                    },
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.exception("Bill connector scheduler poll cycle failed")
-        try:
-            await asyncio.wait_for(stop_event.wait(), timeout=interval_seconds)
-        except asyncio.TimeoutError:
-            continue
+def _run_scheduled_rent_billing() -> None:
+    for report in run_scheduled_rent_billing(SessionLocal, batch_size=_rent_billing_batch_size()):
+        logger.info(
+            "Rent billing cycle for organization %s: leases=%d created=%d skipped=%d failed_leases=%d scan_failed=%s",
+            report.organization_uuid,
+            len(report.leases),
+            sum(len(lease.created_periods) for lease in report.leases),
+            sum(len(lease.skipped) for lease in report.leases),
+            sum(lease.error is not None for lease in report.leases),
+            report.scan_failed,
+        )
+
+
+def _configured_indicator_jobs() -> tuple[PeriodicJob, ...]:
+    series = {code.strip() for code in os.getenv("RENT_INDICATOR_SERIES", "").split(",") if code.strip()}
+    if not series or _scheduler_enabled("RENT_INDICATORS_OFFLINE"):
+        return ()
+    profiles = (
+        profile
+        for country in CountryRegistry.list_available()
+        for profile in CountryRegistry.load(country).indicator_source_profiles
+    )
+    return build_indicator_jobs(SessionLocal, profiles, active_series=series)
 
 
 class _HardenedStaticFiles(StaticFiles):
@@ -109,39 +127,49 @@ class _HardenedStaticFiles(StaticFiles):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_database()
-    scheduler_stop_event: asyncio.Event | None = None
-    scheduler_task: asyncio.Task[None] | None = None
-    if _is_bill_connector_scheduler_enabled():
-        scheduler_stop_event = asyncio.Event()
-        scheduler_semaphore = asyncio.Semaphore(1)
-        interval_seconds = _scheduler_interval_seconds()
-        scheduler_task = asyncio.create_task(
-            _bill_connector_scheduler_loop(
-                stop_event=scheduler_stop_event,
-                semaphore=scheduler_semaphore,
-                interval_seconds=interval_seconds,
-                poll_fn=_run_scheduled_connector_polls,
-            ),
-            name="bill-connector-scheduler",
-        )
-        logger.info(
-            "Bill connector scheduler started",
-            extra={"interval_seconds": interval_seconds},
-        )
-    app.state.bill_connector_scheduler_task = scheduler_task
-    logger.info("Koinohrista v2 application started")
+    connector = PeriodicJob(
+        name="bill-connector-scheduler",
+        interval_seconds=_scheduler_interval_seconds(
+            "BILL_CONNECTOR_SCHEDULER_INTERVAL_SECONDS", DEFAULT_BILL_CONNECTOR_INTERVAL_SECONDS,
+        ),
+        run=_run_scheduled_connector_polls,
+        enabled=_scheduler_enabled("ENABLE_BILL_CONNECTOR_SCHEDULER"),
+    )
+    rent_billing = PeriodicJob(
+        name="rent-billing-scheduler",
+        interval_seconds=_scheduler_interval_seconds(
+            "RENT_BILLING_SCHEDULER_INTERVAL_SECONDS", DEFAULT_RENT_BILLING_INTERVAL_SECONDS,
+        ),
+        run=_run_scheduled_rent_billing,
+        enabled=_scheduler_enabled("ENABLE_RENT_BILLING_SCHEDULER"),
+    )
+    rent_reminders = PeriodicJob(
+        name="rent-reminder-scheduler",
+        interval_seconds=_scheduler_interval_seconds(
+            "RENT_REMINDER_SCHEDULER_INTERVAL_SECONDS", DEFAULT_RENT_REMINDER_INTERVAL_SECONDS,
+        ),
+        run=lambda: run_scheduled_rent_reminders(SessionLocal, batch_size=_rent_billing_batch_size()),
+        enabled=_scheduler_enabled("ENABLE_RENT_REVIEW_SCHEDULER"),
+    )
+    indicators = _configured_indicator_jobs()
     try:
-        yield
+        async with run_periodic_jobs(connector, rent_billing, rent_reminders, *indicators) as tasks:
+            app.state.bill_connector_scheduler_task = tasks.get(connector.name)
+            app.state.rent_billing_scheduler_task = tasks.get(rent_billing.name)
+            app.state.rent_reminder_scheduler_task = tasks.get(rent_reminders.name)
+            if connector.enabled:
+                logger.info(
+                    "Bill connector scheduler started",
+                    extra={"interval_seconds": connector.interval_seconds},
+                )
+            if rent_billing.enabled:
+                logger.info("Rent billing scheduler started (interval %s seconds)", rent_billing.interval_seconds)
+            logger.info("Koinohrista v2 application started")
+            yield
     finally:
-        if scheduler_stop_event is not None:
-            scheduler_stop_event.set()
-        if scheduler_task is not None:
-            scheduler_task.cancel()
-            try:
-                await scheduler_task
-            except asyncio.CancelledError:
-                pass
         app.state.bill_connector_scheduler_task = None
+        app.state.rent_billing_scheduler_task = None
+        app.state.rent_reminder_scheduler_task = None
         logger.info("Koinohrista v2 application shutting down")
 
 
@@ -161,6 +189,7 @@ app.include_router(ingestion_router)
 app.include_router(leases_router)
 app.include_router(payments_router)
 app.include_router(reports_router)
+app.include_router(rent_router)
 app.include_router(settings_router)
 app.include_router(ui_router)
 app.include_router(pages_router)

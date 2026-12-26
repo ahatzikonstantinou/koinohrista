@@ -5,10 +5,13 @@ Zero framework or database dependencies (no SQLAlchemy, no FastAPI).
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Context, Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
 from fractions import Fraction
-from typing import TypeVar, overload
+from functools import lru_cache
+from pathlib import Path
+from typing import ContextManager, TypeVar, overload
 
 from app.countries.registry import ModuleDisabledError as CountryModuleDisabledError
 
@@ -16,6 +19,7 @@ K = TypeVar("K")
 
 MONEY_QUANT = Decimal("0.01")
 DUST_THRESHOLD = Decimal("0.01")
+MONEY_CALCULATION_PRECISION = 34
 
 
 class EngineError(Exception):
@@ -34,6 +38,36 @@ class EngineValidationError(EngineError, ValueError):
     """Raised when engine inputs violate business or financial invariants (HTTP 422)."""
 
     http_status: int = 422
+
+
+@lru_cache(maxsize=1)
+def _currency_catalog() -> dict[str, int | None]:
+    path = Path(__file__).resolve().parents[1] / "currencies.json"
+    return json.loads(path.read_text(encoding="utf-8"))["minor_units"]
+
+
+def currency_minor_units(currency: str) -> int:
+    """Return the number of accounting decimal places defined by ISO 4217."""
+    if not isinstance(currency, str):
+        raise EngineValidationError(f"Unknown ISO 4217 currency: {currency!r}")
+    code = currency.strip()
+    normalized = code.upper()
+    catalog = _currency_catalog()
+    if not code.isascii() or normalized not in catalog:
+        raise EngineValidationError(f"Unknown ISO 4217 currency: {currency!r}")
+    places = catalog[normalized]
+    if places is None:
+        raise EngineValidationError(f"ISO 4217 currency {normalized} has no defined minor units")
+    return places
+
+
+def money_calculation_context(
+    *, precision: int = MONEY_CALCULATION_PRECISION
+) -> ContextManager[Context]:
+    """Provide significant-digit precision for intermediate Decimal arithmetic."""
+    if type(precision) is not int or precision < 1:
+        raise EngineValidationError(f"precision must be a positive integer, got {precision!r}")
+    return localcontext(Context(prec=precision, rounding=ROUND_HALF_UP))
 
 
 def to_decimal(value: Decimal | int | str | float, *, field_name: str = "value") -> Decimal:
@@ -57,16 +91,52 @@ def to_decimal(value: Decimal | int | str | float, *, field_name: str = "value")
     return result
 
 
-def quantize_money(amount: Decimal | int | str | float, *, decimals: int = 2) -> Decimal:
-    """Round a monetary amount using ROUND_HALF_UP and normalize -0.00 to 0.00."""
+def quantize_money(
+    amount: Decimal | int | str | float,
+    *,
+    decimals: int | None = None,
+    currency: str | None = None,
+) -> Decimal:
+    """Round to an accounting scale using ROUND_HALF_UP and normalize signed zero."""
+    if decimals is not None and currency is not None:
+        raise EngineValidationError("Specify either currency or decimals")
+    if decimals is None:
+        decimals = currency_minor_units(currency) if currency is not None else 2
     if isinstance(decimals, bool) or not isinstance(decimals, int) or decimals < 0:
         raise EngineValidationError(f"decimals must be a non-negative integer, got {decimals!r}")
     value = to_decimal(amount, field_name="amount")
-    quantum = Decimal("1").scaleb(-decimals)
-    quantized = value.quantize(quantum, rounding=ROUND_HALF_UP)
-    if quantized == 0:
-        return Decimal("0").quantize(quantum)
-    return quantized
+    quantum = Decimal((0, (1,), -decimals))
+    # Reserve one extra digit for a carry across the whole-number boundary.
+    whole_digits = 0 if value.is_zero() else value.adjusted() + 1
+    precision = max(MONEY_CALCULATION_PRECISION, whole_digits + decimals + 1)
+    with money_calculation_context(precision=precision):
+        quantized = value.quantize(quantum)
+    return quantized.copy_abs() if quantized.is_zero() else quantized
+
+
+def quantize_cash(
+    amount: Decimal | int | str | float,
+    *,
+    currency: str,
+    cash_step: Decimal | int | str,
+) -> Decimal:
+    """Round once to a cash increment expressed in whole minor units."""
+    decimals = currency_minor_units(currency)
+    value = to_decimal(amount, field_name="amount")
+    step = to_decimal(cash_step, field_name="cash_step")
+    step_in_minor_units = Fraction(step) * 10**decimals
+    if step_in_minor_units <= 0 or step_in_minor_units.denominator != 1:
+        raise EngineValidationError("cash_step must be a positive multiple of the minor unit")
+
+    # Use the exact ratio so precision limits cannot turn a near tie into a tie.
+    steps = Fraction(value) / Fraction(step)
+    nearest, remainder = divmod(abs(steps.numerator), steps.denominator)
+    if remainder * 2 >= steps.denominator:
+        nearest += 1
+    minor_units = nearest * step_in_minor_units.numerator
+    digits = Decimal(minor_units).as_tuple().digits
+    sign = int(steps < 0 and minor_units != 0)
+    return Decimal((sign, digits, -decimals))
 
 
 def zero_if_dust(

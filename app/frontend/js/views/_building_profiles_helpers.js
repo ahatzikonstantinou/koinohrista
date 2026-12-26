@@ -8,21 +8,42 @@ import { getLanguage, t } from "../core/i18n.js";
 import { createEl, setChildren, showToast } from "../core/ui_primitives.js";
 import { formatDecimalDisplay } from "../utils.js";
 
-export const DEFAULT_METHODS = ["per_mill", "per_occupant", "per_sqm", "equal", "metered"];
+export const DEFAULT_METHODS = ["per_mill", "per_occupant", "per_sqm", "equal", "submeter"];
+export const DEFAULT_COLLECTION_MODES = ["common_charges", "standalone"];
 export const TARGET_MILLS = 1000;
 export const MILLS_TOLERANCE = 0.0005;
+
+export function normalizeAllocationMethod(method) {
+  if (method === "metered" || method === "submeter") {
+    return "submeter";
+  }
+  return method || "per_mill";
+}
+
+export function isSubmeterMethod(method) {
+  return normalizeAllocationMethod(method) === "submeter";
+}
 
 export function getAllowedMethods(detail) {
   const raw = Array.isArray(detail?.supported_allocation_methods)
     ? detail.supported_allocation_methods
     : DEFAULT_METHODS;
-  const normalized = raw.map((m) => (m === "submeter" ? "metered" : m));
+  const normalized = raw.map((m) => normalizeAllocationMethod(m));
   return Array.from(new Set(normalized.length > 0 ? normalized : DEFAULT_METHODS));
 }
 
 export function methodLabel(method) {
-  const key = method === "submeter" ? "metered" : method || "per_mill";
-  return t(`profiles.method_${key}`);
+  const normalized = normalizeAllocationMethod(method);
+  if (normalized === "submeter") {
+    return t("finance_v2.submeter_label");
+  }
+  return t(`profiles.method_${normalized}`);
+}
+
+export function collectionModeLabel(mode) {
+  return mode === "standalone"
+    ? t("finance_v2.collection_mode_standalone")
+    : t("finance_v2.collection_mode_monthly");
 }
 
 export function computeMeterDelta(prevVal, currVal, rollVal) {
@@ -73,15 +94,43 @@ export function computeAutoFillValues(apartments, source, normalizeTo1000) {
 }
 
 export function buildProfileCard({ prof, buildingUuid, lang, canEdit, onEdit, onRefresh }) {
-  const totalNum = Number(prof.total_shares || 0);
-  const isPerMill = prof.allocation_method === "per_mill";
-  const isValidSum = !isPerMill || Math.abs(totalNum - TARGET_MILLS) <= MILLS_TOLERANCE;
-  const totalBadge = createEl("span", {
-    className: isValidSum ? "badge badge-success num" : "badge badge-warning num",
-    text: isPerMill
-      ? `${formatDecimalDisplay(prof.total_shares, lang, { decimals: 2 })}‰`
-      : formatDecimalDisplay(prof.total_shares, lang, { decimals: 2 }),
-  });
+  const normalizedMethod = normalizeAllocationMethod(prof.allocation_method);
+  const isSubmeter = normalizedMethod === "submeter";
+  const isPerMill = normalizedMethod === "per_mill";
+  const collectionMode = prof.default_collection_mode === "standalone" ? "standalone" : "common_charges";
+
+  let summaryBadge;
+  let subtitleText;
+
+  if (isSubmeter) {
+    const activeParticipants = (Array.isArray(prof.participants) ? prof.participants : []).filter(
+      (p) => p.is_active !== false,
+    );
+    summaryBadge = createEl("span", {
+      className: "badge badge-info num",
+      text: String(activeParticipants.length),
+      "aria-label": `${t("finance_v2.submeter_members_label")}: ${activeParticipants.length}`,
+    });
+    const memberNames = activeParticipants
+      .map((p) => p.apartment_name || p.apartment_uuid)
+      .filter(Boolean)
+      .join(", ");
+    subtitleText = memberNames
+      ? `${t("finance_v2.submeter_members_label")}: ${memberNames}`
+      : t("finance_v2.submeter_members_label");
+  } else {
+    const totalNum = Number(prof.total_shares || 0);
+    const isValidSum = !isPerMill || Math.abs(totalNum - TARGET_MILLS) <= MILLS_TOLERANCE;
+    summaryBadge = createEl("span", {
+      className: isValidSum ? "badge badge-success num" : "badge badge-warning num",
+      text: isPerMill
+        ? `${formatDecimalDisplay(prof.total_shares, lang, { decimals: 2 })}‰`
+        : formatDecimalDisplay(prof.total_shares, lang, { decimals: 2 }),
+    });
+    subtitleText = t("profiles.closed_pct_summary", {
+      pct: formatDecimalDisplay(prof.closed_unit_owner_pct, lang, { decimals: 0 }),
+    });
+  }
 
   const actions = canEdit
     ? createEl("div", { className: "cluster" }, [
@@ -113,27 +162,35 @@ export function buildProfileCard({ prof, buildingUuid, lang, canEdit, onEdit, on
       ])
     : null;
 
-  return createEl("article", { className: "card stack" }, [
-    createEl("div", { className: "card-header" }, [
-      createEl("div", { className: "stack", style: { gap: "0.25rem" } }, [
-        createEl("div", { className: "cluster" }, [
-          createEl("h3", { text: prof.name }),
-          prof.is_default
-            ? createEl("span", { className: "badge badge-info", text: t("profiles.default_badge") })
-            : null,
-          createEl("span", { className: "badge badge-neutral", text: methodLabel(prof.allocation_method) }),
-          totalBadge,
-        ]),
-        createEl("span", {
-          className: "text-xs text-secondary",
-          text: t("profiles.closed_pct_summary", {
-            pct: formatDecimalDisplay(prof.closed_unit_owner_pct, lang, { decimals: 0 }),
+  return createEl(
+    "article",
+    {
+      className: "card stack",
+      "data-profile-uuid": prof.public_uuid,
+      "data-allocation-method": normalizedMethod,
+      "data-collection-mode": collectionMode,
+    },
+    [
+      createEl("div", { className: "card-header" }, [
+        createEl("div", { className: "stack", style: { gap: "0.25rem" } }, [
+          createEl("div", { className: "cluster" }, [
+            createEl("h3", { text: prof.name }),
+            prof.is_default
+              ? createEl("span", { className: "badge badge-info", text: t("profiles.default_badge") })
+              : null,
+            createEl("span", { className: "badge badge-neutral", text: methodLabel(normalizedMethod) }),
+            createEl("span", { className: "badge badge-neutral", text: collectionModeLabel(collectionMode) }),
+            summaryBadge,
+          ]),
+          createEl("span", {
+            className: "text-xs text-secondary",
+            text: subtitleText,
           }),
-        }),
+        ]),
+        actions,
       ]),
-      actions,
-    ]),
-  ]);
+    ],
+  );
 }
 
 export function renderProfileSharesTable({
@@ -148,19 +205,25 @@ export function renderProfileSharesTable({
     return new Map();
   }
   const lang = getLanguage();
-  const isMetered = method === "metered";
+  const normalizedMethod = normalizeAllocationMethod(method);
+  const isSubmeter = normalizedMethod === "submeter";
+  const profileWasSubmeter = isSubmeterMethod(profile?.allocation_method);
   if (autoFillBarEl) {
-    autoFillBarEl.hidden = isMetered;
+    autoFillBarEl.hidden = isSubmeter;
   }
 
-  const existingMap = new Map(
-    (profile?.shares || []).map((s) => [s.apartment_uuid, s]),
+  const existingShares = !profileWasSubmeter && Array.isArray(profile?.shares) ? profile.shares : [];
+  const existingMap = new Map(existingShares.map((s) => [s.apartment_uuid, s]));
+  const existingParticipants = profileWasSubmeter && Array.isArray(profile?.participants)
+    ? profile.participants
+    : [];
+  const participantSet = new Set(
+    existingParticipants.filter((p) => p.is_active !== false).map((p) => p.apartment_uuid),
   );
   const apartments = Array.isArray(detail.apartments) ? detail.apartments : [];
   const nextControls = new Map();
 
   const rows = apartments.map((apt) => {
-    const existing = existingMap.get(apt.public_uuid);
     const aptCell = createEl("td", { "data-label": t("profiles.apartment_col") }, [
       createEl("strong", { text: apt.name }),
       apt.floor
@@ -168,52 +231,30 @@ export function renderProfileSharesTable({
         : null,
     ]);
 
-    if (isMetered) {
-      const prevInput = /** @type {HTMLInputElement} */ (
+    if (isSubmeter) {
+      const participantCheckbox = /** @type {HTMLInputElement} */ (
         createEl("input", {
-          type: "text",
-          inputmode: "decimal",
-          className: "num",
-          id: `profile-prev-${apt.public_uuid}`,
-          value: formatDecimalDisplay(existing?.previous_reading ?? 0, lang, { decimals: 2 }),
-          onInput: onInputChange,
+          type: "checkbox",
+          id: `profile-participant-${apt.public_uuid}`,
+          "data-apartment-uuid": apt.public_uuid,
+          "aria-label": `${apt.name} — ${t("finance_v2.submeter_members_label")}`,
+          checked: participantSet.has(apt.public_uuid),
+          onChange: onInputChange,
         })
       );
-      const currInput = /** @type {HTMLInputElement} */ (
-        createEl("input", {
-          type: "text",
-          inputmode: "decimal",
-          className: "num",
-          id: `profile-curr-${apt.public_uuid}`,
-          value: formatDecimalDisplay(existing?.current_reading ?? existing?.previous_reading ?? 0, lang, { decimals: 2 }),
-          onInput: onInputChange,
-        })
-      );
-      const rollInput = /** @type {HTMLInputElement} */ (
-        createEl("input", {
-          type: "text",
-          inputmode: "decimal",
-          className: "num",
-          id: `profile-roll-${apt.public_uuid}`,
-          placeholder: "—",
-          value: existing?.rollover_max != null ? formatDecimalDisplay(existing.rollover_max, lang, { decimals: 0 }) : "",
-          onInput: onInputChange,
-        })
-      );
-      const deltaOutput = createEl("output", {
-        className: "badge badge-neutral num",
-        text: "0,00",
-      });
-      nextControls.set(apt.public_uuid, { prevInput, currInput, rollInput, deltaOutput });
+      nextControls.set(apt.public_uuid, { participantCheckbox });
       return createEl("tr", {}, [
         aptCell,
-        createEl("td", { "data-label": t("profiles.prev_reading_col") }, [prevInput]),
-        createEl("td", { "data-label": t("profiles.curr_reading_col") }, [currInput]),
-        createEl("td", { "data-label": t("profiles.rollover_col") }, [rollInput]),
-        createEl("td", { "data-label": t("profiles.consumption_col"), className: "num" }, [deltaOutput]),
+        createEl("td", { "data-label": t("finance_v2.submeter_members_label") }, [
+          createEl("label", { className: "checkbox-field", for: `profile-participant-${apt.public_uuid}` }, [
+            participantCheckbox,
+            createEl("span", { text: t("finance_v2.submeter_members_label") }),
+          ]),
+        ]),
       ]);
     }
 
+    const existing = existingMap.get(apt.public_uuid);
     const initialVal = existing ? existing.share_value : 0;
     const shareInput = /** @type {HTMLInputElement} */ (
       createEl("input", {
@@ -232,13 +273,10 @@ export function renderProfileSharesTable({
     ]);
   });
 
-  const headers = isMetered
+  const headers = isSubmeter
     ? [
         createEl("th", { scope: "col", text: t("profiles.apartment_col") }),
-        createEl("th", { scope: "col", text: t("profiles.prev_reading_col") }),
-        createEl("th", { scope: "col", text: t("profiles.curr_reading_col") }),
-        createEl("th", { scope: "col", text: t("profiles.rollover_col") }),
-        createEl("th", { scope: "col", text: t("profiles.consumption_col") }),
+        createEl("th", { scope: "col", text: t("finance_v2.submeter_members_label") }),
       ]
     : [
         createEl("th", { scope: "col", text: t("profiles.apartment_col") }),

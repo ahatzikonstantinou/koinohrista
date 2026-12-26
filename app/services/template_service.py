@@ -10,7 +10,7 @@ from datetime import date
 from decimal import Decimal
 from typing import Any
 
-from app._pdf_i18n import base_lang, get_default_template_body, sanitize_css
+from app._pdf_i18n import base_lang, get_default_template_body, get_placeholder_catalog, sanitize_css
 from app.domain.building import BuildingRecord
 from app.domain.iam import (
     DocumentTemplateRecord,
@@ -101,6 +101,7 @@ class TemplateService:
             owner_user_id=owner_user_id,
         )
         default_body = get_default_template_body(key, norm_lang)
+        catalog = get_placeholder_catalog(key)
         if rec is None:
             return TemplateView(
                 template_key=key,
@@ -112,6 +113,7 @@ class TemplateService:
                 custom_body=default_body,
                 custom_css=None,
                 default_body=default_body,
+                placeholder_catalog=catalog,
                 updated_at=None,
             )
 
@@ -131,6 +133,7 @@ class TemplateService:
             custom_body=rec.custom_body or default_body,
             custom_css=rec.custom_css,
             default_body=default_body,
+            placeholder_catalog=catalog,
             updated_at=rec.updated_at,
         )
 
@@ -207,6 +210,7 @@ class TemplateService:
             custom_body=saved.custom_body or default_body,
             custom_css=saved.custom_css,
             default_body=default_body,
+            placeholder_catalog=get_placeholder_catalog(key),
             updated_at=saved.updated_at,
         )
 
@@ -317,6 +321,9 @@ class TemplateService:
                 custom_body=clean_body,
                 custom_css=clean_css,
                 include_utilities_on_first_month=True,
+                credit_applied_amount=sample.get("credit_applied_amount", Decimal("0.00")),
+                surplus_credit_amount=sample.get("surplus_credit_amount", Decimal("0.00")),
+                payment_targets=sample.get("payment_targets", ()),
             )
             content: bytes | str = render_receipt_pdf(doc_data) if norm_fmt == "pdf" else render_receipt_html(doc_data)
         else:
@@ -335,6 +342,7 @@ class TemplateService:
                 custom_title=clean_title,
                 custom_body=clean_body,
                 custom_css=clean_css,
+                credit_applied_amount=sample.get("credit_applied_amount", Decimal("0.00")),
             )
             content = render_notice_pdf(notice_data) if norm_fmt == "pdf" else render_notice_html(notice_data)
 

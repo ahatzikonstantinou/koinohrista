@@ -9,6 +9,7 @@ import json
 import os
 import subprocess
 import sys
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -17,13 +18,16 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
 import app.cli as cli_mod
-from app.domain.iam import IamOrganizationRecord, IamUserRecord
+from app.countries import CountryRegistry
+from app.domain.iam import IamMagicLinkRecord, IamOrganizationRecord, IamUserRecord
 from app.iam import LocalBuiltInAuthProvider, SubscriptionPolicyGuard
+from app.iam._auth_helpers import hash_token
 from app.iam.interfaces import ActorContext, SiloAccessDeniedError
 from app.repositories import SQLAlchemyIAMRepository
 from app.services import (
     DEFAULT_TRIAL_DAYS,
     FirstRunSetupService,
+    OnboardingService,
     SelfRegistrationDisabledError,
     SetupAlreadyCompletedError,
     SetupConflictError,
@@ -54,6 +58,35 @@ def _make_service(
         now_fn=lambda: FIXED_NOW,
     )
     return svc, repo
+
+
+@pytest.fixture
+def regional_country_pack(monkeypatch: pytest.MonkeyPatch) -> None:
+    load = CountryRegistry.load
+    greece = load("GR")
+    policy = greece.rental_policies[0]
+    zone = policy.rent["time_zone"]
+    ontario = replace(
+        policy,
+        subdivision="CA-ON",
+        rent={
+            "time_zone": replace(
+                zone,
+                mode="restricted",
+                default="America/Toronto",
+                allowed=("America/Toronto", "America/Thunder_Bay"),
+                override_at=("organization",),
+            )
+        },
+    )
+    british_columbia = replace(
+        policy,
+        subdivision="CA-BC",
+        rent={"time_zone": replace(zone, default="America/Vancouver")},
+    )
+    canada = replace(greece, country_code="CA", rental_policies=(ontario, british_columbia))
+    monkeypatch.setattr(CountryRegistry, "load", staticmethod(lambda code: canada if code == "CA" else load(code)))
+    monkeypatch.setattr(CountryRegistry, "list_available", staticmethod(lambda: ("CA", "GR")))
 
 
 def test_setup_service_and_cli_ast_purity() -> None:
@@ -115,6 +148,9 @@ def test_first_run_setup_lifecycle_dual_role_and_404_lock(
     assert result.deployment_mode == "self_hosted"
     assert result.organization.name == "Κτήριο Ευδόξου"
     assert result.organization.subscription_status == "active"
+    assert result.organization.property_country_code == "GR"
+    assert result.organization.property_subdivision is None
+    assert result.organization.property_time_zone == "Europe/Athens"
     assert result.user.email == "admin@example.com"
     assert result.user.is_platform_admin is True
     assert result.user.password_hash is not None
@@ -231,6 +267,91 @@ def test_self_service_registration_guard_self_hosted_vs_saas(db_session: Session
     assert [r.role for r in reg2.roles] == ["org_admin"]
 
 
+@pytest.mark.usefixtures("regional_country_pack")
+@pytest.mark.parametrize("operation", ["complete_first_run_setup", "register_self_service_org"])
+def test_setup_validates_and_persists_property_jurisdiction(
+    db_session: Session, operation: str,
+) -> None:
+    service, repo = _make_service(db_session, deployment_mode="saas", self_registration_enabled=True)
+    create_org = getattr(service, operation)
+    credentials = ("Regional Org", "regional@example.com", "StrongPass!123")
+    for fields, error in (
+        ({}, "Select a property country"),
+        ({"property_country_code": "ZZ"}, "unavailable"),
+        ({"property_country_code": "CA"}, "Select a property subdivision"),
+        ({"property_country_code": "CA", "property_subdivision": "GR-A"}, "supported property subdivision"),
+        ({"property_country_code": "CA", "property_subdivision": "CA-ON"}, "supported property time zone"),
+        (
+            {"property_country_code": "CA", "property_subdivision": "CA-BC", "property_time_zone": "Europe/Athens"},
+            "supported property time zone",
+        ),
+    ):
+        with pytest.raises(SetupValidationError, match=error):
+            create_org(*credentials, **fields)
+    assert repo.list_organizations(active_only=False) == []
+    assert repo.count_users() == 0
+
+    result = create_org(
+        *credentials,
+        property_country_code=" ca ",
+        property_subdivision=" ca-on ",
+        property_time_zone=" America/Thunder_Bay ",
+        locale_country_code="GB",
+        reporting_currency="GBP",
+        tax_residence_country="DE",
+        ui_language="en",
+    )
+    db_session.expire_all()
+    org = repo.get_organization_by_uuid(result.organization.public_uuid)
+    assert org is not None
+    assert (org.property_country_code, org.property_subdivision, org.property_time_zone) == (
+        "CA", "CA-ON", "America/Thunder_Bay",
+    )
+    assert org.allow_multi_country is False
+    assert (result.user.locale_country_code, result.user.reporting_currency, result.user.tax_residence_country) == (
+        "GB", "GBP", "DE",
+    )
+    assert org.id is not None
+    audit = repo.list_audit_logs(org.id)[0].new_value_json
+    assert audit is not None
+    assert audit["property_time_zone"] == "America/Thunder_Bay"
+
+
+@pytest.mark.usefixtures("regional_country_pack")
+def test_invite_claim_uses_existing_organization_jurisdiction(db_session: Session) -> None:
+    service, repo = _make_service(db_session, self_registration_enabled=True)
+    setup = service.complete_first_run_setup(
+        "Regional Org", "admin@example.com", "StrongPass!123",
+        property_country_code="CA", property_subdivision="CA-BC",
+    )
+    assert setup.organization.id is not None
+    assert setup.organization.property_time_zone == "America/Vancouver"
+    other = service.register_self_service_org(
+        "Greek Org", "greek-admin@example.com", "StrongPass!123", property_country_code="GR",
+    )
+    user = repo.create_user(IamUserRecord(
+        email="invitee@example.com", is_active=False, locale_country_code="GR", reporting_currency="EUR",
+    ))
+    token = "test-invite-token"
+    repo.create_magic_link(IamMagicLinkRecord(
+        token_hash=hash_token(token),
+        organization_id=setup.organization.id,
+        user_id=user.id,
+        scope_type="organization",
+        expires_at=FIXED_NOW + timedelta(days=1),
+        permissions_json={"purpose": "invite_claim", "role": "org_admin"},
+    ))
+
+    claim = OnboardingService.for_testing(repo).claim_invite(token, "InvitePass!123", as_of=FIXED_NOW)
+    assert claim.user.is_active
+    assert claim.organization == setup.organization
+    assert claim.user.locale_country_code == "GR"
+    assert claim.user.reporting_currency == "EUR"
+    db_session.expire_all()
+    organizations = {org.public_uuid: org for org in repo.list_organizations()}
+    assert organizations == {org.public_uuid: org for org in (setup.organization, other.organization)}
+
+
 def test_grant_grace_period_authorization_and_audit(db_session: Session) -> None:
     svc, repo = _make_service(db_session, deployment_mode="saas")
     setup_res = svc.complete_first_run_setup(
@@ -312,6 +433,7 @@ def test_grant_grace_period_authorization_and_audit(db_session: Session) -> None
     assert logs[0].new_value_json["via_cli"] is False
 
 
+@pytest.mark.usefixtures("regional_country_pack")
 def test_cli_create_admin_and_grant_grace_with_session_factory(
     db_engine: Engine,
     monkeypatch: pytest.MonkeyPatch,
@@ -350,6 +472,12 @@ def test_cli_create_admin_and_grant_grace_with_session_factory(
             "CLI Building Org",
             "--email",
             "cli-admin@example.com",
+            "--property-country",
+            "CA",
+            "--property-subdivision",
+            "CA-ON",
+            "--property-time-zone",
+            "America/Toronto",
             "--password-stdin",
             "--json",
         ],
@@ -365,6 +493,9 @@ def test_cli_create_admin_and_grant_grace_with_session_factory(
     assert created["status"] == "ok"
     assert created["email"] == "cli-admin@example.com"
     assert created["is_platform_admin"] is True
+    assert created["property_country_code"] == "CA"
+    assert created["property_subdivision"] == "CA-ON"
+    assert created["property_time_zone"] == "America/Toronto"
     assert set(created["roles"]) == {"org_admin", "building_admin", "unit_owner"}
 
     # 3. Second create-admin -> exit code 1 (setup already completed)

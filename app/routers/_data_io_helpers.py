@@ -15,7 +15,8 @@ from app.exporter import ExportScope, resolve_theme
 from app.iam.interfaces import ActorContext, SiloAccessDeniedError
 from app.iam.policy_engine import AccessMode, DataSilo, PolicyTarget, SiloPolicyEngine
 from app.importer import ZERO_ENUMERATION_ERROR_MSG, ImportAuthorizationError, ImporterError, ImportScope
-from app.importer._service_guards import AuthorizedImportContext, validate_bundle_silo_and_iban
+from app.importer._service_guards import AuthorizedImportContext, authorize_import_actor, validate_bundle_silo_and_iban
+from app.importer._smart_synonyms import FIELD_SYNONYMS
 from app.importer.readers import RawWorkbook
 from app.importer.schema import ImportCommitResult, ImportPreview, ImportWarning, WorkbookBundle
 from app.repositories.iam_interfaces import IAMRepositoryPort
@@ -32,6 +33,13 @@ class ImportWarningOut(BaseModel):
     column_name: str | None = None
     code: str = "warning"
     severity: str = "warning"
+
+
+class WorkbookScopeOptions(BaseModel):
+    export_sections: tuple[str, ...] = ()
+    import_strategies: tuple[Literal["append_upsert", "replace_scope"], ...] = ()
+    smart_entities: tuple[str, ...] = ()
+    can_create_owner_users: bool = False
 
 
 class ColumnMappingSuggestionOut(BaseModel):
@@ -76,6 +84,7 @@ class ImportCommitRequest(BaseModel):
     mode: Literal["standard", "smart"] = "standard"
     import_strategy: Literal["append_upsert", "replace_scope"] = "append_upsert"
     building_uuid: str | None = None
+    create_owner_users: bool = False
     default_building_address: str | None = None
     mapping_overrides: dict[str, Any] | None = None
     totp_code: str | None = Field(default=None, max_length=16)
@@ -85,12 +94,14 @@ class ImportCommitRequest(BaseModel):
 class ImportCommitResponse(BaseModel):
     import_strategy: str
     mode: str
+    oil_ledger_created: dict[str, int] = Field(default_factory=dict)
     buildings_created: int = 0
     buildings_updated: int = 0
     apartments_created: int = 0
     apartments_updated: int = 0
     owners_created: int = 0
     owners_updated: int = 0
+    owner_users_created: int = 0
     allocation_shares_written: int = 0
     leases_created: int = 0
     leases_updated: int = 0
@@ -108,17 +119,56 @@ class ImportCommitResponse(BaseModel):
 
 
 def _warnings_out(warnings: tuple[ImportWarning, ...]) -> list[ImportWarningOut]:
-    return [
-        ImportWarningOut(
+    result = []
+    for w in warnings:
+        needs_confirmation = is_iban_step_up_warning(w)
+        result.append(ImportWarningOut(
             sheet_name=w.sheet_name,
             message=w.message,
             row_number=w.row_number,
             column_name=w.column_name,
-            code=w.code,
-            severity=w.severity,
+            code="iban_confirmation_required" if needs_confirmation else w.code,
+            severity="warning" if needs_confirmation else w.severity,
+        ))
+    return result
+
+
+def workbook_scope_options(
+    actor: ActorContext,
+    *,
+    building_uuid: str | None,
+    building_repo: BuildingRepositoryPort,
+    iam_repo: IAMRepositoryPort,
+    policy: SiloPolicyEngine,
+    now: datetime,
+) -> WorkbookScopeOptions:
+    options = WorkbookScopeOptions()
+    try:
+        _, _, scope = resolve_export_scope_for_actor(
+            actor, iam_repo=iam_repo, building_repo=building_repo, policy=policy, building_uuid=building_uuid,
         )
-        for w in warnings
-    ]
+    except SiloAccessDeniedError:
+        pass
+    else:
+        if scope.building_uuids != frozenset():
+            options.export_sections = scope.effective_section_ids()
+
+    for strategy in ("append_upsert", "replace_scope"):
+        try:
+            auth = authorize_import_actor(
+                actor, ImportScope(import_strategy=strategy, target_building_uuid=building_uuid),
+                iam_repo=iam_repo, building_repo=building_repo, now=now,
+            )
+        except ImportAuthorizationError:
+            continue
+        if auth.allowed_building_uuids == frozenset():
+            continue
+        options.import_strategies += (strategy,)
+        if strategy == "append_upsert" and auth.role == "org_admin" and building_uuid is None:
+            options.can_create_owner_users = True
+        excluded = {"buildings", "allocation_shares", "oil"} if auth.ownership_silo_only else set()
+        options.smart_entities = tuple(entity for entity in FIELD_SYNONYMS if entity not in excluded)
+    return options
 
 
 def preview_to_response(
@@ -179,6 +229,7 @@ def commit_result_to_response(result: ImportCommitResult) -> ImportCommitRespons
         apartments_updated=result.apartments_updated,
         owners_created=result.owners_created,
         owners_updated=result.owners_updated,
+        owner_users_created=result.owner_users_created,
         allocation_shares_written=result.allocation_shares_written,
         leases_created=result.leases_created,
         leases_updated=result.leases_updated,
@@ -190,6 +241,7 @@ def commit_result_to_response(result: ImportCommitResult) -> ImportCommitRespons
         oil_purchases_updated=result.oil_purchases_updated,
         oil_tank_balances_created=result.oil_tank_balances_created,
         oil_tank_balances_updated=result.oil_tank_balances_updated,
+        oil_ledger_created=result.oil_ledger_created,
         carryovers_recorded=result.carryovers_recorded,
         statements_recalculated=result.statements_recalculated,
         warnings=_warnings_out(result.warnings),
@@ -284,6 +336,7 @@ def resolve_commit_step_up(
     return ImportScope(
         import_strategy=initial_scope.import_strategy,
         target_building_uuid=initial_scope.target_building_uuid,
+        create_owner_users=initial_scope.create_owner_users,
         step_up_2fa_verified=True,
     )
 
@@ -332,25 +385,53 @@ def parse_mapping_overrides_json(raw: str | None) -> dict[str, Any] | None:
     return parsed
 
 
-def _permitted_lease_uuids(
+def _tenant_export_scope(
     actor: ActorContext,
     policy: SiloPolicyEngine,
     building_repo: BuildingRepositoryPort,
     org_id: int,
     all_buildings: list[Any],
-) -> frozenset[str]:
-    permitted: set[str] = set()
+    *,
+    target: PolicyTarget,
+    user_id: int | None,
+    **options: Any,
+) -> ExportScope:
+    from app.presenters._portal_payments import resolve_tenant_payer_ids
+
+    lease_uuids: set[str] = set()
+    payer_uuids: set[str] = set()
     for bld in all_buildings:
+        if target.building_uuid and bld.public_uuid != target.building_uuid:
+            continue
         assert bld.id is not None
         for apt in building_repo.list_apartments_for_building(bld.id, organization_id=org_id, active_only=False):
+            if target.apartment_uuid and apt.public_uuid != target.apartment_uuid:
+                continue
             assert apt.id is not None
             for ls in building_repo.list_leases_for_apartment(apt.id, organization_id=org_id):
+                if target.lease_uuid and ls.public_uuid != target.lease_uuid:
+                    continue
                 try:
                     policy.evaluate(actor, DataSilo.TENANCY_SILO, PolicyTarget(lease_uuid=ls.public_uuid), AccessMode.READ)
-                    permitted.add(ls.public_uuid)
                 except SiloAccessDeniedError:
                     continue
-    return frozenset(permitted)
+                lease_uuids.add(ls.public_uuid)
+                payers = building_repo.list_lease_payers(ls.id, organization_id=org_id, active_only=False)
+                try:
+                    payer_ids = resolve_tenant_payer_ids(actor, payers, user_id=user_id)
+                except SiloAccessDeniedError:
+                    continue
+                payer_uuids.update(payer.public_uuid for payer in payers if payer.id in payer_ids)
+    if not lease_uuids:
+        raise SiloAccessDeniedError("Target not found.")
+    return ExportScope(
+        building_uuids=frozenset({target.building_uuid}) if target.building_uuid else None,
+        apartment_uuids=frozenset({target.apartment_uuid}) if target.apartment_uuid else None,
+        lease_uuids=frozenset(lease_uuids),
+        lease_payer_uuids=frozenset(payer_uuids),
+        silo="TENANCY_SILO",
+        **options,
+    )
 
 
 def resolve_export_scope_for_actor(
@@ -377,17 +458,10 @@ def resolve_export_scope_for_actor(
     common_kw = dict(sections=sections, include_inactive=include_inactive, year=year, month=month)
 
     if actor.is_magic_link:
-        if building_uuid or apartment_uuid or lease_uuid:
-            policy.evaluate(actor, DataSilo.TENANCY_SILO, target, AccessMode.READ)
-        permitted_leases = _permitted_lease_uuids(actor, policy, building_repo, org_id, all_buildings)
-        if not permitted_leases:
-            raise SiloAccessDeniedError("Target not found.")
-        return org_id, org.public_uuid, ExportScope(
-            building_uuids=frozenset({building_uuid}) if building_uuid else None,
-            apartment_uuids=frozenset({apartment_uuid}) if apartment_uuid else None,
-            lease_uuids=frozenset({lease_uuid}) if lease_uuid else permitted_leases,
-            silo="TENANCY_SILO",
-            **common_kw,
+        linked_user = iam_repo.get_user_by_uuid(actor.user_uuid) if actor.user_uuid is not None else None
+        return org_id, org.public_uuid, _tenant_export_scope(
+            actor, policy, building_repo, org_id, all_buildings,
+            target=target, user_id=linked_user.id if linked_user is not None else None, **common_kw,
         )
 
     if not actor.user_uuid:
@@ -403,8 +477,6 @@ def resolve_export_scope_for_actor(
 
     is_org_level_admin = (
         role == "org_admin" and any(r.scope_type == "organization" for r in active_roles)
-    ) or (
-        role == "building_admin" and any(r.scope_type == "organization" for r in active_roles)
     )
     if is_org_level_admin:
         if lease_uuid is not None:
@@ -477,18 +549,9 @@ def resolve_export_scope_for_actor(
             **common_kw,
         )
 
-    if role == "tenant":
-        if building_uuid or apartment_uuid or lease_uuid:
-            policy.evaluate(actor, DataSilo.TENANCY_SILO, target, AccessMode.READ)
-        permitted_tenant_leases = _permitted_lease_uuids(actor, policy, building_repo, org_id, all_buildings)
-        if not permitted_tenant_leases:
-            raise SiloAccessDeniedError("Target not found.")
-        return org_id, org.public_uuid, ExportScope(
-            building_uuids=frozenset({building_uuid}) if building_uuid else None,
-            apartment_uuids=frozenset({apartment_uuid}) if apartment_uuid else None,
-            lease_uuids=frozenset({lease_uuid}) if lease_uuid else permitted_tenant_leases,
-            silo="TENANCY_SILO",
-            **common_kw,
+    if role in {"tenant", "co_tenant"}:
+        return org_id, org.public_uuid, _tenant_export_scope(
+            actor, policy, building_repo, org_id, all_buildings, target=target, user_id=user.id, **common_kw,
         )
 
     raise SiloAccessDeniedError("Target not found.")

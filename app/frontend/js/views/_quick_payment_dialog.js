@@ -6,7 +6,7 @@
  */
 
 import { fetchUnitCard } from "../core/api.js";
-import { getLanguage, t } from "../core/i18n.js";
+import { formatLocalizedDate, formatLocalizedMonth, getLanguage, t } from "../core/i18n.js";
 import {
   closeDialog,
   createEl,
@@ -16,6 +16,14 @@ import {
   setupDialog,
 } from "../core/ui_primitives.js";
 import { formatCurrency, formatDecimalDisplay, parseDecimalInput } from "../utils.js";
+
+const TARGET_LABELS = {
+  common_charge_assessment: "quick_payment.target_common_charges",
+  specific_bill: "quick_payment.target_specific_bill",
+  expense_allocation: "quick_payment.target_specific_bill",
+  rent: "quick_payment.target_rent",
+  advance_commitment: "finance_v2.filter_advances",
+};
 
 const PAYMENT_METHODS = ["bank_transfer", "cash", "card", "standing_order", "check", "sepa", "other"];
 
@@ -30,15 +38,12 @@ function todayIsoDate() {
  */
 export function createQuickPaymentController({ hostContainer, store, onPaymentCommitted }) {
   let writableUnits = [];
-  let visibleSilos = [];
-  let baseCurrency = "EUR";
+  let listPeriod = null;
   let referenceDate = todayIsoDate();
-  let activeSpecificBills = [];
   let destroyed = false;
-  let amountDirty = false;
-  let lockedTargetYear = null;
-  let lockedTargetMonth = null;
-  let explicitTargetUuid = null;
+  let session = null;
+  let targets = [];
+  let targetStatus = "quick_payment.select_target";
 
   const titleEl = createEl("h2", { id: "quick-payment-title", text: t("quick_payment.dialog_title") });
   const closeBtn = createEl("button", {
@@ -64,11 +69,6 @@ export function createQuickPaymentController({ hostContainer, store, onPaymentCo
   const dateInput = /** @type {HTMLInputElement} */ (createEl("input", { type: "date", id: "quick-payment-date" }));
   const methodSelect = /** @type {HTMLSelectElement} */ (createEl("select", { id: "quick-payment-method" }));
   const targetSelect = /** @type {HTMLSelectElement} */ (createEl("select", { id: "quick-payment-target" }));
-  const billSelect = /** @type {HTMLSelectElement} */ (createEl("select", { id: "quick-payment-bill" }));
-
-  const billLabelEl = createEl("label", { for: "quick-payment-bill", text: t("quick_payment.specific_bill_label") });
-  const billFieldWrap = createEl("div", { className: "field", hidden: true }, [billLabelEl, billSelect]);
-
   const referenceInput = /** @type {HTMLInputElement} */ (
     createEl("input", { type: "text", id: "quick-payment-reference", maxlength: "120", placeholder: t("quick_payment.reference_placeholder") })
   );
@@ -89,8 +89,6 @@ export function createQuickPaymentController({ hostContainer, store, onPaymentCo
     createEl("details", { className: "disclosure" }, [
       moreOptionsSummaryEl,
       createEl("div", { className: "stack" }, [
-        createEl("div", { className: "field" }, [targetLabelEl, targetSelect]),
-        billFieldWrap,
         createEl("div", { className: "field" }, [referenceLabelEl, referenceInput]),
         createEl("div", { className: "field" }, [notesLabelEl, notesInput]),
       ]),
@@ -112,13 +110,12 @@ export function createQuickPaymentController({ hostContainer, store, onPaymentCo
           createEl("div", { className: "field" }, [dateLabelEl, dateInput]),
           createEl("div", { className: "field" }, [methodLabelEl, methodSelect]),
         ]),
+        createEl("div", { className: "field" }, [targetLabelEl, targetSelect]),
         disclosureEl,
       ]),
       createEl("div", { className: "dialog-footer" }, [cancelBtn, submitBtn]),
     ])
   );
-
-
 
   const dialogEl = /** @type {HTMLDialogElement} */ (
     createEl("dialog", { id: "quick-payment-dialog", "aria-labelledby": "quick-payment-title" }, [
@@ -147,138 +144,170 @@ export function createQuickPaymentController({ hostContainer, store, onPaymentCo
     methodSelect.value = PAYMENT_METHODS.includes(selectedMethod) ? selectedMethod : "bank_transfer";
   }
 
-  function syncSpecificBillVisibility() {
-    const isSpec = targetSelect.value === "specific_bill";
-    const openCount = activeSpecificBills.filter((b) => Number(b.balance_due) > 0 && !b.is_read_only).length;
-    billFieldWrap.hidden = !isSpec || openCount === 0;
+  function renderTargets(selected = "") {
+    const lang = getLanguage();
+    const options = [createEl("option", { value: "", text: t(targetStatus) })];
+    targets.forEach((target, index) => {
+      const { payload, label, payer, balance, currency } = target;
+      options.push(createEl("option", {
+        value: String(index),
+        text: [
+          t(TARGET_LABELS[payload.target_type]),
+          label(lang),
+          payer,
+          formatCurrency(balance, currency, lang),
+        ].filter(Boolean).join(" · "),
+      }));
+    });
+    setChildren(targetSelect, options);
+    targetSelect.value = selected;
+    targetSelect.disabled = targets.length === 0 || (Boolean(session?.targetUuid) && targets.length === 1);
+    submitBtn.disabled = targetSelect.value === "";
   }
 
-  function populateBillSelect(selectedUuid = null) {
-    const openBills = activeSpecificBills.filter((b) => Number(b.balance_due) > 0 && !b.is_read_only);
-    const opts = [createEl("option", { value: "", text: t("quick_payment.all_open_bills") })];
-    for (const bill of openBills) {
-      opts.push(
-        createEl("option", {
-          value: bill.bill_uuid,
-          text: `${bill.title} (${formatCurrency(bill.balance_due, bill.currency || baseCurrency, getLanguage())})`,
-        }),
-      );
-    }
-    setChildren(billSelect, opts);
-    billSelect.value = selectedUuid && openBills.some((b) => b.bill_uuid === selectedUuid) ? selectedUuid : "";
-    syncSpecificBillVisibility();
+  function selectTarget() {
+    const target = targets[targetSelect.value];
+    submitBtn.disabled = !target;
+    amountInput.value = target ? formatDecimalDisplay(target.balance, getLanguage(), { useGrouping: false }) : "";
+    hideError();
   }
 
-  function populateTargetOptions(selectedTarget) {
-    const allowRent = visibleSilos.includes("OWNERSHIP_SILO") || visibleSilos.includes("TENANCY_SILO");
-    const opts = [
-      createEl("option", { value: "mixed", text: t("quick_payment.target_auto") }),
-      createEl("option", { value: "common_charge_assessment", text: t("quick_payment.target_common_charges") }),
-    ];
-    if (allowRent) {
-      opts.push(createEl("option", { value: "rent", text: t("quick_payment.target_rent") }));
+  function collectTargets(card) {
+    const options = [];
+    function add(type, uuid, year, month, currency, payer, label, leaseUuid = null, extra = {}) {
+      if (!(Number(payer.balance_due) > 0)) {
+        return;
+      }
+      options.push({
+        payload: {
+          apartment_uuid: card.apartment_uuid,
+          target_type: type,
+          target_uuid: uuid,
+          year,
+          month,
+          payer_type: payer.payer_responsibility === "owner" ? "owner" : null,
+          lease_payer_uuid: payer.lease_payer_uuid || null,
+          unit_owner_uuid: payer.unit_owner_uuid || null,
+          ...(extra.advance_request_uuid ? { advance_request_uuid: extra.advance_request_uuid } : {}),
+        },
+        balance: payer.balance_due,
+        currency: currency || card.base_currency,
+        payer: payer.payer_name || card.display_payer_name,
+        label,
+        leaseUuid,
+      });
     }
-    opts.push(createEl("option", { value: "specific_bill", text: t("quick_payment.target_specific_bill") }));
-    setChildren(targetSelect, opts);
-    const valid = new Set(opts.map((o) => o.getAttribute("value")));
-    targetSelect.value = valid.has(selectedTarget) ? selectedTarget : "mixed";
-    syncSpecificBillVisibility();
+
+    for (const assessment of card.unpaid_period_assessments || []) {
+      if (assessment.can_record_payment) {
+        add("common_charge_assessment", assessment.assessment_uuid, assessment.year, assessment.month,
+          assessment.currency, assessment, (lang) => `${formatLocalizedMonth(assessment.month, lang)} ${assessment.year}`);
+      }
+    }
+    if (card.effective_role === "tenant" || card.visible_silos?.includes("OWNERSHIP_SILO")) {
+      for (const bill of card.specific_bills || []) {
+        if (!bill.can_record_payment) {
+          continue;
+        }
+        const payers = bill.payer_settlements || [];
+        for (const payer of payers) {
+          if (payers.length === 1 || payer.lease_payer_uuid || payer.unit_owner_uuid) {
+            add("specific_bill", bill.bill_uuid, bill.billing_year, bill.billing_month,
+              bill.currency, payer, () => bill.title);
+          }
+        }
+      }
+    }
+    for (const rent of card.quick_rent_targets || []) {
+      add("rent", rent.charge_uuid, card.year, card.month, rent.currency, rent,
+        (lang) => formatLocalizedDate(rent.period_start, lang), rent.lease_uuid);
+    }
+    for (const adv of card.advance_commitments || []) {
+      if (!adv.can_record_payment) {
+        continue;
+      }
+      const remaining = Number(adv.requested_amount || 0) - Number(adv.collected_amount || 0);
+      if (remaining > 0) {
+        add(
+          "advance_commitment",
+          adv.commitment_uuid,
+          card.year,
+          card.month,
+          adv.currency,
+          { ...adv, balance_due: remaining },
+          () => adv.title || t("finance_v2.filter_advances"),
+          null,
+          { advance_request_uuid: adv.advance_request_uuid || null },
+        );
+      }
+    }
+    return options;
   }
 
-  function applyUnitDefaults(apartmentUuid, forceAmount = false) {
-    const item = writableUnits.find((u) => u.apartment_uuid === apartmentUuid);
-    if (!item) {
-      return;
-    }
-    const qa = item.quick_action;
-    if ((forceAmount || !amountDirty) && qa?.smart_prefill_amount) {
-      amountInput.value = formatDecimalDisplay(qa.smart_prefill_amount, getLanguage(), { decimals: 2 });
-    }
-    if (qa?.smart_prefill_method) {
-      populateMethodOptions(qa.smart_prefill_method);
-    }
-    if (qa?.smart_prefill_date) {
-      dateInput.value = qa.smart_prefill_date;
-    }
-    populateTargetOptions(qa?.smart_prefill_target_type || "mixed");
-    explicitTargetUuid = qa?.smart_prefill_target_uuid || null;
-  }
-
-  async function maybeLoadUnitBills(apartmentUuid) {
-    if (!apartmentUuid || activeSpecificBills.length > 0) {
+  async function loadTargets(apartmentUuid, prefilledCard) {
+    const opened = session;
+    const { period } = opened;
+    const loadId = Symbol();
+    opened.loadId = loadId;
+    targets = [];
+    targetStatus = apartmentUuid ? "quick_payment.loading_targets" : "quick_payment.select_target";
+    renderTargets();
+    selectTarget();
+    if (!apartmentUuid) {
       return;
     }
     try {
-      const card = await fetchUnitCard(apartmentUuid, store.getPeriod());
-      if (destroyed || !dialogEl.open || unitSelect.value !== apartmentUuid) {
+      const matchesPeriod = prefilledCard?.year === period.year && prefilledCard?.month === period.month;
+      const card = matchesPeriod && prefilledCard.apartment_uuid === apartmentUuid
+        ? prefilledCard
+        : await fetchUnitCard(apartmentUuid, period);
+      if (destroyed || !dialogEl.open || session !== opened || opened.loadId !== loadId) {
         return;
       }
-      activeSpecificBills = Array.isArray(card?.specific_bills) ? card.specific_bills : [];
-      populateBillSelect(explicitTargetUuid);
+      targets = collectTargets(card).filter(({ payload, leaseUuid }) =>
+        (!opened.targetType || payload.target_type === opened.targetType)
+        && (!opened.targetUuid || payload.target_uuid === opened.targetUuid || leaseUuid === opened.targetUuid)
+        && (!opened.leasePayerUuid || payload.lease_payer_uuid === opened.leasePayerUuid)
+        && (!opened.unitOwnerUuid || payload.unit_owner_uuid === opened.unitOwnerUuid),
+      );
+      targetStatus = targets.length ? "quick_payment.select_target" : "quick_payment.no_open_targets";
+      renderTargets(targets.length === 1 ? "0" : "");
+      selectTarget();
     } catch {
-      // Non-blocking fallback: FIFO allocation still works with target_uuid = null.
+      if (session === opened && opened.loadId === loadId && dialogEl.open) {
+        targetStatus = "quick_payment.select_target";
+        renderTargets();
+        showError(t("quick_payment.targets_load_failed"));
+      }
     }
   }
 
-  amountInput.addEventListener("input", () => {
-    amountDirty = true;
-    hideError();
-  });
-  unitSelect.addEventListener("change", () => {
-    activeSpecificBills = [];
-    explicitTargetUuid = null;
-    applyUnitDefaults(unitSelect.value, false);
-    populateBillSelect(null);
-  });
-  targetSelect.addEventListener("change", () => {
-    explicitTargetUuid = null;
-    syncSpecificBillVisibility();
-    if (targetSelect.value === "specific_bill") {
-      maybeLoadUnitBills(unitSelect.value);
-    }
-  });
+  amountInput.addEventListener("input", hideError);
+  unitSelect.addEventListener("change", () => loadTargets(unitSelect.value));
+  targetSelect.addEventListener("change", selectTarget);
 
   formEl.addEventListener("submit", (event) => {
     event.preventDefault();
     hideError();
-    const selectedUnit = unitSelect.value;
-    if (!selectedUnit) {
-      showError(t("quick_payment.select_unit"));
-      unitSelect.focus();
+    const target = targets[targetSelect.value];
+    if (!target || !dialogEl.open) {
       return;
     }
     const normalizedAmount = parseDecimalInput(amountInput.value);
-    const roundedNum = normalizedAmount !== null ? Math.round(Number(normalizedAmount) * 100) / 100 : 0;
-    if (normalizedAmount === null || !Number.isFinite(roundedNum) || roundedNum < 0.01) {
+    const amount = Number(normalizedAmount);
+    if (!Number.isFinite(amount) || amount <= 0 || amount > Number(target.balance)) {
       showError(t("quick_payment.invalid_amount"));
       amountInput.focus();
       return;
     }
-
-    const { year, month } = store.getPeriod();
-    const targetType = targetSelect.value || "mixed";
-    let targetUuid = explicitTargetUuid;
-    if (targetType === "specific_bill") {
-      targetUuid = billSelect.value || explicitTargetUuid || null;
-    } else if (targetType === "mixed") {
-      targetUuid = null;
-    }
-
     const payload = {
-      apartment_uuid: selectedUnit,
+      ...target.payload,
       amount: normalizedAmount,
       payment_date: dateInput.value || null,
-      payment_method: methodSelect.value || "bank_transfer",
-      target_type: targetType,
-      target_uuid: targetUuid || null,
-      year: lockedTargetYear ?? year,
-      month: lockedTargetMonth ?? month,
+      payment_method: methodSelect.value,
       reference_code: referenceInput.value.trim() || null,
       notes: notesInput.value.trim() || null,
     };
-
-    const unitItem = writableUnits.find((u) => u.apartment_uuid === selectedUnit);
-    const currency = unitItem?.currency || baseCurrency;
     closeDialog(dialogEl, "submitted");
 
     scheduleUndoCommit({
@@ -290,87 +319,64 @@ export function createQuickPaymentController({ hostContainer, store, onPaymentCo
       flushingMessageKey: "undo_toast.flushing_message",
       failedMessageKey: "undo_toast.commit_failed",
       successMessageKey: "quick_payment.success_committed",
-      messageParams: { amount: formatCurrency(normalizedAmount, currency, getLanguage()) },
+      messageParams: { amount: formatCurrency(normalizedAmount, target.currency, getLanguage()) },
       onCommitted: () => {
         if (!destroyed) {
-          onPaymentCommitted?.(selectedUnit);
+          onPaymentCommitted?.(payload.apartment_uuid);
         }
       },
     });
   });
 
   return {
+    getTargetTypes(card) {
+      return new Set(collectTargets(card).map(({ payload }) => payload.target_type));
+    },
     setContext(unitsListVm) {
       const items = Array.isArray(unitsListVm?.items) ? unitsListVm.items : [];
       writableUnits = items.filter((it) => !it.is_read_only && it.show_financials);
-      visibleSilos = Array.isArray(unitsListVm?.visible_silos) ? unitsListVm.visible_silos : [];
-      baseCurrency = unitsListVm?.base_currency || "EUR";
+      listPeriod = unitsListVm ? { year: unitsListVm.year, month: unitsListVm.month } : null;
       referenceDate = unitsListVm?.reference_date || todayIsoDate();
     },
     open(prefill = {}, returnFocusTo = null) {
-      if (destroyed) {
+      if (destroyed || dialogEl.open) {
         return;
       }
       hideError();
-      amountDirty = false;
       disclosureEl.open = false;
 
-      if (writableUnits.length === 0) {
-        setChildren(unitSelect, [createEl("option", { value: "", text: t("quick_payment.no_writable_units") })]);
-        unitSelect.disabled = true;
-        submitBtn.disabled = true;
-      } else {
-        setChildren(
-          unitSelect,
-          writableUnits.map((u) =>
-            createEl("option", {
-              value: u.apartment_uuid,
-              text: u.display_payer_name ? `${u.apartment_name} — ${u.display_payer_name}` : u.apartment_name,
-            }),
-          ),
-        );
-        unitSelect.disabled = false;
-        submitBtn.disabled = false;
-      }
+      const lockedUnit = Boolean(prefill.apartment_uuid);
+      const card = prefill.unit_card;
+      const drawerUnit = card?.apartment_uuid === prefill.apartment_uuid && card?.show_financials && !card.is_read_only
+        ? card
+        : null;
+      const preferredUnit = lockedUnit
+        ? drawerUnit || writableUnits.find((unit) => unit.apartment_uuid === prefill.apartment_uuid)
+        : writableUnits.find((unit) => unit.quick_action?.action_type === "record_payment") || writableUnits[0];
+      const units = lockedUnit ? [preferredUnit].filter(Boolean) : writableUnits;
+      setChildren(unitSelect, units.length ? units.map((unit) => createEl("option", {
+        value: unit.apartment_uuid,
+        text: unit.apartment_name,
+      })) : [createEl("option", { value: "", text: t("quick_payment.no_writable_units") })]);
+      unitSelect.disabled = lockedUnit || units.length === 0;
+      unitSelect.value = preferredUnit?.apartment_uuid || "";
 
-      const preferredUnit =
-        prefill.apartment_uuid && writableUnits.some((u) => u.apartment_uuid === prefill.apartment_uuid)
-          ? prefill.apartment_uuid
-          : writableUnits.find((u) => u.quick_action?.action_type === "record_payment")?.apartment_uuid ||
-            writableUnits[0]?.apartment_uuid ||
-            "";
-      if (preferredUnit) {
-        unitSelect.value = preferredUnit;
-      }
-
-      activeSpecificBills = Array.isArray(prefill.unit_card?.specific_bills) ? prefill.unit_card.specific_bills : [];
-      lockedTargetYear = prefill.year ?? null;
-      lockedTargetMonth = prefill.month ?? null;
-
-      const selectedItem = writableUnits.find((u) => u.apartment_uuid === preferredUnit);
-      const qa = selectedItem?.quick_action;
-      const prefillAmount = prefill.amount ?? qa?.smart_prefill_amount ?? "";
-      amountInput.value =
-        prefillAmount !== "" && prefillAmount !== null && prefillAmount !== undefined
-          ? formatDecimalDisplay(prefillAmount, getLanguage(), { decimals: 2 })
-          : "";
-      dateInput.value = prefill.payment_date || qa?.smart_prefill_date || referenceDate || todayIsoDate();
-      populateMethodOptions(prefill.payment_method || qa?.smart_prefill_method || "bank_transfer");
-
-      const targetType = prefill.target_type || qa?.smart_prefill_target_type || "mixed";
-      explicitTargetUuid = prefill.target_uuid ?? qa?.smart_prefill_target_uuid ?? null;
-      populateTargetOptions(targetType);
-      populateBillSelect(targetType === "specific_bill" ? explicitTargetUuid : null);
-
+      const period = listPeriod || store.getPeriod();
+      session = {
+        period: { year: prefill.year ?? period.year, month: prefill.month ?? period.month },
+        targetType: TARGET_LABELS[prefill.target_type] ? prefill.target_type : null,
+        targetUuid: TARGET_LABELS[prefill.target_type] ? prefill.target_uuid : null,
+        leasePayerUuid: prefill.lease_payer_uuid,
+        unitOwnerUuid: prefill.unit_owner_uuid,
+      };
+      const qa = preferredUnit?.quick_action;
+      dateInput.value = prefill.payment_date || qa?.smart_prefill_date || referenceDate;
+      populateMethodOptions(prefill.payment_method || qa?.smart_prefill_method);
       referenceInput.value = prefill.reference_code || "";
       notesInput.value = prefill.notes || "";
 
       openDialog(dialogEl, { closeOnBackdrop: true, returnFocusTo });
-      if (amountInput.value) {
-        submitBtn.focus();
-      } else {
-        amountInput.focus();
-      }
+      loadTargets(unitSelect.value, prefill.unit_card);
     },
     rerenderLocale() {
       titleEl.textContent = t("quick_payment.dialog_title");
@@ -382,7 +388,6 @@ export function createQuickPaymentController({ hostContainer, store, onPaymentCo
       methodLabelEl.textContent = t("quick_payment.payment_method_label");
       moreOptionsSummaryEl.textContent = t("actions.more_options");
       targetLabelEl.textContent = t("quick_payment.allocation_target_label");
-      billLabelEl.textContent = t("quick_payment.specific_bill_label");
       referenceLabelEl.textContent = t("quick_payment.reference_label");
       referenceInput.setAttribute("placeholder", t("quick_payment.reference_placeholder"));
       notesLabelEl.textContent = t("quick_payment.notes_label");
@@ -390,8 +395,11 @@ export function createQuickPaymentController({ hostContainer, store, onPaymentCo
       cancelBtn.textContent = t("actions.cancel");
       submitBtn.textContent = t("quick_payment.submit_button");
       populateMethodOptions(methodSelect.value);
-      populateTargetOptions(targetSelect.value);
-      populateBillSelect(billSelect.value);
+      const selected = targets[targetSelect.value];
+      if (selected) {
+        amountInput.value = formatDecimalDisplay(amountInput.value, getLanguage(), { useGrouping: false });
+      }
+      renderTargets(targetSelect.value);
     },
     close() {
       closeDialog(dialogEl, "close");

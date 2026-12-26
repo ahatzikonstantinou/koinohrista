@@ -41,6 +41,54 @@ class UnitQuickActionViewModel(BaseModel):
     guide_id: str = "unit-quick-action"
 
 
+class UnitRentCycleViewModel(BaseModel):
+    """One public rent cycle/share exposed by the unit card."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    charge_uuid: str
+    lease_uuid: str
+    lease_payer_uuid: str
+    period_start: date
+    period_end: date
+    due_date: date | None = None
+    amount_due: Decimal
+    amount_paid: Decimal
+    pending_review_amount: Decimal = _ZERO
+    settled_amount: Decimal = _ZERO
+    balance_due: Decimal
+    currency: str = "EUR"
+    is_overdue: bool = False
+    days_overdue: int | None = None
+    can_record_payment: bool = False
+
+
+class UnitCategoryBreakdownItem(BaseModel):
+    """Silo-safe balance breakdown used by both the list and the drawer."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    category: Literal["rent", "common_charges", "specific_bills"]
+    amount_due: Decimal
+    amount_paid: Decimal
+    pending_review_amount: Decimal = _ZERO
+    balance_due: Decimal
+    item_count: int = 0
+    can_record_payment: bool = False
+    currency: str = "EUR"
+
+
+class UnitCapabilitiesViewModel(BaseModel):
+    """Explicit action capabilities for a unit, independent of UI role labels."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    can_view: bool = True
+    can_record_payment: bool = False
+    can_view_lease: bool = False
+    can_view_ownership: bool = False
+
+
 class UnitSummaryItem(BaseModel):
     """Single unit summary entry in ``UnitsListViewModel`` (Bento card or Compact Grid row)."""
 
@@ -71,6 +119,8 @@ class UnitSummaryItem(BaseModel):
     status: SettlementStatus | None = None
     is_read_only: bool = False
     quick_action: UnitQuickActionViewModel | None = None
+    category_breakdown: tuple[UnitCategoryBreakdownItem, ...] = ()
+    capabilities: UnitCapabilitiesViewModel = UnitCapabilitiesViewModel()
     route: str
     guide_id: str = "unit-summary-card"
 
@@ -115,7 +165,8 @@ class StatementExpenseBreakdownLine(BaseModel):
 
     bill_uuid: str
     title: str
-    category: str
+    origin_type: str = "manual"
+    collection_mode: Literal["common_charges", "standalone"] = "common_charges"
     display_group: Literal["general", "heating"]
     bill_total_amount: Decimal
     apartment_share_amount: Decimal | None = None
@@ -182,14 +233,17 @@ class SpecificBillPayerSettlementItem(BaseModel):
 
 
 class SpecificBillDueItem(BaseModel):
-    """Tracked special-purpose expense (``include_in_monthly_sheet=False``, ``track_settlement=True``)."""
+    """Issued standalone expense receivable (``collection_mode='standalone'``, ``status='issued'``)."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     bill_uuid: str
     title: str
-    category: str
     payer_responsibility: Literal["tenant", "owner", "shared"]
+    lease_uuid: str | None = None
+    entry_direction: Literal["charge", "refund"] = "charge"
+    origin_type: str = "manual"
+    manual_override: bool = False
     billing_year: int
     billing_month: int
     bill_date: date | None = None
@@ -227,6 +281,7 @@ class UnitOwnerSummaryItem(BaseModel):
     valid_from: date | None = None
     valid_to: date | None = None
     preferred_currency: str | None = None
+    can_manage_payment_profile: bool = False
 
 
 class UnitRentSummaryViewModel(BaseModel):
@@ -248,6 +303,40 @@ class UnitRentSummaryViewModel(BaseModel):
     status: RentStatus
     is_read_only: bool = False
     can_record_payment: bool = False
+    cycles: tuple[UnitRentCycleViewModel, ...] = ()
+
+
+class QuickRentTarget(BaseModel):
+    """One issued rent charge and payer with a remaining balance."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    charge_uuid: str
+    lease_uuid: str
+    lease_payer_uuid: str
+    payer_name: str
+    period_start: date
+    balance_due: Decimal
+    currency: str
+
+
+class UnitPayerBalanceSummary(BaseModel):
+    """Per-obligor balance & credit isolation row (no cross-party netting)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    payer_responsibility: Literal["tenant", "owner"]
+    payer_name: str
+    lease_uuid: str | None = None
+    lease_payer_uuid: str | None = None
+    unit_owner_uuid: str | None = None
+    common_charges_due: Decimal = _ZERO
+    specific_bills_due: Decimal = _ZERO
+    rent_due: Decimal = _ZERO
+    total_due: Decimal = _ZERO
+    free_credit_available: Decimal = _ZERO
+    restricted_credit_amount: Decimal = _ZERO
+    currency: str = "EUR"
 
 
 class UnitCardViewModel(BaseModel):
@@ -286,6 +375,11 @@ class UnitCardViewModel(BaseModel):
     bare_ownership_excluded: bool = False
     owners: tuple[UnitOwnerSummaryItem, ...] = ()
     rent_summary: UnitRentSummaryViewModel | None = None
+    rent_cycles: tuple[UnitRentCycleViewModel, ...] = ()
+    category_breakdown: tuple[UnitCategoryBreakdownItem, ...] = ()
+    capabilities: UnitCapabilitiesViewModel = UnitCapabilitiesViewModel()
+    quick_rent_targets: tuple[QuickRentTarget, ...] = ()
+    payer_balances: tuple[UnitPayerBalanceSummary, ...] = ()
     unpaid_period_assessments: tuple[UnpaidPeriodAssessmentItem, ...] = ()
     settled_period_assessments: tuple[UnpaidPeriodAssessmentItem, ...] = ()
     specific_bills: tuple[SpecificBillDueItem, ...] = ()

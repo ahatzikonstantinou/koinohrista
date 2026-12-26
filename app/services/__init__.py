@@ -63,6 +63,7 @@ from app.services._platform_org_helpers import (
     PlatformOrgValidationError,
     PlatformOrgView,
 )
+from app.services._property_jurisdiction import JurisdictionSelectionRequired
 from app.services.account_service import (
     AccountConflictError,
     AccountCryptoError,
@@ -113,12 +114,23 @@ from app.services.building_task_service import (
     BuildingTaskView,
 )
 from app.services.oil_service import (
+    OilConflictError,
     OilError,
     OilPurchaseView,
     OilService,
     OilTankBalanceView,
     OilValidationError,
 )
+from app.services._oil_settlement_helpers import (
+    OilSettlementEligibleDebtView,
+    OilSettlementPayerView,
+    OilSettlementPreview,
+    OilSettlementPreviewPayer,
+    OilSettlementView,
+    ReserveFundEntryView,
+    ReserveFundSummaryView,
+)
+from app.services.oil_settlement_service import OilSettlementService
 from app.services.onboarding_service import (
     ClaimInviteResult,
     OnboardingConflictError,
@@ -231,11 +243,20 @@ __all__ = [
     "MIN_PASSWORD_LENGTH",
     "MagicLinkMetaView",
     "ManualAdjustmentResult",
+    "OilConflictError",
     "OilError",
     "OilPurchaseView",
     "OilService",
+    "OilSettlementEligibleDebtView",
+    "OilSettlementPayerView",
+    "OilSettlementPreview",
+    "OilSettlementPreviewPayer",
+    "OilSettlementService",
+    "OilSettlementView",
     "OilTankBalanceView",
     "OilValidationError",
+    "ReserveFundEntryView",
+    "ReserveFundSummaryView",
     "OnboardingConflictError",
     "OnboardingError",
     "OnboardingForbiddenError",
@@ -265,6 +286,7 @@ __all__ = [
     "PropertyConflictError",
     "PropertyCryptoError",
     "PropertyError",
+    "JurisdictionSelectionRequired",
     "PropertyNotFoundError",
     "PropertyService",
     "PropertyStepUpRequiredError",

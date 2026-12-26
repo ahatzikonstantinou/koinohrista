@@ -1,11 +1,3 @@
-/**
- * Koinohrista v2 — Minimal Tenant Portal Shell Orchestrator (`/portal/tenant`).
- * Zero-Friction TENANCY_SILO entrypoint with Anti-Phishing Trust Banner,
- * Sticky Global Period Selector (`periodChanged`), 1-Tap Smart Copy-Helpers (`2s ✓`),
- * `<details>` Charges Breakdown, PDF Links, Static PWA Install Card, and
- * conditional `[← Επιστροφή στη Διαχείριση]` multi-role return button.
- */
-
 import {
   ApiError, fetchTenantPortal, fetchUiContext, login, logout,
   setUnauthorizedHandler, switchWorkspace, upgradeMagicLink, withButtonLock,
@@ -22,10 +14,11 @@ import {
   syncAccessibilityControls,
 } from "../_shell_controls.js";
 import {
-  renderChargesBreakdown, renderCopyHelpersCard, renderDocumentsCard,
+  renderChargesBreakdown, renderCreditsAndAdvancesCard, renderDocumentsCard,
   renderOilAnchorCard, renderPortalIdentityCard, renderPwaInstallCard,
   renderTrustBanner, renderUpgradeCard,
 } from "./_tenant_portal_renderers.js";
+import { closeTenantPaymentDialog, renderPaymentInstructionsCard, tenantPaymentAction } from "./_tenant_payment_dialog.js";
 
 let initialized = false;
 let activeViewModel = null;
@@ -121,7 +114,8 @@ function openUpgradeDialog() {
 }
 
 function renderPortalView(refs, vm) {
-  if (!refs.portalRoot || !vm) {
+  const period = store.getPeriod();
+  if (!refs.portalRoot || !vm || period.year !== vm.year || period.month !== vm.month) {
     return;
   }
   const lang = getLanguage();
@@ -142,10 +136,18 @@ function renderPortalView(refs, vm) {
   setChildren(refs.portalRoot, [
     renderPortalIdentityCard(vm, lang),
     renderTrustBanner(vm, lang),
-    renderCopyHelpersCard(vm, lang),
+    renderPaymentInstructionsCard(vm, lang, {
+      actionFor: tenantPaymentAction(vm, lang, () => {
+        const period = store.getPeriod();
+        if (activeViewModel === vm && period.year === vm.year && period.month === vm.month) {
+          loadTenantPortalData(refs);
+        }
+      }),
+    }),
     renderChargesBreakdown(vm, lang),
+    renderCreditsAndAdvancesCard(vm, lang),
     renderOilAnchorCard(vm),
-    renderDocumentsCard(vm),
+    renderDocumentsCard(vm, lang),
     renderUpgradeCard(vm, { onOpenUpgrade: openUpgradeDialog }),
     renderPwaInstallCard({
       isStandalone: isStandalonePwa(),
@@ -178,6 +180,7 @@ function renderEmptyOrErrorCard(refs, { title, description, onRetry = null }) {
 }
 
 async function loadTenantPortalData(refs, { useRequestedPeriod = true } = {}) {
+  closeTenantPaymentDialog();
   if (activeAbortController) {
     activeAbortController.abort();
   }
@@ -232,6 +235,7 @@ async function loadTenantPortalData(refs, { useRequestedPeriod = true } = {}) {
     if (targetLang && targetLang !== getLanguage()) {
       await setLanguage(targetLang, { hydrate: true });
     }
+    if (controller.signal.aborted) return;
 
     store.setPeriod(vm.year, vm.month, { silent: true });
     populatePeriodControls(refs);
@@ -278,6 +282,7 @@ async function loadTenantPortalData(refs, { useRequestedPeriod = true } = {}) {
 
 function bindPortalEvents(refs) {
   setUnauthorizedHandler((err) => {
+    closeTenantPaymentDialog();
     activeViewModel = null;
     store.resetSession();
     syncHeaderButtons(refs, null);
@@ -330,6 +335,7 @@ function bindPortalEvents(refs) {
       try {
         await logout();
       } finally {
+        closeTenantPaymentDialog();
         activeViewModel = null;
         store.resetSession();
         syncHeaderButtons(refs, null);
@@ -387,6 +393,7 @@ function bindPortalEvents(refs) {
   });
 
   onLanguageChange(() => {
+    closeTenantPaymentDialog();
     populatePeriodControls(refs);
     if (activeViewModel) {
       renderPortalView(refs, activeViewModel);

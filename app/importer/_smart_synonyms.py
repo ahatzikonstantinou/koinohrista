@@ -49,6 +49,10 @@ _IGNORED_SHEET_SYNONYMS: frozenset[str] = frozenset(
         META_SHEET_NAME.lower(),
         "sheet1",
         "sheet2",
+        "helper",
+        "helpers",
+        "βοηθητικο",
+        "βοηθητικα",
         "επισκοπηση",
         "οδηγιες χρησης",
         "οδηγιες",
@@ -122,7 +126,7 @@ def is_ignored_sheet_name(name: str) -> bool:
         return True
     if norm in _IGNORED_SHEET_SYNONYMS:
         return True
-    if norm.startswith(("sheet1", "sheet2", "επισκοπηση", "οδηγιες", "πινακας κοινοχρηστων")):
+    if norm.startswith(("sheet1", "sheet2", "helper", "βοηθητικ", "επισκοπηση", "οδηγιες", "πινακας κοινοχρηστων")):
         return True
     return False
 
@@ -290,6 +294,10 @@ FIELD_SYNONYMS: dict[str, dict[str, tuple[str, ...]]] = {
         "apartment_name": ("διαμέρισμα", "μονάδα", "apartment", "unit", "flat"),
         "share_value": ("τιμή μεριδίου", "μερίδιο", "ποσοστό", "ώρες", "share", "share value", "weight"),
         "profile_public_uuid": ("uuid προφίλ", "profile uuid"),
+        "default_collection_mode": ("προεπιλεγμένος τρόπος είσπραξης", "τρόπος είσπραξης", "default collection mode", "collection mode"),
+        "submeter_uuid": ("uuid υπομετρητή", "submeter uuid", "meter uuid"),
+        "submeter_label": ("ετικέτα υπομετρητή", "κωδικός μετρητή", "submeter label", "meter label"),
+        "initial_reading": ("αρχική ένδειξη", "initial reading", "baseline reading"),
     },
     "leases": {
         "building_address": ("οδός κτηρίου", "οδός", "κτήριο", "building", "building address", "street"),
@@ -331,6 +339,14 @@ FIELD_SYNONYMS: dict[str, dict[str, tuple[str, ...]]] = {
         "amount_base": ("ποσό βάσης", "ποσό", "αξία", "κόστος", "σύνολο", "amount", "total", "cost", "value"),
         "notes": ("σημειώσεις", "παρατηρήσεις", "notes", "comments"),
         "public_uuid": ("uuid λογαριασμού", "uuid", "bill uuid"),
+        "collection_mode": ("τρόπος είσπραξης", "καθεστώς είσπραξης", "collection mode", "billing mode"),
+        "origin_type": ("προέλευση δαπάνης", "προέλευση", "πηγή", "origin type", "origin", "source"),
+        "status": ("κατάσταση δαπάνης", "κατάσταση", "expense status", "status"),
+        "silo": ("τομέας", "silo"),
+        "beneficiary_type": ("τύπος δικαιούχου", "beneficiary type"),
+        "beneficiary_unit_owner_uuid": ("uuid δικαιούχου ιδιοκτήτη", "beneficiary owner uuid"),
+        "allocation_profile_uuid": ("uuid προφίλ", "profile uuid"),
+        "apartment_uuid": ("uuid διαμερίσματος", "apartment uuid", "unit uuid"),
     },
     "payments": {
         "building_address": ("οδός κτηρίου", "οδός", "κτήριο", "διεύθυνση", "building", "building address", "street"),
@@ -358,6 +374,10 @@ FIELD_SYNONYMS: dict[str, dict[str, tuple[str, ...]]] = {
         "receipt_printed": ("εκτυπώθηκε απόδειξη", "απόδειξη", "receipt printed"),
         "notes": ("σημειώσεις", "παρατηρήσεις", "notes", "comments"),
         "public_uuid": ("uuid πληρωμής", "uuid", "payment uuid"),
+        "allocation_target_uuid": ("uuid στόχου", "target uuid"),
+        "expense_allocation_uuid": ("uuid επιμερισμού δαπάνης", "expense allocation uuid"),
+        "beneficiary_type": ("τύπος δικαιούχου", "beneficiary type"),
+        "beneficiary_unit_owner_uuid": ("uuid δικαιούχου ιδιοκτήτη", "beneficiary owner uuid"),
     },
     "carryovers": {
         "building_address": ("οδός κτηρίου", "οδός", "κτήριο", "building", "building address", "street"),
@@ -724,8 +744,16 @@ def score_profile_compatibility(target_field: str, prof: ColumnProfile) -> float
     if target_field in ("base_currency", "currency_original", "currency", "preferred_currency"):
         return 0.95 if prof.currency_code_ratio >= 0.5 else 0.15
 
-    if target_field in ("public_uuid", "owner_public_uuid", "profile_public_uuid"):
+    if target_field in (
+        "public_uuid", "owner_public_uuid", "profile_public_uuid",
+        "allocation_target_uuid", "expense_allocation_uuid",
+        "beneficiary_unit_owner_uuid", "allocation_profile_uuid",
+        "apartment_uuid", "submeter_uuid",
+    ):
         return 0.98 if prof.uuid_ratio >= 0.5 else 0.1
+
+    if target_field in ("collection_mode", "default_collection_mode", "origin_type", "beneficiary_type", "silo", "status"):
+        return 0.65 if (prof.free_text_ratio >= 0.6 and prof.decimal_ratio < 0.3) else 0.15
 
     if target_field == "title":
         if prof.expense_text_ratio >= 0.2:

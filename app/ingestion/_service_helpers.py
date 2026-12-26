@@ -14,13 +14,19 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from app.domain.building import COLLECTION_MODES
 from app.domain.ingestion import (
     INGESTION_SCOPE_TYPES,
     INGESTION_SOURCE_TYPES,
     BillIngestionJobRecord,
     OcrQuotaStatus,
 )
-from app.domain.ledger import ExpenseBillRecord
+from app.domain.ledger import (
+    BENEFICIARY_TYPES,
+    EXPENSE_BILL_ORIGIN_TYPES,
+    EXPENSE_BILL_SILOS,
+    ExpenseBillRecord,
+)
 from app.engines import EngineValidationError, quantize_money, to_decimal, validate_expense_bill
 from app.ingestion.file_guards import AllowedFileType
 from app.ingestion.validators import normalize_rf_reference, validate_positive_amount
@@ -97,10 +103,12 @@ class ConfirmBillLine:
     amount_base: Decimal | int | str | float
     billing_year: int
     billing_month: int
-    category: str = "general"
     payer_responsibility: str = "tenant"
-    include_in_monthly_sheet: bool = True
-    track_settlement: bool | None = None
+    collection_mode: str | None = None
+    silo: str | None = None
+    origin_type: str = "manual"
+    beneficiary_type: str = "building"
+    beneficiary_unit_owner_id: int | None = None
     apartment_id: int | None = None
     allocation_profile_id: int | None = None
     bill_date: date | None = None
@@ -125,10 +133,12 @@ class PreparedConfirmLine:
     amount_base: Decimal
     billing_year: int
     billing_month: int
-    category: str
     payer_responsibility: str
-    include_in_monthly_sheet: bool
-    track_settlement: bool
+    collection_mode: str
+    silo: str
+    origin_type: str
+    beneficiary_type: str
+    beneficiary_unit_owner_id: int | None
     apartment_id: int | None
     allocation_profile_id: int | None
     bill_date: date | None
@@ -333,32 +343,65 @@ def prepare_confirm_lines(
             line.amount_base,
             field_name=f"{prefix}.amount_base",
         )
-        category = _clean_optional_str(line.category, max_len=40, field_name=f"{prefix}.category")
-        if category is None:
-            raise IngestionValidationError(f"{prefix}.category must not be empty.")
 
         if not isinstance(line.billing_year, int) or isinstance(line.billing_year, bool) or not (1900 <= line.billing_year <= 2200):
             raise IngestionValidationError(f"{prefix}.billing_year must be an integer between 1900 and 2200.")
         if not isinstance(line.billing_month, int) or isinstance(line.billing_month, bool) or not (1 <= line.billing_month <= 12):
             raise IngestionValidationError(f"{prefix}.billing_month must be an integer between 1 and 12.")
 
-        if not isinstance(line.include_in_monthly_sheet, bool):
-            raise IngestionValidationError(f"{prefix}.include_in_monthly_sheet must be a boolean.")
-
-        resolved_track = (
-            (not line.include_in_monthly_sheet)
-            if line.track_settlement is None
-            else line.track_settlement
-        )
-        if not isinstance(resolved_track, bool):
-            raise IngestionValidationError(f"{prefix}.track_settlement must be a boolean.")
-        if line.include_in_monthly_sheet and resolved_track:
+        default_mode = "standalone" if job.scope_type == "apartment" else "common_charges"
+        resolved_mode = default_mode if line.collection_mode is None else line.collection_mode.strip().lower()
+        if resolved_mode not in COLLECTION_MODES:
             raise IngestionValidationError(
-                f"{prefix}: monthly-sheet lines cannot enable track_settlement=True."
+                f"{prefix}.collection_mode must be one of {sorted(COLLECTION_MODES)}."
             )
 
+        resolved_origin = (line.origin_type or "manual").strip().lower()
+        if resolved_origin not in EXPENSE_BILL_ORIGIN_TYPES:
+            raise IngestionValidationError(
+                f"{prefix}.origin_type must be one of {sorted(EXPENSE_BILL_ORIGIN_TYPES)}."
+            )
+
+        resolved_beneficiary_type = (line.beneficiary_type or "building").strip().lower()
+        if resolved_beneficiary_type not in BENEFICIARY_TYPES:
+            raise IngestionValidationError(
+                f"{prefix}.beneficiary_type must be one of {sorted(BENEFICIARY_TYPES)}."
+            )
+
+        default_silo = "ownership" if resolved_beneficiary_type == "unit_owner" else "building"
+        resolved_silo = default_silo if line.silo is None else line.silo.strip().lower()
+        if resolved_silo not in EXPENSE_BILL_SILOS:
+            raise IngestionValidationError(
+                f"{prefix}.silo must be one of {sorted(EXPENSE_BILL_SILOS)}."
+            )
+
+        resolved_beneficiary_owner_id = line.beneficiary_unit_owner_id
+        if resolved_beneficiary_type == "unit_owner":
+            if (
+                resolved_beneficiary_owner_id is None
+                or isinstance(resolved_beneficiary_owner_id, bool)
+                or not isinstance(resolved_beneficiary_owner_id, int)
+                or resolved_beneficiary_owner_id <= 0
+            ):
+                raise IngestionValidationError(
+                    f"{prefix}: beneficiary_type='unit_owner' requires a positive beneficiary_unit_owner_id."
+                )
+            if resolved_silo != "ownership":
+                raise IngestionValidationError(
+                    f"{prefix}: unit_owner beneficiary requires silo='ownership'."
+                )
+        else:
+            if resolved_beneficiary_owner_id is not None:
+                raise IngestionValidationError(
+                    f"{prefix}: beneficiary_unit_owner_id must be empty when beneficiary_type='building'."
+                )
+            if resolved_silo != "building":
+                raise IngestionValidationError(
+                    f"{prefix}: building beneficiary requires silo='building'."
+                )
+
         if job.scope_type == "apartment":
-            if line.include_in_monthly_sheet:
+            if resolved_mode == "common_charges":
                 raise IngestionValidationError(
                     f"{prefix}: apartment-scoped ingestion jobs cannot add lines to the building monthly sheet."
                 )
@@ -376,11 +419,6 @@ def prepare_confirm_lines(
             ):
                 raise IngestionValidationError(f"{prefix}.apartment_id must be a positive integer.")
 
-        if resolved_track and resolved_apt_id is None:
-            raise IngestionValidationError(
-                f"{prefix}: tracked specific_bill lines require an apartment_id."
-            )
-
         if line.allocation_profile_id is not None and (
             isinstance(line.allocation_profile_id, bool)
             or not isinstance(line.allocation_profile_id, int)
@@ -388,6 +426,19 @@ def prepare_confirm_lines(
         ):
             raise IngestionValidationError(
                 f"{prefix}.allocation_profile_id must be a positive integer."
+            )
+
+        if resolved_apt_id is not None and line.allocation_profile_id is not None:
+            raise IngestionValidationError(
+                f"{prefix}: apartment_id and allocation_profile_id are mutually exclusive."
+            )
+        if resolved_mode == "common_charges" and resolved_apt_id is not None:
+            raise IngestionValidationError(
+                f"{prefix}: common_charges lines cannot target a single apartment_id."
+            )
+        if resolved_mode == "standalone" and resolved_apt_id is None and line.allocation_profile_id is None:
+            raise IngestionValidationError(
+                f"{prefix}: standalone lines require an apartment_id or allocation_profile_id."
             )
 
         base_curr = _normalize_currency(
@@ -443,10 +494,13 @@ def prepare_confirm_lines(
             apartment_id=resolved_apt_id,
             allocation_profile_id=line.allocation_profile_id,
             title=title,
-            category=category,
             payer_responsibility=line.payer_responsibility,
-            include_in_monthly_sheet=line.include_in_monthly_sheet,
-            track_settlement=resolved_track,
+            collection_mode=resolved_mode,
+            status="draft",
+            silo=resolved_silo,
+            origin_type=resolved_origin,
+            beneficiary_type=resolved_beneficiary_type,
+            beneficiary_unit_owner_id=resolved_beneficiary_owner_id,
             billing_year=line.billing_year,
             billing_month=line.billing_month,
             bill_date=resolved_bill_date,
@@ -477,10 +531,12 @@ def prepare_confirm_lines(
                 amount_base=amount_base,
                 billing_year=line.billing_year,
                 billing_month=line.billing_month,
-                category=category,
                 payer_responsibility=line.payer_responsibility,
-                include_in_monthly_sheet=line.include_in_monthly_sheet,
-                track_settlement=resolved_track,
+                collection_mode=resolved_mode,
+                silo=resolved_silo,
+                origin_type=resolved_origin,
+                beneficiary_type=resolved_beneficiary_type,
+                beneficiary_unit_owner_id=resolved_beneficiary_owner_id,
                 apartment_id=resolved_apt_id,
                 allocation_profile_id=line.allocation_profile_id,
                 bill_date=resolved_bill_date,
@@ -526,7 +582,7 @@ def build_expense_bill_record(
     common_charge_statement_id: int | None,
     receipt_document_path: str | None,
 ) -> ExpenseBillRecord:
-    """Build an immutable ``ExpenseBillRecord`` from a validated ``PreparedConfirmLine``."""
+    """Build an immutable draft ``ExpenseBillRecord`` from a validated ``PreparedConfirmLine``."""
     return ExpenseBillRecord(
         organization_id=job.organization_id,
         building_id=building_id,
@@ -534,10 +590,13 @@ def build_expense_bill_record(
         common_charge_statement_id=common_charge_statement_id,
         allocation_profile_id=line.allocation_profile_id,
         title=line.title,
-        category=line.category,
         payer_responsibility=line.payer_responsibility,
-        include_in_monthly_sheet=line.include_in_monthly_sheet,
-        track_settlement=line.track_settlement,
+        collection_mode=line.collection_mode,
+        status="draft",
+        silo=line.silo,
+        origin_type=line.origin_type,
+        beneficiary_type=line.beneficiary_type,
+        beneficiary_unit_owner_id=line.beneficiary_unit_owner_id,
         billing_year=line.billing_year,
         billing_month=line.billing_month,
         bill_date=line.bill_date,

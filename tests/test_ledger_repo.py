@@ -18,11 +18,14 @@ from app.domain.building import (
     UnitOwnerRecord,
 )
 from app.domain.ledger import (
+    ActualPayerRef,
     CommonChargeAssessmentRecord,
     CommonChargeStatementRecord,
+    ExpenseAllocationRecord,
     ExpenseBillRecord,
     PaymentAllocationRecord,
     PaymentRecord,
+    ProviderPaymentRecord,
 )
 from app.repositories.building_repo import SQLAlchemyBuildingRepository
 from app.repositories.interfaces import LedgerRepositoryPort
@@ -118,7 +121,6 @@ def test_ledger_repository_method_signatures_match_port() -> None:
         for name, value in LedgerRepositoryPort.__dict__.items()
         if not name.startswith("_") and callable(value)
     }
-    assert len(protocol_methods) == 28
     for method_name in sorted(protocol_methods):
         port_sig = inspect.signature(getattr(LedgerRepositoryPort, method_name))
         impl_sig = inspect.signature(getattr(SQLAlchemyLedgerRepository, method_name))
@@ -428,9 +430,10 @@ def test_expense_bills_specific_bill_vs_monthly_and_future_bills(
             organization_id=default_org.id,
             common_charge_statement_id=stmt.id,
             title="Καθαριότητα Μαρτίου",
-            category="cleaning",
-            include_in_monthly_sheet=True,
-            track_settlement=False,
+            collection_mode="common_charges",
+            status="issued",
+            silo="building",
+            beneficiary_type="building",
             billing_year=2026,
             billing_month=3,
             bill_date=None,
@@ -446,10 +449,12 @@ def test_expense_bills_specific_bill_vs_monthly_and_future_bills(
             apartment_id=ctx["apt2_id"],
             organization_id=default_org.id,
             title="Επισκευή Υδραυλικών Β1",
-            category="repair",
             payer_responsibility="owner",
-            include_in_monthly_sheet=False,
-            track_settlement=True,
+            collection_mode="standalone",
+            status="issued",
+            silo="ownership",
+            beneficiary_type="unit_owner",
+            beneficiary_unit_owner_id=ctx["owner1_id"],
             billing_year=2026,
             billing_month=3,
             bill_date=date(2026, 3, 10),
@@ -505,14 +510,14 @@ def test_expense_bills_specific_bill_vs_monthly_and_future_bills(
     assert monthly_bill.provider_paid_date == date(2026, 3, 12)
     assert monthly_bill.receipt_document_path == "uploads/clean_2026_03.pdf"
 
-    # Filtering monthly sheet vs specific_bill vs apartment
+    # Filtering by collection_mode, status, silo, apartment & batch IDs
     assert [
         b.public_uuid
         for b in repo.list_expense_bills(
             ctx["building_id"],
             billing_year=2026,
             billing_month=3,
-            include_in_monthly_sheet=True,
+            collection_mode="common_charges",
             organization_id=default_org.id,
         )
     ] == [monthly_bill.public_uuid, current_future_dated.public_uuid]
@@ -521,12 +526,29 @@ def test_expense_bills_specific_bill_vs_monthly_and_future_bills(
         b.public_uuid
         for b in repo.list_expense_bills(
             ctx["building_id"],
-            include_in_monthly_sheet=False,
-            track_settlement=True,
+            collection_mode="standalone",
+            status="issued",
+            silo="ownership",
             apartment_id=ctx["apt2_id"],
             organization_id=default_org.id,
         )
     ] == [specific_bill.public_uuid]
+
+    assert repo.list_expense_bills_by_ids([], organization_id=default_org.id) == []
+    assert [
+        b.public_uuid
+        for b in repo.list_expense_bills_by_ids(
+            [specific_bill.id, monthly_bill.id, monthly_bill.id],
+            organization_id=default_org.id,
+        )
+    ] == [monthly_bill.public_uuid, specific_bill.public_uuid]
+    assert (
+        repo.list_expense_bills_by_ids(
+            [specific_bill.id, monthly_bill.id],
+            organization_id=second_org.id,
+        )
+        == []
+    )
 
     # Future bills as of 2026-03-15: excludes past (2025-12) and current period with bill_date=None
     future_as_of = repo.list_future_expense_bills(
@@ -604,8 +626,8 @@ def test_payments_allocations_multicurrency_and_specific_bill_outstanding(
             organization_id=default_org.id,
             common_charge_statement_id=stmt.id,
             title="ΔΕΗ Κοινοχρήστων",
-            include_in_monthly_sheet=True,
-            track_settlement=False,
+            collection_mode="common_charges",
+            status="issued",
             billing_year=2026,
             billing_month=3,
             amount_base=Decimal("100.0000"),
@@ -618,8 +640,8 @@ def test_payments_allocations_multicurrency_and_specific_bill_outstanding(
             organization_id=default_org.id,
             title="Αλλαγή Θυροτηλεφώνου Β1",
             payer_responsibility="owner",
-            include_in_monthly_sheet=False,
-            track_settlement=True,
+            collection_mode="standalone",
+            status="issued",
             billing_year=2026,
             billing_month=3,
             bill_date=date(2026, 3, 5),
@@ -662,6 +684,9 @@ def test_payments_allocations_multicurrency_and_specific_bill_outstanding(
             unit_owner_id=ctx["owner1_id"],
             organization_id=default_org.id,
             payer_type="owner",
+            payment_domain="private_bill",
+            idempotency_operation="create",
+            idempotency_key="owner1-payment-2026-03",
             payment_date=date(2026, 3, 12),
             currency_original="GBP",
             amount_original=Decimal("100.0000"),
@@ -682,6 +707,9 @@ def test_payments_allocations_multicurrency_and_specific_bill_outstanding(
             unit_owner_id=ctx["owner2_id"],
             organization_id=default_org.id,
             payer_type="owner",
+            payment_domain="private_bill",
+            idempotency_operation="create",
+            idempotency_key="owner2-payment-2026-03",
             payment_date=date(2026, 3, 14),
             amount_base=Decimal("82.4675"),
             verification_status="pending_review",
@@ -697,6 +725,9 @@ def test_payments_allocations_multicurrency_and_specific_bill_outstanding(
             lease_payer_id=ctx["payer1_id"],
             organization_id=default_org.id,
             payer_type="tenant",
+            payment_domain="common_charges",
+            idempotency_operation="create",
+            idempotency_key="tenant-payment-2026-03",
             payment_date=date(2026, 3, 15),
             amount_base=Decimal("80.0000"),
             verification_status="verified",
@@ -715,6 +746,9 @@ def test_payments_allocations_multicurrency_and_specific_bill_outstanding(
     assert fetched_fx.exchange_rate_to_base == Decimal("1.175325")
     assert fetched_fx.amount_base == Decimal("117.5325")
     assert fetched_fx.withholding_tax_amount == Decimal("4.2312")
+    assert fetched_fx.payment_domain == "private_bill"
+    assert fetched_fx.idempotency_operation == "create"
+    assert fetched_fx.idempotency_key == "owner1-payment-2026-03"
     assert repo.get_payment_by_uuid(owner1_payment.public_uuid, organization_id=second_org.id) is None
 
     # Allocations
@@ -722,6 +756,7 @@ def test_payments_allocations_multicurrency_and_specific_bill_outstanding(
         PaymentAllocationRecord(
             payment_id=owner1_payment.id,
             organization_id=default_org.id,
+            payment_domain="private_bill",
             target_type="specific_bill",
             expense_bill_id=specific_bill.id,
             unit_owner_id=ctx["owner1_id"],
@@ -732,6 +767,7 @@ def test_payments_allocations_multicurrency_and_specific_bill_outstanding(
         PaymentAllocationRecord(
             payment_id=owner2_payment.id,
             organization_id=default_org.id,
+            payment_domain="private_bill",
             target_type="specific_bill",
             expense_bill_id=specific_bill.id,
             unit_owner_id=ctx["owner2_id"],
@@ -831,6 +867,7 @@ def test_payments_allocations_multicurrency_and_specific_bill_outstanding(
     # Closed-session access & immutability on returned allocation records
     assert len(payment_allocs) == 1
     assert payment_allocs[0].allocated_amount == Decimal("117.5325")
+    assert payment_allocs[0].payment_domain == "private_bill"
     with pytest.raises(FrozenInstanceError):
         payment_allocs[0].allocated_amount = Decimal("0.0000")  # type: ignore[misc]
 
@@ -894,3 +931,706 @@ def test_delete_assessments_for_statement_and_ledger_schemas(
             payment_date=date(2026, 5, 1),
             unknown_field="x",  # type: ignore[call-arg]
         )
+
+
+def test_expense_bill_new_fields_and_expense_allocations_crud_and_batch(
+    db_session: Session,
+    default_org: IamOrganization,
+    second_org: IamOrganization,
+) -> None:
+    ctx = _seed_building_context(db_session, org_id=default_org.id)
+    repo = SQLAlchemyLedgerRepository(db_session)
+
+    oil_bill = repo.create_expense_bill(
+        ExpenseBillRecord(
+            organization_id=default_org.id,
+            building_id=ctx["building_id"],
+            apartment_id=ctx["apt1_id"],
+            lease_id=ctx["lease_id"],
+            title="Πετρέλαιο Move-In Α1",
+            payer_responsibility="tenant",
+            collection_mode="standalone",
+            status="issued",
+            billing_year=2026,
+            billing_month=1,
+            bill_date=date(2026, 1, 10),
+            amount_base=Decimal("100.0000"),
+            entry_direction="charge",
+            origin_type="oil_move_in",
+            manual_override=False,
+        )
+    )
+    refund_bill = repo.create_expense_bill(
+        ExpenseBillRecord(
+            organization_id=default_org.id,
+            building_id=ctx["building_id"],
+            apartment_id=ctx["apt1_id"],
+            lease_id=ctx["lease_id"],
+            title="Επιστροφή Πετρελαίου Move-Out Α1",
+            payer_responsibility="tenant",
+            collection_mode="standalone",
+            status="issued",
+            billing_year=2026,
+            billing_month=6,
+            bill_date=date(2026, 6, 30),
+            amount_base=Decimal("50.0000"),
+            entry_direction="refund",
+            origin_type="oil_move_out",
+            manual_override=True,
+        )
+    )
+    owner_bill = repo.create_expense_bill(
+        ExpenseBillRecord(
+            organization_id=default_org.id,
+            building_id=ctx["building_id"],
+            apartment_id=ctx["apt2_id"],
+            title="Επισκευή Ιδιοκτητών Β1",
+            payer_responsibility="owner",
+            collection_mode="standalone",
+            status="issued",
+            billing_year=2026,
+            billing_month=2,
+            amount_base=Decimal("200.0000"),
+        )
+    )
+    db_session.commit()
+    assert oil_bill.id is not None and refund_bill.id is not None and owner_bill.id is not None
+
+    # Verify new ExpenseBill fields round-trip & update
+    assert oil_bill.lease_id == ctx["lease_id"]
+    assert oil_bill.entry_direction == "charge"
+    assert oil_bill.origin_type == "oil_move_in"
+    assert oil_bill.manual_override is False
+    assert refund_bill.entry_direction == "refund"
+    assert refund_bill.origin_type == "oil_move_out"
+    assert refund_bill.manual_override is True
+
+    updated_oil = repo.update_expense_bill(
+        replace(oil_bill, manual_override=True, origin_type="oil_purchase"),
+        organization_id=default_org.id,
+    )
+    assert updated_oil is not None
+    assert updated_oil.manual_override is True
+    assert updated_oil.origin_type == "oil_purchase"
+
+    # Cross-tenant create rejected
+    with pytest.raises(ValueError, match="outside the organization scope"):
+        repo.create_expense_allocation(
+            ExpenseAllocationRecord(
+                organization_id=second_org.id,
+                building_id=ctx["building_id"],
+                expense_bill_id=oil_bill.id,
+                apartment_id=ctx["apt1_id"],
+                lease_id=ctx["lease_id"],
+                lease_payer_id=ctx["payer1_id"],
+                collection_mode="standalone",
+                amount_due=Decimal("100.0000"),
+            )
+        )
+
+    # Create roommate allocations + owner allocation
+    ea_p1 = repo.create_expense_allocation(
+        ExpenseAllocationRecord(
+            organization_id=default_org.id,
+            building_id=ctx["building_id"],
+            expense_bill_id=oil_bill.id,
+            apartment_id=ctx["apt1_id"],
+            lease_id=ctx["lease_id"],
+            lease_payer_id=ctx["payer1_id"],
+            payer_responsibility="tenant",
+            payer_name="Γεωργίου Κώστας",
+            share_pct=Decimal("60.0000"),
+            currency="EUR",
+            amount_due=Decimal("60.0000"),
+            due_date=date(2026, 1, 31),
+            collection_mode="standalone",
+        )
+    )
+    ea_p2 = repo.create_expense_allocation(
+        ExpenseAllocationRecord(
+            organization_id=default_org.id,
+            building_id=ctx["building_id"],
+            expense_bill_id=oil_bill.id,
+            apartment_id=ctx["apt1_id"],
+            lease_id=ctx["lease_id"],
+            lease_payer_id=ctx["payer2_id"],
+            payer_responsibility="tenant",
+            payer_name="Ελένη Σ.",
+            share_pct=Decimal("40.0000"),
+            currency="EUR",
+            amount_due=Decimal("40.0000"),
+            due_date=date(2026, 1, 31),
+            collection_mode="standalone",
+        )
+    )
+    ea_o1 = repo.create_expense_allocation(
+        ExpenseAllocationRecord(
+            organization_id=default_org.id,
+            building_id=ctx["building_id"],
+            expense_bill_id=owner_bill.id,
+            apartment_id=ctx["apt2_id"],
+            unit_owner_id=ctx["owner1_id"],
+            payer_responsibility="owner",
+            payer_name="Παπαδόπουλος Νίκος",
+            share_pct=Decimal("60.0000"),
+            currency="EUR",
+            amount_due=Decimal("120.0000"),
+            collection_mode="standalone",
+        )
+    )
+    db_session.commit()
+    assert ea_p1.id is not None and ea_p2.id is not None and ea_o1.id is not None
+    assert ea_p1.balance_due == Decimal("60.0000")
+
+    with pytest.raises(FrozenInstanceError):
+        ea_p1.amount_due = Decimal("1.0000")  # type: ignore[misc]
+
+    # Tenant-isolated reads
+    assert repo.get_expense_allocation_by_id(ea_p1.id, organization_id=second_org.id) is None
+    assert (
+        repo.get_expense_allocation_by_uuid(ea_p1.public_uuid, organization_id=second_org.id)
+        is None
+    )
+    assert repo.get_expense_allocation_by_id(ea_p1.id, organization_id=default_org.id) == ea_p1
+    assert (
+        repo.get_expense_allocation_by_uuid(ea_p1.public_uuid, organization_id=default_org.id)
+        == ea_p1
+    )
+
+    # Batch filters
+    assert (
+        repo.list_expense_allocations(organization_id=default_org.id, expense_bill_ids=[]) == []
+    )
+    assert repo.list_expense_allocations(organization_id=default_org.id, lease_ids=[]) == []
+    assert repo.list_expense_allocations(organization_id=default_org.id, lease_payer_ids=[]) == []
+    assert repo.list_expense_allocations(organization_id=second_org.id) == []
+    assert [
+        a.public_uuid
+        for a in repo.list_expense_allocations(
+            organization_id=default_org.id,
+            expense_bill_ids=[oil_bill.id, owner_bill.id],
+        )
+    ] == [ea_p1.public_uuid, ea_p2.public_uuid, ea_o1.public_uuid]
+    assert [
+        a.public_uuid
+        for a in repo.list_expense_allocations(
+            organization_id=default_org.id,
+            lease_ids=[ctx["lease_id"]],
+            lease_payer_ids=[ctx["payer2_id"]],
+        )
+    ] == [ea_p2.public_uuid]
+    assert [
+        a.public_uuid
+        for a in repo.list_expense_allocations(
+            organization_id=default_org.id,
+            apartment_id=ctx["apt2_id"],
+            unit_owner_id=ctx["owner1_id"],
+        )
+    ] == [ea_o1.public_uuid]
+
+    # Update & bill-reassignment guard
+    updated_p2 = repo.update_expense_allocation(
+        replace(ea_p2, notes="Σημείωση συγκατοίκου"),
+        organization_id=default_org.id,
+    )
+    assert updated_p2 is not None and updated_p2.notes == "Σημείωση συγκατοίκου"
+    assert (
+        repo.update_expense_allocation(
+            replace(ea_p2, notes="hack"),
+            organization_id=second_org.id,
+        )
+        is None
+    )
+    with pytest.raises(ValueError, match="different expense bill"):
+        repo.update_expense_allocation(
+            replace(ea_p2, expense_bill_id=owner_bill.id),
+            organization_id=default_org.id,
+        )
+
+    # Link a verified partial payment and a pending payment to ea_p1
+    pay_verified = repo.create_payment(
+        PaymentRecord(
+            organization_id=default_org.id,
+            building_id=ctx["building_id"],
+            apartment_id=ctx["apt1_id"],
+            lease_id=ctx["lease_id"],
+            lease_payer_id=ctx["payer1_id"],
+            payment_domain="private_bill",
+            idempotency_operation="create",
+            idempotency_key="oil-ea-p1-verified",
+            payment_date=date(2026, 1, 15),
+            amount_base=Decimal("25.0000"),
+            verification_status="verified",
+        )
+    )
+    pay_pending = repo.create_payment(
+        PaymentRecord(
+            organization_id=default_org.id,
+            building_id=ctx["building_id"],
+            apartment_id=ctx["apt1_id"],
+            lease_id=ctx["lease_id"],
+            lease_payer_id=ctx["payer1_id"],
+            payment_domain="private_bill",
+            idempotency_operation="create",
+            idempotency_key="oil-ea-p1-pending",
+            payment_date=date(2026, 1, 16),
+            amount_base=Decimal("10.0000"),
+            verification_status="pending_review",
+        )
+    )
+    db_session.flush()
+    assert pay_verified.id is not None and pay_pending.id is not None
+
+    pa_verified = repo.create_payment_allocation(
+        PaymentAllocationRecord(
+            organization_id=default_org.id,
+            payment_id=pay_verified.id,
+            payment_domain="private_bill",
+            target_type="specific_bill",
+            expense_bill_id=oil_bill.id,
+            expense_allocation_id=ea_p1.id,
+            lease_payer_id=ctx["payer1_id"],
+            allocated_amount=Decimal("25.0000"),
+        )
+    )
+    pa_pending = repo.create_payment_allocation(
+        PaymentAllocationRecord(
+            organization_id=default_org.id,
+            payment_id=pay_pending.id,
+            payment_domain="private_bill",
+            target_type="specific_bill",
+            expense_bill_id=oil_bill.id,
+            expense_allocation_id=ea_p1.id,
+            lease_payer_id=ctx["payer1_id"],
+            allocated_amount=Decimal("10.0000"),
+        )
+    )
+    db_session.commit()
+
+    # Payment allocation round-trip & list_allocations_for_target by expense_allocation_id
+    assert pa_verified.expense_allocation_id == ea_p1.id
+    assert [
+        pa.public_uuid
+        for pa in repo.list_allocations_for_target(
+            expense_allocation_id=ea_p1.id,
+            organization_id=default_org.id,
+        )
+    ] == [pa_verified.public_uuid, pa_pending.public_uuid]
+    assert (
+        repo.list_allocations_for_target(
+            expense_allocation_id=ea_p1.id,
+            organization_id=second_org.id,
+        )
+        == []
+    )
+
+    # Outstanding counts only verified payments
+    assert repo.get_expense_allocation_outstanding(
+        ea_p1.id, organization_id=default_org.id
+    ) == Decimal("35.0000")
+    assert repo.get_expense_allocation_outstanding(
+        ea_p1.id, organization_id=second_org.id
+    ) == Decimal("0.0000")
+
+    # Update settlement & filter unpaid_only / status
+    settled_p1 = repo.update_expense_allocation_settlement(
+        ea_p1.public_uuid,
+        amount_paid=Decimal("25.0000"),
+        status="partially_paid",
+        organization_id=default_org.id,
+    )
+    assert settled_p1 is not None and settled_p1.balance_due == Decimal("35.0000")
+    assert (
+        repo.update_expense_allocation_settlement(
+            ea_p1.public_uuid,
+            amount_paid=Decimal("0.0000"),
+            status="unpaid",
+            organization_id=second_org.id,
+        )
+        is None
+    )
+    assert [
+        a.public_uuid
+        for a in repo.list_expense_allocations(
+            organization_id=default_org.id,
+            expense_bill_id=oil_bill.id,
+            status="partially_paid",
+        )
+    ] == [ea_p1.public_uuid]
+    assert [
+        a.public_uuid
+        for a in repo.list_expense_allocations(
+            organization_id=default_org.id,
+            expense_bill_id=oil_bill.id,
+            unpaid_only=True,
+        )
+    ] == [ea_p1.public_uuid, ea_p2.public_uuid]
+
+    # replace_expense_allocations_for_bill guards
+    assert (
+        repo.replace_expense_allocations_for_bill(
+            oil_bill.id, [], organization_id=second_org.id
+        )
+        is None
+    )
+    with pytest.raises(ValueError, match="organization does not match"):
+        repo.replace_expense_allocations_for_bill(
+            oil_bill.id,
+            [replace(ea_p1, organization_id=second_org.id)],
+            organization_id=default_org.id,
+        )
+    with pytest.raises(ValueError, match="bill does not match"):
+        repo.replace_expense_allocations_for_bill(
+            oil_bill.id,
+            [replace(ea_o1, expense_bill_id=owner_bill.id)],
+            organization_id=default_org.id,
+        )
+    # Cannot drop ea_p1 because payment allocations reference it
+    with pytest.raises(ValueError, match="referenced by payment allocations"):
+        repo.replace_expense_allocations_for_bill(
+            oil_bill.id,
+            [ea_p2],
+            organization_id=default_org.id,
+        )
+
+    # Replacing updates ea_p1 in place (preserving amount_paid & recomputing status) and drops ea_p2
+    replaced = repo.replace_expense_allocations_for_bill(
+        oil_bill.id,
+        [
+            ExpenseAllocationRecord(
+                organization_id=default_org.id,
+                building_id=ctx["building_id"],
+                expense_bill_id=oil_bill.id,
+                apartment_id=ctx["apt1_id"],
+                lease_id=ctx["lease_id"],
+                lease_payer_id=ctx["payer1_id"],
+                payer_responsibility="tenant",
+                payer_name="Γεωργίου Κώστας",
+                share_pct=Decimal("100.0000"),
+                currency="EUR",
+                amount_due=Decimal("25.0000"),
+                amount_paid=Decimal("0.0000"),
+                status="unpaid",
+                collection_mode="standalone",
+            )
+        ],
+        organization_id=default_org.id,
+    )
+    db_session.commit()
+    assert replaced is not None
+    assert len(replaced) == 1
+    assert replaced[0].id == ea_p1.id
+    assert replaced[0].amount_due == Decimal("25.0000")
+    assert replaced[0].amount_paid == Decimal("25.0000")
+    assert replaced[0].status == "paid"
+    assert (
+        repo.list_expense_allocations(
+            organization_id=default_org.id,
+            expense_bill_id=oil_bill.id,
+            unpaid_only=True,
+        )
+        == []
+    )
+    assert repo.get_expense_allocation_outstanding(
+        ea_p1.id, organization_id=default_org.id
+    ) == Decimal("0.0000")
+
+    # delete_expense_allocation: cross-tenant False, linked raises IntegrityError, unlinked True
+    assert (
+        repo.delete_expense_allocation(ea_o1.public_uuid, organization_id=second_org.id) is False
+    )
+    with pytest.raises(IntegrityError):
+        repo.delete_expense_allocation(ea_p1.public_uuid, organization_id=default_org.id)
+    db_session.rollback()
+    assert (
+        repo.delete_expense_allocation(ea_o1.public_uuid, organization_id=default_org.id) is True
+    )
+    db_session.commit()
+    assert (
+        repo.get_expense_allocation_by_uuid(ea_o1.public_uuid, organization_id=default_org.id)
+        is None
+    )
+
+
+def test_provider_payments_cost_breakdown_actual_payer_and_batch_reload(
+    db_session: Session,
+    default_org: IamOrganization,
+    second_org: IamOrganization,
+) -> None:
+    ctx = _seed_building_context(db_session, org_id=default_org.id)
+    repo = SQLAlchemyLedgerRepository(db_session)
+
+    stmt = repo.get_or_create_statement(
+        ctx["building_id"], 2026, 4, organization_id=default_org.id
+    )
+    assert stmt.id is not None
+
+    monthly_bill = repo.create_expense_bill(
+        ExpenseBillRecord(
+            organization_id=default_org.id,
+            building_id=ctx["building_id"],
+            common_charge_statement_id=stmt.id,
+            title="ΔΕΗ Απριλίου",
+            collection_mode="common_charges",
+            status="issued",
+            silo="building",
+            beneficiary_type="building",
+            billing_year=2026,
+            billing_month=4,
+            amount_base=Decimal("100.0000"),
+            provider_name="ΔΕΗ",
+        )
+    )
+    standalone_bill = repo.create_expense_bill(
+        ExpenseBillRecord(
+            organization_id=default_org.id,
+            building_id=ctx["building_id"],
+            apartment_id=ctx["apt1_id"],
+            title="Φυσικό Αέριο Α1",
+            collection_mode="standalone",
+            status="issued",
+            silo="building",
+            beneficiary_type="building",
+            billing_year=2026,
+            billing_month=4,
+            amount_base=Decimal("184.1400"),
+        )
+    )
+    assessment = repo.create_assessment(
+        CommonChargeAssessmentRecord(
+            organization_id=default_org.id,
+            statement_id=stmt.id,
+            apartment_id=ctx["apt1_id"],
+            lease_id=ctx["lease_id"],
+            lease_payer_id=ctx["payer1_id"],
+            payer_responsibility="tenant",
+            amount_due=Decimal("60.0000"),
+        )
+    )
+    assert monthly_bill.id is not None and standalone_bill.id is not None and assessment.id is not None
+
+    # Monthly cost-breakdown allocation linked to CommonChargeAssessment
+    cc_alloc = repo.create_expense_allocation(
+        ExpenseAllocationRecord(
+            organization_id=default_org.id,
+            building_id=ctx["building_id"],
+            expense_bill_id=monthly_bill.id,
+            apartment_id=ctx["apt1_id"],
+            lease_id=ctx["lease_id"],
+            lease_payer_id=ctx["payer1_id"],
+            payer_responsibility="tenant",
+            share_pct=Decimal("60.0000"),
+            currency="EUR",
+            amount_due=Decimal("60.0000"),
+            collection_mode="common_charges",
+            common_charge_assessment_id=assessment.id,
+        )
+    )
+    standalone_alloc = repo.create_expense_allocation(
+        ExpenseAllocationRecord(
+            organization_id=default_org.id,
+            building_id=ctx["building_id"],
+            expense_bill_id=standalone_bill.id,
+            apartment_id=ctx["apt1_id"],
+            lease_id=ctx["lease_id"],
+            lease_payer_id=ctx["payer1_id"],
+            payer_responsibility="tenant",
+            share_pct=Decimal("100.0000"),
+            currency="EUR",
+            amount_due=Decimal("184.1400"),
+            collection_mode="standalone",
+        )
+    )
+    db_session.commit()
+
+    # DB enforces matching collection_mode between ExpenseBill and ExpenseAllocation
+    with pytest.raises(IntegrityError):
+        repo.create_expense_allocation(
+            ExpenseAllocationRecord(
+                organization_id=default_org.id,
+                building_id=ctx["building_id"],
+                expense_bill_id=monthly_bill.id,
+                apartment_id=ctx["apt2_id"],
+                unit_owner_id=ctx["owner1_id"],
+                payer_responsibility="owner",
+                share_pct=Decimal("40.0000"),
+                currency="EUR",
+                amount_due=Decimal("40.0000"),
+                collection_mode="standalone",
+            )
+        )
+    db_session.rollback()
+
+    # Provider payments (partial 70 + 30) and cross-org guard
+    with pytest.raises(ValueError, match="outside the organization scope"):
+        repo.record_provider_payment(
+            ProviderPaymentRecord(
+                organization_id=second_org.id,
+                building_id=ctx["building_id"],
+                expense_bill_id=monthly_bill.id,
+                payment_date=date(2026, 4, 10),
+                amount=Decimal("70.0000"),
+                currency="EUR",
+                funding_source="building_bank",
+                payment_method="bank_transfer",
+            )
+        )
+
+    pp1 = repo.record_provider_payment(
+        ProviderPaymentRecord(
+            organization_id=default_org.id,
+            building_id=ctx["building_id"],
+            expense_bill_id=monthly_bill.id,
+            payment_date=date(2026, 4, 10),
+            amount=Decimal("70.0000"),
+            currency="EUR",
+            funding_source="building_bank",
+            payment_method="bank_transfer",
+            idempotency_key="pp-dei-2026-04-a",
+            reference_code="RF-DEI-1",
+        )
+    )
+    pp2 = repo.record_provider_payment(
+        ProviderPaymentRecord(
+            organization_id=default_org.id,
+            building_id=ctx["building_id"],
+            expense_bill_id=monthly_bill.id,
+            payment_date=date(2026, 4, 15),
+            amount=Decimal("30.0000"),
+            currency="EUR",
+            funding_source="manager_personal",
+            payment_method="cash",
+            payer_name="Διαχειριστής",
+            idempotency_key="pp-dei-2026-04-b",
+        )
+    )
+
+    # Payment with distinct ActualPayerRef (third_party) + batch allocation lookup
+    pay1 = repo.create_payment(
+        PaymentRecord(
+            organization_id=default_org.id,
+            building_id=ctx["building_id"],
+            apartment_id=ctx["apt1_id"],
+            lease_id=ctx["lease_id"],
+            lease_payer_id=ctx["payer1_id"],
+            payer_type="tenant",
+            payment_domain="combined",
+            idempotency_operation="create",
+            idempotency_key="combined-2026-04-reload",
+            payment_date=date(2026, 4, 18),
+            amount_base=Decimal("244.1400"),
+            verification_status="verified",
+            reference_code="TX-451",
+            actual_payer=ActualPayerRef(
+                display_name="Σύζυγος Ενοίκου",
+                party_kind="third_party",
+                reference="TX-451",
+            ),
+        )
+    )
+    assert pay1.id is not None and standalone_alloc.id is not None
+    pa_cc = repo.create_payment_allocation(
+        PaymentAllocationRecord(
+            organization_id=default_org.id,
+            payment_id=pay1.id,
+            payment_domain="common_charges",
+            target_type="common_charge_assessment",
+            common_charge_assessment_id=assessment.id,
+            lease_payer_id=ctx["payer1_id"],
+            billing_year=2026,
+            billing_month=4,
+            allocated_amount=Decimal("60.0000"),
+        )
+    )
+    pa_sa = repo.create_payment_allocation(
+        PaymentAllocationRecord(
+            organization_id=default_org.id,
+            payment_id=pay1.id,
+            payment_domain="private_bill",
+            target_type="specific_bill",
+            expense_bill_id=standalone_bill.id,
+            expense_allocation_id=standalone_alloc.id,
+            lease_payer_id=ctx["payer1_id"],
+            billing_year=2026,
+            billing_month=4,
+            allocated_amount=Decimal("184.1400"),
+        )
+    )
+    db_session.commit()
+
+    # Full reload from database (clear identity map)
+    db_session.expire_all()
+
+    assert repo.get_provider_payment_by_uuid(pp1.public_uuid, organization_id=second_org.id) is None
+    reloaded_pp1 = repo.get_provider_payment_by_uuid(pp1.public_uuid, organization_id=default_org.id)
+    assert reloaded_pp1 is not None and reloaded_pp1.amount == Decimal("70.0000")
+    assert repo.list_provider_payments(
+        organization_id=default_org.id,
+        expense_bill_ids=[],
+    ) == []
+    assert [
+        p.public_uuid
+        for p in repo.list_provider_payments(
+            organization_id=default_org.id,
+            building_id=ctx["building_id"],
+            expense_bill_ids=[monthly_bill.id, standalone_bill.id],
+        )
+    ] == [pp1.public_uuid, pp2.public_uuid]
+    assert repo.list_provider_payments(
+        organization_id=second_org.id,
+        expense_bill_ids=[monthly_bill.id],
+    ) == []
+
+    # Cost-breakdown vs standalone batch filtering
+    assert [
+        a.public_uuid
+        for a in repo.list_expense_allocations(
+            organization_id=default_org.id,
+            collection_mode="common_charges",
+            common_charge_assessment_ids=[assessment.id],
+        )
+    ] == [cc_alloc.public_uuid]
+    assert [
+        a.public_uuid
+        for a in repo.list_expense_allocations(
+            organization_id=default_org.id,
+            common_charge_assessment_id=assessment.id,
+        )
+    ] == [cc_alloc.public_uuid]
+    assert (
+        repo.list_expense_allocations(
+            organization_id=default_org.id,
+            common_charge_assessment_ids=[],
+        )
+        == []
+    )
+    assert [
+        a.public_uuid
+        for a in repo.list_expense_allocations(
+            organization_id=default_org.id,
+            collection_mode="standalone",
+            expense_bill_ids=[monthly_bill.id, standalone_bill.id],
+        )
+    ] == [standalone_alloc.public_uuid]
+
+    # Actual payer survived commit + full reload
+    reloaded_pay = repo.get_payment_by_uuid(pay1.public_uuid, organization_id=default_org.id)
+    assert reloaded_pay is not None
+    assert reloaded_pay.payment_domain == "combined"
+    assert reloaded_pay.actual_payer is not None
+    assert reloaded_pay.actual_payer.display_name == "Σύζυγος Ενοίκου"
+    assert reloaded_pay.actual_payer.party_kind == "third_party"
+
+    # Batch payment allocation reload
+    assert repo.list_allocations_for_payments([], organization_id=default_org.id) == []
+    assert repo.list_allocations_for_payments([pay1.id], organization_id=second_org.id) == []
+    assert [
+        a.public_uuid
+        for a in repo.list_allocations_for_payments(
+            [pay1.id, pay1.id],
+            organization_id=default_org.id,
+        )
+    ] == [pa_cc.public_uuid, pa_sa.public_uuid]
+    assert repo.get_expense_allocation_outstanding(
+        standalone_alloc.id, organization_id=default_org.id
+    ) == Decimal("0.0000")

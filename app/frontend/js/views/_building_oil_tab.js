@@ -4,6 +4,7 @@ import { createEl, renderSkeleton, setChildren } from "../core/ui_primitives.js"
 import { formatCurrency, formatDecimalDisplay, parseDecimalInput } from "../utils.js";
 import { createBalanceModalController, createPurchaseModalController } from "./_building_oil_modals.js";
 import { buildBalancesTable, buildPurchasesTable } from "./_building_oil_tables.js";
+import { renderReserveFundSection } from "./_building_reserve_tab.js";
 import {
   FIELD_BY_KEY,
   FIELD_SPECS,
@@ -48,6 +49,14 @@ export function renderOilTab({
       onSaved: onRefresh,
     })
     : null;
+  const reserveHost = createEl("div", {});
+  const reserveCleanup = renderReserveFundSection({
+    host: reserveHost,
+    detail,
+    canEdit,
+    dialogHost,
+    onRefresh,
+  });
 
   const latestBalanceDate = oil.balances?.[0]?.measured_at ? String(oil.balances[0].measured_at).slice(0, 10) : "";
   const latestPurchaseDate = oil.purchases?.[0]?.purchase_date ? String(oil.purchases[0].purchase_date).slice(0, 10) : "";
@@ -387,6 +396,7 @@ export function renderOilTab({
   setChildren(host, [
     createEl("div", { className: "stack" }, [
       kpiCards,
+      reserveHost,
       subTabBar,
       subTabPanel,
     ]),
@@ -400,5 +410,6 @@ export function renderOilTab({
     activePreviewController?.abort();
     purchaseModal?.destroy();
     balanceModal?.destroy();
+    reserveCleanup?.();
   };
 }

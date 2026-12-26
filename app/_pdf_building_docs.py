@@ -62,6 +62,7 @@ def build_utilities_table_data(
     currency: str,
     lang: str,
     labels: Mapping[str, str],
+    credit_applied_by_apt: Mapping[int, Decimal] | None = None,
 ) -> dict[str, Any]:
     """Build formatted rows, totals, and §2.3.3 ordered bill lines for the building table."""
     year = statement.statement.year
@@ -84,6 +85,10 @@ def build_utilities_table_data(
         apt_id: quantize_money(val, decimals=2)
         for apt_id, val in (oil_purchase_balances or {}).items()
     }
+    credit_map = {
+        apt_id: quantize_money(val, decimals=2)
+        for apt_id, val in (credit_applied_by_apt or {}).items()
+    }
     show_oil_purchase = building.has_oil_tank or any(val != _ZERO for val in oil_map.values())
 
     rows: list[dict[str, Any]] = []
@@ -92,6 +97,7 @@ def build_utilities_table_data(
         "heating": _ZERO,
         "oil_purchase": _ZERO,
         "previous_balance": _ZERO,
+        "credit_applied": _ZERO,
         "monthly_charge": _ZERO,
         "paid_amount": _ZERO,
         "next_month_balance": _ZERO,
@@ -123,6 +129,7 @@ def build_utilities_table_data(
             heat_val = quantize_money(apt_stmt.heating_tenant_charge, decimals=2)
 
         oil_val = oil_map.get(apt_stmt.apartment_id, _ZERO)
+        credit_val = credit_map.get(apt_stmt.apartment_id, _ZERO)
         pb = period_balances.get(apt_stmt.apartment_id) if period_balances is not None else None
         rec_lines = reconciled_by_apt.get(apt_stmt.apartment_id, [])
         apt_assessments = assessments_by_apt.get(apt_stmt.apartment_id, [])
@@ -164,6 +171,7 @@ def build_utilities_table_data(
         sums["heating"] += heat_val
         sums["oil_purchase"] += oil_val
         sums["previous_balance"] += prev_val
+        sums["credit_applied"] += credit_val
         sums["monthly_charge"] += due_val
         sums["paid_amount"] += paid_val
         sums["next_month_balance"] += next_val
@@ -179,6 +187,7 @@ def build_utilities_table_data(
                 "heating_charge": format_decimal(heat_val, lang, 2),
                 "oil_purchase_balance": format_decimal(oil_val, lang, 2),
                 "previous_balance": format_decimal(prev_val, lang, 2),
+                "credit_applied": format_decimal(credit_val, lang, 2),
                 "monthly_charge": format_decimal(due_val, lang, 2),
                 "paid_amount": format_decimal(paid_val, lang, 2),
                 "next_month_balance": format_decimal(next_val, lang, 2),
@@ -210,6 +219,7 @@ def build_utilities_table_data(
         "heating_charge": format_decimal(sums["heating"], lang, 2),
         "oil_purchase_balance": format_decimal(sums["oil_purchase"], lang, 2),
         "previous_balance": format_decimal(sums["previous_balance"], lang, 2),
+        "credit_applied": format_decimal(sums["credit_applied"], lang, 2),
         "monthly_charge": format_decimal(sums["monthly_charge"], lang, 2),
         "paid_amount": format_decimal(sums["paid_amount"], lang, 2),
         "next_month_balance": format_decimal(sums["next_month_balance"], lang, 2),

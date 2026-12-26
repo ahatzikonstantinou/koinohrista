@@ -16,10 +16,10 @@ from decimal import Decimal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.domain.building import ApartmentRecord, BuildingRecord, LeasePayerRecord, LeaseRecord, UnitOwnerRecord
-from app.domain.ledger import PaymentAllocationRecord, PaymentRecord
+from app.domain.building import ApartmentRecord, BuildingRecord, LeasePayerRecord, LeaseRecord
 from app.engines import quantize_money
-from app.iam.crypto import CryptoConfigurationError, CryptoDecryptionError, FieldCryptoService, get_field_crypto_service
+from app.engines._billing_rules import property_local_date, resolve_property_time_zone
+from app.iam.crypto import CryptoConfigurationError, FieldCryptoService, get_field_crypto_service
 from app.iam.interfaces import ActorContext, SiloAccessDeniedError
 from app.iam.policy_engine import AccessMode, DataSilo, PolicyTarget, SiloPolicyEngine
 from app.presenters._helpers import (
@@ -31,7 +31,19 @@ from app.presenters._helpers import (
     resolve_period_bounds,
     resolve_user_locale_inputs,
 )
-from app.presenters._units_assessments import is_owner_active_on
+from app.presenters._portal_payments import (
+    PaymentInstructionPreview,
+    TenantCreditSummaryItem,
+    TenantEarmarkedAdvanceItem,
+    TenantOilSettlementItem,
+    TenantPaymentReceipt,
+    build_payment_instructions,
+    load_tenant_oil_settlements,
+    payment_receipts,
+    project_tenant_credits_and_advances,
+    resolve_last_payment,
+    resolve_tenant_payer_ids,
+)
 from app.presenters._units_loader import load_building_ledger_bundle
 from app.presenters._units_models import SpecificBillDueItem, UnitRentSummaryViewModel, UnpaidPeriodAssessmentItem
 from app.presenters._units_settlements import evaluate_unit_financials
@@ -43,12 +55,22 @@ from app.presenters.context import (
     resolve_shell_for_role,
 )
 from app.repositories.iam_interfaces import IAMRepositoryPort
-from app.repositories.interfaces import BuildingRepositoryPort, LedgerRepositoryPort
+from app.repositories.interfaces import (
+    BuildingRepositoryPort,
+    FinanceLedgerRepositoryPort,
+    LedgerRepositoryPort,
+)
+from app.repositories.rent_interfaces import RentRepositoryPort
+from app.services.payment_instructions import PaymentInstruction
 
 _ZERO = Decimal("0.00")
 
+
 __all__ = [
     "CopyHelpersViewModel",
+    "TenantCreditSummaryItem",
+    "TenantEarmarkedAdvanceItem",
+    "TenantOilSettlementItem",
     "TenantPortalPresenter",
     "TenantPortalViewModel",
     "TrustBannerViewModel",
@@ -60,7 +82,7 @@ class TrustBannerViewModel(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    beneficiary_name: str
+    beneficiary_name: str | None = None
     building_name: str
     iban_lock_verified: bool = False
     iban_masked: str | None = None
@@ -79,7 +101,7 @@ class CopyHelpersViewModel(BaseModel):
     amount_due: Decimal = _ZERO
     currency: str = "EUR"
     payment_reference: str
-    beneficiary_name: str
+    beneficiary_name: str | None = None
     can_copy_iban: bool = False
     can_copy_amount: bool = False
 
@@ -113,12 +135,21 @@ class TenantPortalViewModel(BaseModel):
     visible_silos: tuple[SiloName, ...] = ("TENANCY_SILO",)
     trust_banner: TrustBannerViewModel
     copy_helpers: CopyHelpersViewModel
+    payment_instructions: tuple[PaymentInstruction, ...] = ()
+    payment_receipts: tuple[TenantPaymentReceipt, ...] = ()
+    writable_payer_uuids: tuple[str, ...] = ()
     receipt_pdf_url: str
     notice_pdf_url: str | None = None
     rent_summary: UnitRentSummaryViewModel | None = None
     unpaid_period_assessments: tuple[UnpaidPeriodAssessmentItem, ...] = ()
     settled_period_assessments: tuple[UnpaidPeriodAssessmentItem, ...] = ()
     specific_bills: tuple[SpecificBillDueItem, ...] = ()
+    oil_settlements: tuple[TenantOilSettlementItem, ...] = ()
+    credit_summaries: tuple[TenantCreditSummaryItem, ...] = ()
+    earmarked_advances: tuple[TenantEarmarkedAdvanceItem, ...] = ()
+    free_credit_total: Decimal = _ZERO
+    restricted_credit_total: Decimal = _ZERO
+    earmarked_advance_collected_total: Decimal = _ZERO
     common_charges_balance_due: Decimal = _ZERO
     specific_bills_balance_due: Decimal = _ZERO
     rent_balance_due: Decimal = _ZERO
@@ -140,12 +171,16 @@ class TenantPortalPresenter:
         ledger_repo: LedgerRepositoryPort,
         policy_engine: SiloPolicyEngine,
         *,
+        rent_repo: RentRepositoryPort,
+        finance_repo: FinanceLedgerRepositoryPort | None = None,
         crypto_service: FieldCryptoService | None = None,
     ) -> None:
         self._iam_repo = iam_repo
         self._building_repo = building_repo
         self._ledger_repo = ledger_repo
         self._policy_engine = policy_engine
+        self._rent_repo = rent_repo
+        self._finance_repo = finance_repo
         self._crypto_service = crypto_service
 
     def present(
@@ -158,6 +193,7 @@ class TenantPortalPresenter:
         month: int | None = None,
         as_of: datetime | None = None,
         crypto_service: FieldCryptoService | None = None,
+        payment_preview: PaymentInstructionPreview | None = None,
     ) -> TenantPortalViewModel:
         """Build the ``TENANCY_SILO`` ViewModel with Trust Banner & Copy-Helpers."""
         shell_type, _ = resolve_shell_for_role(actor.active_role, magic_link_scope=actor.magic_link_scope)
@@ -165,9 +201,8 @@ class TenantPortalPresenter:
             raise SiloAccessDeniedError("Target not found.")
 
         now = normalize_utc_datetime(as_of)
-        ref_date = now.date()
-        target_year, target_month, period_start, period_end = resolve_period_bounds(
-            year=year, month=month, reference_date=ref_date
+        _, _, period_start, period_end = resolve_period_bounds(
+            year=year, month=month, reference_date=now.date()
         )
 
         org, user = resolve_org_and_user(iam_repo=self._iam_repo, actor=actor)
@@ -178,6 +213,12 @@ class TenantPortalPresenter:
             period_start=period_start, period_end=period_end, as_of=now,
         )
         assert building.id is not None and apt.id is not None and lease.id is not None
+        ref_date = property_local_date(now, resolve_property_time_zone({"time_zone": building.time_zone}))
+        target_year, target_month, period_start, period_end = resolve_period_bounds(
+            year=year, month=month, reference_date=ref_date,
+        )
+        lease_payers = self._building_repo.list_lease_payers(lease.id, organization_id=org.id, active_only=False)
+        my_payer_ids = resolve_tenant_payer_ids(actor, lease_payers, user_id=user.id if user else None)
 
         _, user_locale_input = resolve_user_locale_inputs(actor=actor, user=user)
         effective_config = resolve_building_effective_config(building=building, user_locale_input=user_locale_input)
@@ -213,60 +254,102 @@ class TenantPortalPresenter:
         profiles = self._building_repo.list_allocation_profiles_for_building(building.id, organization_id=org.id)
 
         bundle = load_building_ledger_bundle(
-            building_repo=self._building_repo, ledger_repo=self._ledger_repo, org_id=org.id, user=user,
+            building_repo=self._building_repo, ledger_repo=self._ledger_repo, rent_repo=self._rent_repo,
+            org_id=org.id, user=user,
             building=building, effective_config=effective_config, scope=scope, apartments=(apt,),
             all_apartments=all_building_apts, all_leases=all_building_leases, leases_by_apt={apt.id: [lease]},
-            profiles=profiles, year=target_year, month=target_month, period_start=period_start,
+            ownership_apt_ids=frozenset(), profiles=profiles, year=target_year, month=target_month, period_start=period_start,
             period_end=period_end, ref_date=ref_date, currency=currency,
+            tenant_payer_ids=my_payer_ids, include_foreign_rent=True,
         )
-
-        lease_payers = bundle.payers_by_lease.get(lease.id, [])
-        my_payer_ids = self._resolve_my_payer_ids(actor=actor, base_payer_ids=bundle.my_payer_ids, lease_payers=lease_payers)
-        if my_payer_ids != bundle.my_payer_ids:
-            bundle.my_payer_ids = my_payer_ids
+        rent_shares = bundle.rent_shares_by_apt.get(apt.id, [])
+        bundle.rent_shares_by_apt[apt.id] = [row for row in rent_shares if row.charge.currency == currency]
 
         snap = evaluate_unit_financials(
             apt=apt, apt_leases=(lease,), ctx=bundle, has_unit_ownership=False,
             ledger_repo=self._ledger_repo, include_breakdown=True,
         )
 
+        bills_by_uuid = {b.public_uuid: b for b in bundle.all_bills}
+        issued_specific_bills = tuple(
+            bill for bill in snap.specific_bills
+            if (rec := bills_by_uuid.get(bill.bill_uuid)) is not None
+            and rec.status == "issued"
+            and rec.collection_mode == "standalone"
+        )
         unpaid_cc = snap.unpaid_assessments if common_charges_enabled else ()
         settled_cc = snap.settled_assessments if common_charges_enabled else ()
         cc_due = snap.common_charges_due if common_charges_enabled else _ZERO
-        sb_due = snap.specific_bills_due
+        sb_due = quantize_money(
+            sum(
+                (b.balance_due for b in issued_specific_bills if b.entry_direction != "refund" and b.balance_due > _ZERO),
+                _ZERO,
+            ),
+            currency=currency,
+        )
         rent_due = snap.rent_due if snap.rent_due is not None else _ZERO
-        total_due = quantize_money(cc_due + sb_due + rent_due, decimals=2)
-
-        overdue_cc = sum((a.balance_due for a in unpaid_cc if a.is_overdue), _ZERO) if common_charges_enabled else _ZERO
-        overdue_sb = sum((b.balance_due for b in snap.specific_bills if b.is_overdue), _ZERO)
-        rent_is_overdue = (
-            snap.rent_summary is not None
-            and snap.rent_summary.balance_due > _ZERO
-            and (target_year, target_month) < (ref_date.year, ref_date.month)
+        total_due = quantize_money(cc_due + sb_due + rent_due, currency=currency)
+        overdue_amount = snap.overdue_amount
+        if not common_charges_enabled:
+            overdue_amount -= sum((row.balance_due for row in snap.unpaid_assessments if row.is_overdue), _ZERO)
+        hidden_sb_overdue = sum(
+            (
+                b.balance_due for b in snap.specific_bills
+                if b not in issued_specific_bills and b.entry_direction != "refund" and b.is_overdue
+            ),
+            _ZERO,
         )
-        overdue_rent = snap.rent_summary.balance_due if (rent_is_overdue and snap.rent_summary is not None) else _ZERO
-        overdue_amount = quantize_money(overdue_cc + overdue_sb + overdue_rent, decimals=2)
-
-        owner_ref_date = period_end if period_end < ref_date else ref_date
-        active_owners = [
-            o for o in bundle.owners_by_apt.get(apt.id, ())
-            if is_owner_active_on(o, owner_ref_date) and o.ownership_type != "bare_ownership"
-        ]
-        beneficiary_name = self._resolve_beneficiary_name(building=building, active_owners=active_owners)
-        iban_lock_verified, iban_masked, iban_display = self._resolve_iban_state(
-            building=building, active_owners=active_owners, crypto_service=self._resolve_crypto(crypto_service)
+        if hidden_sb_overdue:
+            overdue_amount = max(_ZERO, quantize_money(overdue_amount - hidden_sb_overdue, currency=currency))
+        instructions = build_payment_instructions(
+            self._rent_repo,
+            apt, lease, bundle, rent_shares, unpaid_cc, issued_specific_bills, self._resolve_crypto(crypto_service),
+            preview=payment_preview,
         )
-        last_amount, last_date, last_curr, is_first_payment = self._resolve_last_payment(
+        copy = instructions[0] if (
+            len(instructions) == 1 and instructions[0].status == "ready"
+            and instructions[0].currency == currency and instructions[0].amount_due == total_due
+        ) else None
+        beneficiary_name = copy.beneficiary_name if copy else None
+        iban_display = copy.iban_display if copy else None
+        iban_masked = copy.iban_masked if copy else None
+        payment_reference = (copy.rf_reference or copy.payment_reference) if copy else ""
+        last_amount, last_date, last_curr, is_first_payment = resolve_last_payment(
             apt_id=apt.id, lease_id=lease.id, lease_payers=lease_payers, my_payer_ids=my_payer_ids,
             all_payments=bundle.all_payments, all_allocations=bundle.all_allocations, default_currency=currency,
         )
 
         display_payer_name = self._resolve_tenant_display_name(lease=lease, lease_payers=lease_payers, my_payer_ids=my_payer_ids)
-        payment_reference = f"{building.name} - {apt.name} - {target_year:04d}-{target_month:02d}"
-        if my_payer_ids and display_payer_name != lease.tenant_name:
-            payment_reference = f"{payment_reference} ({display_payer_name})"
 
         lang = ui_ctx.accessibility.ui_language
+        receipts = (
+            payment_receipts(self._ledger_repo, lease, bundle, target_year, target_month, lang)
+            if payment_preview is None else ()
+        )
+        oil_settlements = load_tenant_oil_settlements(
+            self._building_repo,
+            org_id=org.id,
+            building_id=building.id,
+            lease_id=lease.id,
+            my_payer_ids=my_payer_ids,
+            bill_uuid_by_id={b.id: b.public_uuid for b in bundle.all_bills if b.id is not None},
+        )
+        credit_summaries, earmarked_advances, free_credit_total, restricted_credit_total, earmarked_collected_total = (
+            project_tenant_credits_and_advances(
+                finance_repo=self._finance_repo,
+                rent_repo=self._rent_repo,
+                bundle=bundle,
+                apt=apt,
+                lease=lease,
+                my_payer_ids=my_payer_ids,
+                unpaid_cc=unpaid_cc,
+                specific_bills=issued_specific_bills,
+                rent_shares=rent_shares,
+                base_currency=currency,
+            )
+            if payment_preview is None
+            else ((), (), quantize_money(_ZERO, currency=currency), quantize_money(_ZERO, currency=currency), quantize_money(_ZERO, currency=currency))
+        )
         receipt_pdf_url = f"/api/v2/leases/{lease.public_uuid}/pdf/receipt?year={target_year}&month={target_month}&lang={lang}"
         notice_pdf_url = (
             f"/api/v2/leases/{lease.public_uuid}/pdf/notice?year={target_year}&month={target_month}&lang={lang}"
@@ -300,7 +383,7 @@ class TenantPortalPresenter:
             trust_banner=TrustBannerViewModel(
                 beneficiary_name=beneficiary_name,
                 building_name=building.name,
-                iban_lock_verified=iban_lock_verified,
+                iban_lock_verified=iban_display is not None,
                 iban_masked=iban_masked,
                 last_payment_amount=last_amount,
                 last_payment_date=last_date,
@@ -309,26 +392,41 @@ class TenantPortalPresenter:
             ),
             copy_helpers=CopyHelpersViewModel(
                 iban_display=iban_display,
-                amount_due=total_due,
+                amount_due=copy.amount_due if copy else _ZERO,
                 currency=currency,
                 payment_reference=payment_reference,
                 beneficiary_name=beneficiary_name,
                 can_copy_iban=(iban_display is not None),
-                can_copy_amount=(total_due > _ZERO),
+                can_copy_amount=copy is not None,
+            ),
+            payment_instructions=instructions,
+            payment_receipts=receipts,
+            writable_payer_uuids=tuple(
+                payer.public_uuid for payer in lease_payers
+                if user is not None and payer.user_id == user.id and payer.id in my_payer_ids
+                and not is_read_only and not actor.is_magic_link
             ),
             receipt_pdf_url=receipt_pdf_url,
             notice_pdf_url=notice_pdf_url,
             rent_summary=snap.rent_summary,
             unpaid_period_assessments=unpaid_cc,
             settled_period_assessments=settled_cc,
-            specific_bills=snap.specific_bills,
+            specific_bills=issued_specific_bills,
+            oil_settlements=oil_settlements,
+            credit_summaries=credit_summaries,
+            earmarked_advances=earmarked_advances,
+            free_credit_total=free_credit_total,
+            restricted_credit_total=restricted_credit_total,
+            earmarked_advance_collected_total=earmarked_collected_total,
             common_charges_balance_due=cc_due,
             specific_bills_balance_due=sb_due,
             rent_balance_due=rent_due,
             total_balance_due=total_due,
             pending_review_amount=snap.pending_review_amount,
             overdue_amount=overdue_amount,
-            has_overdue=any(a.is_overdue for a in unpaid_cc) or any(b.is_overdue for b in snap.specific_bills) or rent_is_overdue,
+            has_overdue=overdue_amount > _ZERO or any(
+                row.charge.currency != currency and row.balance > _ZERO and row.days_overdue > 0 for row in rent_shares
+            ),
             workspace_switcher=ui_ctx.workspace_switcher,
             accessibility=ui_ctx.accessibility,
         )
@@ -412,93 +510,22 @@ class TenantPortalPresenter:
             return None
 
     @staticmethod
-    def _resolve_my_payer_ids(
-        *, actor: ActorContext, base_payer_ids: frozenset[int], lease_payers: list[LeasePayerRecord]
-    ) -> frozenset[int]:
-        if base_payer_ids or not actor.is_magic_link or not isinstance(actor.magic_link_scope, Mapping):
-            return base_payer_ids
-        perms = actor.magic_link_scope.get("permissions")
-        if not isinstance(perms, Mapping):
-            return base_payer_ids
-        lp_id, lp_uuid = perms.get("lease_payer_id"), perms.get("lease_payer_uuid")
-        matched = {
-            lp.id for lp in lease_payers
-            if lp.id is not None and lp.is_active
-            and ((isinstance(lp_id, int) and lp.id == lp_id) or (isinstance(lp_uuid, str) and lp.public_uuid == lp_uuid))
-        }
-        return frozenset(matched) if matched else base_payer_ids
-
-    @staticmethod
-    def _resolve_beneficiary_name(*, building: BuildingRecord, active_owners: list[UnitOwnerRecord]) -> str:
-        if building.beneficiary_name and building.beneficiary_name.strip():
-            return building.beneficiary_name.strip()
-        owner_names = [o.owner_name.strip() for o in active_owners if o.owner_name and o.owner_name.strip()]
-        return ", ".join(dict.fromkeys(owner_names)) if owner_names else building.name
-
-    @staticmethod
-    def _resolve_iban_state(
-        *, building: BuildingRecord, active_owners: list[UnitOwnerRecord], crypto_service: FieldCryptoService | None
-    ) -> tuple[bool, str | None, str | None]:
-        enc_token, expected_hmac = building.iban_encrypted, building.iban_hmac
-        if not enc_token and not expected_hmac:
-            owner_pairs = [
-                (o.payout_iban_encrypted, o.payout_iban_hmac)
-                for o in active_owners
-                if o.payout_iban_encrypted or o.payout_iban_hmac
-            ]
-            if len(owner_pairs) == 1:
-                enc_token, expected_hmac = owner_pairs[0]
-        if not enc_token or not expected_hmac or crypto_service is None:
-            return False, None, None
-        try:
-            plaintext = crypto_service.decrypt_iban(enc_token)
-            if not crypto_service.verify_iban_hmac(plaintext, expected_hmac):
-                return False, None, None
-            normalized = crypto_service.normalize_iban(plaintext)
-            return True, crypto_service.mask_iban(normalized), normalized
-        except (CryptoDecryptionError, ValueError):
-            return False, None, None
-
-    @staticmethod
-    def _resolve_last_payment(
-        *, apt_id: int, lease_id: int, lease_payers: list[LeasePayerRecord], my_payer_ids: frozenset[int],
-        all_payments: list[PaymentRecord], all_allocations: list[PaymentAllocationRecord], default_currency: str,
-    ) -> tuple[Decimal | None, date | None, str | None, bool]:
-        alloc_payer_by_pmt: dict[int, set[int]] = {}
-        for alloc in all_allocations:
-            if alloc.lease_payer_id is not None:
-                alloc_payer_by_pmt.setdefault(alloc.payment_id, set()).add(alloc.lease_payer_id)
-
-        active_payers = [p for p in lease_payers if p.is_active]
-        restrict = bool(my_payer_ids) and any(p.id in my_payer_ids for p in active_payers if p.id is not None)
-        single_payer = len(active_payers) == 1
-        eligible: list[PaymentRecord] = []
-        for pmt in all_payments:
-            if pmt.apartment_id != apt_id or pmt.lease_id != lease_id or pmt.payer_type == "owner" or pmt.verification_status != "verified":
-                continue
-            if restrict:
-                if pmt.lease_payer_id is not None:
-                    if pmt.lease_payer_id not in my_payer_ids:
-                        continue
-                else:
-                    alloc_payers = alloc_payer_by_pmt.get(pmt.id, set()) if pmt.id is not None else set()
-                    if alloc_payers:
-                        if not (alloc_payers & my_payer_ids):
-                            continue
-                    elif not single_payer:
-                        continue
-            eligible.append(pmt)
-        if not eligible:
-            return None, None, None, True
-        latest = max(eligible, key=lambda p: (p.payment_date, p.id or 0))
-        return quantize_money(latest.amount_base, decimals=2), latest.payment_date, latest.base_currency or default_currency, False
-
-    @staticmethod
     def _resolve_tenant_display_name(
         *, lease: LeaseRecord, lease_payers: list[LeasePayerRecord], my_payer_ids: frozenset[int]
     ) -> str:
         if my_payer_ids:
-            names = [p.payer_name.strip() for p in lease_payers if p.is_active and p.id in my_payer_ids and p.payer_name and p.payer_name.strip()]
-            if names:
-                return ", ".join(dict.fromkeys(names))
-        return lease.tenant_name
+            active_names = [
+                p.payer_name.strip() for p in lease_payers
+                if p.is_active and p.id in my_payer_ids and p.payer_name and p.payer_name.strip()
+            ]
+            if active_names:
+                return ", ".join(dict.fromkeys(active_names))
+            any_names = [
+                p.payer_name.strip() for p in lease_payers
+                if p.id in my_payer_ids and p.payer_name and p.payer_name.strip()
+            ]
+            if any_names:
+                return ", ".join(dict.fromkeys(any_names))
+        if len(lease_payers) <= 1:
+            return lease.tenant_name
+        return ""

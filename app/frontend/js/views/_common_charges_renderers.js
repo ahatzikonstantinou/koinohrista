@@ -18,6 +18,30 @@ import {
 } from "../core/ui_primitives.js";
 import { formatCurrency, parseDecimalInput } from "../utils.js";
 
+export const STATUS_FILTER_KEYS = ["all", "unpaid", "paid"];
+
+export function filterApartmentsByStatus(apartments, activeFilter) {
+  const rows = Array.isArray(apartments) ? apartments : [];
+  if (activeFilter === "unpaid") {
+    return rows.filter((row) => row.settlement_status !== "paid" || Number(row.balance ?? 0) > 0);
+  }
+  if (activeFilter === "paid") {
+    return rows.filter((row) => row.settlement_status === "paid" && Number(row.balance ?? 0) <= 0);
+  }
+  return rows;
+}
+
+export function filterAssessmentsByStatus(assessments, activeFilter) {
+  const rows = Array.isArray(assessments) ? assessments : [];
+  if (activeFilter === "unpaid") {
+    return rows.filter((item) => item.status !== "paid" || Number(item.balance ?? 0) > 0);
+  }
+  if (activeFilter === "paid") {
+    return rows.filter((item) => item.status === "paid" && Number(item.balance ?? 0) <= 0);
+  }
+  return rows;
+}
+
 function statementStatusBadgeClass(status) {
   switch (status) {
     case "paid":
@@ -77,6 +101,7 @@ export function buildSummaryCards(vm, lang) {
       value: formatCurrency(vm.total_amount ?? 0, currency, lang),
       badge: createEl("span", {
         className: statementStatusBadgeClass(vm.statement_status),
+        "aria-label": t("finance_v2.aria_status_badge", { status: statementStatusLabel(vm.statement_status) }),
         text: statementStatusLabel(vm.statement_status),
       }),
     },
@@ -135,9 +160,9 @@ export function buildAdjustmentBanner(vm, { onRecalculateAdjustment, busy = fals
   ]);
 }
 
-export function buildApartmentsTable(vm, lang, { onShareNotice }) {
+export function buildApartmentsTable(vm, lang, { onShareNotice, apartments = null }) {
   const currency = vm.base_currency || "EUR";
-  const rows = (vm.apartments || []).map((row) => {
+  const rows = (apartments ?? vm.apartments ?? []).map((row) => {
     const heatingSum = Number(row.heating_tenant_charge || 0) + Number(row.heating_owner_charge || 0);
     const aptMeta = [row.occupancy_code];
     if (row.is_closed_owner_30pct) {
@@ -167,7 +192,8 @@ export function buildApartmentsTable(vm, lang, { onShareNotice }) {
       }
     }
 
-    return createEl("tr", {}, [
+    const statusLabel = settlementStatusLabel(row.settlement_status);
+    return createEl("tr", { "data-apartment-uuid": row.apartment_uuid, "data-settlement-status": row.settlement_status }, [
       createEl("td", { "data-label": t("common_charges.col_apartment") }, [
         createEl("strong", { text: row.display_name || row.apartment_name }),
         createEl("span", { className: "badge", text: aptMeta.join(" · ") }),
@@ -210,7 +236,8 @@ export function buildApartmentsTable(vm, lang, { onShareNotice }) {
       createEl("td", { "data-label": t("common_charges.col_status") }, [
         createEl("span", {
           className: settlementBadgeClass(row.settlement_status),
-          text: settlementStatusLabel(row.settlement_status),
+          "aria-label": t("finance_v2.aria_status_badge", { status: statusLabel }),
+          text: statusLabel,
         }),
       ]),
       createEl("td", { "data-label": t("common_charges.col_actions") }, [
@@ -232,12 +259,85 @@ export function buildApartmentsTable(vm, lang, { onShareNotice }) {
   ];
 
   return createEl("div", { className: "card table-wrap" }, [
-    createEl("table", { className: "table table-responsive-cards" }, [
+    createEl("table", { className: "table table-responsive-cards", "data-guide-id": "common-charges-apartments-table" }, [
       createEl(
         "thead",
         {},
         [createEl("tr", {}, headers.map((label) => createEl("th", { text: label })))],
       ),
+      createEl("tbody", {}, rows),
+    ]),
+  ]);
+}
+
+export function buildAssessmentsTable(vm, assessments, lang, { onShareNotice }) {
+  const currency = vm.base_currency || "EUR";
+  const rows = (assessments || []).map((item) => {
+    const respLabel = item.payer_responsibility === "owner"
+      ? t("unit_card.responsibility_owner")
+      : t("unit_card.responsibility_tenant");
+    const statusLabel = settlementStatusLabel(item.status);
+    const actionChildren = [];
+    if (item.notice_pdf_url) {
+      actionChildren.push(
+        createEl("a", {
+          className: "btn btn-secondary btn-sm",
+          href: item.notice_pdf_url,
+          target: "_blank",
+          rel: "noopener",
+          text: t("common_charges.notice_pdf_btn"),
+        }),
+      );
+      if (canWebShare()) {
+        actionChildren.push(
+          createEl("button", {
+            type: "button",
+            className: "btn btn-ghost btn-sm",
+            text: t("common_charges.share_btn"),
+            onClick: () => onShareNotice(item),
+          }),
+        );
+      }
+    }
+    return createEl("tr", {
+      "data-assessment-uuid": item.assessment_uuid || "",
+      "data-apartment-uuid": item.apartment_uuid,
+      "data-settlement-status": item.status,
+    }, [
+      createEl("td", { "data-label": t("common_charges.col_apartment"), text: item.apartment_name }),
+      createEl("td", { "data-label": t("common_charges.col_payer") }, [
+        createEl("strong", { text: item.payer_name || respLabel }),
+        createEl("div", { className: "text-xs text-muted", text: respLabel }),
+      ]),
+      createEl("td", { "data-label": t("common_charges.col_previous_balance"), className: "numeric", text: formatCurrency(item.previous_balance ?? 0, currency, lang) }),
+      createEl("td", { "data-label": t("common_charges.col_total"), className: "numeric", text: formatCurrency(item.amount_due ?? 0, currency, lang) }),
+      createEl("td", { "data-label": t("reports.kpi_balance"), className: "numeric" }, [
+        createEl("strong", { text: formatCurrency(item.balance ?? 0, currency, lang) }),
+      ]),
+      createEl("td", { "data-label": t("common_charges.col_status") }, [
+        createEl("span", {
+          className: settlementBadgeClass(item.status),
+          "aria-label": t("finance_v2.aria_status_badge", { status: statusLabel }),
+          text: statusLabel,
+        }),
+      ]),
+      createEl("td", { "data-label": t("common_charges.col_actions") }, [createEl("div", { className: "cluster" }, actionChildren)]),
+    ]);
+  });
+
+  const headers = [
+    t("common_charges.col_apartment"),
+    t("common_charges.col_payer"),
+    t("common_charges.col_previous_balance"),
+    t("common_charges.col_total"),
+    t("reports.kpi_balance"),
+    t("common_charges.col_status"),
+    t("common_charges.col_actions"),
+  ];
+
+  return createEl("div", { className: "card table-wrap" }, [
+    createEl("table", { className: "table table-responsive-cards", "data-guide-id": "common-charges-assessments-table" }, [
+      createEl("thead", {}, [createEl("tr", {}, headers.map((label) => createEl("th", { text: label })))]),
       createEl("tbody", {}, rows),
     ]),
   ]);

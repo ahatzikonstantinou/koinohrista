@@ -5,7 +5,32 @@ import { formatLocalizedMonth, getLanguage, t } from "./core/i18n.js";
 import { store } from "./core/store.js";
 import { createEl, setChildren } from "./core/ui_primitives.js";
 
+export function syncTopbarHeightVar(refs) {
+  const topbar = refs.topbarControls?.closest(".topbar");
+  const docEl = globalThis.document?.documentElement;
+  if (!topbar || !docEl) return;
+
+  const update = () => {
+    const height = Math.ceil(topbar.getBoundingClientRect().height);
+    if (height > 0) {
+      docEl.style.setProperty("--topbar-height", `${height}px`);
+    }
+  };
+  update();
+
+  if (!topbar.dataset.heightObserverBound) {
+    topbar.dataset.heightObserverBound = "true";
+    if (typeof globalThis.ResizeObserver === "function") {
+      const ro = new globalThis.ResizeObserver(update);
+      ro.observe(topbar);
+    } else {
+      globalThis.window?.addEventListener("resize", update);
+    }
+  }
+}
+
 export function syncMobileTopbarSummary(refs) {
+  syncTopbarHeightVar(refs);
   const topbar = refs.topbarControls?.closest(".topbar");
   if (!topbar) return;
 

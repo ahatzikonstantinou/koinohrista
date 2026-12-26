@@ -191,12 +191,15 @@ def reconcile_annual_budget_advance(
                 )
             validate_period_bounds(bill.billing_year, bill.billing_month, label="billing")
             bill_ym = ym_index(bill.billing_year, bill.billing_month)
-            if bill_ym < start_ym or bill_ym > end_ym or not bill.include_in_monthly_sheet:
+            if (
+                bill_ym < start_ym
+                or bill_ym > end_ym
+                or bill.status == "void"
+                or bill.collection_mode != "common_charges"
+                or bill.silo != "building"
+                or bill.beneficiary_type != "building"
+            ):
                 continue
-            if bill.track_settlement:
-                raise EngineValidationError(
-                    f"Annual budget bill '{bill.title}' cannot have track_settlement=True"
-                )
 
             period_key = (bill.billing_year, bill.billing_month)
             if period_key not in occ_cache:

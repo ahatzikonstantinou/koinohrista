@@ -9,7 +9,7 @@ import os
 import re
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -17,7 +17,7 @@ from typing import Any
 
 from app.domain.building import AllocationProfileRecord, ApartmentRecord, BuildingRecord
 from app.domain.iam import IamOrganizationRecord, IamUserRecord
-from app.domain.ledger import ExpenseBillRecord
+from app.domain.ledger import ExpenseAllocationRecord, ExpenseBillRecord
 from app.engines._billing_recurring import generate_recurring_expenses, recurring_template_from_bill
 from app.engines._billing_rules import validate_expense_bill
 from app.engines._common import EngineValidationError, quantize_money, to_decimal
@@ -45,34 +45,25 @@ _FORBIDDEN_EXPENSE_WRITE_ROLES: frozenset[str] = frozenset(
 
 
 class ExpenseError(Exception):
-    """Base application error for expense bill CRUD, split, recurring, and receipt operations."""
-
+    """Base application error for expense bill operations."""
     http_status: int = 400
     error_key: str = "errors.expense_failed"
-
     def __init__(self, message: str, *, error_key: str | None = None) -> None:
         super().__init__(message)
-        if error_key is not None:
-            self.error_key = error_key
-
+        if error_key is not None: self.error_key = error_key
 
 class ExpenseNotFoundError(ExpenseError):
     """Raised when an expense bill or receipt does not exist in scope (HTTP 404)."""
-
     http_status: int = 404
     error_key: str = "errors.not_found"
 
-
 class ExpenseValidationError(ExpenseError):
     """Raised when expense inputs or split totals violate business invariants (HTTP 422)."""
-
     http_status: int = 422
     error_key: str = "errors.expense_validation_failed"
 
-
 class ExpenseConflictError(ExpenseError):
     """Raised when an operation conflicts with existing allocations or state (HTTP 409)."""
-
     http_status: int = 409
     error_key: str = "errors.expense_conflict"
 
@@ -85,11 +76,19 @@ class ExpenseView:
     building_uuid: str
     apartment_uuid: str | None = None
     allocation_profile_uuid: str | None = None
+    lease_uuid: str | None = None
+    allocations: tuple[ExpenseAllocationRecord, ...] = ()
+    desync_warning: str | None = None
+
+    @property
+    def collection_mode(self) -> str:
+        """Canonical collection mode (``common_charges`` or ``standalone``)."""
+        return self.bill.collection_mode
 
     @property
     def bill_type(self) -> str:
-        """Canonical API bill type derived from monthly-sheet inclusion."""
-        return "common_charge" if self.bill.include_in_monthly_sheet else "specific_bill"
+        """API bill type derived strictly from ``collection_mode``."""
+        return "common_charge" if self.bill.collection_mode == "common_charges" else "specific_bill"
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,7 +99,8 @@ class ExpenseSplitLineSpec:
     amount_base: Decimal
     apartment_uuid: str | None = None
     allocation_profile_uuid: str | None = None
-    category: str | None = None
+    collection_mode: str | None = None
+    category: str | None = None  # Deprecated: ignored in unified schema (kept for router until Step 35)
     payer_responsibility: str | None = None
 
 
@@ -214,25 +214,38 @@ def authorize_expense_silo(
     return decision
 
 
-def resolve_bill_mode(
-    *, bill_type: str, include_in_monthly_sheet: bool | None, apartment_id: int | None, allocation_profile_id: int | None
-) -> tuple[bool, bool]:
-    """Validate and resolve ``(include_in_monthly_sheet, track_settlement)`` flags."""
-    if bill_type == "common_charge":
-        inc = True if include_in_monthly_sheet is None else include_in_monthly_sheet
-        if not inc:
-            raise ExpenseValidationError("common_charge bills must have include_in_monthly_sheet=True.")
-        return True, False
-    if bill_type == "specific_bill":
-        inc = False if include_in_monthly_sheet is None else include_in_monthly_sheet
-        if inc:
-            raise ExpenseValidationError("specific_bill cannot set include_in_monthly_sheet=True.")
-        if apartment_id is None:
-            raise ExpenseValidationError("specific_bill requires an apartment_uuid.")
-        if allocation_profile_id is not None:
-            raise ExpenseValidationError("specific_bill cannot specify an allocation_profile_uuid.")
-        return False, True
-    raise ExpenseValidationError(f"Unsupported bill_type {bill_type!r}.")
+def resolve_bill_collection_mode(
+    *, collection_mode: str | None = None, bill_type: str | None = None, include_in_monthly_sheet: bool | None = None,
+    profile: AllocationProfileRecord | None = None, apartment: ApartmentRecord | None = None, silo: str | None = None,
+) -> tuple[str, str]:
+    """Resolve ``(collection_mode, silo)`` from profile default or explicit override."""
+    if apartment is not None and profile is not None:
+        raise ExpenseValidationError("Specify either allocation_profile_uuid or apartment_uuid, not both.")
+    if collection_mode is not None:
+        if collection_mode not in ("common_charges", "standalone"):
+            raise ExpenseValidationError(f"Unsupported collection_mode {collection_mode!r}.")
+        mode = collection_mode
+    elif include_in_monthly_sheet is not None:
+        mode = "common_charges" if include_in_monthly_sheet else "standalone"
+    elif bill_type is not None:
+        if bill_type == "specific_bill":
+            mode = "standalone"
+        elif bill_type == "common_charge":
+            mode = profile.default_collection_mode if profile is not None else "common_charges"
+        else:
+            raise ExpenseValidationError(f"Unsupported bill_type {bill_type!r}.")
+    elif profile is not None:
+        mode = profile.default_collection_mode
+    else:
+        mode = "standalone" if apartment is not None else "common_charges"
+    resolved_silo = silo or ("ownership" if (mode == "standalone" and apartment is not None and profile is None) else "building")
+    if resolved_silo not in ("building", "ownership"):
+        raise ExpenseValidationError(f"Unsupported silo {resolved_silo!r}.")
+    if resolved_silo == "ownership" and mode != "standalone":
+        raise ExpenseValidationError("Ownership-silo expenses must use collection_mode='standalone'.")
+    if mode == "standalone" and apartment is None and profile is None:
+        raise ExpenseValidationError("Standalone expenses require either apartment_uuid or allocation_profile_uuid.")
+    return mode, resolved_silo
 
 
 def build_recurring_occurrences(
@@ -266,7 +279,13 @@ def build_recurring_occurrences(
         raise ExpenseValidationError(str(exc)) from exc
     if len(generated) > MAX_RECURRING_OCCURRENCES:
         raise ExpenseValidationError(f"Recurring batch cannot exceed {MAX_RECURRING_OCCURRENCES} bills per request.")
-    return generated
+    return tuple(
+        replace(
+            b, collection_mode=source_bill.collection_mode, status="draft", issued_at=None,
+            silo=source_bill.silo, beneficiary_type=source_bill.beneficiary_type,
+            beneficiary_unit_owner_id=source_bill.beneficiary_unit_owner_id,
+        ) for b in generated
+    )
 
 
 def prepare_split_records(
@@ -291,12 +310,14 @@ def prepare_split_records(
         spec = raw_line if isinstance(raw_line, ExpenseSplitLineSpec) else ExpenseSplitLineSpec(
             title=raw_line["title"], amount_base=raw_line["amount_base"],
             apartment_uuid=raw_line.get("apartment_uuid"), allocation_profile_uuid=raw_line.get("allocation_profile_uuid"),
-            category=raw_line.get("category"), payer_responsibility=raw_line.get("payer_responsibility"),
+            collection_mode=raw_line.get("collection_mode"), payer_responsibility=raw_line.get("payer_responsibility"),
         )
         title = clean_required_str(spec.title, max_len=200, field_name=f"lines[{idx}].title")
         amount = parse_positive_money(spec.amount_base, field_name=f"lines[{idx}].amount_base")
-        category = source_bill.category if spec.category is None else clean_required_str(spec.category, max_len=64, field_name=f"lines[{idx}].category")
         responsibility = spec.payer_responsibility or source_bill.payer_responsibility
+        line_mode = spec.collection_mode or source_bill.collection_mode
+        if line_mode != source_bill.collection_mode:
+            raise ExpenseValidationError(f"lines[{idx}]: split line collection_mode must match source bill.")
 
         if silo == DataSilo.OWNERSHIP_SILO:
             assert source_apt is not None
@@ -309,13 +330,16 @@ def prepare_split_records(
             line_apt = require_apartment_fn(org_id, building, spec.apartment_uuid) if spec.apartment_uuid else None
             line_prof = require_profile_fn(org_id, building, spec.allocation_profile_uuid) if spec.allocation_profile_uuid else None
 
+        is_monthly = line_mode == "common_charges"
         candidate = ExpenseBillRecord(
             organization_id=org_id, building_id=building.id,
             apartment_id=line_apt.id if line_apt else None,
-            common_charge_statement_id=source_bill.common_charge_statement_id,
+            common_charge_statement_id=source_bill.common_charge_statement_id if is_monthly else None,
             allocation_profile_id=line_prof.id if line_prof else None,
-            title=title, category=category, payer_responsibility=responsibility,
-            include_in_monthly_sheet=source_bill.include_in_monthly_sheet, track_settlement=source_bill.track_settlement,
+            title=title, payer_responsibility=responsibility,
+            collection_mode=line_mode, status=source_bill.status, issued_at=source_bill.issued_at,
+            silo=source_bill.silo, beneficiary_type=source_bill.beneficiary_type,
+            beneficiary_unit_owner_id=source_bill.beneficiary_unit_owner_id,
             billing_year=source_bill.billing_year, billing_month=source_bill.billing_month,
             bill_date=source_bill.bill_date, due_date=source_bill.due_date, reminder_start_date=source_bill.reminder_start_date,
             provider_name=source_bill.provider_name, provider_paid_date=source_bill.provider_paid_date,
@@ -339,6 +363,15 @@ def prepare_split_records(
     return expected_total, prepared
 
 
+def is_building_silo_bill(bill: ExpenseBillRecord) -> bool:
+    """Return True for building-silo bills (monthly, profile-wide, or tenant oil bills)."""
+    if bill.silo == "ownership":
+        return False
+    if bill.collection_mode == "common_charges" or bill.apartment_id is None:
+        return True
+    return bill.origin_type in {"oil_purchase", "oil_move_in", "oil_move_out"} and bill.payer_responsibility == "tenant"
+
+
 def filter_and_project_expenses(
     *,
     raw_bills: Sequence[ExpenseBillRecord],
@@ -347,6 +380,7 @@ def filter_and_project_expenses(
     month: int | None,
     filter_apt_id: int | None,
     bill_type: str | None,
+    collection_mode: str | None = None,
     unpaid_provider_only: bool,
     has_building_read: bool,
     ownership_apt_ids: set[int],
@@ -360,10 +394,12 @@ def filter_and_project_expenses(
             continue
         if (filter_apt_id is not None and bill.apartment_id != filter_apt_id) or (unpaid_provider_only and bill.provider_paid_date is not None):
             continue
-        is_common = bill.include_in_monthly_sheet or bill.apartment_id is None
+        is_common = is_building_silo_bill(bill)
         if (is_common and not has_building_read) or (not is_common and bill.apartment_id not in ownership_apt_ids):
             continue
-        if (bill_type == "common_charge" and not bill.include_in_monthly_sheet) or (bill_type == "specific_bill" and bill.include_in_monthly_sheet):
+        if collection_mode is not None and bill.collection_mode != collection_mode:
+            continue
+        if (bill_type == "common_charge" and bill.collection_mode != "common_charges") or (bill_type == "specific_bill" and bill.collection_mode != "standalone"):
             continue
         views.append(
             ExpenseView(
@@ -375,60 +411,37 @@ def filter_and_project_expenses(
     return views
 
 
-def store_expense_receipt(
-    *, data_dir: Path, organization_id: int, building_id: int, expense_uuid: str,
-    file_bytes: bytes, filename: str | None = None, declared_content_type: str | None = None,
-) -> tuple[str, FileGuardResult]:
+def store_expense_receipt(*, data_dir: Path, organization_id: int, building_id: int, expense_uuid: str, file_bytes: bytes, filename: str | None = None, declared_content_type: str | None = None) -> tuple[str, FileGuardResult]:
     """Validate/sanitize receipt bytes via ``inspect_and_guard_file`` and persist under ``uploads/receipts``."""
     guard = inspect_and_guard_file(file_bytes, filename=filename, declared_content_type=declared_content_type)
     rel_path = (RECEIPTS_SUBDIR / str(organization_id) / str(building_id) / f"exp_{expense_uuid}_{uuid.uuid4().hex[:8]}{_EXT_BY_TYPE[guard.file_type]}").as_posix()
     receipts_root = (data_dir / RECEIPTS_SUBDIR).resolve()
     dest = resolve_under(data_dir, rel_path)
-    if not dest.is_relative_to(receipts_root):
-        raise ExpenseError("Receipt storage path escapes the allowed receipts directory.")
+    if not dest.is_relative_to(receipts_root): raise ExpenseError("Receipt storage path escapes the allowed receipts directory.")
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(guard.sanitized_bytes)
     return rel_path, guard
 
-
 def load_expense_receipt(*, data_dir: Path, bill: ExpenseBillRecord) -> ExpenseReceiptDownload:
     """Read an expense receipt using ``resolve_under`` and strict receipts-directory bounds."""
-    if not bill.receipt_document_path:
-        raise ExpenseNotFoundError("Receipt document not found.")
+    if not bill.receipt_document_path: raise ExpenseNotFoundError("Receipt document not found.")
     receipts_root = (data_dir / RECEIPTS_SUBDIR).resolve()
-    try:
-        target = resolve_under(data_dir, bill.receipt_document_path)
-    except IngestionServiceError as exc:
-        raise ExpenseNotFoundError("Receipt document not found.") from exc
-    if not target.is_relative_to(receipts_root) or not target.is_file():
-        raise ExpenseNotFoundError("Receipt document not found.")
+    try: target = resolve_under(data_dir, bill.receipt_document_path)
+    except IngestionServiceError as exc: raise ExpenseNotFoundError("Receipt document not found.") from exc
+    if not target.is_relative_to(receipts_root) or not target.is_file(): raise ExpenseNotFoundError("Receipt document not found.")
     media_type = _MEDIA_TYPE_BY_EXT.get(target.suffix.lower())
-    if media_type is None:
-        raise ExpenseNotFoundError("Receipt document not found.")
-    try:
-        content = target.read_bytes()
-    except OSError as exc:
-        raise ExpenseNotFoundError("Receipt document not found.") from exc
+    if media_type is None: raise ExpenseNotFoundError("Receipt document not found.")
+    try: content = target.read_bytes()
+    except OSError as exc: raise ExpenseNotFoundError("Receipt document not found.") from exc
     return ExpenseReceiptDownload(expense_uuid=bill.public_uuid, filename=target.name, media_type=media_type, content=content)
 
-
-def cleanup_unreferenced_receipt(
-    *, data_dir: Path, ledger_repo: LedgerRepositoryPort, organization_id: int, building_id: int, receipt_rel_path: str | None
-) -> bool:
+def cleanup_unreferenced_receipt(*, data_dir: Path, ledger_repo: LedgerRepositoryPort, organization_id: int, building_id: int, receipt_rel_path: str | None) -> bool:
     """Remove a receipt file on disk only if no other bill in the building references it."""
-    if not receipt_rel_path:
-        return False
-    if any(b.receipt_document_path == receipt_rel_path for b in ledger_repo.list_expense_bills(building_id, organization_id=organization_id)):
-        return False
+    if not receipt_rel_path: return False
+    if any(b.receipt_document_path == receipt_rel_path for b in ledger_repo.list_expense_bills(building_id, organization_id=organization_id)): return False
     receipts_root = (data_dir / RECEIPTS_SUBDIR).resolve()
-    try:
-        target = resolve_under(data_dir, receipt_rel_path)
-    except IngestionServiceError:
-        return False
-    if not target.is_relative_to(receipts_root) or not target.is_file():
-        return False
-    try:
-        target.unlink(missing_ok=True)
-        return True
-    except OSError:
-        return False
+    try: target = resolve_under(data_dir, receipt_rel_path)
+    except IngestionServiceError: return False
+    if not target.is_relative_to(receipts_root) or not target.is_file(): return False
+    try: target.unlink(missing_ok=True); return True
+    except OSError: return False

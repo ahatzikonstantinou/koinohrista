@@ -7,7 +7,8 @@
 
 import { fetchReportSummary } from "../core/api.js";
 import { createEl, setChildren } from "../core/_ui_dom.js";
-import { t } from "../core/i18n.js";
+import { getLanguage, t } from "../core/i18n.js";
+import { createTableWithViewToggle } from "../core/view_mode_toggle.js";
 import { formatCurrency } from "../utils.js";
 
 function clear(node) {
@@ -18,10 +19,21 @@ function el(tag, attrs = {}, ...children) {
   return createEl(tag, attrs, children);
 }
 
+function money(value, currency) {
+  return formatCurrency(value, currency, getLanguage());
+}
+
 function _monthName(monthNumber) {
   const idx = Number(monthNumber);
   if (!Number.isInteger(idx) || idx < 1 || idx > 12) return String(monthNumber ?? "");
   return t(`months.${idx}`);
+}
+
+function _categoryLabel(category) {
+  if (!category) return "-";
+  const key = `report_categories.${category}`;
+  const translated = t(key);
+  return translated === key ? category : translated;
 }
 
 function _buildKpiGrid(data) {
@@ -29,34 +41,29 @@ function _buildKpiGrid(data) {
   const kpis = [
     {
       label: t("reports.kpi_expenses"),
-      value: formatCurrency(data?.total_expenses ?? 0, currency),
+      value: money(data.total_expenses, currency),
       guide: "reports-kpi-expenses",
     },
     {
       label: t("reports.kpi_assessed"),
-      value: formatCurrency(data?.total_charges_assessed ?? 0, currency),
+      value: money(data.total_charges_assessed, currency),
       guide: "reports-kpi-assessed",
     },
     {
-      label: t("reports.kpi_collected"),
-      value: formatCurrency(data?.total_payments_collected ?? 0, currency),
-      guide: "reports-kpi-collected",
-    },
-    {
       label: t("reports.kpi_balance"),
-      value: formatCurrency(data?.total_outstanding_balance ?? 0, currency),
+      value: money(data.total_outstanding_balance, currency),
       guide: "reports-kpi-balance",
     },
   ];
 
   return el(
     "div",
-    { className: "kpi-grid", "data-guide-id": "reports-kpis" },
+    { className: "bento-grid", "data-guide-id": "reports-kpis" },
     ...kpis.map((item) =>
       el(
         "article",
-        { className: "kpi-card", "data-guide-id": item.guide },
-        el("span", { className: "kpi-label" }, item.label),
+        { className: "card kpi-card", "data-guide-id": item.guide },
+        el("span", { className: "text-sm text-secondary" }, item.label),
         el("strong", { className: "kpi-value" }, item.value),
       ),
     ),
@@ -70,7 +77,7 @@ function _buildCategorySection(data) {
   const body = rows.length
     ? el(
         "table",
-        { className: "responsive-table" },
+        { className: "data-table" },
         el(
           "thead",
           {},
@@ -91,12 +98,12 @@ function _buildCategorySection(data) {
               el(
                 "td",
                 { "data-label": t("reports.col_category") },
-                `${row.category || "-"} (${row.bill_count ?? 0})`,
+                `${_categoryLabel(row.category)} (${row.bill_count ?? 0})`,
               ),
               el(
                 "td",
                 { "data-label": t("reports.col_amount") },
-                `${formatCurrency(row.total_amount ?? 0, currency)} (${row.share_percent ?? 0}%)`,
+                `${money(row.total_amount, currency)} (${row.share_percent}%)`,
               ),
             ),
           ),
@@ -104,11 +111,18 @@ function _buildCategorySection(data) {
       )
     : el("p", { className: "muted" }, t("reports.empty_state"));
 
+  const titleEl = el("h2", { className: "section-title" }, t("reports.section_by_category"));
   return el(
     "section",
-    { className: "card", "data-guide-id": "reports-category-section" },
-    el("h2", { className: "section-title" }, t("reports.section_by_category")),
-    body,
+    { className: "card stack", "data-guide-id": "reports-category-section" },
+    rows.length
+      ? createTableWithViewToggle({
+        tableKey: "reports_categories",
+        guideId: "reports-categories-density-toggle",
+        leftContent: titleEl,
+        tableEl: el("div", { className: "data-table-wrap" }, body),
+      })
+      : el("div", { className: "stack-sm" }, titleEl, body),
   );
 }
 
@@ -119,7 +133,7 @@ function _buildMonthlySection(data) {
   const body = rows.length
     ? el(
         "table",
-        { className: "responsive-table" },
+        { className: "data-table" },
         el(
           "thead",
           {},
@@ -128,7 +142,6 @@ function _buildMonthlySection(data) {
             {},
             el("th", {}, t("reports.col_month")),
             el("th", {}, t("reports.col_assessed")),
-            el("th", {}, t("reports.col_collected")),
             el("th", {}, t("reports.col_balance")),
           ),
         ),
@@ -147,17 +160,12 @@ function _buildMonthlySection(data) {
               el(
                 "td",
                 { "data-label": t("reports.col_assessed") },
-                formatCurrency(row.charges_assessed ?? 0, currency),
-              ),
-              el(
-                "td",
-                { "data-label": t("reports.col_collected") },
-                formatCurrency(row.payments_collected ?? 0, currency),
+                money(row.charges_assessed, currency),
               ),
               el(
                 "td",
                 { "data-label": t("reports.col_balance") },
-                formatCurrency(row.outstanding_balance ?? 0, currency),
+                money(row.outstanding_balance, currency),
               ),
             ),
           ),
@@ -165,29 +173,87 @@ function _buildMonthlySection(data) {
       )
     : el("p", { className: "muted" }, t("reports.empty_state"));
 
+  const titleEl = el("h2", { className: "section-title" }, t("reports.section_monthly"));
   return el(
     "section",
-    { className: "card", "data-guide-id": "reports-monthly-section" },
-    el("h2", { className: "section-title" }, t("reports.section_monthly")),
-    body,
+    { className: "card stack", "data-guide-id": "reports-monthly-section" },
+    rows.length
+      ? createTableWithViewToggle({
+        tableKey: "reports_monthly",
+        guideId: "reports-monthly-density-toggle",
+        leftContent: titleEl,
+        tableEl: el("div", { className: "data-table-wrap" }, body),
+      })
+      : el("div", { className: "stack-sm" }, titleEl, body),
   );
 }
 
-export async function mount({ root, context, store, navigate }) {
+function ledgerSection(title, rows, columns, empty = "empty_state", tableKey = null) {
+  const headers = columns.map(([label]) => t(`reports.${label}`));
+  const titleEl = el("h2", { className: "section-title" }, t(`reports.${title}`));
+  if (!rows.length) {
+    return el("section", { className: "card stack" }, titleEl, el("p", { className: "muted" }, t(`reports.${empty}`)));
+  }
+  const tableEl = el("div", { className: "data-table-wrap" }, el(
+    "table", { className: "data-table" },
+    el("thead", {}, el("tr", {}, ...headers.map((header) => el("th", { scope: "col" }, header)))),
+    el("tbody", {}, ...rows.map((row) => el(
+      "tr", {}, ...columns.map(([, value], index) => el("td", { "data-label": headers[index] }, value(row))),
+    ))),
+  ));
+  return el(
+    "section",
+    { className: "card stack" },
+    tableKey
+      ? createTableWithViewToggle({ tableKey, leftContent: titleEl, tableEl })
+      : el("div", { className: "stack-sm" }, titleEl, tableEl),
+  );
+}
+
+const monthColumn = ["col_month", (row) => _monthName(row.month)];
+const currencyColumn = ["col_currency", (row) => row.currency];
+const moneyColumn = (label, field) => [label, (row) => money(row[field], row.currency)];
+
+function rentSection(data) {
+  return ledgerSection("section_rent_cycles", data.rent_cycles, [
+    monthColumn, currencyColumn,
+    moneyColumn("col_assessed", "assessed"), moneyColumn("col_applied", "payments_applied"),
+    moneyColumn("col_historical", "historical"), moneyColumn("col_deposit_offset", "deposit_offset"),
+    moneyColumn("col_correction", "correction"), moneyColumn("col_balance", "outstanding"),
+    moneyColumn("col_credit_balance", "credit_balance"),
+  ], "no_rent_cycles", "reports_rent_cycles");
+}
+
+function cashSections(data) {
+  const receipts = ledgerSection("section_cash_receipts", data.cash_receipts, [
+    monthColumn, ["col_domain", (row) => t(`reports.domain_${row.domain}`)], currencyColumn,
+    moneyColumn("col_collected", "collected"), moneyColumn("col_unallocated_credit", "unallocated_credit"),
+  ], "no_cash_receipts", "reports_cash_receipts");
+  if (!data.can_view_rent) return [receipts];
+  return [receipts, ledgerSection("section_beneficiary_receipts", data.beneficiary_receipts, [
+    monthColumn, ["col_beneficiary", (row) => row.beneficiary_name], currencyColumn,
+    moneyColumn("col_collected", "collected"),
+  ], "no_beneficiary_receipts", "reports_beneficiary_receipts")];
+}
+
+export async function mount({ root, context, store }) {
   const initialState = store?.getState?.() || {};
   const state = {
     scope: "period",
     year: initialState.year ?? context?.year ?? new Date().getFullYear(),
     month: initialState.month ?? context?.month ?? (new Date().getMonth() + 1),
     buildingUuid: initialState.buildingUuid ?? context?.building_uuid ?? null,
-    loading: false,
+    view: "accrual",
   };
+  let request;
+  let data;
 
   const scopePeriodBtn = el(
     "button",
     {
       type: "button",
-      className: "btn btn-sm btn-primary",
+      className: "scope-pill",
+      "aria-pressed": "true",
       "data-guide-id": "reports-scope-period",
       onClick: () => {
         if (state.scope === "period") return;
@@ -202,7 +268,8 @@ export async function mount({ root, context, store, navigate }) {
     "button",
     {
       type: "button",
-      className: "btn btn-sm btn-secondary",
+      className: "scope-pill",
+      "aria-pressed": "false",
       "data-guide-id": "reports-scope-year",
       onClick: () => {
         if (state.scope === "year") return;
@@ -216,72 +283,96 @@ export async function mount({ root, context, store, navigate }) {
   const exportLink = el(
     "a",
     {
-      className: "btn btn-sm btn-secondary",
-      href: "#",
+      className: "btn btn-primary",
       download: "",
+      hidden: true,
       "data-guide-id": "reports-export-xlsx",
     },
     t("reports.export_xlsx_btn"),
   );
 
-  const contentHost = el("div", { className: "stack-md" });
+  const contentHost = el("div", { className: "stack" });
+  const accrualButton = el("button", {
+    type: "button", role: "tab", className: "page-tab", "aria-selected": "true",
+    onClick: () => selectView("accrual"),
+  }, t("reports.tab_accrual"));
+  const cashButton = el("button", {
+    type: "button", role: "tab", className: "page-tab", "aria-selected": "false",
+    onClick: () => selectView("cash"),
+  }, t("reports.tab_cash"));
 
   const header = el(
     "header",
-    { className: "view-header", "data-guide-id": "reports-header" },
+    { className: "page-header", "data-guide-id": "reports-header" },
     el(
       "div",
-      {},
+      { className: "page-header-main" },
       el("h1", { className: "view-title" }, t("reports.title")),
       el("p", { className: "view-subtitle muted" }, t("reports.subtitle")),
     ),
     el(
       "div",
-      { className: "toolbar-actions" },
-      scopePeriodBtn,
-      scopeYearBtn,
+      { className: "page-header-actions" },
+      el("div", { className: "scope-segmented" }, scopePeriodBtn, scopeYearBtn),
       exportLink,
     ),
   );
 
   clear(root);
-  root.appendChild(el("div", { className: "view-stack" }, header, contentHost));
+  root.appendChild(el(
+    "div", { className: "view-stack" }, header,
+    el("div", { className: "page-tabs", role: "tablist" }, accrualButton, cashButton),
+    contentHost,
+  ));
 
-  function _syncScopeButtons() {
-    scopePeriodBtn.className = `btn btn-sm ${state.scope === "period" ? "btn-primary" : "btn-secondary"}`;
-    scopeYearBtn.className = `btn btn-sm ${state.scope === "year" ? "btn-primary" : "btn-secondary"}`;
+  function setSelected(button, selected) {
+    button.setAttribute("aria-pressed", String(selected));
+    button.setAttribute("aria-selected", String(selected));
+  }
+
+  function selectView(view) {
+    state.view = view;
+    setSelected(accrualButton, view === "accrual");
+    setSelected(cashButton, view === "cash");
+    exportLink.hidden = view !== "accrual" || !data?.export_xlsx_url;
+    if (!data) return;
+    if (view === "cash") {
+      setChildren(contentHost, cashSections(data));
+    } else {
+      const sections = [_buildKpiGrid(data), _buildCategorySection(data), _buildMonthlySection(data)];
+      if (data.can_view_rent) sections.push(rentSection(data));
+      setChildren(contentHost, sections);
+    }
   }
 
   async function load() {
-    if (state.loading) return;
-    state.loading = true;
-    _syncScopeButtons();
-    clear(contentHost);
-    contentHost.appendChild(el("p", { className: "muted" }, "..."));
+    request?.abort();
+    const controller = new AbortController();
+    request = controller;
+    data = undefined;
+    exportLink.removeAttribute("href");
+    setSelected(scopePeriodBtn, state.scope === "period");
+    setSelected(scopeYearBtn, state.scope === "year");
+    selectView(state.view);
+    setChildren(contentHost, [el("p", { className: "muted", role: "status" }, t("reports.loading"))]);
 
     try {
-      const data = await fetchReportSummary({
+      const response = await fetchReportSummary({
         buildingUuid: state.buildingUuid,
         year: state.year,
         month: state.scope === "period" ? state.month : null,
         scope: state.scope,
-      });
-
+      }, { signal: controller.signal });
+      if (controller.signal.aborted) return;
+      data = response;
       if (data?.export_xlsx_url) {
         exportLink.setAttribute("href", data.export_xlsx_url);
       }
 
-      clear(contentHost);
-      contentHost.appendChild(_buildKpiGrid(data));
-      contentHost.appendChild(_buildCategorySection(data));
-      contentHost.appendChild(_buildMonthlySection(data));
-    } catch (err) {
-      clear(contentHost);
-      contentHost.appendChild(
-        el("div", { className: "alert alert-danger" }, err?.message || t("reports.empty_state")),
-      );
-    } finally {
-      state.loading = false;
+      selectView(state.view);
+    } catch {
+      if (controller.signal.aborted) return;
+      setChildren(contentHost, [el("div", { className: "alert alert-danger", role: "alert" }, t("reports.load_failed"))]);
     }
   }
 
@@ -297,6 +388,7 @@ export async function mount({ root, context, store, navigate }) {
   await load();
 
   return () => {
+    request?.abort();
     window.removeEventListener("periodChanged", onPeriodChanged);
   };
 }

@@ -30,6 +30,10 @@ export function upgradeMagicLink(payload, options = {}) {
 
 /* ---- Data I/O (app/routers/data_io.py) ---- */
 
+export function fetchWorkbookOptions(buildingUuid, options = {}) {
+  return apiGet("/api/v2/data-exchange/options", { building_uuid: buildingUuid }, options);
+}
+
 function withQuery(path, params) {
   const search = new URLSearchParams();
   for (const [key, value] of Object.entries(params || {})) {
@@ -41,7 +45,7 @@ function withQuery(path, params) {
   return qs ? `${path}?${qs}` : path;
 }
 
-export function buildExportXlsxUrl({ theme = null, buildingUuid = null, apartmentUuid = null, leaseUuid = null, sections = null, year = null, month = null, includeInactive = true } = {}) {
+export function buildExportXlsxUrl({ theme = null, buildingUuid = null, apartmentUuid = null, leaseUuid = null, sections = null, year = null, month = null, includeInactive = true, lang = null } = {}) {
   return withQuery("/api/v2/export/xlsx", {
     theme,
     building_uuid: buildingUuid,
@@ -51,6 +55,7 @@ export function buildExportXlsxUrl({ theme = null, buildingUuid = null, apartmen
     year,
     month,
     include_inactive: includeInactive,
+    lang,
   });
 }
 
@@ -58,22 +63,25 @@ export function buildDoorbellsPdfUrl(buildingUuid, { lang = "el", format = "pdf"
   return withQuery(`/api/v2/buildings/${enc(buildingUuid)}/pdf/doorbells`, { lang, format });
 }
 
-/** `formData`: file, mode, import_strategy, building_uuid, default_building_address, mapping_overrides. */
+/** Preview includes the optional create_owner_users setting. */
 export function previewImportWorkbook(formData, options = {}) {
   return apiPost("/api/v2/import/preview", formData, options);
 }
 
-export function commitImportWorkbook({ previewToken, mode = "standard", importStrategy = "append_upsert", buildingUuid = null, defaultBuildingAddress = null, totpCode = null, currentPassword = null } = {}, options = {}) {
-  const path = withQuery("/api/v2/import/commit", {
+export function commitImportWorkbook({
+  previewToken, mode = "standard", importStrategy = "append_upsert", buildingUuid = null,
+  createOwnerUsers = false, defaultBuildingAddress = null, totpCode = null, currentPassword = null,
+} = {}, options = {}) {
+  return apiPost("/api/v2/import/commit", {
     preview_token: previewToken,
     mode,
     import_strategy: importStrategy,
     building_uuid: buildingUuid,
+    create_owner_users: createOwnerUsers,
     default_building_address: defaultBuildingAddress,
     totp_code: totpCode,
     current_password: currentPassword,
-  });
-  return apiPost(path, undefined, options);
+  }, options);
 }
 
 /* ---- Settings & Templates (app/routers/settings.py) ---- */

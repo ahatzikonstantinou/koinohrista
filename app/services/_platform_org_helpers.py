@@ -12,6 +12,7 @@ from app.iam._auth_helpers import Argon2PasswordService, ensure_utc
 from app.iam.crypto import CryptoError, FieldCryptoService
 from app.iam.magic_links import IssuedMagicLink
 from app.iam.step_up import StepUpCryptoError, StepUpRequiredError, verify_step_up_auth
+from app.services._setup_helpers import PropertyJurisdiction, SetupValidationError, _validate_property_jurisdiction
 
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _SUBSCRIPTION_STATUSES = frozenset({"active", "trialing", "grace", "expired", "suspended"})
@@ -111,6 +112,21 @@ def validate_org_name(value: str) -> str:
     if not cleaned or len(cleaned) > 200:
         raise PlatformOrgValidationError("Organization name must be between 1 and 200 characters.")
     return cleaned
+
+
+def validate_property_defaults(
+    country: str | None, subdivision: str | None, time_zone: str | None, now: datetime,
+) -> PropertyJurisdiction:
+    try:
+        return _validate_property_jurisdiction(country, subdivision, time_zone, now.date())
+    except SetupValidationError as exc:
+        raise PlatformOrgValidationError(str(exc)) from exc
+
+
+def validate_multi_country(value: object) -> bool:
+    if not isinstance(value, bool):
+        raise PlatformOrgValidationError("allow_multi_country must be a boolean.")
+    return value
 
 
 def validate_email(value: str) -> str:

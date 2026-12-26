@@ -13,6 +13,7 @@ import {
   withButtonLock,
 } from "../core/api.js";
 import { formatLocalizedDate, getLanguage, t } from "../core/i18n.js";
+import { createTableWithViewToggle } from "../core/view_mode_toggle.js";
 import { createEl, setChildren, showToast } from "../core/ui_primitives.js";
 import { formatDecimalDisplay } from "../utils.js";
 
@@ -184,12 +185,16 @@ export function buildSupplyAccountsSection(accounts, { lang = getLanguage(), onA
     const headers = cols.map((key) => createEl("th", { scope: "col", text: t(`ingestion.${key}`) }));
     const rows = list.map((acc) => buildSupplyAccountRow(acc, { lang, onSync, onUnpause, onDelete }));
     setChildren(bodyHost, [
-      createEl("div", { className: "data-table-wrap" }, [
-        createEl("table", { className: "data-table" }, [
-          createEl("thead", {}, [createEl("tr", {}, headers)]),
-          createEl("tbody", {}, rows),
+      createTableWithViewToggle({
+        tableKey: "ingestion_supplies",
+        guideId: "ingestion-supplies-density-toggle",
+        tableEl: createEl("div", { className: "data-table-wrap" }, [
+          createEl("table", { className: "data-table" }, [
+            createEl("thead", {}, [createEl("tr", {}, headers)]),
+            createEl("tbody", {}, rows),
+          ]),
         ]),
-      ]),
+      }),
     ]);
   }
 

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import shutil
 from collections.abc import Iterator
+from datetime import date
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -12,7 +14,12 @@ from sqlalchemy.orm import Session, sessionmaker
 import app.main as main_mod
 from app.database import _run_alembic_upgrade_head, create_db_engine, get_db
 from app.db.models import IamOrganization
+from app.domain.building import BuildingRecord, LeasePayerRecord, LeaseRecord
+from app.domain.ledger import PaymentAllocationRecord, PaymentRecord
+from app.domain.rent import RentChargePayerRecord, RentChargeRecord
 from app.main import app
+from app.repositories import SQLAlchemyLedgerRepository
+from app.repositories.rent_repo import SQLAlchemyRentRepository
 
 
 @pytest.fixture(scope="session")
@@ -56,6 +63,39 @@ def db_session(db_engine: Engine) -> Iterator[Session]:
         yield session
     finally:
         session.close()
+
+
+@pytest.fixture()
+def record_verified_november_rent(db_session: Session):
+    """Issue a payer share and record its verified November installment."""
+    def record(
+        building: BuildingRecord, lease: LeaseRecord, payer: LeasePayerRecord, amount: Decimal,
+    ) -> PaymentRecord:
+        assert building.id is not None and lease.id is not None and payer.id is not None
+        rent_repo = SQLAlchemyRentRepository(db_session)
+        ledger = SQLAlchemyLedgerRepository(db_session)
+        charge = rent_repo.create_rent_charge(RentChargeRecord(
+            organization_id=lease.organization_id, lease_id=lease.id,
+            period_start=date(2026, 11, 1), period_end=date(2026, 12, 1),
+            contractual_amount=amount, amount_due=amount,
+        ))
+        share = rent_repo.create_charge_payer(RentChargePayerRecord(
+            organization_id=lease.organization_id, rent_charge_id=charge.id, payer_id=payer.id,
+            amount_responsible=amount,
+        ))
+        payment = ledger.create_payment(PaymentRecord(
+            organization_id=lease.organization_id, building_id=building.id, apartment_id=lease.apartment_id,
+            lease_id=lease.id, lease_payer_id=payer.id, payment_domain="rent", payment_date=date(2026, 11, 5),
+            payment_method="bank_transfer", amount_base=amount, amount_original=amount, verification_status="verified",
+        ))
+        ledger.create_payment_allocation(PaymentAllocationRecord(
+            organization_id=lease.organization_id, payment_id=payment.id, payment_domain="rent",
+            target_type="rent", lease_payer_id=payer.id, rent_charge_payer_id=share.id,
+            billing_year=2026, billing_month=11, allocated_amount=amount,
+        ))
+        return payment
+
+    return record
 
 
 @pytest.fixture()

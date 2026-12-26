@@ -1069,3 +1069,390 @@ def test_org_admin_three_silos_read_only_scope_and_cross_org_zero_enumeration(
     assert bg_dec.via_break_glass is True
     assert bg_dec.effective_role == "org_admin"
     assert bg_dec.is_read_only is False
+
+
+def test_payment_write_policy_resolves_scope_by_role_and_payer(
+    db_session: Session,
+    default_org: IamOrganization,
+    second_org: IamOrganization,
+) -> None:
+    w = _build_fixture_world(db_session, default_org, second_org)
+    engine: SiloPolicyEngine = w["engine"]
+    org1, org2 = w["org1"], w["org2"]
+    bld1, apt1, apt2 = w["bld1"], w["apt1"], w["apt2"]
+    lease1, lease2 = w["lease1"], w["lease2"]
+    bld_repo = w["bld_repo"]
+
+    own_payer = bld_repo.list_lease_payers(lease1.id, organization_id=org1.id, active_only=False)[0]
+    other_payer = bld_repo.list_lease_payers(lease2.id, organization_id=org1.id, active_only=False)[0]
+    apt1_target = PolicyTarget(bld1.public_uuid, apt1.public_uuid)
+
+    # Property side: owner and property manager are allowed in OWNERSHIP_SILO for their unit only.
+    for user_key, role in (("owner_user", "unit_owner"), ("pm_user", "property_manager")):
+        actor = _actor(org1, w[user_key], role)
+        decision = engine.evaluate_payment_write(actor, DataSilo.OWNERSHIP_SILO, apt1_target)
+        assert decision.is_read_only is False
+        with pytest.raises(SiloAccessDeniedError):
+            engine.evaluate_payment_write(actor, DataSilo.OWNERSHIP_SILO, PolicyTarget(bld1.public_uuid, apt2.public_uuid))
+
+    # building_admin never writes in the ownership (rent/private bill) silo; it manages building charges only.
+    admin_actor = _actor(org1, w["admin_user"], "building_admin")
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate_payment_write(admin_actor, DataSilo.OWNERSHIP_SILO, apt1_target)
+    assert engine.evaluate_payment_write(admin_actor, DataSilo.BUILDING_SILO, apt1_target).effective_role == "building_admin"
+
+    # Bare owner is read-only, so a payment write is denied.
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate_payment_write(_actor(org1, w["bare_user"], "co_owner"), DataSilo.OWNERSHIP_SILO, apt1_target)
+
+    # Tenant: only an explicit self-submission for the actor's own payer share.
+    tenant_actor = _actor(org1, w["tenant_user"], "tenant")
+    own_target = PolicyTarget(bld1.public_uuid, apt1.public_uuid, lease1.public_uuid, own_payer.id)
+    for kwargs in ({}, {"tenant_submission": False}):
+        with pytest.raises(SiloAccessDeniedError):
+            engine.evaluate_payment_write(tenant_actor, DataSilo.OWNERSHIP_SILO, own_target, **kwargs)
+    with pytest.raises(SiloAccessDeniedError):  # no payer share resolved
+        engine.evaluate_payment_write(
+            tenant_actor, DataSilo.OWNERSHIP_SILO, apt1_target, tenant_submission=True,
+        )
+    with pytest.raises(SiloAccessDeniedError):  # someone else's payer share
+        engine.evaluate_payment_write(
+            tenant_actor, DataSilo.OWNERSHIP_SILO,
+            PolicyTarget(bld1.public_uuid, apt1.public_uuid, lease1.public_uuid, other_payer.id),
+            tenant_submission=True,
+        )
+
+    # Cross-organization and magic-link actors never resolve a target.
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate_payment_write(
+            _actor(org2, w["org2_admin"], "building_admin"), DataSilo.BUILDING_SILO, apt1_target,
+        )
+    magic = ActorContext(
+        user_uuid=w["tenant_user"].public_uuid, organization_uuid=org1.public_uuid,
+        active_role="tenant", is_magic_link=True,
+    )
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate_payment_write(magic, DataSilo.OWNERSHIP_SILO, own_target, tenant_submission=True)
+
+
+def test_building_admin_without_ownership_silo_blocked_from_rent_and_ownership(
+    db_session: Session,
+    default_org: IamOrganization,
+    second_org: IamOrganization,
+) -> None:
+    w = _build_fixture_world(db_session, default_org, second_org)
+    iam_repo: SQLAlchemyIAMRepository = w["iam_repo"]
+    engine: SiloPolicyEngine = w["engine"]
+    org1 = w["org1"]
+    bld1, apt1, lease1 = w["bld1"], w["apt1"], w["lease1"]
+
+    org_scoped_badmin = iam_repo.create_user(IamUserRecord(email="org.badmin@example.com"))
+    assert org_scoped_badmin.id is not None
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(
+            organization_id=org1.id,
+            user_id=org_scoped_badmin.id,
+            scope_type="organization",
+            role="building_admin",
+        )
+    )
+    db_session.commit()
+
+    bld_actor = _actor(org1, w["admin_user"], "building_admin")
+    org_badmin_actor = _actor(org1, org_scoped_badmin, "building_admin")
+
+    for actor in (bld_actor, org_badmin_actor):
+        # Allowed in BUILDING_SILO (even for a lease target when inspecting building-level oil/common charges)
+        assert engine.evaluate(actor, DataSilo.BUILDING_SILO, PolicyTarget(building_uuid=bld1.public_uuid), AccessMode.WRITE).is_read_only is False
+        assert engine.evaluate(actor, DataSilo.BUILDING_SILO, PolicyTarget(lease_uuid=lease1.public_uuid), AccessMode.READ).effective_role == "building_admin"
+
+        # Strictly denied in OWNERSHIP_SILO & TENANCY_SILO across all targets & modes
+        for silo in (DataSilo.OWNERSHIP_SILO, DataSilo.TENANCY_SILO):
+            for target in (
+                None,
+                PolicyTarget(building_uuid=bld1.public_uuid),
+                PolicyTarget(apartment_uuid=apt1.public_uuid),
+                PolicyTarget(lease_uuid=lease1.public_uuid),
+            ):
+                for mode in (AccessMode.READ, AccessMode.WRITE):
+                    with pytest.raises(SiloAccessDeniedError):
+                        engine.evaluate(actor, silo, target, mode)
+
+        # Denied on ownership/tenancy insurance & payment writes
+        for scope in (InsuranceScopeTarget(apartment_id=apt1.id), InsuranceScopeTarget(lease_id=lease1.id)):
+            with pytest.raises(SiloAccessDeniedError):
+                engine.evaluate_insurance(actor, scope, AccessMode.READ)
+        with pytest.raises(SiloAccessDeniedError):
+            engine.evaluate_payment_write(actor, DataSilo.OWNERSHIP_SILO, PolicyTarget(bld1.public_uuid, apt1.public_uuid))
+
+    # Cannot escalate to org_admin without holding an org_admin role
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(_actor(org1, org_scoped_badmin, "org_admin"), DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=apt1.public_uuid), AccessMode.READ)
+
+
+def test_dual_silo_authorization_roles_scopes_beneficiaries_and_lifecycle(
+    db_session: Session,
+    default_org: IamOrganization,
+    second_org: IamOrganization,
+) -> None:
+    w = _build_fixture_world(db_session, default_org, second_org)
+    iam_repo: SQLAlchemyIAMRepository = w["iam_repo"]
+    bld_repo: SQLAlchemyBuildingRepository = w["bld_repo"]
+    engine: SiloPolicyEngine = w["engine"]
+    org1, org2 = w["org1"], w["org2"]
+    bld1, bld2 = w["bld1"], w["bld2"]
+    apt1, apt2, apt_bld2 = w["apt1"], w["apt2"], w["apt_bld2"]
+    lease1 = w["lease1"]
+
+    t_active = datetime(2026, 6, 15, 10, 0, tzinfo=timezone.utc)
+
+    # Dual-role user: building_admin on bld1 + unit_owner (full_ownership) on apt1 (valid_from..valid_to)
+    dual_user = iam_repo.create_user(IamUserRecord(email="dual.owner@example.com"))
+    co_user = iam_repo.create_user(IamUserRecord(email="co.dual@example.com"))
+    org_admin_only = iam_repo.create_user(IamUserRecord(email="orgonly@example.com"))
+    org_admin_plus_badmin = iam_repo.create_user(IamUserRecord(email="orgplusb@example.com"))
+    org_admin_plus_owner = iam_repo.create_user(IamUserRecord(email="orgpluso@example.com"))
+    bare_dual = iam_repo.create_user(IamUserRecord(email="bare.dual@example.com"))
+    ro_badmin_dual = iam_repo.create_user(IamUserRecord(email="ro.badmin@example.com"))
+    ro_owner_dual = iam_repo.create_user(IamUserRecord(email="ro.owner@example.com"))
+    for u in (
+        dual_user, co_user, org_admin_only, org_admin_plus_badmin,
+        org_admin_plus_owner, bare_dual, ro_badmin_dual, ro_owner_dual,
+    ):
+        assert u.id is not None
+
+    dual_owner_rec = bld_repo.create_unit_owner(
+        UnitOwnerRecord(
+            organization_id=org1.id, apartment_id=apt1.id, user_id=dual_user.id,
+            owner_name="Dual Owner", ownership_share_pct=Decimal("50.00"),
+            ownership_type="full_ownership", valid_from=date(2026, 1, 1), valid_to=date(2026, 12, 31),
+        )
+    )
+    co_owner_rec = bld_repo.create_unit_owner(
+        UnitOwnerRecord(
+            organization_id=org1.id, apartment_id=apt1.id, user_id=co_user.id,
+            owner_name="Co Usufruct Owner", ownership_share_pct=Decimal("50.00"),
+            ownership_type="usufruct", valid_from=date(2026, 1, 1),
+        )
+    )
+    dual_owner_bld2 = bld_repo.create_unit_owner(
+        UnitOwnerRecord(
+            organization_id=org1.id, apartment_id=apt_bld2.id, user_id=dual_user.id,
+            owner_name="Dual Owner Bld2", ownership_share_pct=Decimal("100.00"),
+            ownership_type="full_ownership",
+        )
+    )
+    org_owner_rec = bld_repo.create_unit_owner(
+        UnitOwnerRecord(
+            organization_id=org1.id, apartment_id=apt1.id, user_id=org_admin_plus_owner.id,
+            owner_name="Org Plus Owner", ownership_share_pct=Decimal("100.00"),
+            ownership_type="full_ownership",
+        )
+    )
+    bare_rec = bld_repo.create_unit_owner(
+        UnitOwnerRecord(
+            organization_id=org1.id, apartment_id=apt1.id, user_id=bare_dual.id,
+            owner_name="Bare Dual", ownership_share_pct=Decimal("100.00"),
+            ownership_type="bare_ownership",
+        )
+    )
+    bld_repo.create_unit_owner(
+        UnitOwnerRecord(
+            organization_id=org1.id, apartment_id=apt1.id, user_id=ro_badmin_dual.id,
+            owner_name="RO Badmin Owner", ownership_share_pct=Decimal("100.00"),
+            ownership_type="full_ownership",
+        )
+    )
+    bld_repo.create_unit_owner(
+        UnitOwnerRecord(
+            organization_id=org1.id, apartment_id=apt1.id, user_id=ro_owner_dual.id,
+            owner_name="RO Owner Badmin", ownership_share_pct=Decimal("100.00"),
+            ownership_type="full_ownership",
+        )
+    )
+    assert dual_owner_rec.id is not None and co_owner_rec.id is not None and org_owner_rec.id is not None and bare_rec.id is not None
+
+    dual_badmin_role = iam_repo.grant_user_role(
+        IamUserRoleRecord(organization_id=org1.id, user_id=dual_user.id, scope_type="building", scope_id=bld1.id, role="building_admin")
+    )
+    dual_owner_role = iam_repo.grant_user_role(
+        IamUserRoleRecord(organization_id=org1.id, user_id=dual_user.id, scope_type="unit", scope_id=apt1.id, role="unit_owner")
+    )
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(organization_id=org1.id, user_id=dual_user.id, scope_type="unit", scope_id=apt_bld2.id, role="unit_owner")
+    )
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(organization_id=org1.id, user_id=dual_user.id, scope_type="organization", role="org_admin")
+    )
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(organization_id=org1.id, user_id=co_user.id, scope_type="building", scope_id=bld1.id, role="building_admin")
+    )
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(organization_id=org1.id, user_id=co_user.id, scope_type="unit", scope_id=apt1.id, role="co_owner")
+    )
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(organization_id=org1.id, user_id=org_admin_only.id, scope_type="organization", role="org_admin")
+    )
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(organization_id=org1.id, user_id=org_admin_plus_badmin.id, scope_type="organization", role="org_admin")
+    )
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(organization_id=org1.id, user_id=org_admin_plus_badmin.id, scope_type="building", scope_id=bld1.id, role="building_admin")
+    )
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(organization_id=org1.id, user_id=org_admin_plus_owner.id, scope_type="organization", role="org_admin")
+    )
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(organization_id=org1.id, user_id=org_admin_plus_owner.id, scope_type="unit", scope_id=apt1.id, role="unit_owner")
+    )
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(organization_id=org1.id, user_id=bare_dual.id, scope_type="building", scope_id=bld1.id, role="building_admin")
+    )
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(organization_id=org1.id, user_id=bare_dual.id, scope_type="unit", scope_id=apt1.id, role="unit_owner")
+    )
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(organization_id=org1.id, user_id=ro_badmin_dual.id, scope_type="building", scope_id=bld1.id, role="building_admin", is_read_only=True)
+    )
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(organization_id=org1.id, user_id=ro_badmin_dual.id, scope_type="unit", scope_id=apt1.id, role="unit_owner")
+    )
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(organization_id=org1.id, user_id=ro_owner_dual.id, scope_type="building", scope_id=bld1.id, role="building_admin")
+    )
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(organization_id=org1.id, user_id=ro_owner_dual.id, scope_type="unit", scope_id=apt1.id, role="unit_owner", is_read_only=True)
+    )
+    db_session.commit()
+
+    apt1_target = PolicyTarget(building_uuid=bld1.public_uuid, apartment_uuid=apt1.public_uuid)
+
+    # 1. Valid READ & WRITE across active_role choices and valid beneficiaries
+    for role in ("building_admin", "unit_owner", "org_admin"):
+        actor = _actor(org1, dual_user, role)
+        dec_bld_ben = engine.evaluate_dual_silo(actor, apt1_target, AccessMode.WRITE, beneficiary_uuid=bld1.public_uuid, as_of=t_active)
+        assert dec_bld_ben.is_read_only is False
+        assert dec_bld_ben.building_uuid == bld1.public_uuid
+        assert dec_bld_ben.apartment_uuid == apt1.public_uuid
+        assert dec_bld_ben.beneficiary_kind == "building"
+        assert dec_bld_ben.building_decision.effective_role == "building_admin"
+        assert dec_bld_ben.ownership_decision.effective_role == "unit_owner"
+
+        dec_own_ben = engine.evaluate_dual_silo(actor, apt1_target, AccessMode.READ, beneficiary_uuid=dual_owner_rec.public_uuid, as_of=t_active)
+        assert dec_own_ben.beneficiary_kind == "unit_owner"
+        assert dec_own_ben.beneficiary_uuid == dual_owner_rec.public_uuid
+
+    # Lease target resolves building & apartment cleanly; co_owner + usufruct also allowed
+    dec_lease = engine.evaluate_dual_silo(
+        _actor(org1, co_user, "co_owner"),
+        PolicyTarget(lease_uuid=lease1.public_uuid),
+        AccessMode.WRITE,
+        beneficiary_uuid=co_owner_rec.public_uuid,
+        as_of=t_active,
+    )
+    assert dec_lease.ownership_decision.effective_role == "co_owner"
+    assert dec_lease.beneficiary_kind == "unit_owner"
+
+    # 2. Read-only on either side permits READ (is_read_only=True) but denies WRITE
+    for ro_user, ro_role in ((ro_badmin_dual, "building_admin"), (ro_owner_dual, "unit_owner")):
+        ro_actor = _actor(org1, ro_user, ro_role)
+        dec_ro = engine.evaluate_dual_silo(ro_actor, apt1_target, AccessMode.READ, as_of=t_active)
+        assert dec_ro.is_read_only is True
+        with pytest.raises(SiloAccessDeniedError):
+            engine.evaluate_dual_silo(ro_actor, apt1_target, AccessMode.WRITE, as_of=t_active)
+
+    # 3. org_admin alone (or missing either concrete role) is denied
+    for insufficient_actor in (
+        _actor(org1, org_admin_only, "org_admin"),
+        _actor(org1, org_admin_plus_badmin, "org_admin"),
+        _actor(org1, org_admin_plus_badmin, "building_admin"),
+        _actor(org1, org_admin_plus_owner, "org_admin"),
+        _actor(org1, org_admin_plus_owner, "unit_owner"),
+        _actor(org1, w["pm_user"], "property_manager"),
+        _actor(org1, w["tenant_user"], "tenant"),
+        ActorContext(user_uuid=dual_user.public_uuid, organization_uuid=org1.public_uuid, active_role="unit_owner", is_magic_link=True),
+    ):
+        for mode in (AccessMode.READ, AccessMode.WRITE):
+            with pytest.raises(SiloAccessDeniedError):
+                engine.evaluate_dual_silo(insufficient_actor, apt1_target, mode, as_of=t_active)
+
+    # 4. bare_ownership denied even on READ
+    for mode in (AccessMode.READ, AccessMode.WRITE):
+        with pytest.raises(SiloAccessDeniedError):
+            engine.evaluate_dual_silo(_actor(org1, bare_dual, "unit_owner"), apt1_target, mode, as_of=t_active)
+
+    # 5. Wrong property / missing apartment / mismatched hierarchy / cross-org denied
+    dual_actor = _actor(org1, dual_user, "building_admin")
+    for bad_target in (
+        PolicyTarget(),
+        PolicyTarget(building_uuid=bld1.public_uuid),
+        PolicyTarget(building_uuid=bld1.public_uuid, apartment_uuid=apt2.public_uuid),
+        PolicyTarget(building_uuid=bld2.public_uuid, apartment_uuid=apt_bld2.public_uuid),
+        PolicyTarget(building_uuid=bld2.public_uuid, apartment_uuid=apt1.public_uuid),
+        PolicyTarget(building_uuid=w["org2_bld"].public_uuid, apartment_uuid=w["org2_apt"].public_uuid),
+    ):
+        with pytest.raises(SiloAccessDeniedError):
+            engine.evaluate_dual_silo(dual_actor, bad_target, AccessMode.READ, as_of=t_active)
+
+    # 6. Wrong / foreign / co-owner / blank beneficiary denied
+    for bad_ben in (
+        "",
+        "   ",
+        bld2.public_uuid,
+        w["org2_bld"].public_uuid,
+        co_owner_rec.public_uuid,
+        dual_owner_bld2.public_uuid,
+        bare_rec.public_uuid,
+        dual_user.public_uuid,
+    ):
+        with pytest.raises(SiloAccessDeniedError):
+            engine.evaluate_dual_silo(dual_actor, apt1_target, AccessMode.READ, beneficiary_uuid=bad_ben, as_of=t_active)
+
+    # 7. Cross-org actor denied
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate_dual_silo(_actor(org2, w["org2_admin"], "building_admin"), apt1_target, AccessMode.READ, as_of=t_active)
+
+    # 8. Ownership temporal bounds: before valid_from & after valid_to denied
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate_dual_silo(dual_actor, apt1_target, AccessMode.READ, as_of=datetime(2025, 12, 31, 12, 0, tzinfo=timezone.utc))
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate_dual_silo(dual_actor, apt1_target, AccessMode.READ, as_of=datetime(2027, 1, 1, 12, 0, tzinfo=timezone.utc))
+
+    # 9. Role expiration denied (on building_admin role)
+    exp_badmin_user = iam_repo.create_user(IamUserRecord(email="exp.badmin@example.com"))
+    assert exp_badmin_user.id is not None
+    bld_repo.create_unit_owner(
+        UnitOwnerRecord(organization_id=org1.id, apartment_id=apt1.id, user_id=exp_badmin_user.id, owner_name="Exp Badmin", ownership_type="full_ownership")
+    )
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(
+            organization_id=org1.id, user_id=exp_badmin_user.id, scope_type="building", scope_id=bld1.id,
+            role="building_admin", expires_at=datetime(2026, 6, 1, 0, 0, tzinfo=timezone.utc),
+        )
+    )
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(organization_id=org1.id, user_id=exp_badmin_user.id, scope_type="unit", scope_id=apt1.id, role="unit_owner")
+    )
+    db_session.commit()
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate_dual_silo(_actor(org1, exp_badmin_user, "unit_owner"), apt1_target, AccessMode.READ, as_of=t_active)
+
+    # 10. Inactive ownership record denied
+    bld_repo.update_unit_owner(replace(dual_owner_rec, is_active=False), organization_id=org1.id)
+    db_session.commit()
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate_dual_silo(dual_actor, apt1_target, AccessMode.READ, as_of=t_active)
+
+    # Restore ownership, then revoke unit_owner role -> denied; restore scenario via fresh check on revoked building_admin
+    bld_repo.update_unit_owner(replace(dual_owner_rec, is_active=True), organization_id=org1.id)
+    iam_repo.revoke_user_role(dual_owner_role.id, organization_id=org1.id, revocation_reason="ownership_transfer")
+    db_session.commit()
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate_dual_silo(dual_actor, apt1_target, AccessMode.READ, as_of=t_active)
+
+    iam_repo.revoke_user_role(dual_badmin_role.id, organization_id=org1.id, revocation_reason="admin_change")
+    db_session.commit()
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate_dual_silo(_actor(org1, dual_user, "org_admin"), apt1_target, AccessMode.READ, as_of=t_active)
+
+
