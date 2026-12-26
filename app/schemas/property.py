@@ -209,6 +209,7 @@ class SubmeterOut(BaseModel):
     is_active: bool = True
     initial_reading: Decimal | None = None
     initial_reading_date: date | None = None
+    has_billed_readings: bool = False
 
 
 class AllocationProfileOut(BaseModel):
@@ -349,6 +350,10 @@ class OilPurchaseCreateRequest(BaseModel):
     invoice_number: str | None = Field(default=None, max_length=100)
     notes: str | None = Field(default=None, max_length=500)
     allocation_profile_uuid: str | None = Field(default=None, min_length=1, max_length=64)
+    level_before_cm: Decimal | None = Field(default=None, ge=Decimal("0"))
+    liters_before: Decimal | None = Field(default=None, ge=Decimal("0"))
+    level_after_cm: Decimal | None = Field(default=None, ge=Decimal("0"))
+    liters_after: Decimal | None = Field(default=None, ge=Decimal("0"))
 
 
 class OilPurchaseUpdateRequest(BaseModel):
@@ -364,6 +369,24 @@ class OilPurchaseUpdateRequest(BaseModel):
     invoice_number: str | None = Field(default=None, max_length=100)
     notes: str | None = Field(default=None, max_length=500)
     allocation_profile_uuid: str | None = Field(default=None, min_length=1, max_length=64)
+    level_before_cm: Decimal | None = Field(default=None, ge=Decimal("0"))
+    liters_before: Decimal | None = Field(default=None, ge=Decimal("0"))
+    level_after_cm: Decimal | None = Field(default=None, ge=Decimal("0"))
+    liters_after: Decimal | None = Field(default=None, ge=Decimal("0"))
+
+
+class OilPurchaseLinkedBalanceOut(BaseModel):
+    """Compact linked oil tank balance snapshot returned with an oil purchase."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    public_uuid: str
+    measurement_date: date
+    height_cm: Decimal | None = None
+    liters: Decimal
+    estimated_value: Decimal | None = None
+    measurement_type: str
+    notes: str | None = None
 
 
 class OilPurchaseOut(BaseModel):
@@ -380,6 +403,8 @@ class OilPurchaseOut(BaseModel):
     supplier_name: str | None = None
     invoice_number: str | None = None
     notes: str | None = None
+    before_balance: OilPurchaseLinkedBalanceOut | None = None
+    after_balance: OilPurchaseLinkedBalanceOut | None = None
     created_at: datetime | None = None
 
 
@@ -416,6 +441,8 @@ class OilTankBalanceOut(BaseModel):
     height_cm: Decimal | None = None
     liters: Decimal
     estimated_value: Decimal | None = None
+    measurement_type: str = "periodic"
+    source_purchase_uuid: str | None = None
     notes: str | None = None
     created_at: datetime | None = None
 

@@ -5,45 +5,32 @@
  */
 
 import {
-  ApiError,
   createProfileSubmeter,
   fetchProfileSubmeters,
-  withButtonLock,
+  updateProfileSubmeter,
 } from "../core/api.js";
 import { getLanguage, t } from "../core/i18n.js";
 import { createEl, setChildren, showToast } from "../core/ui_primitives.js";
 import { formatDecimalDisplay, parseDecimalInput } from "../utils.js";
 import { isSubmeterMethod } from "./_building_profiles_helpers.js";
 
-export function renderSubmeterBaselinesSection({ detail, profile }) {
+export function createSubmeterBaselinesController({ detail, profile }) {
   const sectionEl = createEl("div", {
     id: "profile-submeters-section",
     className: "stack",
-    hidden: !profile?.public_uuid || !isSubmeterMethod(profile?.allocation_method),
+    hidden: !isSubmeterMethod(profile?.allocation_method),
   });
-  if (sectionEl.hidden) {
-    return sectionEl;
-  }
 
   const lang = getLanguage();
-  const listEl = createEl("div", { id: "profile-submeters-list", className: "stack" });
   const baselineErrorEl = createEl("div", { className: "alert alert-danger", role: "alert", hidden: true });
   const aptMap = new Map((Array.isArray(detail.apartments) ? detail.apartments : []).map((a) => [a.public_uuid, a]));
-  const activeParticipants = (Array.isArray(profile.participants) ? profile.participants : [])
-    .filter((p) => p.is_active !== false);
+  let currentProfileUuid = profile?.public_uuid || null;
+  let loadedMeters = [];
+  let hasLoadedMeters = false;
+  let editingMeterUuid = null;
 
   const aptSelect = /** @type {HTMLSelectElement} */ (
-    createEl(
-      "select",
-      { id: "submeter-baseline-apt", "aria-label": t("profiles.apartment_col") },
-      activeParticipants.map((p) => {
-        const apt = aptMap.get(p.apartment_uuid);
-        return createEl("option", {
-          value: p.apartment_uuid,
-          text: p.apartment_name || apt?.name || p.apartment_uuid,
-        });
-      }),
-    )
+    createEl("select", { id: "submeter-baseline-apt", "aria-label": t("profiles.apartment_col") })
   );
   const codeInput = /** @type {HTMLInputElement} */ (
     createEl("input", {
@@ -89,55 +76,146 @@ export function renderSubmeterBaselinesSection({ detail, profile }) {
       "aria-label": t("finance_v2.submeter_rollover_limit"),
     })
   );
-  const addBtn = /** @type {HTMLButtonElement} */ (
-    createEl("button", {
-      type: "button",
-      id: "submeter-baseline-save-btn",
-      className: "btn btn-secondary btn-sm",
-      text: t("actions.save"),
-    })
-  );
+  const formGridEl = createEl("div", { className: "form-grid-2" }, [
+    createEl("div", { className: "field" }, [
+      createEl("label", { for: "submeter-baseline-apt", text: t("profiles.apartment_col") }),
+      aptSelect,
+    ]),
+    createEl("div", { className: "field" }, [
+      createEl("label", { for: "submeter-baseline-code", text: t("finance_v2.submeter_label") }),
+      codeInput,
+    ]),
+    createEl("div", { className: "field" }, [
+      createEl("label", { for: "submeter-baseline-reading", text: t("finance_v2.submeter_initial_reading") }),
+      readingInput,
+    ]),
+    createEl("div", { className: "field" }, [
+      createEl("label", { for: "submeter-baseline-rollover", text: t("finance_v2.submeter_rollover_limit") }),
+      rolloverInput,
+    ]),
+    createEl("div", { className: "field" }, [
+      createEl("label", { for: "submeter-baseline-unit", text: t("finance_v2.submeter_label") }),
+      unitInput,
+    ]),
+    createEl("div", { className: "field" }, [
+      createEl("label", { for: "submeter-baseline-date", text: t("finance_v2.submeter_base_without_expense") }),
+      dateInput,
+    ]),
+  ]);
 
-  function renderMeters(meters) {
-    if (!Array.isArray(meters) || meters.length === 0) {
-      setChildren(listEl, [
-        createEl("p", { className: "text-xs text-secondary", text: t("finance_v2.submeter_base_without_expense") }),
-      ]);
-      return;
+  function setLoadedMeters(meters) {
+    loadedMeters = Array.isArray(meters) ? meters : [];
+  }
+
+  function findMeterForApartment(apartmentUuid) {
+    if (!apartmentUuid) {
+      return null;
     }
-    setChildren(
-      listEl,
-      meters.map((m) => {
-        const apt = aptMap.get(m.apartment_uuid);
-        const readingText = m.initial_reading !== null && m.initial_reading !== undefined
-          ? `${formatDecimalDisplay(m.initial_reading, lang, { decimals: 2 })} ${m.unit_of_measure || ""}`.trim()
-          : "—";
-        const rollText = m.rollover_max !== null && m.rollover_max !== undefined
-          ? ` / ${t("finance_v2.submeter_rollover_limit")}: ${formatDecimalDisplay(m.rollover_max, lang, { decimals: 2 })}`
-          : "";
-        return createEl("div", { className: "cluster text-xs", "data-submeter-uuid": m.public_uuid }, [
-          createEl("strong", { text: m.meter_label || m.public_uuid }),
-          createEl("span", { text: apt?.name || m.apartment_uuid }),
-          createEl("span", { className: "badge badge-neutral num", text: `${readingText}${rollText}` }),
-          m.initial_reading_date ? createEl("span", { className: "text-secondary num", text: m.initial_reading_date }) : null,
-        ]);
-      }),
+    return (
+      loadedMeters.find((m) => m.apartment_uuid === apartmentUuid && m.is_active !== false)
+      || loadedMeters.find((m) => m.apartment_uuid === apartmentUuid)
+      || null
     );
   }
 
-  async function loadMeters() {
-    try {
-      const meters = await fetchProfileSubmeters(detail.building_uuid, profile.public_uuid);
-      renderMeters(meters);
-    } catch {
-      renderMeters([]);
+  function populateFieldsForSelectedApartment() {
+    baselineErrorEl.hidden = true;
+    const meter = findMeterForApartment(aptSelect.value);
+    if (meter) {
+      editingMeterUuid = meter.public_uuid;
+      codeInput.value = meter.meter_label || "";
+      unitInput.value = meter.unit_of_measure || "m3";
+      readingInput.value = meter.initial_reading !== null && meter.initial_reading !== undefined
+        ? formatDecimalDisplay(meter.initial_reading, lang, { decimals: 2 })
+        : "";
+      rolloverInput.value = meter.rollover_max !== null && meter.rollover_max !== undefined
+        ? formatDecimalDisplay(meter.rollover_max, lang, { decimals: 2 })
+        : "";
+      dateInput.value = meter.initial_reading_date || new Date().toISOString().slice(0, 10);
+    } else {
+      editingMeterUuid = null;
+      codeInput.value = "";
+      unitInput.value = "m3";
+      readingInput.value = "";
+      rolloverInput.value = "";
+      dateInput.value = new Date().toISOString().slice(0, 10);
     }
   }
 
-  addBtn.addEventListener("click", async () => {
+  async function loadMeters() {
+    if (!currentProfileUuid) {
+      setLoadedMeters([]);
+      populateFieldsForSelectedApartment();
+      return;
+    }
+    hasLoadedMeters = true;
+    try {
+      const meters = await fetchProfileSubmeters(detail.building_uuid, currentProfileUuid);
+      setLoadedMeters(meters);
+    } catch {
+      setLoadedMeters([]);
+    }
+    populateFieldsForSelectedApartment();
+  }
+
+  function syncParticipants(apartmentUuids) {
+    const previousValue = aptSelect.value;
+    const list = Array.isArray(apartmentUuids) ? apartmentUuids : [];
+    setChildren(
+      aptSelect,
+      list.map((uuid) => {
+        const apt = aptMap.get(uuid);
+        return createEl("option", { value: uuid, text: apt?.name || uuid });
+      }),
+    );
+    if (previousValue && list.includes(previousValue)) {
+      aptSelect.value = previousValue;
+    }
+    formGridEl.hidden = list.length === 0;
+    populateFieldsForSelectedApartment();
+  }
+
+  function buildDefaultMeterCode() {
+    const used = new Set(loadedMeters.map((m) => String(m.meter_label || "").trim().toUpperCase()));
+    let idx = loadedMeters.length + 1;
+    let candidate = `SM-${String(idx).padStart(2, "0")}`;
+    while (used.has(candidate.toUpperCase())) {
+      idx += 1;
+      candidate = `SM-${String(idx).padStart(2, "0")}`;
+    }
+    return candidate;
+  }
+
+  function hasPendingInput() {
+    const existing = findMeterForApartment(aptSelect.value);
+    if (existing) {
+      const curReading = parseDecimalInput(readingInput.value);
+      const curRollover = rolloverInput.value.trim() ? parseDecimalInput(rolloverInput.value) : null;
+      const origReading = existing.initial_reading !== null && existing.initial_reading !== undefined
+        ? String(Number(existing.initial_reading))
+        : "";
+      const origRollover = existing.rollover_max !== null && existing.rollover_max !== undefined
+        ? String(Number(existing.rollover_max))
+        : null;
+      return (
+        codeInput.value.trim() !== (existing.meter_label || "")
+        || (unitInput.value.trim() || "m3") !== (existing.unit_of_measure || "m3")
+        || (curReading !== null ? String(Number(curReading)) : "") !== origReading
+        || (curRollover !== null ? String(Number(curRollover)) : null) !== origRollover
+        || dateInput.value !== (existing.initial_reading_date || "")
+      );
+    }
+    return Boolean(
+      readingInput.value.trim()
+      || rolloverInput.value.trim()
+      || codeInput.value.trim(),
+    );
+  }
+
+  function buildPayloadOrShowError() {
     baselineErrorEl.hidden = true;
     const apartmentUuid = aptSelect.value;
-    const meterCode = codeInput.value.trim();
+    const meterCode = codeInput.value.trim() || buildDefaultMeterCode();
     const unit = unitInput.value.trim() || "m3";
     const initialReading = parseDecimalInput(readingInput.value);
     const rolloverRaw = rolloverInput.value.trim();
@@ -152,64 +230,68 @@ export function renderSubmeterBaselinesSection({ detail, profile }) {
     ) {
       baselineErrorEl.textContent = t("finance_v2.error_invalid_submeter_rollover");
       baselineErrorEl.hidden = false;
-      return;
+      return null;
     }
-    await withButtonLock(addBtn, async () => {
-      try {
-        await createProfileSubmeter(detail.building_uuid, profile.public_uuid, {
-          apartment_uuid: apartmentUuid,
-          meter_code: meterCode,
-          unit,
-          initial_reading: initialReading,
-          initial_reading_date: dateInput.value,
-          rollover_max: rolloverMax,
-        });
-        codeInput.value = "";
-        readingInput.value = "";
-        rolloverInput.value = "";
-        showToast(t("profiles.updated_toast"), { variant: "success" });
-        await loadMeters();
-      } catch (err) {
-        baselineErrorEl.textContent = err instanceof ApiError ? err.userMessage : t("errors.unknown_error");
-        baselineErrorEl.hidden = false;
-      }
-    });
-  });
+    return {
+      apartment_uuid: apartmentUuid,
+      meter_code: meterCode,
+      unit,
+      initial_reading: initialReading,
+      initial_reading_date: dateInput.value,
+      rollover_max: rolloverMax,
+    };
+  }
+
+  async function savePending(targetProfileUuid = currentProfileUuid) {
+    if (targetProfileUuid) {
+      currentProfileUuid = targetProfileUuid;
+    }
+    if (!hasPendingInput()) {
+      return true;
+    }
+    if (!currentProfileUuid) {
+      return false;
+    }
+    const payload = buildPayloadOrShowError();
+    if (!payload) {
+      return false;
+    }
+    if (editingMeterUuid) {
+      const { apartment_uuid: _unused, ...updatePayload } = payload;
+      await updateProfileSubmeter(detail.building_uuid, currentProfileUuid, editingMeterUuid, updatePayload);
+    } else {
+      await createProfileSubmeter(detail.building_uuid, currentProfileUuid, payload);
+    }
+    await loadMeters();
+    return true;
+  }
+
+  aptSelect.addEventListener("change", populateFieldsForSelectedApartment);
+
+  const initialParticipants = (Array.isArray(profile?.participants) ? profile.participants : [])
+    .filter((p) => p.is_active !== false)
+    .map((p) => p.apartment_uuid);
+  syncParticipants(initialParticipants);
 
   setChildren(sectionEl, [
     createEl("h3", { className: "text-sm", text: t("finance_v2.submeter_base_without_expense") }),
-    listEl,
     baselineErrorEl,
-    activeParticipants.length > 0
-      ? createEl("div", { className: "form-grid-2" }, [
-        createEl("div", { className: "field" }, [
-          createEl("label", { for: "submeter-baseline-apt", text: t("profiles.apartment_col") }),
-          aptSelect,
-        ]),
-        createEl("div", { className: "field" }, [
-          createEl("label", { for: "submeter-baseline-code", text: t("finance_v2.submeter_label") }),
-          codeInput,
-        ]),
-        createEl("div", { className: "field" }, [
-          createEl("label", { for: "submeter-baseline-reading", text: t("finance_v2.submeter_initial_reading") }),
-          readingInput,
-        ]),
-        createEl("div", { className: "field" }, [
-          createEl("label", { for: "submeter-baseline-rollover", text: t("finance_v2.submeter_rollover_limit") }),
-          rolloverInput,
-        ]),
-        createEl("div", { className: "field" }, [
-          createEl("label", { for: "submeter-baseline-unit", text: t("finance_v2.submeter_label") }),
-          unitInput,
-        ]),
-        createEl("div", { className: "field" }, [
-          createEl("label", { for: "submeter-baseline-date", text: t("finance_v2.submeter_base_without_expense") }),
-          dateInput,
-        ]),
-        createEl("div", { className: "cluster" }, [addBtn]),
-      ])
-      : null,
+    formGridEl,
   ]);
-  void loadMeters();
-  return sectionEl;
+  if (!sectionEl.hidden && currentProfileUuid) {
+    void loadMeters();
+  }
+
+  return {
+    element: sectionEl,
+    setVisible(visible) {
+      sectionEl.hidden = !visible;
+      if (visible && currentProfileUuid && !hasLoadedMeters) {
+        void loadMeters();
+      }
+    },
+    syncParticipants,
+    hasPendingInput,
+    savePending,
+  };
 }

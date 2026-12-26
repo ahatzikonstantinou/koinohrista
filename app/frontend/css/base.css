@@ -559,6 +559,93 @@ dialog.dialog-drawer {
   inline-size: min(22rem, calc(100vw - 2rem));
 }
 
+.field-label-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.field-help-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  inline-size: 1.125rem;
+  block-size: 1.125rem;
+  min-inline-size: 0;
+  min-block-size: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-full);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: color var(--transition-fast), transform var(--transition-fast);
+}
+
+.field-help-btn svg {
+  inline-size: 1.125rem;
+  block-size: 1.125rem;
+  display: block;
+}
+
+.field-help-btn:hover {
+  color: var(--color-info);
+  transform: scale(1.08);
+}
+
+.field-help-btn:focus-visible {
+  outline: 0.125rem solid var(--color-info);
+  outline-offset: 0.125rem;
+  color: var(--color-info);
+}
+
+.field-help-note {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  background-color: var(--color-info-bg);
+  color: var(--text-primary);
+  font-size: var(--text-xs);
+  line-height: 1.45;
+}
+
+.field-help-popover {
+  margin: auto;
+  inline-size: min(28rem, calc(100vw - 2rem));
+  max-block-size: 80dvh;
+  overflow-y: auto;
+}
+
+.field-help-popover::backdrop {
+  background-color: rgba(15, 23, 42, 0.28);
+}
+
+.field-help-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.field-help-header h3 {
+  margin: 0;
+  font-size: var(--text-base);
+}
+
+.field-help-list {
+  margin: 0;
+  padding-inline-start: 1.15rem;
+  display: grid;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+
+.field-help-list strong {
+  color: var(--text-primary);
+}
+
 /* --------------------------------------------------------------------------
    7. Progressive Disclosure (<details>) & Skeleton Loaders
    -------------------------------------------------------------------------- */
@@ -647,9 +734,27 @@ details.disclosure[open] summary {
 .oil-form-grid,
 .grid-auto {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(10.5rem, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(12.5rem, 1fr));
   gap: var(--space-3) var(--space-4);
   align-items: end;
+}
+
+.oil-input-row {
+  display: flex;
+  align-items: stretch;
+  gap: var(--space-2);
+}
+
+.oil-input-row .numeric-input-wrap,
+.oil-input-row > input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.oil-calc-field-btn {
+  flex: 0 0 auto;
+  padding-inline: var(--space-2);
+  min-inline-size: 2.5rem;
 }
 
 @media (max-width: 36rem) {
@@ -826,6 +931,27 @@ dialog form:has(> .field ~ .field ~ .field):not(:has(> .grid-auto)):not(:has(> .
     grid-template-columns: 1fr;
   }
 }
+
+/* Cross-navigation temporary row highlight & compact link button */
+tr.is-highlighted,
+.data-table tbody tr.is-highlighted {
+  background-color: var(--color-primary-subtle);
+  outline: 0.125rem solid var(--color-primary);
+  outline-offset: -0.125rem;
+  transition: background-color var(--transition-fast), outline-color var(--transition-fast);
+}
+
+.oil-link-btn {
+  min-block-size: 2rem;
+  min-inline-size: 0;
+  padding-block: var(--space-1);
+  padding-inline: var(--space-2);
+  color: var(--color-primary);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 0.15rem;
+}
+
 
 
 

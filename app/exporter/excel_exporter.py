@@ -487,6 +487,8 @@ class ExcelExporter:
                                     if silo == "ALL" and ot.lease_id in leases_by_id else None),
                         reference_purchase_uuid=(purchases_by_id[ot.reference_purchase_id].public_uuid
                                                  if ot.reference_purchase_id in purchases_by_id else None),
+                        source_purchase_uuid=(purchases_by_id[ot.source_purchase_id].public_uuid
+                                              if ot.source_purchase_id in purchases_by_id else None),
                     )
                 )
 

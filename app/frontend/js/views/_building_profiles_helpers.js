@@ -237,7 +237,7 @@ export function renderProfileSharesTable({
           type: "checkbox",
           id: `profile-participant-${apt.public_uuid}`,
           "data-apartment-uuid": apt.public_uuid,
-          "aria-label": `${apt.name} — ${t("finance_v2.submeter_members_label")}`,
+          "aria-label": `${apt.name} — ${t("finance_v2.submeter_participation_col")}`,
           checked: participantSet.has(apt.public_uuid),
           onChange: onInputChange,
         })
@@ -245,12 +245,14 @@ export function renderProfileSharesTable({
       nextControls.set(apt.public_uuid, { participantCheckbox });
       return createEl("tr", {}, [
         aptCell,
-        createEl("td", { "data-label": t("finance_v2.submeter_members_label") }, [
-          createEl("label", { className: "checkbox-field", for: `profile-participant-${apt.public_uuid}` }, [
-            participantCheckbox,
-            createEl("span", { text: t("finance_v2.submeter_members_label") }),
-          ]),
-        ]),
+        createEl(
+          "td",
+          {
+            "data-label": t("finance_v2.submeter_participation_col"),
+            style: { textAlign: "center", verticalAlign: "middle" },
+          },
+          [participantCheckbox],
+        ),
       ]);
     }
 
@@ -276,7 +278,11 @@ export function renderProfileSharesTable({
   const headers = isSubmeter
     ? [
         createEl("th", { scope: "col", text: t("profiles.apartment_col") }),
-        createEl("th", { scope: "col", text: t("finance_v2.submeter_members_label") }),
+        createEl("th", {
+          scope: "col",
+          style: { textAlign: "center" },
+          text: t("finance_v2.submeter_participation_col"),
+        }),
       ]
     : [
         createEl("th", { scope: "col", text: t("profiles.apartment_col") }),

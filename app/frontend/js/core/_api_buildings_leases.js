@@ -64,6 +64,14 @@ export function createProfileSubmeter(buildingUuid, profileUuid, payload, option
   );
 }
 
+export function updateProfileSubmeter(buildingUuid, profileUuid, submeterUuid, payload, options = {}) {
+  return apiPatch(
+    `/api/v2/buildings/${encodeURIComponent(buildingUuid)}/allocation-profiles/${encodeURIComponent(profileUuid)}/submeters/${encodeURIComponent(submeterUuid)}`,
+    payload,
+    options,
+  );
+}
+
 export function createApartment(buildingUuid, payload, options = {}) {
   return apiPost(`/api/v2/buildings/${encodeURIComponent(buildingUuid)}/apartments`, payload, options);
 }

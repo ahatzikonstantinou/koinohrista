@@ -154,6 +154,7 @@ class PaymentProfileService:
     def update(
         self, destination: PaymentProfileDestination, *, payment_domain: str, currency: str,
         approval: PaymentProfileApproval | None, user_id: int, now: datetime, ip_address: str | None,
+        apply_to_all_domains: bool = False,
     ) -> None:
         if payment_domain not in destination.domains:
             raise PaymentProfileError("payment_profiles.error_domain")
@@ -164,6 +165,30 @@ class PaymentProfileService:
             self._validate_approval(destination, approval, iban, currency)
         if not self._rent.lock_payment_profile_destination(destination_hmac=destination.fingerprint, **scope):
             raise PaymentProfileConflictError
+        target_domains = (
+            destination.domains
+            if apply_to_all_domains and isinstance(destination.record, BuildingRecord)
+            else (payment_domain,)
+        )
+        shared_iris: PaymentProfileRecord | None = None
+        if apply_to_all_domains and approval and approval.iris_mode == "keep":
+            primary_existing = self._rent.list_approved_payment_profiles(
+                **scope, payment_domain=payment_domain, currency=currency,
+            )
+            shared_iris = next((p for p in primary_existing if p.method == "iris_static"), None)
+        for domain in target_domains:
+            self._update_domain(
+                destination=destination, scope=scope, payment_domain=domain, currency=currency,
+                approval=approval, iban=iban, user_id=user_id, now=now, ip_address=ip_address,
+                fallback_iris=shared_iris,
+            )
+
+    def _update_domain(
+        self, *, destination: PaymentProfileDestination, scope: dict[str, int | None],
+        payment_domain: str, currency: str, approval: PaymentProfileApproval | None,
+        iban: str | None, user_id: int, now: datetime, ip_address: str | None,
+        fallback_iris: PaymentProfileRecord | None = None,
+    ) -> None:
         key = {**scope, "payment_domain": payment_domain, "currency": currency}
         existing = self._rent.list_approved_payment_profiles(**key)
         methods = {profile.method: profile for profile in existing}
@@ -180,11 +205,14 @@ class PaymentProfileService:
                 bank if bank and bank.beneficiary_name == name
                 else PaymentProfileRecord(**common, method=approval.bank_method)
             )
-            iris = methods.get("iris_static")
+            iris = methods.get("iris_static") or fallback_iris
             if approval.iris_mode == "replace":
                 assert approval.iris_png is not None
                 if iris and iris.beneficiary_name == name and self._same_qr(iris, approval.iris_png):
-                    desired["iris_static"] = iris
+                    desired["iris_static"] = (
+                        iris if iris.payment_domain == payment_domain
+                        else PaymentProfileRecord(**common, method="iris_static", static_qr_encrypted=iris.static_qr_encrypted)
+                    )
                 else:
                     desired["iris_static"] = PaymentProfileRecord(
                         **common, method="iris_static",
@@ -193,7 +221,10 @@ class PaymentProfileService:
             elif approval.iris_mode == "keep" and iris:
                 if iris.beneficiary_name != name or not destination.supports_iris(iban, currency):
                     raise PaymentProfileError("payment_profiles.error_iris_reconfirm")
-                desired["iris_static"] = iris
+                desired["iris_static"] = (
+                    iris if iris.payment_domain == payment_domain
+                    else PaymentProfileRecord(**common, method="iris_static", static_qr_encrypted=iris.static_qr_encrypted)
+                )
 
         if methods == desired:
             return

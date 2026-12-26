@@ -446,7 +446,7 @@ def filter_bundle_by_scope(bundle: WorkbookBundle, scope: ExportScope | None) ->
             and _matches_period(ot.measured_at.year, ot.measured_at.month, scope)
             and (ot.apartment_name is None or (ot.building_address, ot.apartment_name) in allowed_apts)
             and (
-                (SHEET_OIL_MEASUREMENTS in effective and ot.measurement_type in ("periodic", "initial") and ot.apartment_name is None)
+                (SHEET_OIL_MEASUREMENTS in effective and ot.measurement_type in ("periodic", "initial", "purchase_before", "purchase_after") and ot.apartment_name is None)
                 or (SHEET_OIL_SETTLEMENTS in effective and (ot.measurement_type in ("move_out", "move_in", "handover") or ot.apartment_name is not None))
             )
         )

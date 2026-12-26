@@ -54,6 +54,8 @@ def test_currency_inputs_and_formatting_in_mobile_browser(tmp_path: Path) -> Non
   <input id="default-amount" inputmode="decimal">
   <input id="override" inputmode="decimal" data-currency="KWD" data-currency-decimals="4"
     step="0.0025" min="-0.0040" max="0.0040">
+  <input id="plain-decimal" inputmode="decimal">
+  <input id="plain-numeric" inputmode="numeric">
   <table class="data-table"><thead><tr><th></th></tr></thead>
     <tbody><tr><td data-label="EUR"></td></tr></tbody></table>
   <script>
@@ -138,6 +140,62 @@ def test_currency_inputs_and_formatting_in_mobile_browser(tmp_path: Path) -> Non
         check(parseDecimalInput(override.value), "-0.0040", "shift step and lower bound");
         step(override, "ArrowUp", true);
         check(parseDecimalInput(override.value), "0.0040", "shift step and upper bound");
+
+        // Cursor-position order stepping (EUR, plain decimal, plain numeric)
+        const setCaret = (input, pos) => {{
+          input.focus();
+          input.setSelectionRange(pos, pos);
+        }};
+        type(eur, "1234" + separator + "56");
+        setCaret(eur, 1);
+        step(eur, "ArrowUp");
+        check(eur.value, "2234" + separator + "56", "EUR thousands step up");
+        check(eur.selectionStart, 1, "EUR thousands caret preserved");
+        step(eur, "ArrowDown");
+        check(eur.value, "1234" + separator + "56", "EUR thousands step down");
+        setCaret(eur, 4);
+        step(eur, "ArrowUp");
+        check(eur.value, "1235" + separator + "56", "EUR units step up");
+        check(eur.selectionStart, 4, "EUR units caret preserved");
+        step(eur, "ArrowDown");
+        check(eur.value, "1234" + separator + "56", "EUR units step down");
+        setCaret(eur, 7);
+        step(eur, "ArrowUp");
+        check(eur.value, "1234" + separator + "57", "EUR hundredths step up");
+        check(eur.selectionStart, 7, "EUR hundredths caret preserved");
+        step(eur, "ArrowDown");
+        check(eur.value, "1234" + separator + "56", "EUR hundredths step down");
+        type(eur, "9234" + separator + "56");
+        setCaret(eur, 1);
+        step(eur, "ArrowUp");
+        check(eur.value, "10234" + separator + "56", "EUR thousands carry over");
+        check(eur.selectionStart, 2, "EUR thousands carry caret");
+        step(eur, "ArrowUp");
+        check(eur.value, "11234" + separator + "56", "EUR repeated thousands step");
+
+        const plainDec = byId("plain-decimal");
+        type(plainDec, "1234" + separator + "56");
+        setCaret(plainDec, 1);
+        step(plainDec, "ArrowUp");
+        check(plainDec.value, "2234" + separator + "56", "plain decimal thousands");
+        setCaret(plainDec, 4);
+        step(plainDec, "ArrowUp");
+        check(plainDec.value, "2235" + separator + "56", "plain decimal units");
+        setCaret(plainDec, 7);
+        step(plainDec, "ArrowUp");
+        check(plainDec.value, "2235" + separator + "57", "plain decimal hundredths");
+        setCaret(plainDec, 1);
+        plainDec.parentElement.querySelector("button").dispatchEvent(new PointerEvent("pointerdown"));
+        check(plainDec.value, "3235" + separator + "57", "plain decimal pointer thousands");
+
+        const plainNum = byId("plain-numeric");
+        type(plainNum, "1234");
+        setCaret(plainNum, 1);
+        step(plainNum, "ArrowUp");
+        check(plainNum.value, "2234", "plain numeric thousands");
+        setCaret(plainNum, 4);
+        step(plainNum, "ArrowUp");
+        check(plainNum.value, "2235", "plain numeric units");
       }}
       check(innerWidth < 768, true, "mobile viewport");
       check(getComputedStyle(document.querySelector("thead")).display, "none", "table-to-card");
@@ -979,4 +1037,161 @@ def test_minimal_tenant_portal_modules_cohesion_and_i18n_coverage() -> None:
             key = match.group(1)
             assert key in el_flat, f"Missing i18n key {key!r} (referenced in {name}) in el.json"
             assert key in en_flat, f"Missing i18n key {key!r} (referenced in {name}) in en.json"
+
+
+def test_table_date_column_sorting_in_browser(tmp_path: Path) -> None:
+    sort_js = FRONTEND_DIR / "js" / "core" / "_table_sort.js"
+    assert sort_js.is_file()
+    assert len(sort_js.read_text(encoding="utf-8").splitlines()) <= 450
+
+    firefox = shutil.which("firefox")
+    browser = next((path for name in ("chromium", "chromium-browser", "chrome", "msedge")
+                    if (path := shutil.which(name))), None)
+    if os.name == "nt":
+        program_files = Path(os.environ["ProgramFiles"])
+        firefox_path = program_files / "Mozilla Firefox/firefox.exe"
+        firefox = firefox or (str(firefox_path) if firefox_path.is_file() else None)
+        chrome = program_files / "Google/Chrome/Application/chrome.exe"
+        edge = Path(os.environ["ProgramFiles(x86)"]) / "Microsoft/Edge/Application/msedge.exe"
+        browser = browser or next((str(path) for path in (chrome, edge) if path.is_file()), None)
+    if not (firefox or browser):
+        pytest.skip("Firefox or Chromium is required for the table date sort browser checks")
+
+    page = """<!doctype html>
+<html lang="el"><meta charset="utf-8">
+<link rel="stylesheet" href="/css/tokens.css">
+<link rel="stylesheet" href="/css/base.css">
+<link rel="stylesheet" href="/css/workspace.css">
+<body>
+  <table id="t-el" class="data-table">
+    <thead><tr><th>Τίτλος</th><th>Ημερομηνία</th><th>Ποσό</th></tr></thead>
+    <tbody>
+      <tr data-id="b"><td>Β</td><td>15/03/2026</td><td>10,00 €</td></tr>
+      <tr data-id="dash"><td>Κενό</td><td>—</td><td>0,00 €</td></tr>
+      <tr data-id="a"><td>Α</td><td>02/01/2026</td><td>20,00 €</td></tr>
+      <tr data-id="c"><td>Γ</td><td>2026-02-10</td><td>30,00 €</td></tr>
+    </tbody>
+  </table>
+  <table id="t-range" class="data-table">
+    <thead><tr><th>Περίοδος</th></tr></thead>
+    <tbody>
+      <tr data-id="r2"><td>01/12/2026 — 31/12/2026</td></tr>
+      <tr data-id="r1"><td>01/05/2026 — Αορίστου</td></tr>
+    </tbody>
+  </table>
+  <script>
+    const report = (message) => fetch("/result", { method: "POST", body: String(message) });
+    window.addEventListener("error", (event) => report(event.message || event.target.src), true);
+    window.addEventListener("unhandledrejection", (event) => report(event.reason));
+  </script>
+  <script type="module">
+    import { enhanceSortableDateColumns, parseDateSortValue } from "/js/core/_table_sort.js";
+    import { registerLocaleDictionary, setLanguage } from "/js/core/i18n.js";
+    const check = (actual, expected, label) => {
+      if (actual !== expected) throw new Error(label + ": " + actual + " !== " + expected);
+    };
+    const rowOrder = (tableId) =>
+      Array.from(document.querySelectorAll("#" + tableId + " tbody tr")).map((tr) => tr.dataset.id).join(",");
+    try {
+      registerLocaleDictionary("el", {
+        meta: { dir: "ltr" },
+        actions: { sort_by_date: "Ταξινόμηση κατά ημερομηνία" },
+        expenses: { status_future: "Μελλοντική" },
+        reserve_fund: { not_available: "—" },
+        leases: { open_ended: "Αορίστου" },
+      });
+      await setLanguage("el", { hydrate: false });
+      enhanceSortableDateColumns(document);
+
+      const ths = document.querySelectorAll("#t-el thead th");
+      check(ths[0].querySelector(".table-sort-btn"), null, "non-date text col has no sort btn");
+      check(ths[2].querySelector(".table-sort-btn"), null, "non-date amount col has no sort btn");
+      const dateBtn = ths[1].querySelector(".table-sort-btn");
+      check(Boolean(dateBtn), true, "date col has sort btn");
+      check(dateBtn.querySelectorAll("svg path").length, 2, "two-arrow svg");
+      check(ths[1].textContent.trim(), "Ημερομηνία", "th textContent preserved");
+
+      dateBtn.click();
+      check(ths[1].getAttribute("aria-sort"), "ascending", "1st click aria-sort");
+      check(rowOrder("t-el"), "a,c,b,dash", "1st click asc order");
+
+      dateBtn.click();
+      check(ths[1].getAttribute("aria-sort"), "descending", "2nd click aria-sort");
+      check(rowOrder("t-el"), "b,c,a,dash", "2nd click desc order");
+
+      dateBtn.click();
+      check(ths[1].getAttribute("aria-sort"), "ascending", "3rd click alternates back to asc");
+      check(rowOrder("t-el"), "a,c,b,dash", "3rd click asc order");
+
+      const rangeBtn = document.querySelector("#t-range thead th .table-sort-btn");
+      check(Boolean(rangeBtn), true, "range col has sort btn");
+      rangeBtn.click();
+      check(rowOrder("t-range"), "r1,r2", "range asc order");
+
+      check(parseDateSortValue("03/04/2026", "el"), Date.UTC(2026, 3, 3), "el DD/MM/YYYY");
+      check(parseDateSortValue("03/04/2026", "en"), Date.UTC(2026, 2, 4), "en MM/DD/YYYY");
+      await report("passed");
+    } catch (error) {
+      await report(error.message);
+    }
+  </script>
+</body></html>"""
+    results: Queue[str] = Queue()
+
+    class SortFixtureHandler(SimpleHTTPRequestHandler):
+        extensions_map = {**SimpleHTTPRequestHandler.extensions_map, ".js": "text/javascript"}
+
+        def do_GET(self) -> None:
+            if self.path != "/":
+                super().do_GET()
+                return
+            body = page.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            if self.path != "/result":
+                self.send_error(404)
+                return
+            result = self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8")
+            self.send_response(204)
+            self.end_headers()
+            results.put(result)
+
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    browser_environment = dict(os.environ)
+    if firefox:
+        (profile / "user.js").write_text(
+            'user_pref("network.proxy.type", 0);\n'
+            'user_pref("network.manage-offline-status", false);\n',
+            encoding="utf-8",
+        )
+        command = [firefox, "-headless", "-no-remote", "-profile", str(profile)]
+    else:
+        command = [browser, "--headless", "--no-first-run", "--no-default-browser-check",
+                   "--disable-background-networking", f"--user-data-dir={profile}"]
+
+    with ThreadingHTTPServer(
+        ("127.0.0.1", 0), partial(SortFixtureHandler, directory=FRONTEND_DIR),
+    ) as server:
+        worker = Thread(target=server.serve_forever)
+        worker.start()
+        try:
+            with subprocess.Popen(
+                [*command, f"http://127.0.0.1:{server.server_port}/"],
+                env=browser_environment, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            ) as proc:
+                try:
+                    assert results.get(timeout=30) == "passed"
+                finally:
+                    proc.terminate()
+                    proc.wait(timeout=10)
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)
+
 

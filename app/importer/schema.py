@@ -130,6 +130,7 @@ SHEET_HEADERS_EL: dict[str, tuple[str, ...]] = {
         "Οδός Κτηρίου", "Ημερομηνία / Ώρα", "Στάθμη (cm)", "Λίτρα",
         "Αξία Αποθέματος", "Σημειώσεις", "UUID Μέτρησης",
         "Τύπος Μέτρησης", "Τιμή / Λίτρο", "UUID Αγοράς Αναφοράς",
+        "UUID Πηγής Αγοράς",
     ),
     SHEET_OIL_SETTLEMENTS: (
         "Οδός Κτηρίου", "Διαμέρισμα", "Ένοικος", "Τύπος Διακανονισμού",
@@ -205,6 +206,7 @@ SHEET_HEADERS_EN: dict[str, tuple[str, ...]] = {
         "Building Address", "Date / Time", "Level (cm)", "Liters",
         "Estimated Value", "Notes", "Measurement UUID",
         "Measurement Type", "Price / Liter", "Reference Purchase UUID",
+        "Source Purchase UUID",
     ),
     SHEET_OIL_SETTLEMENTS: (
         "Building Address", "Apartment", "Tenant", "Settlement Type",
@@ -571,6 +573,7 @@ class OilTankBalanceRow:
     public_uuid: str | None = None
     lease_uuid: str | None = None
     reference_purchase_uuid: str | None = None
+    source_purchase_uuid: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

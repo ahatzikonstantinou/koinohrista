@@ -192,6 +192,7 @@ OIL_TANK_BALANCE_FIELDS = (
     "apartment_id",
     "lease_id",
     "reference_purchase_id",
+    "source_purchase_id",
     "notes",
 )
 

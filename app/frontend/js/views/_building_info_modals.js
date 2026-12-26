@@ -8,6 +8,7 @@ import { getLanguage, t } from "../core/i18n.js";
 import { closeDialog, createEl, openDialog, setChildren, setupDialog, showToast } from "../core/ui_primitives.js";
 import { formatDecimalDisplay, parseDecimalInput } from "../utils.js";
 
+export { createIbanStepUpDialog } from "./_building_iban_modal.js";
 export { createReserveFundEntryDialog } from "./_building_reserve_modal.js";
 
 function jurisdictionSummary(jurisdiction) {
@@ -176,16 +177,6 @@ export function buildBuildingFormFields({ initial = null, readOnly = false, pref
     value: initial?.postal_code || "",
   });
   const jurisdiction = buildJurisdictionFields({ initial, prefix, cityInput, postalInput });
-  const reserveInput = createEl("input", {
-    type: "text",
-    id: `${prefix}-reserve`,
-    inputmode: "decimal",
-    disabled: readOnly,
-    value:
-      initial?.reserve_fund_target != null
-        ? formatDecimalDisplay(initial.reserve_fund_target, lang, { minimumFractionDigits: 2 })
-        : "",
-  });
   const hasOilCheckbox = createEl("input", {
     type: "checkbox",
     id: `${prefix}-has-oil`,
@@ -230,10 +221,6 @@ export function buildBuildingFormFields({ initial = null, readOnly = false, pref
         createEl("label", { for: `${prefix}-postal`, text: t("building.postal_code_label") }),
         postalInput,
       ]),
-      createEl("div", { className: "field" }, [
-        createEl("label", { for: `${prefix}-reserve`, text: t("building.reserve_fund_label") }),
-        reserveInput,
-      ]),
     ]),
     createEl("label", { className: "checkbox-field", for: `${prefix}-has-oil` }, [
       hasOilCheckbox,
@@ -246,11 +233,6 @@ export function buildBuildingFormFields({ initial = null, readOnly = false, pref
     const name = nameInput.value.trim();
     if (!name) {
       return { error: t("building.name_required") };
-    }
-    const reserveRaw = reserveInput.value.trim();
-    const reserve = reserveRaw ? parseDecimalInput(reserveRaw) : null;
-    if (reserveRaw && (reserve === null || Number(reserve) < 0)) {
-      return { error: t("building.invalid_number") };
     }
 
     const hasOil = Boolean(hasOilCheckbox.checked);
@@ -275,7 +257,6 @@ export function buildBuildingFormFields({ initial = null, readOnly = false, pref
         postal_code: postalInput.value.trim() || null,
         ...resolved.payload,
         has_oil_tank: hasOil,
-        reserve_fund_target: reserve,
         oil_tank_length_cm: lenRes.val,
         oil_tank_width_cm: widRes.val,
       },
@@ -289,128 +270,6 @@ export function buildBuildingFormFields({ initial = null, readOnly = false, pref
   }
 
   return { gridEl, collectPayload, refreshJurisdictionOnError };
-}
-
-export function createIbanStepUpDialog({ dialogHost, detail, onSaved }) {
-  const titleEl = createEl("h2", { id: "iban-modal-title", text: t("building.iban_modal_title") });
-  const closeBtn = createEl("button", {
-    type: "button",
-    className: "btn btn-ghost btn-icon",
-    "data-dialog-close": true,
-    "aria-label": t("actions.close"),
-    text: "×",
-  });
-  const errorEl = createEl("div", { className: "alert alert-danger", role: "alert", hidden: true });
-  const ibanInput = createEl("input", { type: "text", id: "iban-new-input", maxlength: "64", autocomplete: "off" });
-  const clearCheckbox = createEl("input", { type: "checkbox", id: "iban-clear-checkbox" });
-  const totpInput = createEl("input", {
-    type: "text",
-    id: "iban-totp-input",
-    inputmode: "numeric",
-    maxlength: "16",
-    autocomplete: "one-time-code",
-  });
-  const pwdInput = createEl("input", {
-    type: "password",
-    id: "iban-pwd-input",
-    maxlength: "256",
-    autocomplete: "current-password",
-  });
-  const saveBtn = createEl("button", { type: "submit", className: "btn btn-primary", text: t("actions.save") });
-
-  const formEl = createEl("form", { id: "iban-stepup-form", novalidate: true }, [
-    createEl("div", { className: "dialog-body stack" }, [
-      errorEl,
-      createEl("p", { className: "text-xs text-secondary", text: t("building.iban_stepup_hint") }),
-      createEl("div", { className: "field" }, [
-        createEl("label", { for: "iban-new-input", text: t("building.iban_new_label") }),
-        ibanInput,
-      ]),
-      createEl("label", { className: "checkbox-field", for: "iban-clear-checkbox" }, [
-        clearCheckbox,
-        createEl("span", { text: t("building.iban_clear_label") }),
-      ]),
-      createEl("div", { className: "form-grid-2" }, [
-        createEl("div", { className: "field" }, [
-          createEl("label", { for: "iban-totp-input", text: t("building.totp_code_label") }),
-          totpInput,
-        ]),
-        createEl("div", { className: "field" }, [
-          createEl("label", { for: "iban-pwd-input", text: t("building.current_password_label") }),
-          pwdInput,
-        ]),
-      ]),
-    ]),
-    createEl("div", { className: "dialog-footer" }, [
-      createEl("button", {
-        type: "button",
-        className: "btn btn-secondary",
-        "data-dialog-close": true,
-        text: t("actions.cancel"),
-      }),
-      saveBtn,
-    ]),
-  ]);
-
-  const dialogEl = /** @type {HTMLDialogElement} */ (
-    createEl("dialog", { id: "building-iban-modal", "aria-labelledby": "iban-modal-title" }, [
-      createEl("div", { className: "dialog-header" }, [titleEl, closeBtn]),
-      formEl,
-    ])
-  );
-  dialogHost.appendChild(dialogEl);
-  const teardown = setupDialog(dialogEl, { closeOnBackdrop: true });
-
-  formEl.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    errorEl.hidden = true;
-    const clearIban = Boolean(clearCheckbox.checked);
-    const iban = ibanInput.value.trim() || null;
-    if (!clearIban && !iban) {
-      errorEl.textContent = t("building.iban_required");
-      errorEl.hidden = false;
-      return;
-    }
-    const totp = totpInput.value.trim() || null;
-    const pwd = pwdInput.value || null;
-    if (!totp && !pwd) {
-      errorEl.textContent = t("building.stepup_required");
-      errorEl.hidden = false;
-      return;
-    }
-
-    await withButtonLock(saveBtn, async () => {
-      try {
-        await updateBuilding(detail.building_uuid, {
-          iban: clearIban ? null : iban,
-          clear_iban: clearIban,
-          totp_code: totp,
-          current_password: pwd,
-        });
-        showToast(t("building.iban_updated"), { variant: "success" });
-        closeDialog(dialogEl, "saved");
-        await onSaved?.();
-      } catch (err) {
-        errorEl.textContent = err instanceof ApiError ? err.userMessage : t("errors.unknown_error");
-        errorEl.hidden = false;
-      }
-    });
-  });
-
-  return {
-    open() {
-      errorEl.hidden = true;
-      ibanInput.value = "";
-      clearCheckbox.checked = false;
-      totpInput.value = "";
-      pwdInput.value = "";
-      openDialog(dialogEl);
-    },
-    destroy() {
-      teardown();
-      dialogEl.remove();
-    },
-  };
 }
 
 export function createNewBuildingDialog({ dialogHost }) {

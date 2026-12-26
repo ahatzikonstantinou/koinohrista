@@ -317,6 +317,20 @@ class BuildingRepositoryPort(Protocol):
         organization_id: int | None = None,
     ) -> list[OilTankBalanceRecord]: ...
 
+    def list_oil_tank_balances_for_purchase(
+        self,
+        purchase_id: int,
+        *,
+        organization_id: int,
+    ) -> list[OilTankBalanceRecord]: ...
+
+    def list_oil_tank_balances_for_purchases(
+        self,
+        purchase_ids: Sequence[int],
+        *,
+        organization_id: int,
+    ) -> list[OilTankBalanceRecord]: ...
+
     def update_oil_tank_balance(
         self,
         record: OilTankBalanceRecord,

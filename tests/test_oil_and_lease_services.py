@@ -1748,3 +1748,178 @@ def test_oil_purchase_with_advance_settlement_and_no_double_charge(
         oil_svc.update_oil_purchase(admin, bld.public_uuid, view.purchase.public_uuid, liters=Decimal("1000"))
     with pytest.raises(OilConflictError):
         oil_svc.delete_oil_purchase(admin, bld.public_uuid, view.purchase.public_uuid)
+
+
+def test_oil_purchase_linked_tank_levels_sync_fifo_and_guards(
+    db_session: Session, default_org: IamOrganization
+) -> None:
+    """Linked purchase_before/purchase_after balances sync atomically with FIFO, validation, and 409 guards."""
+    from app.schemas.property import OilPurchaseCreateRequest, OilPurchaseUpdateRequest
+
+    oil_svc, _, building_repo, iam_repo, pwd_svc = _make_services(db_session)
+    _, admin = _create_actor(iam_repo, pwd_svc, org=default_org, email="levels@oil.gr", role="org_admin")
+    bld, _, _ = _seed_building_and_apartments(building_repo, org_id=default_org.id, has_oil_tank=True)
+    assert bld.id is not None  # 200*100/1000 = 20 L/cm, height = 150 cm (3000 L)
+
+    # Prior purchase establishes pre-existing inventory price = 1.00 EUR/L (1000 L)
+    oil_svc.create_oil_purchase(
+        admin,
+        bld.public_uuid,
+        purchase_date=date(2026, 11, 1),
+        liters=Decimal("1000"),
+        price_per_liter=Decimal("1.00"),
+    )
+
+    # 1. Validation: after < before rejected BEFORE inserting purchase
+    with pytest.raises(OilValidationError):
+        oil_svc.create_oil_purchase(
+            admin,
+            bld.public_uuid,
+            purchase_date=date(2026, 12, 1),
+            liters=Decimal("500"),
+            price_per_liter=Decimal("1.50"),
+            level_before_cm=Decimal("40"),   # 800 L
+            liters_after=Decimal("700"),     # < 800 L
+        )
+    assert len(building_repo.list_oil_purchases(bld.id, organization_id=default_org.id)) == 1
+
+    # 2. Cannot manually record purchase_before/purchase_after directly
+    with pytest.raises(OilValidationError):
+        oil_svc.record_oil_tank_balance(
+            admin,
+            bld.public_uuid,
+            measurement_date=date(2026, 12, 1),
+            height_cm=Decimal("20"),
+            measurement_type="purchase_before",
+        )
+
+    # 3. Create purchase with level_before_cm (cm -> L) and liters_after (L -> cm)
+    created = oil_svc.create_oil_purchase(
+        admin,
+        bld.public_uuid,
+        purchase_date=date(2026, 12, 1),
+        liters=Decimal("500"),
+        price_per_liter=Decimal("1.50"),
+        level_before_cm=Decimal("25"),    # 500 L
+        liters_after=Decimal("1000"),     # 50 cm
+    )
+    assert created.before_balance is not None
+    assert created.after_balance is not None
+    b_before = created.before_balance
+    b_after = created.after_balance
+
+    assert b_before.measurement_type == "purchase_before"
+    assert b_before.source_purchase_id == created.purchase.id
+    assert b_before.measured_at == datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)
+    assert b_before.level_cm == Decimal("25.00")
+    assert b_before.liters == Decimal("500.00")
+    # FIFO before this purchase uses only prior purchase (500 L @ 1.00 = 500.00)
+    assert b_before.estimated_value == Decimal("500.00")
+
+    assert b_after.measurement_type == "purchase_after"
+    assert b_after.source_purchase_id == created.purchase.id
+    assert b_after.measured_at == datetime(2026, 12, 1, 0, 1, tzinfo=timezone.utc)
+    assert b_after.level_cm == Decimal("50.00")
+    assert b_after.liters == Decimal("1000.00")
+    # FIFO after this purchase: 500 L @ 1.50 + 500 L @ 1.00 = 1250.00
+    assert b_after.estimated_value == Decimal("1250.00")
+
+    # list_oil_purchases and list_oil_tank_balances expose links cleanly
+    listed_purchases = oil_svc.list_oil_purchases(admin, bld.public_uuid)
+    p2_listed = next(p for p in listed_purchases if p.purchase.public_uuid == created.purchase.public_uuid)
+    assert p2_listed.before_balance is not None and p2_listed.before_balance.public_uuid == b_before.public_uuid
+    assert p2_listed.after_balance is not None and p2_listed.after_balance.public_uuid == b_after.public_uuid
+
+    listed_balances = oil_svc.list_oil_tank_balances(admin, bld.public_uuid)
+    by_uuid = {b.balance.public_uuid: b for b in listed_balances}
+    assert by_uuid[b_before.public_uuid].source_purchase_uuid == created.purchase.public_uuid
+    assert by_uuid[b_after.public_uuid].source_purchase_uuid == created.purchase.public_uuid
+
+    # 4. Deleting a linked measurement individually fails with HTTP 409
+    with pytest.raises(OilConflictError) as exc_del:
+        oil_svc.delete_oil_tank_balance(admin, bld.public_uuid, b_before.public_uuid)
+    assert exc_del.value.http_status == 409
+
+    # 5. Editing linked measurement works (keeps type/source_purchase_id locked, enforces before <= after)
+    with pytest.raises(OilValidationError):
+        oil_svc.update_oil_tank_balance(admin, bld.public_uuid, b_before.public_uuid, liters=Decimal("1200"))
+    with pytest.raises(OilValidationError):
+        oil_svc.update_oil_tank_balance(admin, bld.public_uuid, b_after.public_uuid, height_cm=Decimal("10"))
+
+    edited_before = oil_svc.update_oil_tank_balance(
+        admin,
+        bld.public_uuid,
+        b_before.public_uuid,
+        liters=Decimal("400"),
+        notes="Dipstick check",
+    )
+    assert edited_before.balance.level_cm == Decimal("20.00")
+    assert edited_before.balance.liters == Decimal("400.00")
+    assert edited_before.balance.notes == "Dipstick check"
+    assert edited_before.balance.measurement_type == "purchase_before"
+    assert edited_before.balance.source_purchase_id == created.purchase.id
+    assert edited_before.source_purchase_uuid == created.purchase.public_uuid
+
+    # 6. PATCH with omitted level fields preserves linked measurements & updates date/FIFO
+    patch_date_only = OilPurchaseUpdateRequest(purchase_date=date(2026, 12, 5))
+    assert "level_before_cm" not in patch_date_only.model_fields_set
+    updated_date = oil_svc.update_oil_purchase(
+        admin,
+        bld.public_uuid,
+        created.purchase.public_uuid,
+        **{f: getattr(patch_date_only, f) for f in patch_date_only.model_fields_set},
+    )
+    assert updated_date.before_balance is not None
+    assert updated_date.before_balance.public_uuid == b_before.public_uuid
+    assert updated_date.before_balance.measured_at == datetime(2026, 12, 5, 0, 0, tzinfo=timezone.utc)
+    assert updated_date.before_balance.notes == "Dipstick check"
+    assert updated_date.after_balance is not None
+    assert updated_date.after_balance.measured_at == datetime(2026, 12, 5, 0, 1, tzinfo=timezone.utc)
+
+    # 7. PATCH with explicit null clears linked measurement; omitting keeps the other
+    patch_clear = OilPurchaseUpdateRequest(level_before_cm=None, liters_before=None)
+    assert "level_before_cm" in patch_clear.model_fields_set
+    updated_cleared = oil_svc.update_oil_purchase(
+        admin,
+        bld.public_uuid,
+        created.purchase.public_uuid,
+        **{f: getattr(patch_clear, f) for f in patch_clear.model_fields_set},
+    )
+    assert updated_cleared.before_balance is None
+    assert updated_cleared.after_balance is not None
+    assert updated_cleared.after_balance.public_uuid == b_after.public_uuid
+
+    # 8. PATCH adding back level_before_cm creates a new linked measurement
+    readded = oil_svc.update_oil_purchase(
+        admin,
+        bld.public_uuid,
+        created.purchase.public_uuid,
+        level_before_cm=Decimal("15"),  # 300 L
+    )
+    assert readded.before_balance is not None
+    assert readded.before_balance.liters == Decimal("300.00")
+    assert readded.before_balance.estimated_value == Decimal("300.00")
+
+    # 9. Schema accepts optional fields on create
+    create_schema = OilPurchaseCreateRequest(
+        purchase_date=date(2026, 12, 10),
+        liters=Decimal("100"),
+        price_per_liter=Decimal("1.20"),
+        level_before_cm=Decimal("10"),
+        liters_after=Decimal("300"),
+    )
+    assert create_schema.level_before_cm == Decimal("10")
+    assert create_schema.liters_after == Decimal("300")
+
+    # 10. Deleting purchase removes linked balances atomically & records audit logs
+    linked_uuids = {readded.before_balance.public_uuid, b_after.public_uuid}
+    oil_svc.delete_oil_purchase(admin, bld.public_uuid, created.purchase.public_uuid)
+    remaining_balances = {b.balance.public_uuid for b in oil_svc.list_oil_tank_balances(admin, bld.public_uuid)}
+    assert linked_uuids.isdisjoint(remaining_balances)
+    audits = iam_repo.list_audit_logs(default_org.id)
+    del_purchase_audit = next(
+        a for a in audits if a.action == "oil_purchase.delete" and a.entity_uuid == created.purchase.public_uuid
+    )
+    assert set(del_purchase_audit.old_value_json["deleted_balance_uuids"]) == linked_uuids
+    del_balance_uuids = {a.entity_uuid for a in audits if a.action == "oil_tank_balance.delete"}
+    assert linked_uuids <= del_balance_uuids

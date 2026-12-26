@@ -3280,12 +3280,18 @@ def test_0015_preserves_existing_ledger_and_guards_downgrade(tmp_path):
                 purchase_date=date(2026, 5, 1), liters=Decimal("100"), price_per_liter=Decimal("1.2"),
                 total_cost=Decimal("120"),
             )
-            tank_bal = OilTankBalance(
-                organization_id=scope["organization_id"], building_id=scope["building_id"],
-                measured_at=datetime(2026, 6, 1, tzinfo=timezone.utc),
-                liters=Decimal("50"), estimated_value=Decimal("60"),
-            )
-            session.add_all([payer, purchase, tank_bal])
+            otb_0015 = Table("oil_tank_balances", MetaData(), autoload_with=engine)
+            tank_bal_id = session.execute(otb_0015.insert().values(
+                public_uuid=str(uuid.uuid4()),
+                organization_id=scope["organization_id"],
+                building_id=scope["building_id"],
+                measured_at=datetime(2026, 6, 1),
+                liters=Decimal("50"),
+                estimated_value=Decimal("60"),
+                measurement_type="periodic",
+                created_at=now,
+            )).inserted_primary_key[0]
+            session.add_all([payer, purchase])
             session.flush()
             purchase_alloc = OilPurchaseAllocation(
                 organization_id=scope["organization_id"], oil_purchase_id=purchase.id,
@@ -3294,7 +3300,7 @@ def test_0015_preserves_existing_ledger_and_guards_downgrade(tmp_path):
             session.add(purchase_alloc)
             session.commit()
             org_id, building_id, apt_id = scope["organization_id"], scope["building_id"], scope["apartment_id"]
-            lease_id, payer_id, bal_id, purchase_alloc_id = lease.id, payer.id, tank_bal.id, purchase_alloc.id
+            lease_id, payer_id, bal_id, purchase_alloc_id = lease.id, payer.id, tank_bal_id, purchase_alloc.id
 
         with pytest.raises(RuntimeError, match="empty oil_purchase_allocations table"):
             command.downgrade(cfg, previous)
@@ -5813,5 +5819,345 @@ def test_0019_empty_db_upgrade_downgrade_and_guards(tmp_path):
 
         with pytest.raises(RuntimeError, match="empty advance_commitments table"):
             command.downgrade(cfg, previous)
+    finally:
+        engine.dispose()
+
+
+def test_0020_oil_purchase_levels_constraints_and_cascade_delete(tmp_path):
+    from alembic import command
+    from alembic.config import Config
+
+    from app.db.models import Building, IamOrganization, OilPurchase, OilTankBalance
+
+    url = f"sqlite:///{(tmp_path / 'oil_purchase_levels_0020.db').as_posix()}"
+    cfg = Config(str(db_module.BASE_DIR / "alembic.ini"))
+    cfg.set_main_option("sqlalchemy.url", url)
+    command.upgrade(cfg, "head")
+
+    engine = db_module.create_db_engine(url)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", SAWarning)
+            with Session(engine) as session:
+                org_a = IamOrganization(name="Org Oil A", **_ORG_LOCATION)
+                org_b = IamOrganization(name="Org Oil B", **_ORG_LOCATION)
+                session.add_all([org_a, org_b])
+                session.flush()
+
+                bldg_a = Building(organization_id=org_a.id, name="Bldg A", **_BUILDING_LOCATION)
+                bldg_b = Building(organization_id=org_b.id, name="Bldg B", **_BUILDING_LOCATION)
+                session.add_all([bldg_a, bldg_b])
+                session.flush()
+
+                purchase_a = OilPurchase(
+                    organization_id=org_a.id,
+                    building_id=bldg_a.id,
+                    purchase_date=date(2026, 11, 20),
+                    liters=Decimal("1000.0000"),
+                    price_per_liter=Decimal("1.2500"),
+                    total_cost=Decimal("1250.0000"),
+                )
+                purchase_b = OilPurchase(
+                    organization_id=org_b.id,
+                    building_id=bldg_b.id,
+                    purchase_date=date(2026, 11, 20),
+                    liters=Decimal("500.0000"),
+                    price_per_liter=Decimal("1.2000"),
+                    total_cost=Decimal("600.0000"),
+                )
+                session.add_all([purchase_a, purchase_b])
+                session.flush()
+
+                before_bal = OilTankBalance(
+                    organization_id=org_a.id,
+                    building_id=bldg_a.id,
+                    measured_at=datetime(2026, 11, 20, 0, 0, tzinfo=timezone.utc),
+                    level_cm=Decimal("25.0000"),
+                    liters=Decimal("250.0000"),
+                    estimated_value=Decimal("300.0000"),
+                    measurement_type="purchase_before",
+                    source_purchase_id=purchase_a.id,
+                )
+                after_bal = OilTankBalance(
+                    organization_id=org_a.id,
+                    building_id=bldg_a.id,
+                    measured_at=datetime(2026, 11, 20, 0, 1, tzinfo=timezone.utc),
+                    level_cm=Decimal("125.0000"),
+                    liters=Decimal("1250.0000"),
+                    estimated_value=Decimal("1550.0000"),
+                    measurement_type="purchase_after",
+                    source_purchase_id=purchase_a.id,
+                )
+                # Multiple periodic rows with source_purchase_id=None must be allowed by the partial unique index
+                periodic_1 = OilTankBalance(
+                    organization_id=org_a.id,
+                    building_id=bldg_a.id,
+                    measured_at=datetime(2026, 11, 1, 10, 0, tzinfo=timezone.utc),
+                    liters=Decimal("400.0000"),
+                    estimated_value=Decimal("480.0000"),
+                    measurement_type="periodic",
+                )
+                periodic_2 = OilTankBalance(
+                    organization_id=org_a.id,
+                    building_id=bldg_a.id,
+                    measured_at=datetime(2026, 11, 10, 10, 0, tzinfo=timezone.utc),
+                    liters=Decimal("320.0000"),
+                    estimated_value=Decimal("384.0000"),
+                    measurement_type="periodic",
+                )
+                session.add_all([before_bal, after_bal, periodic_1, periodic_2])
+                session.commit()
+
+                assert before_bal.source_purchase is purchase_a
+                assert after_bal.source_purchase is purchase_a
+
+                invalid_ops = [
+                    # Duplicate purchase_before for same purchase
+                    (
+                        OilTankBalance(
+                            organization_id=org_a.id,
+                            building_id=bldg_a.id,
+                            measured_at=datetime(2026, 11, 20, 0, 2, tzinfo=timezone.utc),
+                            liters=Decimal("260.0000"),
+                            estimated_value=Decimal("312.0000"),
+                            measurement_type="purchase_before",
+                            source_purchase_id=purchase_a.id,
+                        ),
+                        "UNIQUE constraint failed",
+                    ),
+                    # Duplicate purchase_after for same purchase
+                    (
+                        OilTankBalance(
+                            organization_id=org_a.id,
+                            building_id=bldg_a.id,
+                            measured_at=datetime(2026, 11, 20, 0, 3, tzinfo=timezone.utc),
+                            liters=Decimal("1260.0000"),
+                            estimated_value=Decimal("1562.0000"),
+                            measurement_type="purchase_after",
+                            source_purchase_id=purchase_a.id,
+                        ),
+                        "UNIQUE constraint failed",
+                    ),
+                    # purchase_before without source_purchase_id
+                    (
+                        OilTankBalance(
+                            organization_id=org_a.id,
+                            building_id=bldg_a.id,
+                            measured_at=datetime(2026, 11, 21, 0, 0, tzinfo=timezone.utc),
+                            liters=Decimal("200.0000"),
+                            estimated_value=Decimal("240.0000"),
+                            measurement_type="purchase_before",
+                            source_purchase_id=None,
+                        ),
+                        "ck_oil_tank_balances_source_purchase_measurement_type",
+                    ),
+                    # purchase_after without source_purchase_id
+                    (
+                        OilTankBalance(
+                            organization_id=org_a.id,
+                            building_id=bldg_a.id,
+                            measured_at=datetime(2026, 11, 21, 0, 1, tzinfo=timezone.utc),
+                            liters=Decimal("800.0000"),
+                            estimated_value=Decimal("960.0000"),
+                            measurement_type="purchase_after",
+                            source_purchase_id=None,
+                        ),
+                        "ck_oil_tank_balances_source_purchase_measurement_type",
+                    ),
+                    # periodic with source_purchase_id set
+                    (
+                        OilTankBalance(
+                            organization_id=org_a.id,
+                            building_id=bldg_a.id,
+                            measured_at=datetime(2026, 11, 21, 0, 2, tzinfo=timezone.utc),
+                            liters=Decimal("800.0000"),
+                            estimated_value=Decimal("960.0000"),
+                            measurement_type="periodic",
+                            source_purchase_id=purchase_a.id,
+                        ),
+                        "ck_oil_tank_balances_source_purchase_measurement_type",
+                    ),
+                    # Cross-org source_purchase_id
+                    (
+                        OilTankBalance(
+                            organization_id=org_a.id,
+                            building_id=bldg_a.id,
+                            measured_at=datetime(2026, 11, 21, 0, 3, tzinfo=timezone.utc),
+                            liters=Decimal("100.0000"),
+                            estimated_value=Decimal("120.0000"),
+                            measurement_type="purchase_before",
+                            source_purchase_id=purchase_b.id,
+                        ),
+                        "FOREIGN KEY constraint failed",
+                    ),
+                    # Invalid measurement_type
+                    (
+                        OilTankBalance(
+                            organization_id=org_a.id,
+                            building_id=bldg_a.id,
+                            measured_at=datetime(2026, 11, 21, 0, 4, tzinfo=timezone.utc),
+                            liters=Decimal("100.0000"),
+                            estimated_value=Decimal("120.0000"),
+                            measurement_type="unknown_type",
+                        ),
+                        "ck_oil_tank_balances_measurement_type",
+                    ),
+                ]
+                for bad_row, pattern in invalid_ops:
+                    with pytest.raises(IntegrityError, match=pattern), session.begin_nested():
+                        session.add(bad_row)
+                        session.flush()
+
+                # ON DELETE CASCADE removes purchase-linked measurements while keeping periodic ones
+                session.delete(purchase_a)
+                session.commit()
+
+                remaining_ids = set(
+                    session.scalars(
+                        select(OilTankBalance.id).where(OilTankBalance.organization_id == org_a.id)
+                    ).all()
+                )
+                assert remaining_ids == {periodic_1.id, periodic_2.id}
+    finally:
+        engine.dispose()
+
+
+def test_0020_empty_db_upgrade_downgrade_and_guards(tmp_path):
+    from alembic import command
+    from alembic.config import Config
+
+    from app.db.models import Lease, OilPurchase, OilTankBalance, OilTankSettlement
+
+    url = f"sqlite:///{(tmp_path / 'oil_purchase_levels_0020_cycle.db').as_posix()}"
+    cfg = Config(str(db_module.BASE_DIR / "alembic.ini"))
+    cfg.set_main_option("sqlalchemy.url", url)
+    previous, revision = "0019_advances", "0020_oil_purchase_levels"
+    command.upgrade(cfg, previous)
+    engine = db_module.create_db_engine(url)
+
+    def snapshot_schema():
+        insp = inspect(engine)
+        return (
+            {c["name"] for c in insp.get_columns("oil_tank_balances")},
+            {idx["name"]: idx for idx in insp.get_indexes("oil_tank_balances")},
+            {ck["name"]: ck for ck in insp.get_check_constraints("oil_tank_balances")},
+            {
+                (
+                    fk["name"],
+                    tuple(fk["constrained_columns"]),
+                    fk["referred_table"],
+                    tuple(fk["referred_columns"]),
+                    fk["options"].get("ondelete"),
+                )
+                for fk in insp.get_foreign_keys("oil_tank_balances")
+            },
+        )
+
+    try:
+        # 1. Empty DB upgrade -> downgrade restores exact 0019 schema
+        before = snapshot_schema()
+        command.upgrade(cfg, revision)
+        cols, idxs, cks, fks = snapshot_schema()
+        assert "source_purchase_id" in cols
+        assert "ix_oil_tank_balances_source_purchase_id" in idxs
+        assert "ux_oil_tank_balances_source_purchase_type" in idxs
+        assert idxs["ux_oil_tank_balances_source_purchase_type"]["unique"] == 1
+        assert "ck_oil_tank_balances_source_purchase_measurement_type" in cks
+        assert (
+            "fk_oil_tank_balances_source_purchase_scope",
+            ("source_purchase_id", "organization_id"),
+            "oil_purchases",
+            ("id", "organization_id"),
+            "CASCADE",
+        ) in fks
+
+        command.downgrade(cfg, previous)
+        assert snapshot_schema() == before
+
+        # 2. Pre-0020 referenced oil_tank_balances rows upgrade cleanly; downgrade guard blocks linked rows
+        otb_0019 = Table("oil_tank_balances", MetaData(), autoload_with=engine)
+        with Session(engine) as session:
+            scope = _payment_scope(session, "Pre-0020 Oil Org")
+            lease = Lease(
+                organization_id=scope["organization_id"],
+                apartment_id=scope["apartment_id"],
+                tenant_name="Tenant Pre-0020",
+                start_date=date(2026, 1, 1),
+            )
+            session.add(lease)
+            session.flush()
+            existing_bal_id = session.execute(otb_0019.insert().values(
+                public_uuid=str(uuid.uuid4()),
+                organization_id=scope["organization_id"],
+                building_id=scope["building_id"],
+                measured_at=datetime(2026, 11, 1, 12, 0),
+                liters=Decimal("300.0000"),
+                estimated_value=Decimal("360.0000"),
+                measurement_type="move_in",
+                created_at=datetime(2026, 11, 1, 12, 0),
+            )).inserted_primary_key[0]
+            settlement = OilTankSettlement(
+                organization_id=scope["organization_id"],
+                building_id=scope["building_id"],
+                apartment_id=scope["apartment_id"],
+                lease_id=lease.id,
+                oil_tank_balance_id=existing_bal_id,
+                settlement_type="move_in",
+                settlement_date=date(2026, 11, 1),
+                currency="EUR",
+                remaining_liters=Decimal("300.0000"),
+                effective_unit_price=Decimal("1.2000"),
+                tank_total_value=Decimal("360.0000"),
+                share_pct=Decimal("50.0000"),
+                gross_amount=Decimal("180.0000"),
+                offset_amount=Decimal("0.0000"),
+                net_amount=Decimal("180.0000"),
+            )
+            session.add(settlement)
+            org_id, bldg_id = scope["organization_id"], scope["building_id"]
+            session.commit()
+
+        command.upgrade(cfg, revision)
+        with Session(engine) as session:
+            purchase = OilPurchase(
+                organization_id=org_id,
+                building_id=bldg_id,
+                purchase_date=date(2026, 11, 15),
+                liters=Decimal("500.0000"),
+                price_per_liter=Decimal("1.2500"),
+                total_cost=Decimal("625.0000"),
+            )
+            session.add(purchase)
+            session.flush()
+            linked_bal = OilTankBalance(
+                organization_id=org_id,
+                building_id=bldg_id,
+                measured_at=datetime(2026, 11, 15, 0, 0, tzinfo=timezone.utc),
+                liters=Decimal("200.0000"),
+                estimated_value=Decimal("240.0000"),
+                measurement_type="purchase_before",
+                source_purchase_id=purchase.id,
+            )
+            session.add(linked_bal)
+            purchase_id = purchase.id
+            session.commit()
+
+        with pytest.raises(RuntimeError, match="oil_tank_balances linked to oil_purchases"):
+            command.downgrade(cfg, previous)
+
+        # Removing the purchase cascades the linked balance and allows a clean downgrade
+        with Session(engine) as session:
+            purchase_row = session.get(OilPurchase, purchase_id)
+            assert purchase_row is not None
+            session.delete(purchase_row)
+            session.commit()
+
+        command.downgrade(cfg, previous)
+        otb_back_0019 = Table("oil_tank_balances", MetaData(), autoload_with=engine)
+        with Session(engine) as session:
+            remaining = session.scalars(
+                select(otb_back_0019.c.id).where(otb_back_0019.c.organization_id == org_id)
+            ).all()
+            assert remaining == [existing_bal_id]
     finally:
         engine.dispose()

@@ -23,7 +23,7 @@ import {
 } from "./_building_info_modals.js";
 import { renderOilTab } from "./_building_oil_tab.js";
 import { renderProfilesTab } from "./_building_profiles_tab.js";
-import { createPaymentProfilesDialog } from "./_payment_profiles.js";
+import { renderReserveFundSection } from "./_building_reserve_tab.js";
 
 export async function mount({ root, store }) {
   let destroyed = false;
@@ -121,22 +121,17 @@ export async function mount({ root, store }) {
     const ibanModal = detail.can_edit_building
       ? createIbanStepUpDialog({ dialogHost, detail, onSaved: loadAndRender })
       : null;
-    const paymentProfiles = detail.can_edit_building
-      ? createPaymentProfilesDialog({ hostContainer: dialogHost })
-      : null;
     if (newBuildingModal) {
       dialogCleanups.push(() => newBuildingModal.destroy());
     }
     if (ibanModal) {
       dialogCleanups.push(() => ibanModal.destroy());
     }
-    if (paymentProfiles) {
-      dialogCleanups.push(() => paymentProfiles.destroy());
-    }
 
     const tabs = [
       { id: "info", label: t("building.tab_info"), guideId: "building-tab-info" },
       { id: "profiles", label: t("building.tab_profiles"), guideId: "building-tab-profiles" },
+      { id: "reserve", label: t("building.tab_reserve"), guideId: "building-tab-reserve" },
       ...(detail.has_oil_tank
         ? [{ id: "oil", label: t("building.tab_oil"), guideId: "building-tab-oil" }]
         : []),
@@ -195,23 +190,38 @@ export async function mount({ root, store }) {
           });
         });
 
+        const ibanValueEl = createEl("p", {
+          className: "text-sm text-secondary num",
+          text: detail.has_iban ? (detail.iban_full || detail.iban_masked || "****") : t("building.iban_not_set"),
+        });
+        const ibanDisplayRow = createEl("div", { className: "cluster" }, [ibanValueEl]);
+        if (detail.has_iban && detail.iban_full) {
+          const copyIbanBtn = createEl("button", {
+            type: "button",
+            className: "btn btn-ghost btn-sm",
+            text: t("building.iban_copy"),
+            onClick: async () => {
+              try {
+                await globalThis.navigator?.clipboard?.writeText(detail.iban_full);
+                showToast(t("building.iban_copied"), { variant: "success" });
+              } catch {
+                showToast(detail.iban_full, { variant: "info" });
+              }
+            },
+          });
+          ibanDisplayRow.append(copyIbanBtn);
+        }
+
         const ibanCard = createEl("section", { className: "card stack", "data-guide-id": "building-iban-card" }, [
           createEl("div", { className: "card-header" }, [
             createEl("div", {}, [
               createEl("h2", { text: t("building.iban_section_title") }),
-              createEl("p", {
-                className: "text-sm text-secondary",
-                text: detail.has_iban ? detail.iban_masked || "****" : t("building.iban_not_set"),
-              }),
+              ibanDisplayRow,
             ]),
             detail.can_edit_building ? createEl("div", { className: "cluster" }, [
               createEl("button", {
                 type: "button", className: "btn btn-secondary", text: t("building.iban_manage_btn"),
                 onClick: () => ibanModal?.open(),
-              }),
-              createEl("button", {
-                type: "button", className: "btn btn-secondary", text: t("payment_profiles.title"),
-                onClick: (event) => paymentProfiles?.open(detail.building_uuid, event.currentTarget),
               }),
             ]) : null,
           ]),
@@ -226,6 +236,14 @@ export async function mount({ root, store }) {
           host: tabHost,
           detail,
           canEdit: Boolean(detail.can_edit_profiles),
+          dialogHost,
+          onRefresh: loadAndRender,
+        });
+      } else if (tabId === "reserve") {
+        tabCleanup = renderReserveFundSection({
+          host: tabHost,
+          detail,
+          canEdit: Boolean(detail.can_edit_building),
           dialogHost,
           onRefresh: loadAndRender,
         });

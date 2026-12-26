@@ -7,6 +7,7 @@ and exposing only ``public_uuid`` identifiers and masked IBANs.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Annotated, Any
@@ -17,7 +18,7 @@ from sqlalchemy.orm import Session
 
 from app.countries import CountryPackError
 from app.database import get_db
-from app.domain.building import SubmeterRecord
+from app.domain.building import OilTankBalanceRecord, SubmeterRecord
 from app.engines._common import EngineError
 from app.iam.crypto import CryptoConfigurationError, FieldCryptoService, get_field_crypto_service
 from app.iam.dependencies import (
@@ -53,6 +54,7 @@ from app.schemas.property import (
     BuildingTaskUpdateRequest,
     BuildingUpdateRequest,
     OilPurchaseCreateRequest,
+    OilPurchaseLinkedBalanceOut,
     OilPurchaseOut,
     OilPurchaseUpdateRequest,
     OilTankBalanceCreateRequest,
@@ -219,6 +221,19 @@ class SubmeterBaselineCreateRequest(BaseModel):
     notes: str | None = Field(default=None, max_length=500)
 
 
+class SubmeterBaselineUpdateRequest(BaseModel):
+    """Request payload for updating a submeter's metadata and unbilled initial baseline."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    meter_code: str | None = Field(default=None, min_length=1, max_length=64)
+    unit: str | None = Field(default=None, min_length=1, max_length=32)
+    initial_reading: Decimal | None = Field(default=None, ge=Decimal("0"))
+    initial_reading_date: date | None = None
+    rollover_max: Decimal | None = Field(default=None, gt=Decimal("0"))
+    notes: str | None = Field(default=None, max_length=500)
+
+
 def _profile_to_out(view: AllocationProfileView) -> AllocationProfileOut:
     p = view.profile
     return AllocationProfileOut(
@@ -247,7 +262,13 @@ def _profile_to_out(view: AllocationProfileView) -> AllocationProfileOut:
     )
 
 
-def _submeter_to_out(meter: SubmeterRecord, *, profile_uuid: str, apartment_uuid: str) -> SubmeterOut:
+def _submeter_to_out(
+    meter: SubmeterRecord,
+    *,
+    profile_uuid: str,
+    apartment_uuid: str,
+    has_billed_readings: bool = False,
+) -> SubmeterOut:
     return SubmeterOut(
         public_uuid=meter.public_uuid,
         profile_uuid=profile_uuid,
@@ -260,6 +281,7 @@ def _submeter_to_out(meter: SubmeterRecord, *, profile_uuid: str, apartment_uuid
         is_active=meter.is_active,
         initial_reading=meter.initial_reading,
         initial_reading_date=meter.initial_reading_date,
+        has_billed_readings=has_billed_readings,
     )
 
 
@@ -295,6 +317,20 @@ def _owner_to_out(view: UnitOwnerView) -> UnitOwnerOut:
     )
 
 
+def _oil_linked_balance_to_out(b: OilTankBalanceRecord | None) -> OilPurchaseLinkedBalanceOut | None:
+    if b is None:
+        return None
+    return OilPurchaseLinkedBalanceOut(
+        public_uuid=b.public_uuid,
+        measurement_date=b.measured_at.date(),
+        height_cm=b.level_cm,
+        liters=b.liters,
+        estimated_value=b.estimated_value,
+        measurement_type=b.measurement_type,
+        notes=b.notes,
+    )
+
+
 def _oil_purchase_to_out(view: OilPurchaseView) -> OilPurchaseOut:
     p = view.purchase
     return OilPurchaseOut(
@@ -307,6 +343,8 @@ def _oil_purchase_to_out(view: OilPurchaseView) -> OilPurchaseOut:
         supplier_name=p.supplier_name,
         invoice_number=p.invoice_number,
         notes=p.notes,
+        before_balance=_oil_linked_balance_to_out(view.before_balance),
+        after_balance=_oil_linked_balance_to_out(view.after_balance),
         created_at=p.created_at,
     )
 
@@ -320,6 +358,8 @@ def _oil_balance_to_out(view: OilTankBalanceView) -> OilTankBalanceOut:
         height_cm=b.level_cm,
         liters=b.liters,
         estimated_value=b.estimated_value,
+        measurement_type=b.measurement_type,
+        source_purchase_uuid=view.source_purchase_uuid,
         notes=b.notes,
         created_at=b.created_at,
     )
@@ -633,10 +673,26 @@ def list_profile_submeters(
         meters = building_repo.list_submeters_for_building(
             bld.id, organization_id=org.id, profile_id=prof.id, active_only=False
         )
+        meter_ids = [m.id for m in meters if m.id is not None]
+        snapshots = (
+            building_repo.list_meter_readings_for_building(bld.id, organization_id=org.id, meter_ids=meter_ids)
+            if meter_ids
+            else []
+        )
+        billed_meter_ids = {
+            s.meter_id
+            for s in snapshots
+            if s.expense_bill_id is not None or s.reading_type != "initial"
+        }
     except (SiloAccessDeniedError, PropertyError, ExpenseError) as exc:
         raise _handle_domain_error(exc) from exc
     return [
-        _submeter_to_out(m, profile_uuid=prof.public_uuid, apartment_uuid=apt_uuid_by_id[m.apartment_id])
+        _submeter_to_out(
+            m,
+            profile_uuid=prof.public_uuid,
+            apartment_uuid=apt_uuid_by_id[m.apartment_id],
+            has_billed_readings=(m.id in billed_meter_ids),
+        )
         for m in meters
         if m.apartment_id in apt_uuid_by_id
     ]
@@ -681,6 +737,18 @@ def create_profile_submeter_baseline(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="Apartment must be an active participant of the submeter profile.",
             )
+        existing_active = building_repo.list_submeters_for_building(
+            bld.id,
+            organization_id=org.id,
+            profile_id=prof.id,
+            apartment_id=apt.id,
+            active_only=True,
+        )
+        if existing_active:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Apartment already has an active submeter in this profile.",
+            )
         meter = building_repo.create_submeter(
             SubmeterRecord(
                 organization_id=org.id,
@@ -714,6 +782,112 @@ def create_profile_submeter_baseline(
         raise _handle_domain_error(exc) from exc
     db.commit()
     return _submeter_to_out(meter, profile_uuid=prof.public_uuid, apartment_uuid=apt.public_uuid)
+
+
+@router.patch(
+    "/{building_uuid}/allocation-profiles/{profile_uuid}/submeters/{submeter_uuid}",
+    response_model=SubmeterOut,
+)
+def update_profile_submeter_baseline(
+    request: Request,
+    building_uuid: str,
+    profile_uuid: str,
+    submeter_uuid: str,
+    payload: SubmeterBaselineUpdateRequest,
+    actor: Annotated[ActorContext, Depends(get_current_actor)],
+    db: Annotated[Session, Depends(get_db)],
+    iam_repo: Annotated[IAMRepositoryPort, Depends(get_iam_repository)],
+    building_repo: Annotated[BuildingRepositoryPort, Depends(get_building_repository)],
+    policy_engine: Annotated[SiloPolicyEngine, Depends(get_silo_policy_engine)],
+) -> SubmeterOut:
+    """Update a physical submeter's rollover/metadata and (if unbilled) its initial baseline reading."""
+    try:
+        org, _, bld, prof = authorize_building_meter_op(
+            actor=actor, iam_repo=iam_repo, building_repo=building_repo,
+            policy_engine=policy_engine, now=datetime.now(timezone.utc),
+            building_uuid=building_uuid, profile_uuid=profile_uuid,
+            mode=AccessMode.WRITE, ip_address=_client_ip(request),
+        )
+        assert org.id is not None and bld.id is not None and prof.id is not None
+        meter = building_repo.get_submeter_by_uuid(
+            submeter_uuid.strip(), organization_id=org.id, building_id=bld.id
+        )
+        if meter is None or meter.id is None or meter.profile_id != prof.id:
+            raise SiloAccessDeniedError("Target not found.")
+        apt = building_repo.get_apartment_by_id(meter.apartment_id, organization_id=org.id)
+        if apt is None:
+            raise SiloAccessDeniedError("Target not found.")
+
+        fields_set = payload.model_fields_set
+        new_code = payload.meter_code.strip() if "meter_code" in fields_set and payload.meter_code else meter.meter_code
+        new_unit = payload.unit.strip() if "unit" in fields_set and payload.unit else meter.unit
+        new_reading = (
+            payload.initial_reading
+            if "initial_reading" in fields_set and payload.initial_reading is not None
+            else meter.initial_reading
+        )
+        new_date = (
+            payload.initial_reading_date
+            if "initial_reading_date" in fields_set and payload.initial_reading_date is not None
+            else meter.initial_reading_date
+        )
+        new_rollover = payload.rollover_max if "rollover_max" in fields_set else meter.rollover_max
+        new_notes = payload.notes if "notes" in fields_set else meter.notes
+
+        if new_rollover is not None and new_reading > new_rollover:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Baseline reading ({new_reading}) exceeds rollover_max ({new_rollover}).",
+            )
+
+        snapshots = building_repo.list_meter_reading_snapshots(
+            meter.id, organization_id=org.id, building_id=bld.id
+        )
+        has_subsequent = any(s.expense_bill_id is not None or s.reading_type != "initial" for s in snapshots)
+
+        updated_meter = building_repo.update_submeter(
+            replace(
+                meter,
+                meter_code=new_code,
+                unit=new_unit,
+                initial_reading=new_reading,
+                initial_reading_date=new_date,
+                rollover_max=new_rollover,
+                notes=new_notes,
+            ),
+            organization_id=org.id,
+        )
+        if updated_meter is None:
+            raise SiloAccessDeniedError("Target not found.")
+
+        initial_snap = next((s for s in snapshots if s.reading_type == "initial" and s.expense_bill_id is None), None)
+        if initial_snap is not None:
+            building_repo.update_meter_reading_snapshot(
+                replace(
+                    initial_snap,
+                    reading_date=new_date,
+                    current_reading=new_reading,
+                    rollover_max=new_rollover,
+                    unit=new_unit,
+                    notes=new_notes,
+                ),
+                organization_id=org.id,
+            )
+    except HTTPException:
+        db.rollback()
+        raise
+    except (SiloAccessDeniedError, PropertyError, ExpenseError, ValueError) as exc:
+        db.rollback()
+        if isinstance(exc, ValueError):
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+        raise _handle_domain_error(exc) from exc
+    db.commit()
+    return _submeter_to_out(
+        updated_meter,
+        profile_uuid=prof.public_uuid,
+        apartment_uuid=apt.public_uuid,
+        has_billed_readings=has_subsequent,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -963,6 +1137,10 @@ def create_oil_purchase(
             invoice_number=payload.invoice_number,
             notes=payload.notes,
             allocation_profile_uuid=payload.allocation_profile_uuid,
+            level_before_cm=payload.level_before_cm,
+            liters_before=payload.liters_before,
+            level_after_cm=payload.level_after_cm,
+            liters_after=payload.liters_after,
             ip_address=_client_ip(request),
         )
     except (SiloAccessDeniedError, OilError, EngineError, CountryPackError) as exc:
@@ -994,6 +1172,10 @@ def update_oil_purchase(
             "invoice_number",
             "notes",
             "allocation_profile_uuid",
+            "level_before_cm",
+            "liters_before",
+            "level_after_cm",
+            "liters_after",
         )
         if field in payload.model_fields_set
     }

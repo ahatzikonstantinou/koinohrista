@@ -574,6 +574,20 @@ class SQLAlchemyBuildingRepository(BaseRepository[Building]):
             to_meter_reading_snapshot_record,
         )
 
+    def update_meter_reading_snapshot(
+        self,
+        record: MeterReadingSnapshotRecord,
+        *,
+        organization_id: int,
+    ) -> MeterReadingSnapshotRecord | None:
+        return self._update_entity(
+            MeterReadingSnapshot,
+            record,
+            METER_READING_SNAPSHOT_FIELDS,
+            to_meter_reading_snapshot_record,
+            organization_id=organization_id,
+        )
+
     def get_meter_reading_snapshot_by_uuid(
         self,
         public_uuid: str,
@@ -804,6 +818,41 @@ class SQLAlchemyBuildingRepository(BaseRepository[Building]):
             *criteria,
             organization_id=organization_id,
             order_by=(OilTankBalance.measured_at, OilTankBalance.id),
+        )
+
+    def list_oil_tank_balances_for_purchase(
+        self,
+        purchase_id: int,
+        *,
+        organization_id: int,
+    ) -> list[OilTankBalanceRecord]:
+        return self._list_records(
+            OilTankBalance,
+            to_oil_tank_balance_record,
+            OilTankBalance.source_purchase_id == purchase_id,
+            organization_id=organization_id,
+            order_by=(OilTankBalance.measured_at, OilTankBalance.id),
+        )
+
+    def list_oil_tank_balances_for_purchases(
+        self,
+        purchase_ids: Sequence[int],
+        *,
+        organization_id: int,
+    ) -> list[OilTankBalanceRecord]:
+        unique_ids = tuple(dict.fromkeys(purchase_ids))
+        if not unique_ids:
+            return []
+        return self._list_records(
+            OilTankBalance,
+            to_oil_tank_balance_record,
+            OilTankBalance.source_purchase_id.in_(unique_ids),
+            organization_id=organization_id,
+            order_by=(
+                OilTankBalance.source_purchase_id,
+                OilTankBalance.measured_at,
+                OilTankBalance.id,
+            ),
         )
 
     def update_oil_tank_balance(

@@ -371,6 +371,7 @@ class OilTankBalanceRecord:
     apartment_id: int | None = None
     lease_id: int | None = None
     reference_purchase_id: int | None = None
+    source_purchase_id: int | None = None
     notes: str | None = None
     created_at: datetime | None = None
 

@@ -4,6 +4,7 @@
 import { getLanguage, onLanguageChange } from "./core/i18n.js";
 import { store } from "./core/store.js";
 import { enhanceTableActions } from "./core/_table_actions.js";
+import { enhanceSortableDateColumns } from "./core/_table_sort.js";
 import { currencyNumberFormat, parseDecimalInput } from "./utils.js";
 
 function isMoneyInput(input) {
@@ -44,12 +45,90 @@ function allowsNegative(input) {
   return input.dataset.allowNegative === "true" || Number(input.getAttribute("min")) < 0;
 }
 
+function isPowerOfTenBigInt(n) {
+  if (n <= 0n) return false;
+  let x = n;
+  while (x > 1n) {
+    if (x % 10n !== 0n) return false;
+    x /= 10n;
+  }
+  return true;
+}
+
+function isPowerOfTenNumber(n) {
+  if (!Number.isFinite(n) || n <= 0) return false;
+  const exp = Math.round(Math.log10(n));
+  return Math.abs(n - 10 ** exp) < 1e-12 * Math.max(1, n);
+}
+
+function getCursorStepPower(input, sep, minPower = -Infinity) {
+  const text = input.value;
+  const caret = input.selectionEnd ?? text.length;
+  let sepIdx = text.indexOf(sep);
+  if (sepIdx === -1 && minPower < 0) {
+    const otherSep = sep === "," ? "." : ",";
+    sepIdx = text.indexOf(otherSep);
+  }
+  const intEnd = sepIdx === -1 ? text.length : sepIdx;
+  const totalIntDigits = (text.slice(0, intEnd).match(/\d/g) || []).length;
+  if (caret <= intEnd) {
+    if (totalIntDigits === 0) return 0;
+    const intDigitsLeft = (text.slice(0, caret).match(/\d/g) || []).length;
+    return totalIntDigits - Math.max(1, intDigitsLeft);
+  }
+  const fracDigitsLeft = (text.slice(intEnd + 1, caret).match(/\d/g) || []).length;
+  return Math.max(minPower, -fracDigitsLeft);
+}
+
+function restoreCursorForPower(input, power, sep) {
+  if (globalThis.document?.activeElement !== input || typeof input.setSelectionRange !== "function") return;
+  const text = input.value;
+  const sepIdx = text.indexOf(sep);
+  const intEnd = sepIdx === -1 ? text.length : sepIdx;
+  let pos = intEnd;
+  if (power >= 0) {
+    const totalIntDigits = (text.slice(0, intEnd).match(/\d/g) || []).length;
+    const targetDigits = Math.max(0, totalIntDigits - power);
+    if (targetDigits === 0) {
+      pos = text.startsWith("-") ? 1 : 0;
+    } else {
+      let seen = 0;
+      for (let i = 0; i < intEnd; i += 1) {
+        if (/\d/.test(text[i])) {
+          seen += 1;
+          if (seen === targetDigits) {
+            pos = i + 1;
+            break;
+          }
+        }
+      }
+    }
+  } else if (sepIdx !== -1) {
+    const targetFrac = -power;
+    let seen = 0;
+    pos = text.length;
+    for (let i = sepIdx + 1; i < text.length; i += 1) {
+      if (/\d/.test(text[i])) {
+        seen += 1;
+        if (seen === targetFrac) {
+          pos = i + 1;
+          break;
+        }
+      }
+    }
+  }
+  input.setSelectionRange(pos, pos);
+}
+
 function stepMoneyInput(input, direction, shiftKey, scale) {
   const draft = input.value.trim().replace(/[.,]$/, "");
   const current = toMinorUnits(parseDecimalInput(draft), scale);
   if (current === null && draft && draft !== "-") return;
+  const sep = getLocaleDecimalSeparator();
   const configured = toMinorUnits(parseDecimalInput(input.getAttribute("step")), scale);
-  const step = configured > 0n ? configured : 1n;
+  const useCustomStep = configured !== null && configured > 0n && !isPowerOfTenBigInt(configured);
+  const power = useCustomStep ? null : getCursorStepPower(input, sep, -scale);
+  const step = useCustomStep ? configured : 10n ** BigInt(scale + power);
   const min = toMinorUnits(parseDecimalInput(input.getAttribute("min")), scale, 1)
     ?? (allowsNegative(input) || current < 0n ? null : 0n);
   const max = toMinorUnits(parseDecimalInput(input.getAttribute("max")), scale, -1);
@@ -59,8 +138,9 @@ function stepMoneyInput(input, direction, shiftKey, scale) {
   if (min !== null && next < min) next = min;
   if (max !== null && next > max) next = max;
   const digits = (next < 0n ? -next : next).toString().padStart(scale + 1, "0");
-  const localized = scale ? digits.slice(0, -scale) + getLocaleDecimalSeparator() + digits.slice(-scale) : digits;
+  const localized = scale ? digits.slice(0, -scale) + sep + digits.slice(-scale) : digits;
   input.value = (next < 0n ? "-" : "") + localized;
+  if (power !== null) restoreCursorForPower(input, power, sep);
   input.dispatchEvent(new Event("input", { bubbles: true }));
 }
 
@@ -167,8 +247,11 @@ export function bindGlobalNumericAndCurrencyEnhancements() {
       return;
     }
 
+    const sep = getLocaleDecimalSeparator();
     const stepAttr = Number(target.getAttribute("step"));
-    const baseStep = Number.isFinite(stepAttr) && stepAttr > 0 ? stepAttr : 1;
+    const hasCustomStep = Number.isFinite(stepAttr) && stepAttr > 0 && !isPowerOfTenNumber(stepAttr);
+    const power = hasCustomStep ? null : getCursorStepPower(target, sep, mode === "numeric" ? 0 : -Infinity);
+    const baseStep = hasCustomStep ? stepAttr : 10 ** power;
     const step = shiftKey ? baseStep * 10 : baseStep;
 
     const raw = target.value.trim();
@@ -195,12 +278,13 @@ export function bindGlobalNumericAndCurrencyEnhancements() {
       nextNum = Math.round(nextNum);
       target.value = String(nextNum);
     } else {
-      const sep = getLocaleDecimalSeparator();
       const fracLen = parsedStr && parsedStr.includes(".") ? parsedStr.split(".")[1].length : 0;
-      const decimals = Math.max(fracLen, baseStep < 1 ? String(baseStep).split(".")[1]?.length || 0 : 0);
+      const stepDecimals = baseStep < 1 ? (power !== null ? Math.max(0, -power) : String(baseStep).split(".")[1]?.length || 0) : 0;
+      const decimals = Math.max(fracLen, stepDecimals);
       const formatted = decimals > 0 ? nextNum.toFixed(decimals).replace(".", sep) : String(Math.round(nextNum * 1e6) / 1e6).replace(".", sep);
       target.value = formatted;
     }
+    if (power !== null) restoreCursorForPower(target, power, sep);
     target.dispatchEvent(new Event("input", { bubbles: true }));
   };
 
@@ -470,10 +554,12 @@ export function bindGlobalNumericAndCurrencyEnhancements() {
   const observer = new MutationObserver(() => {
     decorateNumericAndCurrencyInputs();
     enhanceTableActions(doc);
+    enhanceSortableDateColumns(doc);
   });
   observer.observe(doc.body, { childList: true, subtree: true });
   decorateNumericAndCurrencyInputs();
   enhanceTableActions(doc);
+  enhanceSortableDateColumns(doc);
 
   const refreshCurrencyBadges = () => {
     for (const wrapper of doc.querySelectorAll(".numeric-input-wrap.has-currency")) {

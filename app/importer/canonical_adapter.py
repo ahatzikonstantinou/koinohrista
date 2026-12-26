@@ -909,6 +909,17 @@ class CanonicalExcelAdapter:
                 if not b_addr or measured_at is None:
                     c.warn("missing_required_key", "Λείπει οδός ή ημερομηνία μέτρησης πετρελαίου.")
                     continue
+                measurement_type = c.text("Τύπος Μέτρησης") or "periodic"
+                source_purchase_uuid = c.text("UUID Πηγής Αγοράς")
+                is_purchase_level = measurement_type in ("purchase_before", "purchase_after")
+                if is_purchase_level != (source_purchase_uuid is not None):
+                    c.warn(
+                        "invalid_source_purchase_link",
+                        "Οι μετρήσεις purchase_before/purchase_after απαιτούν UUID Πηγής Αγοράς, "
+                        "και οι υπόλοιποι τύποι μέτρησης δεν επιτρέπεται να το περιέχουν.",
+                        col="UUID Πηγής Αγοράς",
+                    )
+                    continue
                 balances.append(
                     OilTankBalanceRow(
                         building_address=b_addr,
@@ -916,9 +927,10 @@ class CanonicalExcelAdapter:
                         level_cm=c.dec("Στάθμη (cm)"),
                         liters=c.dec("Λίτρα", _ZERO) or _ZERO,
                         estimated_value=c.dec("Αξία Αποθέματος", _ZERO) or _ZERO,
-                        measurement_type=c.text("Τύπος Μέτρησης") or "periodic",
+                        measurement_type=measurement_type,
                         unit_price=c.dec("Τιμή / Λίτρο"),
                         reference_purchase_uuid=c.text("UUID Αγοράς Αναφοράς"),
+                        source_purchase_uuid=source_purchase_uuid,
                         notes=c.text("Σημειώσεις"),
                         public_uuid=c.text("UUID Μέτρησης"),
                     )

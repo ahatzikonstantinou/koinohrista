@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, time, timezone
 from decimal import Decimal
 from typing import Any
 
@@ -77,6 +77,8 @@ class OilPurchaseView:
     purchase: OilPurchaseRecord
     building_uuid: str
     allocations: tuple[OilPurchaseAllocationRecord, ...] = ()
+    before_balance: OilTankBalanceRecord | None = None
+    after_balance: OilTankBalanceRecord | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +87,55 @@ class OilTankBalanceView:
 
     balance: OilTankBalanceRecord
     building_uuid: str
+    source_purchase_uuid: str | None = None
+
+
+def purchase_level_measured_at(purchase_date: date, measurement_type: str) -> datetime:
+    """Return canonical UTC timestamp for purchase-linked tank measurements."""
+    t = time(0, 0) if measurement_type == "purchase_before" else time(0, 1)
+    return datetime.combine(purchase_date, t, tzinfo=timezone.utc)
+
+
+def resolve_purchase_level_action(
+    cm_arg: Any,
+    liters_arg: Any,
+    *,
+    is_create: bool,
+) -> tuple[str, Any, Any]:
+    """Classify a level pair into ``'keep' | 'delete' | 'upsert'``."""
+    if is_create:
+        cm_val = None if cm_arg is UNSET else cm_arg
+        lit_val = None if liters_arg is UNSET else liters_arg
+        if cm_val is None and lit_val is None:
+            return "keep", None, None
+        return "upsert", cm_val, lit_val
+
+    if cm_arg is UNSET and liters_arg is UNSET:
+        return "keep", None, None
+    cm_has_val = cm_arg is not UNSET and cm_arg is not None
+    lit_has_val = liters_arg is not UNSET and liters_arg is not None
+    if cm_has_val or lit_has_val:
+        return (
+            "upsert",
+            None if cm_arg is UNSET else cm_arg,
+            None if liters_arg is UNSET else liters_arg,
+        )
+    return "delete", None, None
+
+
+def _building_explicit_liters_per_cm(bld: BuildingRecord) -> Decimal | None:
+    if bld.oil_cm_to_liters is not None and bld.oil_cm_to_liters > 0:
+        return to_decimal(bld.oil_cm_to_liters, field_name="oil_cm_to_liters")
+    if (
+        bld.oil_tank_length_cm is not None
+        and bld.oil_tank_width_cm is not None
+        and bld.oil_tank_length_cm > 0
+        and bld.oil_tank_width_cm > 0
+    ):
+        length = to_decimal(bld.oil_tank_length_cm, field_name="oil_tank_length_cm")
+        width = to_decimal(bld.oil_tank_width_cm, field_name="oil_tank_width_cm")
+        return (length * width) / Decimal("1000")
+    return None
 
 
 def clean_optional_text(value: str | None) -> str | None:
@@ -129,8 +180,9 @@ def compute_tank_balance_metrics(
     purchases: list[OilPurchaseRecord],
     height_cm: Decimal | int | str | float | None,
     liters: Decimal | int | str | float | None,
+    allow_reverse_cm: bool = False,
 ) -> tuple[Decimal | None, Decimal, Decimal | None, Decimal, int | None]:
-    """Convert tank ``cm -> liters`` (if given) and compute FIFO inventory valuation."""
+    """Convert tank ``cm <-> liters`` (if configured) and compute FIFO inventory valuation."""
     if height_cm is None and liters is None:
         raise EngineValidationError("Either 'height_cm' or 'liters' must be provided.")
 
@@ -147,6 +199,10 @@ def compute_tank_balance_metrics(
         if liters_dec < 0:
             raise EngineValidationError("liters must be non-negative.")
         effective_liters = liters_dec
+        if allow_reverse_cm and level_cm_val is None:
+            factor = _building_explicit_liters_per_cm(bld)
+            if factor is not None and factor > 0:
+                level_cm_val = quantize_money(effective_liters / factor, decimals=2)
 
     unit_price: Decimal | None = None
     estimated_value = ZERO_MONEY
@@ -175,15 +231,23 @@ def purchase_audit_snapshot(rec: OilPurchaseRecord, *, building_uuid: str | None
     return data
 
 
-def balance_audit_snapshot(rec: OilTankBalanceRecord, *, building_uuid: str | None = None) -> dict[str, Any]:
+def balance_audit_snapshot(
+    rec: OilTankBalanceRecord,
+    *,
+    building_uuid: str | None = None,
+    source_purchase_uuid: str | None = None,
+) -> dict[str, Any]:
     data: dict[str, Any] = {
         "measurement_date": rec.measured_at.date().isoformat(),
+        "measurement_type": rec.measurement_type,
         "level_cm": str(rec.level_cm) if rec.level_cm is not None else None,
         "liters": str(rec.liters),
         "estimated_value": str(rec.estimated_value),
     }
     if building_uuid is not None:
         data["building_uuid"] = building_uuid
+    if source_purchase_uuid is not None:
+        data["source_purchase_uuid"] = source_purchase_uuid
     return data
 
 

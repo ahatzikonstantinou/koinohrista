@@ -1303,8 +1303,49 @@ def test_submeter_profile_participants_and_baseline_api(
     assert snaps[0].reading_type == "initial"
     assert snaps[0].expense_bill_id is None
 
+    # PATCH existing submeter updates meter & initial snapshot in place (no duplicate)
+    patched = client.patch(
+        f"{submeters_url}/{m1.json()['public_uuid']}",
+        headers=headers,
+        json={
+            "meter_code": "G-4OS-UPDATED",
+            "initial_reading": "510.25",
+            "rollover_max": "99999",
+        },
+    )
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["meter_label"] == "G-4OS-UPDATED"
+    assert Decimal(patched.json()["initial_reading"]) == Decimal("510.25")
+    assert Decimal(patched.json()["rollover_max"]) == Decimal("99999")
+
+    listed_after_patch = client.get(submeters_url, headers=headers)
+    assert listed_after_patch.status_code == 200, listed_after_patch.text
+    assert len(listed_after_patch.json()) == 2
+
+    # Second active submeter for the same (profile, apartment) is rejected with 409 Conflict
+    dup_post = client.post(
+        submeters_url,
+        headers=headers,
+        json={
+            "apartment_uuid": a1_uuid,
+            "meter_code": "G-4OS-DUP",
+            "unit": "hours",
+            "initial_reading": "0",
+            "initial_reading_date": "2026-01-01",
+        },
+    )
+    assert dup_post.status_code == 409, dup_post.text
+
     # Cross-org Zero Enumeration -> 404
     assert client.get(submeters_url, headers=other_headers).status_code == 404
+    assert (
+        client.patch(
+            f"{submeters_url}/{m1.json()['public_uuid']}",
+            headers=other_headers,
+            json={"initial_reading": "1"},
+        ).status_code
+        == 404
+    )
     assert (
         client.post(
             submeters_url,

@@ -80,7 +80,12 @@ def build_oil_summary_card(
     period_cost = quantize_money(sum((p.total_cost for p in period_purchases), _ZERO), decimals=2)
 
     eligible_balances = [b for b in balances if b.measured_at.date() <= period_end]
-    latest_bal: OilTankBalanceRecord | None = eligible_balances[-1] if eligible_balances else None
+    latest_bal: OilTankBalanceRecord | None = (
+        max(eligible_balances, key=lambda b: (b.measured_at, b.id or 0))
+        if eligible_balances
+        else None
+    )
+    eligible_purchases = [p for p in purchases if p.purchase_date <= period_end]
 
     remaining_liters = _ZERO
     level_cm: Decimal | None = None
@@ -92,33 +97,51 @@ def build_oil_summary_card(
 
     if latest_bal is not None:
         last_measured_at = latest_bal.measured_at
-        level_cm = latest_bal.level_cm
-        remaining_liters = quantize_money(latest_bal.liters, decimals=2)
+        later_purchases = [p for p in eligible_purchases if p.purchase_date > latest_bal.measured_at.date()]
+        base_liters = quantize_money(latest_bal.liters, decimals=2)
 
-        if level_cm is not None:
-            try:
-                conv = convert_tank_cm_to_liters(level_cm, building=building, config=effective_config)
-                if remaining_liters <= _ZERO and conv.liters > _ZERO:
-                    remaining_liters = conv.liters
-                capacity_liters = conv.capacity_liters
-                fill_pct = conv.fill_pct
-            except EngineValidationError:
-                pass
-        elif building.oil_tank_height_cm is not None and building.oil_tank_height_cm > 0:
-            try:
-                cap_conv = convert_tank_cm_to_liters(
-                    building.oil_tank_height_cm, building=building, config=effective_config
-                )
-                capacity_liters = cap_conv.liters
-                if capacity_liters > 0:
-                    fill_pct = quantize_money((remaining_liters / capacity_liters) * _HUNDRED, decimals=2)
-            except EngineValidationError:
-                pass
+        if later_purchases:
+            remaining_liters = quantize_money(
+                base_liters + sum((p.liters for p in later_purchases), _ZERO), decimals=2
+            )
+            if building.oil_tank_height_cm is not None and building.oil_tank_height_cm > 0:
+                try:
+                    cap_conv = convert_tank_cm_to_liters(
+                        building.oil_tank_height_cm, building=building, config=effective_config
+                    )
+                    capacity_liters = cap_conv.liters
+                    if capacity_liters > 0:
+                        fill_pct = quantize_money((remaining_liters / capacity_liters) * _HUNDRED, decimals=2)
+                except EngineValidationError:
+                    pass
+        else:
+            level_cm = latest_bal.level_cm
+            remaining_liters = base_liters
+
+            if level_cm is not None:
+                try:
+                    conv = convert_tank_cm_to_liters(level_cm, building=building, config=effective_config)
+                    if remaining_liters <= _ZERO and conv.liters > _ZERO:
+                        remaining_liters = conv.liters
+                    capacity_liters = conv.capacity_liters
+                    fill_pct = conv.fill_pct
+                except EngineValidationError:
+                    pass
+            elif building.oil_tank_height_cm is not None and building.oil_tank_height_cm > 0:
+                try:
+                    cap_conv = convert_tank_cm_to_liters(
+                        building.oil_tank_height_cm, building=building, config=effective_config
+                    )
+                    capacity_liters = cap_conv.liters
+                    if capacity_liters > 0:
+                        fill_pct = quantize_money((remaining_liters / capacity_liters) * _HUNDRED, decimals=2)
+                except EngineValidationError:
+                    pass
 
         estimated_value, unit_price = _valuate_oil_snapshot(
             remaining_liters=remaining_liters,
             latest_bal=latest_bal,
-            purchases=purchases,
+            purchases=eligible_purchases or purchases,
             building=building,
             effective_config=effective_config,
         )

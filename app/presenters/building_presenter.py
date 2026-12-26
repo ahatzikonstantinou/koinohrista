@@ -43,6 +43,7 @@ __all__ = [
     "BuildingDetailViewModel",
     "BuildingOilBalanceItem",
     "BuildingOilDataViewModel",
+    "BuildingOilPurchaseBalanceRef",
     "BuildingOilPurchaseItem",
     "BuildingPresenter",
     "BuildingReserveFundSummary",
@@ -99,6 +100,20 @@ class BuildingAllocationProfileItem(BaseModel):
     participants: tuple[BuildingSubmeterParticipantItem, ...] = ()
 
 
+class BuildingOilPurchaseBalanceRef(BaseModel):
+    """Compact linked oil tank balance attached to an oil purchase."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    public_uuid: str
+    measured_at: datetime
+    level_cm: Decimal | None = None
+    liters: Decimal
+    estimated_value: Decimal | None = None
+    measurement_type: str
+    notes: str | None = None
+
+
 class BuildingOilPurchaseItem(BaseModel):
     """Oil purchase history row."""
 
@@ -114,6 +129,8 @@ class BuildingOilPurchaseItem(BaseModel):
     invoice_number: str | None = None
     billing_year: int | None = None
     billing_month: int | None = None
+    before_balance: BuildingOilPurchaseBalanceRef | None = None
+    after_balance: BuildingOilPurchaseBalanceRef | None = None
 
 
 class BuildingOilBalanceItem(BaseModel):
@@ -127,6 +144,7 @@ class BuildingOilBalanceItem(BaseModel):
     liters: Decimal
     measurement_type: str
     notes: str | None = None
+    source_purchase_uuid: str | None = None
 
 
 class BuildingOilDataViewModel(BaseModel):
@@ -188,7 +206,9 @@ class BuildingDetailViewModel(BaseModel):
     oil_tank_capacity_liters: Decimal | None = None
     oil_tank_height_cm: Decimal | None = None
     iban_masked: str | None = None
+    iban_full: str | None = None
     has_iban: bool = False
+    requires_totp: bool = False
     supported_allocation_methods: tuple[str, ...] = ("per_mill", "per_occupant", "per_sqm", "equal", "submeter")
     apartments: tuple[BuildingApartmentOption, ...] = ()
     allocation_profiles: tuple[BuildingAllocationProfileItem, ...] = ()
@@ -273,7 +293,7 @@ class BuildingPresenter:
         has_oil_tank = effective_config.is_module_enabled("has_oil_tank")
 
         can_edit = not scope.is_read_only and scope.effective_role in _BUILDING_EDIT_ROLES
-        iban_masked, has_iban = self._mask_building_iban(building)
+        iban_masked, iban_full, has_iban = self._resolve_building_iban(building, include_full=can_edit)
         apartments = self._build_apartment_options(scope.visible_apartments)
         profiles = self._build_allocation_profiles(
             building_id=building.id,
@@ -300,8 +320,8 @@ class BuildingPresenter:
             )
             oil_data = BuildingOilDataViewModel(
                 summary=summary,
-                purchases=self._build_oil_purchases(purchases),
-                balances=self._build_oil_balances(balances),
+                purchases=self._build_oil_purchases(purchases, balances=balances),
+                balances=self._build_oil_balances(balances, purchases=purchases),
             )
 
         reserve_entries = self._building_repo.list_reserve_fund_entries(
@@ -357,7 +377,9 @@ class BuildingPresenter:
             oil_tank_capacity_liters=tank_capacity,
             oil_tank_height_cm=building.oil_tank_height_cm,
             iban_masked=iban_masked,
+            iban_full=iban_full,
             has_iban=has_iban,
+            requires_totp=bool(user.totp_secret_enc),
             apartments=apartments,
             allocation_profiles=profiles,
             oil=oil_data,
@@ -397,14 +419,15 @@ class BuildingPresenter:
             return False
         return not self._building_repo.list_buildings(organization_id=org_id, active_only=False)
 
-    def _mask_building_iban(self, building: BuildingRecord) -> tuple[str | None, bool]:
+    def _resolve_building_iban(self, building: BuildingRecord, *, include_full: bool) -> tuple[str | None, str | None, bool]:
         if not building.iban_encrypted:
-            return None, False
+            return None, None, False
         try:
             crypto = self._crypto_service or get_field_crypto_service()
-            return mask_iban(crypto.decrypt_iban(building.iban_encrypted)), True
+            decrypted = crypto.decrypt_iban(building.iban_encrypted)
+            return mask_iban(decrypted), (decrypted if include_full else None), True
         except CryptoError:
-            return "****", True
+            return "****", None, True
 
     @staticmethod
     def _resolve_tank_capacity(building: BuildingRecord) -> Decimal | None:
@@ -520,7 +543,24 @@ class BuildingPresenter:
     @staticmethod
     def _build_oil_purchases(
         purchases: list[OilPurchaseRecord],
+        *,
+        balances: list[OilTankBalanceRecord] = (),
     ) -> tuple[BuildingOilPurchaseItem, ...]:
+        balances_by_purchase: dict[int, dict[str, BuildingOilPurchaseBalanceRef]] = {}
+        for b in balances:
+            if b.source_purchase_id is None:
+                continue
+            balances_by_purchase.setdefault(b.source_purchase_id, {})[b.measurement_type] = (
+                BuildingOilPurchaseBalanceRef(
+                    public_uuid=b.public_uuid,
+                    measured_at=b.measured_at,
+                    level_cm=b.level_cm,
+                    liters=b.liters,
+                    estimated_value=b.estimated_value,
+                    measurement_type=b.measurement_type,
+                    notes=b.notes,
+                )
+            )
         ordered = sorted(purchases, key=lambda p: (p.purchase_date, p.id or 0), reverse=True)
         return tuple(
             BuildingOilPurchaseItem(
@@ -534,6 +574,16 @@ class BuildingPresenter:
                 invoice_number=p.invoice_number,
                 billing_year=p.billing_year,
                 billing_month=p.billing_month,
+                before_balance=(
+                    balances_by_purchase.get(p.id, {}).get("purchase_before")
+                    if p.id is not None
+                    else None
+                ),
+                after_balance=(
+                    balances_by_purchase.get(p.id, {}).get("purchase_after")
+                    if p.id is not None
+                    else None
+                ),
             )
             for p in ordered
         )
@@ -541,7 +591,10 @@ class BuildingPresenter:
     @staticmethod
     def _build_oil_balances(
         balances: list[OilTankBalanceRecord],
+        *,
+        purchases: list[OilPurchaseRecord] = (),
     ) -> tuple[BuildingOilBalanceItem, ...]:
+        purchase_uuid_by_id = {p.id: p.public_uuid for p in purchases if p.id is not None}
         ordered = sorted(balances, key=lambda b: (b.measured_at, b.id or 0), reverse=True)
         return tuple(
             BuildingOilBalanceItem(
@@ -551,6 +604,11 @@ class BuildingPresenter:
                 liters=b.liters,
                 measurement_type=b.measurement_type,
                 notes=b.notes,
+                source_purchase_uuid=(
+                    purchase_uuid_by_id.get(b.source_purchase_id)
+                    if b.source_purchase_id is not None
+                    else None
+                ),
             )
             for b in ordered
         )

@@ -4,8 +4,10 @@ from contextlib import asynccontextmanager
 import math
 import os
 from pathlib import Path
+import re
 import time
 import uuid
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
@@ -124,8 +126,73 @@ class _HardenedStaticFiles(StaticFiles):
         return response
 
 
+_STARTUP_ENV_VARS: tuple[str, ...] = (
+    "KOINOHRISTA_DATA_DIR",
+    "DATABASE_URL",
+    "KOINOHRISTA_MASTER_KEY",
+    "PYTHONTZPATH",
+    "KOINOHRISTA_ENV",
+    "APP_ENV",
+    "ENV",
+    "KOINOHRISTA_COOKIE_SECURE",
+    "AUTH_PROVIDER",
+    "DEPLOYMENT_MODE",
+    "ENABLE_SELF_REGISTRATION",
+    "DB_POOL_SIZE",
+    "DB_MAX_OVERFLOW",
+    "ENABLE_BILL_CONNECTOR_SCHEDULER",
+    "BILL_CONNECTOR_SCHEDULER_INTERVAL_SECONDS",
+    "ENABLE_RENT_BILLING_SCHEDULER",
+    "RENT_BILLING_SCHEDULER_INTERVAL_SECONDS",
+    "RENT_BILLING_SCHEDULER_BATCH_SIZE",
+    "ENABLE_RENT_REVIEW_SCHEDULER",
+    "RENT_REMINDER_SCHEDULER_INTERVAL_SECONDS",
+    "RENT_INDICATOR_SERIES",
+    "RENT_INDICATORS_OFFLINE",
+)
+_DB_URL_PASSWORD_RE = re.compile(r"(://[^:/\s]+:)([^@/\s]+)(@)")
+
+
+def _format_env_value(name: str, value: str | None) -> str:
+    if value is None or not value.strip():
+        return "<unset>"
+    stripped = value.strip()
+    if name == "KOINOHRISTA_MASTER_KEY":
+        key_count = len([part for part in stripped.split(",") if part.strip()])
+        return f"<set: {key_count} key(s), masked>"
+    if name == "DATABASE_URL":
+        return _DB_URL_PASSWORD_RE.sub(r"\1***\3", stripped)
+    return stripped
+
+
+def _log_startup_environment() -> None:
+    """Validate critical startup environment variables and log effective values (secrets masked)."""
+    missing_critical: list[str] = []
+    if not (os.getenv("KOINOHRISTA_MASTER_KEY") or "").strip():
+        missing_critical.append("KOINOHRISTA_MASTER_KEY")
+        logger.warning(
+            "Missing environment variable 'KOINOHRISTA_MASTER_KEY': "
+            "saving/reading encrypted IBANs, tax IDs, 2FA secrets, and supply credentials will fail."
+        )
+    try:
+        ZoneInfo("Europe/Athens")
+    except ZoneInfoNotFoundError:
+        logger.warning(
+            "IANA time zone 'Europe/Athens' is unavailable (PYTHONTZPATH=%r). "
+            "Install 'tzdata' or set PYTHONTZPATH before running billing or jurisdiction checks.",
+            os.getenv("PYTHONTZPATH"),
+        )
+    snapshot = ", ".join(
+        f"{name}={_format_env_value(name, os.getenv(name))}" for name in _STARTUP_ENV_VARS
+    )
+    logger.info("Startup environment configuration: %s", snapshot)
+    if missing_critical:
+        logger.info("Missing recommended/required environment variables: %s", ", ".join(missing_critical))
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    _log_startup_environment()
     init_database()
     connector = PeriodicJob(
         name="bill-connector-scheduler",

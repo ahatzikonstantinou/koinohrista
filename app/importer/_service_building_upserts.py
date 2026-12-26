@@ -789,6 +789,18 @@ def upsert_oil_balances(
             op = oil_purchases_by_date.get((bld.id, row.reference_purchase_date))
             ref_purchase_id = op.id if op is not None else None
 
+        source_purchase_id: int | None = None
+        if row.source_purchase_uuid:
+            src_purchase = purchases_by_uuid.get(row.source_purchase_uuid)
+            if src_purchase is None or src_purchase.building_id != bld.id:
+                raise ImportValidationError(ZERO_ENUMERATION_ERROR_MSG)
+            source_purchase_id = src_purchase.id
+        is_purchase_level = row.measurement_type in ("purchase_before", "purchase_after")
+        if is_purchase_level != (source_purchase_id is not None):
+            raise ImportValidationError(
+                "Οι μετρήσεις purchase_before/purchase_after απαιτούν έγκυρη σύνδεση πηγής αγοράς."
+            )
+
         measured_dt = _as_utc_dt(row.measured_at)
         nat_key = (bld.id, measured_dt, row.measurement_type, apt_id)
         if row.public_uuid in by_uuid or ((not row.public_uuid or not bundle.oil_ledger_row_count) and nat_key in by_nat):
@@ -809,6 +821,7 @@ def upsert_oil_balances(
                 apartment_id=apt_id,
                 lease_id=lease_id,
                 reference_purchase_id=ref_purchase_id,
+                source_purchase_id=source_purchase_id,
                 notes=row.notes,
                 **kwargs,
             )

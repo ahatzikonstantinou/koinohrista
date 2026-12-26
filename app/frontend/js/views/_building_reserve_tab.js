@@ -1,7 +1,7 @@
-import { ApiError, fetchReserveFundSummary } from "../core/api.js";
+import { ApiError, fetchReserveFundSummary, updateBuilding, withButtonLock } from "../core/api.js";
 import { getLanguage, t } from "../core/i18n.js";
-import { createEl, setChildren } from "../core/ui_primitives.js";
-import { formatCurrency } from "../utils.js";
+import { createEl, setChildren, showToast } from "../core/ui_primitives.js";
+import { formatCurrency, formatDecimalDisplay, parseDecimalInput } from "../utils.js";
 import { createReserveFundEntryDialog } from "./_building_info_modals.js";
 
 const ENTRY_TYPES = ["contribution", "withdrawal", "offset_recovery", "replenishment"];
@@ -55,7 +55,55 @@ function renderReserveTable(entries, currency, lang, canEdit, onEdit) {
   ]);
 }
 
-function renderReserveContent({ summary, entries, currency, lang, canEdit, onCreate, onEdit, loading, error }) {
+function buildTargetForm({ detail, lang, canEdit, onRefresh }) {
+  const errorEl = createEl("div", { className: "alert alert-danger", role: "alert", hidden: true });
+  const targetInput = createEl("input", {
+    type: "text",
+    id: "reserve-fund-target-input",
+    inputmode: "decimal",
+    disabled: !canEdit,
+    placeholder: t("reserve_fund.target_placeholder"),
+    value: detail.reserve_fund_target != null
+      ? formatDecimalDisplay(detail.reserve_fund_target, lang, { decimals: 2 })
+      : "",
+  });
+  const saveBtn = createEl("button", { type: "submit", className: "btn btn-secondary", text: t("actions.save") });
+  const formEl = createEl("form", { className: "stack", "data-guide-id": "building-reserve-fund-target-form", novalidate: true }, [
+    errorEl,
+    createEl("div", { className: "cluster", style: { alignItems: "flex-end" } }, [
+      createEl("div", { className: "field", style: { flex: "1 1 14rem" } }, [
+        createEl("label", { for: targetInput.id, text: t("reserve_fund.target_label") }),
+        targetInput,
+      ]),
+      canEdit ? saveBtn : null,
+    ]),
+  ]);
+  formEl.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!canEdit) return;
+    errorEl.hidden = true;
+    const raw = targetInput.value.trim();
+    const parsed = raw ? parseDecimalInput(raw) : null;
+    if (raw && (parsed === null || Number(parsed) < 0)) {
+      errorEl.textContent = t("reserve_fund.target_invalid");
+      errorEl.hidden = false;
+      return;
+    }
+    await withButtonLock(saveBtn, async () => {
+      try {
+        await updateBuilding(detail.building_uuid, { reserve_fund_target: parsed });
+        showToast(t("reserve_fund.target_updated_toast"), { variant: "success" });
+        await onRefresh?.();
+      } catch (err) {
+        errorEl.textContent = err instanceof ApiError ? err.userMessage : t("errors.unknown_error");
+        errorEl.hidden = false;
+      }
+    });
+  });
+  return formEl;
+}
+
+function renderReserveContent({ summary, entries, targetForm, currency, lang, canEdit, onCreate, onEdit, loading, error }) {
   const balance = reserveBalance(summary);
   const header = createEl("div", { className: "card-header" }, [
     createEl("div", {}, [
@@ -77,6 +125,7 @@ function renderReserveContent({ summary, entries, currency, lang, canEdit, onCre
   ])));
   return createEl("section", { className: "card stack", "data-guide-id": "building-reserve-fund" }, [
     header,
+    targetForm,
     metrics,
     error ? createEl("div", { className: "alert alert-danger", role: "alert", text: error }) : null,
     loading
@@ -94,10 +143,13 @@ export function renderReserveFundSection({ host, detail, canEdit, dialogHost, on
     ? createReserveFundEntryDialog({ dialogHost, buildingUuid: detail.building_uuid, onSaved: onRefresh })
     : null;
 
+  const targetForm = buildTargetForm({ detail, lang, canEdit, onRefresh });
+
   const render = () => {
     if (destroyed) return;
     setChildren(host, [renderReserveContent({
       ...state,
+      targetForm,
       currency,
       lang,
       canEdit,

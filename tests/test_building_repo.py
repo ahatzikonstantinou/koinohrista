@@ -44,9 +44,11 @@ def test_building_repository_method_signatures_match_port() -> None:
         for name, value in BuildingRepositoryPort.__dict__.items()
         if not name.startswith("_") and callable(value)
     }
-    assert len(protocol_methods) == 68
+    assert len(protocol_methods) == 71
     assert "count_buildings" in protocol_methods
     assert "update_oil_tank_balance" in protocol_methods
+    assert "list_oil_tank_balances_for_purchase" in protocol_methods
+    assert "list_oil_tank_balances_for_purchases" in protocol_methods
     assert "create_building_task" in protocol_methods
     assert "replace_oil_purchase_allocations" in protocol_methods
     assert "list_oil_purchase_allocations_for_purchases" in protocol_methods
@@ -1690,4 +1692,158 @@ def test_submeter_and_meter_reading_history_isolation(
             b1.id, organization_id=default_org.id, meter_ids=[]
         )
         == []
+    )
+
+
+def test_oil_tank_balances_linked_to_purchase_and_cascade_delete(
+    db_session: Session,
+    default_org: IamOrganization,
+    second_org: IamOrganization,
+) -> None:
+    repo = SQLAlchemyBuildingRepository(db_session)
+    building = repo.create_building(BuildingRecord(name="Κτήριο Πετρελαίου", organization_id=default_org.id))
+    assert building.id is not None
+
+    purchase_1 = repo.create_oil_purchase(
+        OilPurchaseRecord(
+            organization_id=default_org.id,
+            building_id=building.id,
+            purchase_date=date(2026, 2, 10),
+            liters=Decimal("1000.0000"),
+            price_per_liter=Decimal("1.2500"),
+            total_cost=Decimal("1250.0000"),
+        )
+    )
+    purchase_2 = repo.create_oil_purchase(
+        OilPurchaseRecord(
+            organization_id=default_org.id,
+            building_id=building.id,
+            purchase_date=date(2026, 3, 15),
+            liters=Decimal("500.0000"),
+            price_per_liter=Decimal("1.3000"),
+            total_cost=Decimal("650.0000"),
+        )
+    )
+    assert purchase_1.id is not None and purchase_2.id is not None
+
+    before_1 = repo.record_oil_tank_balance(
+        OilTankBalanceRecord(
+            organization_id=default_org.id,
+            building_id=building.id,
+            measured_at=datetime(2026, 2, 10, 0, 0, 0, tzinfo=timezone.utc),
+            level_cm=Decimal("20.0000"),
+            liters=Decimal("300.0000"),
+            measurement_type="purchase_before",
+            source_purchase_id=purchase_1.id,
+            notes="Πριν την αγορά",
+        )
+    )
+    after_1 = repo.record_oil_tank_balance(
+        OilTankBalanceRecord(
+            organization_id=default_org.id,
+            building_id=building.id,
+            measured_at=datetime(2026, 2, 10, 0, 1, 0, tzinfo=timezone.utc),
+            level_cm=Decimal("85.0000"),
+            liters=Decimal("1300.0000"),
+            measurement_type="purchase_after",
+            source_purchase_id=purchase_1.id,
+            notes="Μετά την αγορά",
+        )
+    )
+    before_2 = repo.record_oil_tank_balance(
+        OilTankBalanceRecord(
+            organization_id=default_org.id,
+            building_id=building.id,
+            measured_at=datetime(2026, 3, 15, 0, 0, 0, tzinfo=timezone.utc),
+            level_cm=Decimal("40.0000"),
+            liters=Decimal("600.0000"),
+            measurement_type="purchase_before",
+            source_purchase_id=purchase_2.id,
+        )
+    )
+    periodic = repo.record_oil_tank_balance(
+        OilTankBalanceRecord(
+            organization_id=default_org.id,
+            building_id=building.id,
+            measured_at=datetime(2026, 2, 20, 12, 0, 0, tzinfo=timezone.utc),
+            level_cm=Decimal("70.0000"),
+            liters=Decimal("1050.0000"),
+            measurement_type="periodic",
+        )
+    )
+    db_session.commit()
+
+    # Read back source_purchase_id
+    fetched_before = repo.get_oil_tank_balance_by_uuid(
+        before_1.public_uuid, organization_id=default_org.id
+    )
+    assert fetched_before is not None
+    assert fetched_before.source_purchase_id == purchase_1.id
+    assert fetched_before.measurement_type == "purchase_before"
+
+    # Update preserves source_purchase_id
+    updated_before = repo.update_oil_tank_balance(
+        replace(fetched_before, notes="Ενημερωμένη σημείωση"),
+        organization_id=default_org.id,
+    )
+    db_session.commit()
+    assert updated_before is not None
+    assert updated_before.source_purchase_id == purchase_1.id
+    assert updated_before.notes == "Ενημερωμένη σημείωση"
+
+    # List by single purchase (chronological)
+    linked_1 = repo.list_oil_tank_balances_for_purchase(
+        purchase_1.id, organization_id=default_org.id
+    )
+    assert [b.public_uuid for b in linked_1] == [before_1.public_uuid, after_1.public_uuid]
+
+    # Batch list (deduplicated & ordered by purchase_id, measured_at)
+    batch = repo.list_oil_tank_balances_for_purchases(
+        [purchase_1.id, purchase_2.id, purchase_1.id], organization_id=default_org.id
+    )
+    assert [b.public_uuid for b in batch] == [
+        before_1.public_uuid,
+        after_1.public_uuid,
+        before_2.public_uuid,
+    ]
+    assert repo.list_oil_tank_balances_for_purchases([], organization_id=default_org.id) == []
+
+    # Org-scope isolation
+    assert (
+        repo.list_oil_tank_balances_for_purchase(purchase_1.id, organization_id=second_org.id)
+        == []
+    )
+    assert (
+        repo.list_oil_tank_balances_for_purchases(
+            [purchase_1.id, purchase_2.id], organization_id=second_org.id
+        )
+        == []
+    )
+
+    # Cascade delete when purchase_1 is deleted
+    assert repo.delete_oil_purchase(purchase_1.public_uuid, organization_id=default_org.id) is True
+    db_session.commit()
+
+    assert (
+        repo.list_oil_tank_balances_for_purchase(purchase_1.id, organization_id=default_org.id)
+        == []
+    )
+    assert (
+        repo.get_oil_tank_balance_by_uuid(before_1.public_uuid, organization_id=default_org.id)
+        is None
+    )
+    assert (
+        repo.get_oil_tank_balance_by_uuid(after_1.public_uuid, organization_id=default_org.id)
+        is None
+    )
+    # Other purchase and periodic balance remain intact
+    assert [
+        b.public_uuid
+        for b in repo.list_oil_tank_balances_for_purchase(
+            purchase_2.id, organization_id=default_org.id
+        )
+    ] == [before_2.public_uuid]
+    assert (
+        repo.get_oil_tank_balance_by_uuid(periodic.public_uuid, organization_id=default_org.id)
+        is not None
     )

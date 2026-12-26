@@ -20,6 +20,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     false,
+    text,
     true,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -1034,18 +1035,36 @@ class OilPurchaseAllocation(Base):
 
 
 class OilTankBalance(Base):
-    """Timestamped oil tank level / valuation snapshot (periodic, move-out, move-in, handover)."""
+    """Timestamped oil tank level / valuation snapshot (periodic, move-out, move-in, handover, purchase)."""
 
     __tablename__ = "oil_tank_balances"
     __table_args__ = (
         Index("ux_oil_tank_balances_scope", "id", "organization_id", unique=True),
+        Index(
+            "ux_oil_tank_balances_source_purchase_type",
+            "source_purchase_id",
+            "measurement_type",
+            unique=True,
+            sqlite_where=text("source_purchase_id IS NOT NULL"),
+            postgresql_where=text("source_purchase_id IS NOT NULL"),
+        ),
+        ForeignKeyConstraint(
+            ["source_purchase_id", "organization_id"],
+            ["oil_purchases.id", "oil_purchases.organization_id"],
+            name="fk_oil_tank_balances_source_purchase_scope",
+            ondelete="CASCADE",
+        ),
         CheckConstraint("level_cm IS NULL OR level_cm >= 0", name="non_negative_level_cm"),
         CheckConstraint("liters >= 0", name="non_negative_liters"),
         CheckConstraint("unit_price IS NULL OR unit_price >= 0", name="non_negative_unit_price"),
         CheckConstraint("estimated_value >= 0", name="non_negative_estimated_value"),
         CheckConstraint(
-            "measurement_type IN ('periodic', 'move_out', 'move_in', 'handover', 'initial')",
+            "measurement_type IN ('periodic', 'move_out', 'move_in', 'handover', 'initial', 'purchase_before', 'purchase_after')",
             name="measurement_type",
+        ),
+        CheckConstraint(
+            "(measurement_type IN ('purchase_before', 'purchase_after')) = (source_purchase_id IS NOT NULL)",
+            name="source_purchase_measurement_type",
         ),
     )
 
@@ -1091,11 +1110,21 @@ class OilTankBalance(Base):
     )
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utcnow)
+    source_purchase_id: Mapped[int | None] = mapped_column(
+        Integer,
+        index=True,
+        nullable=True,
+    )
 
     building: Mapped[Building] = relationship(back_populates="oil_tank_balances")
     apartment: Mapped[Apartment | None] = relationship()
     lease: Mapped[Lease | None] = relationship()
-    reference_purchase: Mapped[OilPurchase | None] = relationship()
+    reference_purchase: Mapped[OilPurchase | None] = relationship(
+        foreign_keys=[reference_purchase_id],
+    )
+    source_purchase: Mapped[OilPurchase | None] = relationship(
+        foreign_keys=[source_purchase_id, organization_id],
+    )
 
 
 class OilTankSettlement(Base):

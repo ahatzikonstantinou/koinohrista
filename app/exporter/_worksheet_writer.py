@@ -261,9 +261,10 @@ SHEET_COLUMNS: dict[str, tuple[ColSpec, ...]] = {
         ColSpec("Αξία Αποθέματος", fmt="money"),
         ColSpec("Σημειώσεις"),
         ColSpec("UUID Μέτρησης"),
-        ColSpec("Τύπος Μέτρησης", dropdown="periodic,initial"),
+        ColSpec("Τύπος Μέτρησης", dropdown="periodic,initial,purchase_before,purchase_after"),
         ColSpec("Τιμή / Λίτρο", fmt="decimal4"),
         ColSpec("UUID Αγοράς Αναφοράς"),
+        ColSpec("UUID Πηγής Αγοράς"),
     ),
     SHEET_OIL_SETTLEMENTS: (
         ColSpec("Οδός Κτηρίου"),
@@ -409,7 +410,8 @@ def build_sheet_rows(bundle: WorkbookBundle, *, lang: str = "el") -> dict[str, l
 
     measurement_rows = [
         ot for ot in bundle.oil_tank_balances
-        if ot.measurement_type in ("periodic", "initial") and ot.apartment_name is None
+        if ot.measurement_type in ("periodic", "initial", "purchase_before", "purchase_after")
+        and ot.apartment_name is None
     ]
     settlement_rows = [
         ot for ot in bundle.oil_tank_balances
@@ -504,6 +506,7 @@ def build_sheet_rows(bundle: WorkbookBundle, *, lang: str = "el") -> dict[str, l
                 ot.building_address, ot.measured_at, ot.level_cm,
                 ot.liters, ot.estimated_value, ot.notes, ot.public_uuid,
                 ot.measurement_type, ot.unit_price, ot.reference_purchase_uuid,
+                ot.source_purchase_uuid,
             ]
             for ot in measurement_rows
         ],

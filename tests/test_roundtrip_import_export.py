@@ -1810,3 +1810,151 @@ def test_finance_ledger_export_parse_fresh_db_roundtrip_el_en_and_replay(tmp_pat
         src_eng.dispose()
         for eng in dst_engines.values():
             eng.dispose()
+
+
+def test_oil_purchase_linked_levels_roundtrip() -> None:
+    """Export & clean-restore oil purchase with linked `purchase_before`/`purchase_after` levels."""
+    from app.db.models.building import OilTankBalance
+    from app.importer.schema import OilPurchaseRow, OilTankBalanceRow
+
+    src_eng = create_db_engine("sqlite:///:memory:")
+    dst_engines = {lang: create_db_engine("sqlite:///:memory:") for lang in ("el", "en")}
+    for eng in (src_eng, *dst_engines.values()):
+        Base.metadata.create_all(eng)
+
+    try:
+        with Session(src_eng) as s:
+            org = IamOrganization(name="Oil Levels Src")
+            s.add(org)
+            s.flush()
+            br = SQLAlchemyBuildingRepository(s)
+            lr = SQLAlchemyLedgerRepository(s)
+            bld = br.create_building(
+                BuildingRecord(
+                    organization_id=org.id,
+                    name="Ευδόξου 26",
+                    address="Ευδόξου 26",
+                    city="Αθήνα",
+                    country_code="GR",
+                    base_currency="EUR",
+                    billing_model="monthly_actual",
+                    module_overrides={"has_oil_tank": True},
+                    oil_cm_to_liters=Decimal("10.0000"),
+                )
+            )
+            assert bld.id is not None
+            purchase = br.create_oil_purchase(
+                OilPurchaseRecord(
+                    organization_id=org.id,
+                    building_id=bld.id,
+                    purchase_date=date(2025, 2, 10),
+                    liters=Decimal("500.0000"),
+                    price_per_liter=Decimal("1.2000"),
+                    total_cost=Decimal("600.0000"),
+                    supplier_name="EKO Fuels",
+                    billing_year=2025,
+                    billing_month=2,
+                )
+            )
+            assert purchase.id is not None
+            before_bal = br.record_oil_tank_balance(
+                OilTankBalanceRecord(
+                    organization_id=org.id,
+                    building_id=bld.id,
+                    measured_at=datetime(2025, 2, 10, 0, 0, tzinfo=timezone.utc),
+                    level_cm=Decimal("20.0000"),
+                    liters=Decimal("200.0000"),
+                    unit_price=Decimal("1.1000"),
+                    estimated_value=Decimal("220.0000"),
+                    measurement_type="purchase_before",
+                    source_purchase_id=purchase.id,
+                )
+            )
+            after_bal = br.record_oil_tank_balance(
+                OilTankBalanceRecord(
+                    organization_id=org.id,
+                    building_id=bld.id,
+                    measured_at=datetime(2025, 2, 10, 0, 1, tzinfo=timezone.utc),
+                    level_cm=Decimal("70.0000"),
+                    liters=Decimal("700.0000"),
+                    unit_price=Decimal("1.1714"),
+                    estimated_value=Decimal("820.0000"),
+                    measurement_type="purchase_after",
+                    source_purchase_id=purchase.id,
+                )
+            )
+            s.commit()
+
+            exporter = ExcelExporter()
+            exports = {
+                lang: exporter.export_organization_to_xlsx(br, lr, org.id, lang=lang)
+                for lang in ("el", "en")
+            }
+            purchase_uuid = purchase.public_uuid
+            before_uuid = before_bal.public_uuid
+            after_uuid = after_bal.public_uuid
+
+        for lang, xlsx_bytes in exports.items():
+            parsed = CanonicalExcelAdapter().parse_file(xlsx_bytes, filename=f"oil_levels_{lang}.xlsx")
+            assert not parsed.has_errors, parsed.warnings
+            by_type = {ot.measurement_type: ot for ot in parsed.bundle.oil_tank_balances}
+            assert set(by_type) == {"purchase_before", "purchase_after"}
+            assert by_type["purchase_before"].source_purchase_uuid == purchase_uuid
+            assert by_type["purchase_after"].source_purchase_uuid == purchase_uuid
+
+            with Session(dst_engines[lang]) as d:
+                org = IamOrganization(name=f"Oil Levels Dst {lang}")
+                d.add(org)
+                d.flush()
+                actor = _workbook_admin(d, org)
+                svc = WorkbookImportService(d)
+                for _ in (1, 2):
+                    preview = svc.preview(parsed.bundle, actor, existing_warnings=parsed.warnings)
+                    assert preview.can_commit, preview.warnings
+                    svc.commit(parsed.bundle, actor, preview_token=preview.preview_token)
+
+                dst_purchase = d.scalar(select(OilPurchase).where(OilPurchase.public_uuid == purchase_uuid))
+                assert dst_purchase is not None
+                dst_balances = d.scalars(
+                    select(OilTankBalance).where(OilTankBalance.organization_id == org.id)
+                ).all()
+                assert len(dst_balances) == 2
+                dst_by_uuid = {b.public_uuid: b for b in dst_balances}
+                assert dst_by_uuid[before_uuid].measurement_type == "purchase_before"
+                assert dst_by_uuid[before_uuid].source_purchase_id == dst_purchase.id
+                assert dst_by_uuid[after_uuid].measurement_type == "purchase_after"
+                assert dst_by_uuid[after_uuid].source_purchase_id == dst_purchase.id
+
+        # Invalid coupling: purchase_before without source_purchase_uuid is rejected by adapter
+        bad_bundle = WorkbookBundle(
+            buildings=(BuildingRow(name="Κτήριο Α", address="Οδός Α"),),
+            oil_purchases=(
+                OilPurchaseRow(
+                    building_address="Οδός Α",
+                    purchase_date=date(2025, 2, 10),
+                    liters=Decimal("500.0000"),
+                    price_per_liter=Decimal("1.2000"),
+                    total_cost=Decimal("600.0000"),
+                    public_uuid=str(uuid4()),
+                ),
+            ),
+            oil_tank_balances=(
+                OilTankBalanceRow(
+                    building_address="Οδός Α",
+                    measured_at=datetime(2025, 2, 10, 0, 0, tzinfo=timezone.utc),
+                    level_cm=Decimal("20.0000"),
+                    liters=Decimal("200.0000"),
+                    measurement_type="purchase_before",
+                    source_purchase_uuid=None,
+                    public_uuid=str(uuid4()),
+                ),
+            ),
+        )
+        bad_xlsx = ExcelExporter().export_bundle_to_xlsx(bad_bundle, lang="el")
+        bad_parsed = CanonicalExcelAdapter().parse_file(bad_xlsx, filename="bad_oil_link.xlsx")
+        assert bad_parsed.has_errors
+        assert any(w.code == "invalid_source_purchase_link" for w in bad_parsed.warnings)
+    finally:
+        src_eng.dispose()
+        for eng in dst_engines.values():
+            eng.dispose()

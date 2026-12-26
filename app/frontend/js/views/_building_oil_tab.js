@@ -2,9 +2,8 @@ import { ApiError, previewHeatingOilWhatIf, withButtonLock } from "../core/api.j
 import { getLanguage, t } from "../core/i18n.js";
 import { createEl, renderSkeleton, setChildren } from "../core/ui_primitives.js";
 import { formatCurrency, formatDecimalDisplay, parseDecimalInput } from "../utils.js";
-import { createBalanceModalController, createPurchaseModalController } from "./_building_oil_modals.js";
+import { createBalanceModalController, createCalcIconSvg, createPurchaseModalController } from "./_building_oil_modals.js";
 import { buildBalancesTable, buildPurchasesTable } from "./_building_oil_tables.js";
-import { renderReserveFundSection } from "./_building_reserve_tab.js";
 import {
   FIELD_BY_KEY,
   FIELD_SPECS,
@@ -35,31 +34,30 @@ export function renderOilTab({
   const oil = detail.oil || { summary: null, purchases: [], balances: [] };
   let currentSubTab = ["calculator", "purchases", "balances"].includes(activeSubTab) ? activeSubTab : "calculator";
 
+  const tankDimensions = {
+    lengthCm: detail.oil_tank_length_cm,
+    widthCm: detail.oil_tank_width_cm,
+  };
   const purchaseModal = canEdit
-    ? createPurchaseModalController({ dialogHost, buildingUuid: detail.building_uuid, onSaved: onRefresh })
+    ? createPurchaseModalController({ dialogHost, buildingUuid: detail.building_uuid, tankDimensions, onSaved: onRefresh })
     : null;
   const balanceModal = canEdit
     ? createBalanceModalController({
       dialogHost,
       buildingUuid: detail.building_uuid,
-      tankDimensions: {
-        lengthCm: detail.oil_tank_length_cm,
-        widthCm: detail.oil_tank_width_cm,
-      },
+      tankDimensions,
       onSaved: onRefresh,
     })
     : null;
-  const reserveHost = createEl("div", {});
-  const reserveCleanup = renderReserveFundSection({
-    host: reserveHost,
-    detail,
-    canEdit,
-    dialogHost,
-    onRefresh,
-  });
 
-  const latestBalanceDate = oil.balances?.[0]?.measured_at ? String(oil.balances[0].measured_at).slice(0, 10) : "";
-  const latestPurchaseDate = oil.purchases?.[0]?.purchase_date ? String(oil.purchases[0].purchase_date).slice(0, 10) : "";
+  const latestBalanceDate = (oil.balances || []).reduce((max, b) => {
+    const d = b?.measured_at ? String(b.measured_at).slice(0, 10) : "";
+    return d > max ? d : max;
+  }, "");
+  const latestPurchaseDate = (oil.purchases || []).reduce((max, p) => {
+    const d = p?.purchase_date ? String(p.purchase_date).slice(0, 10) : "";
+    return d > max ? d : max;
+  }, "");
   let latestCalcText = "—";
   if (latestBalanceDate && (!latestPurchaseDate || latestBalanceDate >= latestPurchaseDate)) {
     latestCalcText = `${latestBalanceDate} (${t("oil_crud.measurement_date")})`;
@@ -93,7 +91,7 @@ export function renderOilTab({
     ])
     : null;
 
-  const calcState = { values: { liters: "", unit_price: "", total_cost: "" }, editedOrder: [], computedField: null };
+  const calcState = { values: { liters: "", unit_price: "", total_cost: "" }, computedField: null };
   const inputRefs = {};
   const outputsHost = createEl("div", { className: "summary-metrics" });
   const previewHost = createEl("section", { className: "card stack", "data-guide-id": "heating-oil-preview" });
@@ -107,8 +105,7 @@ export function renderOilTab({
   const profiles = Array.isArray(detail.allocation_profiles) ? detail.allocation_profiles : [];
   const defaultProfile = profiles.find((profile) => profile.is_default) || profiles[0] || null;
   let selectedProfileUuid = defaultProfile?.public_uuid || "";
-  let liveTimer = null;
-  let liveRequestSequence = 0;
+  let requestSequence = 0;
   let activePreviewController = null;
 
   const profileSelect = /** @type {HTMLSelectElement} */ (
@@ -118,7 +115,6 @@ export function renderOilTab({
         id: "oil-allocation-profile",
         onChange: () => {
           selectedProfileUuid = profileSelect.value;
-          scheduleLivePreview();
         },
       },
       profiles.map((profile) =>
@@ -145,18 +141,32 @@ export function renderOilTab({
           inputmode: "decimal",
           placeholder: t(spec.placeholderKey),
           "data-guide-id": spec.guideId,
+          ...(spec.key !== "liters" ? { "data-currency-decimals": String(spec.decimals) } : {}),
           onInput: () => {
             calcState.values[spec.key] = inputEl.value;
-            calcState.editedOrder = [...calcState.editedOrder.filter((k) => k !== spec.key), spec.key];
             calcState.computedField = null;
-            scheduleLivePreview();
           },
         })
       );
       inputRefs[spec.key] = inputEl;
+      const calcLabel = t("heating_oil_whatif.calculate_field", { field: t(spec.labelKey) });
+      const fieldCalcBtn = createEl(
+        "button",
+        {
+          type: "button",
+          className: "btn btn-secondary btn-icon oil-calc-field-btn",
+          "data-calc-field": spec.key,
+          "aria-label": calcLabel,
+          title: calcLabel,
+          onClick: () => {
+            void calculateField(spec.key, fieldCalcBtn);
+          },
+        },
+        [createCalcIconSvg()],
+      );
       return createEl("div", { className: "field", style: { marginBlockEnd: "0" } }, [
         createEl("label", { for: spec.inputId, text: t(spec.labelKey) }),
-        inputEl,
+        createEl("div", { className: "oil-input-row" }, [inputEl, fieldCalcBtn]),
       ]);
     }),
   );
@@ -184,13 +194,21 @@ export function renderOilTab({
     return { parsed, validKeys, invalidKeys };
   }
 
-  function buildPayload(parsed) {
+  function buildPayload(parsed, targetKey = null) {
     const allKeys = ["liters", "unit_price", "total_cost"];
-    const valid = allKeys.filter((k) => parsed[k] !== null && Number(parsed[k]) > 0);
-    let keepKeys = valid;
-    if (valid.length >= 3) {
-      const recentTwo = calcState.editedOrder.filter((k) => valid.includes(k)).slice(-2);
-      keepKeys = recentTwo.length === 2 ? recentTwo : valid.slice(0, 2);
+    let keepKeys;
+    if (targetKey) {
+      keepKeys = allKeys.filter((k) => k !== targetKey);
+    } else {
+      const valid = allKeys.filter((k) => parsed[k] !== null && Number(parsed[k]) > 0);
+      if (valid.length >= 3) {
+        const omitKey = calcState.computedField && allKeys.includes(calcState.computedField)
+          ? calcState.computedField
+          : "total_cost";
+        keepKeys = allKeys.filter((k) => k !== omitKey);
+      } else {
+        keepKeys = valid;
+      }
     }
     return {
       building_uuid: detail.building_uuid,
@@ -203,50 +221,41 @@ export function renderOilTab({
     };
   }
 
-  async function runLivePreview() {
-    const { parsed, validKeys, invalidKeys } = parseCalculatorValues();
-    if (invalidKeys.length > 0 || validKeys.length < 2) {
-      calcErrorEl.hidden = true;
-      renderIdleOilPreview(previewHost);
-      return;
-    }
+  async function executeWhatIfPreview(payload, triggerBtn) {
+    const seq = ++requestSequence;
     activePreviewController?.abort();
     const controller = new AbortController();
     activePreviewController = controller;
-    const requestSequence = ++liveRequestSequence;
-    try {
-      const res = await previewHeatingOilWhatIf(buildPayload(parsed), { signal: controller.signal });
-      if (requestSequence !== liveRequestSequence || controller.signal.aborted) {
-        return;
+    await withButtonLock(triggerBtn, async () => {
+      renderSkeleton(previewHost, 2, "card");
+      try {
+        const res = await previewHeatingOilWhatIf(payload, { signal: controller.signal });
+        if (seq !== requestSequence || controller.signal.aborted) {
+          return;
+        }
+        applyPreviewResponse(res);
+      } catch (err) {
+        if (seq !== requestSequence || controller.signal.aborted) {
+          return;
+        }
+        calcErrorEl.textContent = err instanceof ApiError ? err.userMessage : t("errors.unknown_error");
+        calcErrorEl.hidden = false;
+        renderIdleOilPreview(previewHost);
       }
-      calcErrorEl.hidden = true;
-      applyPreviewResponse(res);
-    } catch (err) {
-      if (requestSequence !== liveRequestSequence || controller.signal.aborted) {
-        return;
-      }
-      calcErrorEl.textContent = err instanceof ApiError ? err.userMessage : t("errors.unknown_error");
-      calcErrorEl.hidden = false;
-      renderIdleOilPreview(previewHost);
-    }
+    });
   }
 
-  function scheduleLivePreview() {
-    if (liveTimer) {
-      clearTimeout(liveTimer);
-    }
-    const { validKeys, invalidKeys } = parseCalculatorValues();
-    if (invalidKeys.length > 0 || validKeys.length < 2) {
-      ++liveRequestSequence;
-      activePreviewController?.abort();
-      calcErrorEl.hidden = true;
-      renderIdleOilPreview(previewHost);
+  async function calculateField(targetKey, triggerBtn) {
+    calcErrorEl.hidden = true;
+    const { parsed } = parseCalculatorValues();
+    const otherKeys = ["liters", "unit_price", "total_cost"].filter((k) => k !== targetKey);
+    const otherValid = otherKeys.every((k) => parsed[k] !== null && Number(parsed[k]) > 0);
+    if (!otherValid) {
+      calcErrorEl.textContent = t("heating_oil_whatif.invalid_numbers");
+      calcErrorEl.hidden = false;
       return;
     }
-    liveTimer = setTimeout(() => {
-      liveTimer = null;
-      void runLivePreview();
-    }, 350);
+    await executeWhatIfPreview(buildPayload(parsed, targetKey), triggerBtn);
   }
 
   function applyPreviewResponse(res) {
@@ -269,11 +278,7 @@ export function renderOilTab({
   }
 
   clearBtn.addEventListener("click", () => {
-    if (liveTimer) {
-      clearTimeout(liveTimer);
-      liveTimer = null;
-    }
-    ++liveRequestSequence;
+    ++requestSequence;
     activePreviewController?.abort();
     for (const key of Object.keys(FIELD_BY_KEY)) {
       calcState.values[key] = "";
@@ -281,7 +286,6 @@ export function renderOilTab({
         inputRefs[key].value = "";
       }
     }
-    calcState.editedOrder = [];
     calcState.computedField = null;
     calcErrorEl.hidden = true;
     renderOilOutputs(outputsHost, { values: calcState.values, computedField: null, currency, lang });
@@ -290,39 +294,13 @@ export function renderOilTab({
   calcForm.addEventListener("submit", async (event) => {
     event.preventDefault();
     calcErrorEl.hidden = true;
-    if (liveTimer) {
-      clearTimeout(liveTimer);
-      liveTimer = null;
-    }
     const { parsed, validKeys, invalidKeys } = parseCalculatorValues();
     if (invalidKeys.length > 0 || validKeys.length < 2) {
       calcErrorEl.textContent = t("heating_oil_whatif.invalid_numbers");
       calcErrorEl.hidden = false;
       return;
     }
-    const payload = buildPayload(parsed);
-    ++liveRequestSequence;
-    activePreviewController?.abort();
-    const controller = new AbortController();
-    activePreviewController = controller;
-    const requestSequence = liveRequestSequence;
-    await withButtonLock(calcBtn, async () => {
-      renderSkeleton(previewHost, 2, "card");
-      try {
-        const res = await previewHeatingOilWhatIf(payload, { signal: controller.signal });
-        if (requestSequence !== liveRequestSequence || controller.signal.aborted) {
-          return;
-        }
-        applyPreviewResponse(res);
-      } catch (err) {
-        if (requestSequence !== liveRequestSequence || controller.signal.aborted) {
-          return;
-        }
-        calcErrorEl.textContent = err instanceof ApiError ? err.userMessage : t("errors.unknown_error");
-        calcErrorEl.hidden = false;
-        renderIdleOilPreview(previewHost);
-      }
-    });
+    await executeWhatIfPreview(buildPayload(parsed), calcBtn);
   });
   renderOilOutputs(outputsHost, { values: calcState.values, computedField: null, currency, lang });
   renderIdleOilPreview(previewHost);
@@ -336,6 +314,27 @@ export function renderOilTab({
     ]),
     calcForm,
   ]);
+  const subTabPanel = createEl("div", { className: "stack", role: "tabpanel" });
+  const subTabButtons = new Map();
+  let highlightTimer = null;
+  function focusLinkedRow(subTabId, selector) {
+    activateSubTab(subTabId);
+    if (highlightTimer) {
+      globalThis.clearTimeout(highlightTimer);
+      highlightTimer = null;
+    }
+    const targetRow = subTabPanel.querySelector(selector);
+    if (!targetRow) return;
+    for (const prev of subTabPanel.querySelectorAll("tr.is-highlighted")) {
+      prev.classList.remove("is-highlighted");
+    }
+    targetRow.scrollIntoView({ behavior: "smooth", block: "center" });
+    targetRow.classList.add("is-highlighted");
+    highlightTimer = globalThis.setTimeout(() => {
+      targetRow.classList.remove("is-highlighted");
+      highlightTimer = null;
+    }, 2400);
+  }
   const purchasesTable = buildPurchasesTable(
     oil.purchases || [],
     currency,
@@ -344,6 +343,10 @@ export function renderOilTab({
     purchaseModal,
     detail.building_uuid,
     onRefresh,
+    {
+      onNavigateToBalance: (balanceUuid) =>
+        focusLinkedRow("balances", `tr[data-balance-uuid="${balanceUuid}"]`),
+    },
   );
   const balancesTable = buildBalancesTable(
     oil.balances || [],
@@ -352,10 +355,12 @@ export function renderOilTab({
     balanceModal,
     detail.building_uuid,
     onRefresh,
-    { hasLinkedRecords: (oil.purchases || []).length > 0 },
+    {
+      hasLinkedRecords: (oil.purchases || []).length > 0,
+      onNavigateToPurchase: (purchaseUuid) =>
+        focusLinkedRow("purchases", `tr[data-purchase-uuid="${purchaseUuid}"]`),
+    },
   );
-  const subTabPanel = createEl("div", { className: "stack", role: "tabpanel" });
-  const subTabButtons = new Map();
   const subTabSpecs = [
     { id: "calculator", label: t("heating_oil_whatif.title") },
     { id: "purchases", label: t("oil_crud.purchases_history_title") },
@@ -396,20 +401,19 @@ export function renderOilTab({
   setChildren(host, [
     createEl("div", { className: "stack" }, [
       kpiCards,
-      reserveHost,
       subTabBar,
       subTabPanel,
     ]),
   ]);
   activateSubTab(currentSubTab);
   return () => {
-    if (liveTimer) {
-      clearTimeout(liveTimer);
-    }
-    ++liveRequestSequence;
+    ++requestSequence;
     activePreviewController?.abort();
+    if (highlightTimer) {
+      globalThis.clearTimeout(highlightTimer);
+      highlightTimer = null;
+    }
     purchaseModal?.destroy();
     balanceModal?.destroy();
-    reserveCleanup?.();
   };
 }

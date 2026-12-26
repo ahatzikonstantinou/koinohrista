@@ -102,9 +102,10 @@ def test_decimal_inputs_use_text_inputmode_decimal_and_never_type_number() -> No
     assert "parseDecimalInput" in oil_tab_js
     assert "decimal" in oil_renderers_js
     assert "allocation_profile_uuid" in oil_tab_js
-    assert "setTimeout" in oil_tab_js
+    assert "data-calc-field" in oil_tab_js
+    assert "oil-calc-field-btn" in oil_tab_js
     assert "AbortController" in oil_tab_js
-    assert "liveRequestSequence" in oil_tab_js
+    assert "requestSequence" in oil_tab_js
 
 
 def test_apartment_dialogs_and_drawer_do_not_expose_apartment_mills() -> None:
@@ -859,7 +860,7 @@ def test_oil_settlement_dialog_and_api_client_contract() -> None:
 def test_expenses_and_building_reserve_ui_contract() -> None:
     expenses = (JS_DIR / "views" / "expenses.js").read_text(encoding="utf-8")
     expense_renderers = (JS_DIR / "views" / "_expenses_renderers.js").read_text(encoding="utf-8")
-    oil_tab = (JS_DIR / "views" / "_building_oil_tab.js").read_text(encoding="utf-8")
+    building_view = (JS_DIR / "views" / "building.js").read_text(encoding="utf-8")
     reserve_tab = (JS_DIR / "views" / "_building_reserve_tab.js").read_text(encoding="utf-8")
     reserve_modal = (JS_DIR / "views" / "_building_reserve_modal.js").read_text(encoding="utf-8")
     info_modals = (JS_DIR / "views" / "_building_info_modals.js").read_text(encoding="utf-8")
@@ -875,10 +876,13 @@ def test_expenses_and_building_reserve_ui_contract() -> None:
         "onSaved: () => loadAndRender()",
     ):
         assert token in expenses_contract, f"Missing Expenses UI contract token: {token}"
-    for token in ("renderReserveFundSection", "reserveHost", "reserveCleanup"):
-        assert token in oil_tab, f"Missing building oil/reserve token: {token}"
+    for token in ("renderReserveFundSection", "building-tab-reserve"):
+        assert token in building_view, f"Missing building reserve tab token: {token}"
     for token in (
         "fetchReserveFundSummary",
+        "updateBuilding",
+        "reserve_fund_target",
+        "building-reserve-fund-target-form",
         "building-reserve-fund-summary",
         "contribution",
         "withdrawal",
@@ -996,4 +1000,77 @@ def test_unit_drawer_payer_balances_and_no_legacy_flags_contract() -> None:
     en = json.loads((LOCALES_DIR / "en.json").read_text(encoding="utf-8"))
     assert el["unit_card"].keys() == en["unit_card"].keys()
     assert el["tenant_portal"].keys() == en["tenant_portal"].keys()
+
+
+def test_oil_purchase_linked_tank_levels_ui_contract() -> None:
+    """Linked tank levels on oil purchases, bidirectional cm<->L conversion, and cross-navigation."""
+    modals_js = (JS_DIR / "views" / "_building_oil_modals.js").read_text(encoding="utf-8")
+    tables_js = (JS_DIR / "views" / "_building_oil_tables.js").read_text(encoding="utf-8")
+    tab_js = (JS_DIR / "views" / "_building_oil_tab.js").read_text(encoding="utf-8")
+    base_css = (CSS_DIR / "base.css").read_text(encoding="utf-8")
+
+    for token in (
+        "tankDimensions",
+        "oil-p-before-cm",
+        "oil-p-before-liters",
+        "oil-p-after-cm",
+        "oil-p-after-liters",
+        "level_before_cm",
+        "liters_before",
+        "level_after_cm",
+        "liters_after",
+        "before_balance",
+        "after_balance",
+        "linked_balance_type_locked",
+    ):
+        assert token in modals_js, f"Missing {token!r} in _building_oil_modals.js"
+    assert "data-guide-id" not in re.sub(r"/\*[\s\S]*?\*/", "", modals_js)
+
+    for token in (
+        "source_purchase_uuid",
+        "purchase_before",
+        "purchase_after",
+        "onNavigateToPurchase",
+        "onNavigateToBalance",
+        "data-purchase-uuid",
+        "data-balance-uuid",
+        "delete_linked_balance_disabled",
+        "data-label",
+    ):
+        assert token in tables_js, f"Missing {token!r} in _building_oil_tables.js"
+
+    for token in (
+        "tankDimensions",
+        "onNavigateToBalance",
+        "onNavigateToPurchase",
+        "scrollIntoView",
+        "is-highlighted",
+    ):
+        assert token in tab_js, f"Missing {token!r} in _building_oil_tab.js"
+
+    assert ".is-highlighted" in base_css
+
+    el = json.loads((LOCALES_DIR / "el.json").read_text(encoding="utf-8"))["oil_crud"]
+    en = json.loads((LOCALES_DIR / "en.json").read_text(encoding="utf-8"))["oil_crud"]
+    assert el.keys() == en.keys()
+    required_keys = {
+        "tank_levels_section",
+        "level_before_label",
+        "level_after_label",
+        "level_before_col",
+        "level_after_col",
+        "level_after_lt_before",
+        "invalid_level_value",
+        "measurement_type_col",
+        "type_purchase_before",
+        "type_purchase_after",
+        "linked_purchase_btn",
+        "go_to_purchase_title",
+        "no_linked_purchase_title",
+        "go_to_balance_title",
+        "delete_linked_balance_disabled",
+        "linked_balance_type_locked",
+    }
+    assert required_keys <= el.keys()
+
 

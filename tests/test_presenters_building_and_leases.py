@@ -708,3 +708,105 @@ def test_building_presenter_live_reserve_fund_and_leases_oil_settlements(
     assert exp.public_uuid == bill.public_uuid
     assert exp.balance_due == Decimal("100.00")
     assert exp.lease_payer_uuid == lp.public_uuid
+
+
+def test_building_presenter_links_purchase_before_after_balances(
+    db_session: Session, default_org
+) -> None:
+    """BuildingPresenter exposes source_purchase_uuid on balances and before/after refs on purchases."""
+    iam_repo, building_repo, _, _, bld_presenter, _ = _setup(db_session)
+    org_id = default_org.id
+    assert org_id is not None
+
+    admin = iam_repo.create_user(IamUserRecord(email="oil_link_admin@example.com"))
+    assert admin.id is not None
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(
+            organization_id=org_id, user_id=admin.id, scope_type="organization", role="building_admin"
+        )
+    )
+    actor = ActorContext(
+        user_uuid=admin.public_uuid, organization_uuid=default_org.public_uuid, active_role="org_admin"
+    )
+    bld = building_repo.create_building(
+        BuildingRecord(
+            organization_id=org_id,
+            name="Oil Links Bldg",
+            country_code="GR",
+            module_overrides={"has_oil_tank": True},
+            oil_tank_length_cm=Decimal("200"),
+            oil_tank_width_cm=Decimal("100"),
+            oil_tank_height_cm=Decimal("150"),
+        )
+    )
+    assert bld.id is not None
+    purchase = building_repo.create_oil_purchase(
+        OilPurchaseRecord(
+            organization_id=org_id,
+            building_id=bld.id,
+            purchase_date=date(2026, 2, 10),
+            liters=Decimal("500.00"),
+            price_per_liter=Decimal("1.4000"),
+            total_cost=Decimal("700.00"),
+            remaining_liters=Decimal("500.00"),
+            billing_year=2026,
+            billing_month=2,
+        )
+    )
+    assert purchase.id is not None
+    b_before = building_repo.record_oil_tank_balance(
+        OilTankBalanceRecord(
+            organization_id=org_id,
+            building_id=bld.id,
+            measured_at=datetime(2026, 2, 10, 0, 0, tzinfo=timezone.utc),
+            level_cm=Decimal("20.00"),
+            liters=Decimal("400.00"),
+            estimated_value=Decimal("400.00"),
+            measurement_type="purchase_before",
+            source_purchase_id=purchase.id,
+        )
+    )
+    b_after = building_repo.record_oil_tank_balance(
+        OilTankBalanceRecord(
+            organization_id=org_id,
+            building_id=bld.id,
+            measured_at=datetime(2026, 2, 10, 0, 1, tzinfo=timezone.utc),
+            level_cm=Decimal("45.00"),
+            liters=Decimal("900.00"),
+            estimated_value=Decimal("1100.00"),
+            measurement_type="purchase_after",
+            source_purchase_id=purchase.id,
+        )
+    )
+    b_periodic = building_repo.record_oil_tank_balance(
+        OilTankBalanceRecord(
+            organization_id=org_id,
+            building_id=bld.id,
+            measured_at=datetime(2026, 2, 15, 0, 0, tzinfo=timezone.utc),
+            level_cm=Decimal("30.00"),
+            liters=Decimal("600.00"),
+            measurement_type="periodic",
+        )
+    )
+
+    vm = bld_presenter.present(actor, building_uuid=bld.public_uuid, year=2026, month=2)
+    assert vm.oil is not None
+    assert len(vm.oil.purchases) == 1
+    p_item = vm.oil.purchases[0]
+    assert p_item.before_balance is not None
+    assert p_item.before_balance.public_uuid == b_before.public_uuid
+    assert p_item.before_balance.level_cm == Decimal("20.00")
+    assert p_item.before_balance.liters == Decimal("400.00")
+    assert p_item.before_balance.estimated_value == Decimal("400.00")
+    assert p_item.before_balance.measurement_type == "purchase_before"
+    assert p_item.after_balance is not None
+    assert p_item.after_balance.public_uuid == b_after.public_uuid
+    assert p_item.after_balance.level_cm == Decimal("45.00")
+    assert p_item.after_balance.liters == Decimal("900.00")
+    assert p_item.after_balance.estimated_value == Decimal("1100.00")
+    assert p_item.after_balance.measurement_type == "purchase_after"
+
+    bal_by_uuid = {b.public_uuid: b for b in vm.oil.balances}
+    assert bal_by_uuid[b_before.public_uuid].source_purchase_uuid == purchase.public_uuid
+    assert bal_by_uuid[b_after.public_uuid].source_purchase_uuid == purchase.public_uuid
+    assert bal_by_uuid[b_periodic.public_uuid].source_purchase_uuid is None

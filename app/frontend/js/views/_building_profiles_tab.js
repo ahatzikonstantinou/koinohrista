@@ -34,11 +34,12 @@ import {
   normalizeAllocationMethod,
   renderProfileSharesTable,
 } from "./_building_profiles_helpers.js";
-import { renderSubmeterBaselinesSection } from "./_building_profiles_submeters.js";
+import { createSubmeterBaselinesController } from "./_building_profiles_submeters.js";
 
 function createProfileModalController({ dialogHost, detail, onSaved }) {
   let editingProfile = null;
   let shareControls = new Map();
+  let hasSavedChanges = false;
 
   const titleEl = createEl("h2", { id: "profile-modal-title" });
   const closeBtn = createEl("button", {
@@ -50,22 +51,22 @@ function createProfileModalController({ dialogHost, detail, onSaved }) {
   });
   const errorEl = createEl("div", { className: "alert alert-danger", role: "alert", hidden: true });
   const bodyEl = createEl("div", { className: "dialog-body stack" });
-  const cancelBtn = createEl("button", {
-    type: "button",
-    className: "btn btn-secondary",
-    "data-dialog-close": true,
-    text: t("actions.cancel"),
-  });
   const saveBtn = createEl("button", {
     type: "submit",
-    className: "btn btn-primary",
+    className: "btn btn-secondary",
     text: t("actions.save"),
+  });
+  const closeFooterBtn = createEl("button", {
+    type: "button",
+    className: "btn btn-primary",
+    "data-dialog-close": true,
+    text: t("actions.close"),
   });
 
   const formEl = /** @type {HTMLFormElement} */ (
     createEl("form", { id: "allocation-profile-form", novalidate: true }, [
       bodyEl,
-      createEl("div", { className: "dialog-footer" }, [cancelBtn, saveBtn]),
+      createEl("div", { className: "dialog-footer" }, [saveBtn, closeFooterBtn]),
     ])
   );
 
@@ -77,7 +78,13 @@ function createProfileModalController({ dialogHost, detail, onSaved }) {
     )
   );
   dialogHost.appendChild(dialogEl);
-  const teardown = setupDialog(dialogEl, { closeOnBackdrop: true });
+  const teardown = setupDialog(dialogEl, { closeOnBackdrop: false });
+  dialogEl.addEventListener("close", () => {
+    if (hasSavedChanges) {
+      hasSavedChanges = false;
+      void onSaved?.();
+    }
+  });
 
   let nameInput = null;
   let methodSelect = null;
@@ -89,6 +96,7 @@ function createProfileModalController({ dialogHost, detail, onSaved }) {
   let tableContainerEl = null;
   let autoFillBarEl = null;
   let baselineSectionEl = null;
+  let baselineCtrl = null;
 
   function showError(msg) {
     errorEl.textContent = msg || "";
@@ -102,14 +110,15 @@ function createProfileModalController({ dialogHost, detail, onSaved }) {
     const lang = getLanguage();
     const method = normalizeAllocationMethod(methodSelect?.value || "per_mill");
     if (method === "submeter") {
-      let count = 0;
-      for (const ctrl of shareControls.values()) {
+      const checkedAptUuids = [];
+      for (const [apartmentUuid, ctrl] of shareControls.entries()) {
         if (ctrl.participantCheckbox?.checked) {
-          count += 1;
+          checkedAptUuids.push(apartmentUuid);
         }
       }
       sumBadgeEl.className = "badge badge-info num";
-      sumBadgeEl.textContent = `${t("finance_v2.submeter_members_label")}: ${count}`;
+      sumBadgeEl.textContent = `${t("finance_v2.submeter_members_label")}: ${checkedAptUuids.length}`;
+      baselineCtrl?.syncParticipants(checkedAptUuids);
       return;
     }
 
@@ -139,9 +148,7 @@ function createProfileModalController({ dialogHost, detail, onSaved }) {
     if (closedPctFieldEl) {
       closedPctFieldEl.hidden = isSubmeter;
     }
-    if (baselineSectionEl) {
-      baselineSectionEl.hidden = !isSubmeter || !editingProfile?.public_uuid || !isSubmeterMethod(editingProfile?.allocation_method);
-    }
+    baselineCtrl?.setVisible(isSubmeter);
   }
 
   function renderSharesTable(profile) {
@@ -254,7 +261,8 @@ function createProfileModalController({ dialogHost, detail, onSaved }) {
     ]);
 
     tableContainerEl = createEl("div", { className: "data-table-wrap" });
-    baselineSectionEl = renderSubmeterBaselinesSection({ detail, profile });
+    baselineCtrl = createSubmeterBaselinesController({ detail, profile });
+    baselineSectionEl = baselineCtrl.element;
 
     const sharesSection =
       apartments.length > 0
@@ -356,15 +364,23 @@ function createProfileModalController({ dialogHost, detail, onSaved }) {
 
     await withButtonLock(saveBtn, async () => {
       try {
-        if (editingProfile) {
-          await updateAllocationProfile(detail.building_uuid, editingProfile.public_uuid, payload);
-          showToast(t("profiles.updated_toast"), { variant: "success" });
-        } else {
-          await createAllocationProfile(detail.building_uuid, payload);
-          showToast(t("profiles.created_toast"), { variant: "success" });
+        const wasEditing = Boolean(editingProfile);
+        const savedProfile = wasEditing
+          ? await updateAllocationProfile(detail.building_uuid, editingProfile.public_uuid, payload)
+          : await createAllocationProfile(detail.building_uuid, payload);
+        editingProfile = savedProfile;
+
+        if (isSubmeter && baselineCtrl?.hasPendingInput()) {
+          const meterSaved = await baselineCtrl.savePending(savedProfile.public_uuid);
+          if (!meterSaved) {
+            showError(t("finance_v2.error_invalid_submeter_rollover"));
+            return;
+          }
         }
-        closeDialog(dialogEl, "saved");
-        await onSaved?.();
+
+        hasSavedChanges = true;
+        showToast(t(wasEditing ? "profiles.updated_toast" : "profiles.created_toast"), { variant: "success" });
+        titleEl.textContent = t("profiles.edit_title");
       } catch (err) {
         showError(err instanceof ApiError ? err.userMessage : t("errors.unknown_error"));
       }
@@ -374,6 +390,7 @@ function createProfileModalController({ dialogHost, detail, onSaved }) {
   return {
     open(profile = null) {
       editingProfile = profile;
+      hasSavedChanges = false;
       titleEl.textContent = profile ? t("profiles.edit_title") : t("profiles.create_title");
       showError("");
       renderFormFields(profile);

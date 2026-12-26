@@ -22,11 +22,13 @@ export function buildPaymentProfileAction({ targetUuid, canEdit = true, reason =
   ]);
 }
 
-function field(key, input) {
+function field(key, input, hintText = null) {
   input.id = `payment-profile-${key}`;
   return createEl("div", { className: "field" }, [
-    createEl("label", { for: input.id, text: label(key) }), input,
-  ]);
+    createEl("label", { for: input.id, text: label(key) }),
+    hintText ? createEl("p", { className: "text-xs text-secondary", text: hintText }) : null,
+    input,
+  ].filter(Boolean));
 }
 
 function checkbox(key, input) {
@@ -57,16 +59,14 @@ function imageBase64(file) {
   });
 }
 
-export function createPaymentProfilesDialog({ hostContainer }) {
+export function createPaymentProfilesDialog({ hostContainer, onSaved = null }) {
   const title = createEl("h2", { id: "payment-profiles-title", text: label("title") });
   const body = createEl("div", { className: "dialog-body stack" });
+  const closeBtn = createEl("button", {
+    type: "button", className: "btn btn-secondary", "data-dialog-close": true, autofocus: true, text: t("actions.close"),
+  });
   const dialog = createEl("dialog", { id: "payment-profiles", "aria-labelledby": title.id }, [
-    createEl("div", { className: "dialog-header" }, [
-      title,
-      createEl("button", {
-        type: "button", className: "btn btn-ghost", "data-dialog-close": true, text: t("actions.close"),
-      }),
-    ]),
+    createEl("div", { className: "dialog-header" }, [title]),
     body,
   ]);
   hostContainer.appendChild(dialog);
@@ -82,17 +82,21 @@ export function createPaymentProfilesDialog({ hostContainer }) {
   });
 
   function render(target, signal, selection = {}) {
+    const isBuilding = !target.allowed_domains.includes("rent");
+    const prefillIban = selection.prefillIban || null;
     const domain = select(target.allowed_domains);
     domain.value = selection.domain || target.allowed_domains[0];
     const currency = createEl("input", {
-      value: selection.currency || target.currency, maxlength: "3", pattern: "[A-Z]{3}", required: true,
+      value: isBuilding ? target.currency : (selection.currency || target.currency),
+      maxlength: "3", pattern: "[A-Z]{3}", required: true,
+      readOnly: isBuilding, disabled: isBuilding,
       spellcheck: false, autocapitalize: "characters",
     });
     const current = createEl("ul", { className: "stack", "aria-live": "polite" });
     const errorEl = createEl("p", { className: "alert alert-danger", role: "alert", hidden: true });
-    const instructions = createEl("p", {
-      text: target.iban_masked ? label("linked_account", { iban: target.iban_masked }) : label("error_iban_unavailable"),
-    });
+    const instructions = (prefillIban || target.iban_masked)
+      ? null
+      : createEl("p", { text: label("error_iban_unavailable") });
     const capabilityHint = createEl("p", {
       className: "alert alert-info", role: "status", hidden: target.can_edit,
       text: label("read_only_reason"),
@@ -100,6 +104,7 @@ export function createPaymentProfilesDialog({ hostContainer }) {
     const name = createEl("input", { maxlength: "200", required: true, autocomplete: "off" });
     const iban = createEl("input", {
       maxlength: "80", required: true, autocomplete: "off", spellcheck: false, autocapitalize: "characters",
+      readOnly: Boolean(prefillIban), disabled: Boolean(prefillIban),
     });
     const verified = createEl("input", { type: "checkbox", required: true });
     const method = select(["bank_transfer", "epc_sct"]);
@@ -110,7 +115,10 @@ export function createPaymentProfilesDialog({ hostContainer }) {
       createEl("p", { className: "text-sm text-secondary", text: label("iris_help") }),
       field("iris_png", irisFile), checkbox("iris_verified", irisVerified),
     ]);
-    const irisFields = createEl("div", { className: "stack" }, [field("iris_mode", irisMode), irisEvidence]);
+    const irisFields = createEl("div", { className: "stack" }, [
+      field("iris_mode", irisMode, label("iris_mode_hint")),
+      irisEvidence,
+    ]);
     const credential = createEl("input", target.requires_totp ? {
       type: "text", inputmode: "numeric", autocomplete: "one-time-code", maxlength: "16", required: true,
     } : { type: "password", autocomplete: "current-password", maxlength: "1024", required: true });
@@ -122,12 +130,16 @@ export function createPaymentProfilesDialog({ hostContainer }) {
       createEl("div", { className: "form-grid" }, [field("beneficiary_name", name), field("iban", iban)]),
       field("bank_method", method), checkbox("verified", verified), irisFields,
     ]);
-    const actions = createEl("div", { className: "dialog-footer cluster" }, [revoke, save]);
-    const form = createEl("form", { className: "stack" }, [
+    const actions = createEl("div", { className: "dialog-footer cluster" }, [revoke, save, closeBtn]);
+    const scopeRow = isBuilding
+      ? null
+      : createEl("div", { className: "form-grid" }, [field("domain", domain), field("currency", currency)]);
+    const form = createEl("form", { className: "stack", autocomplete: "off" }, [
       errorEl, instructions, capabilityHint,
-      createEl("div", { className: "form-grid" }, [field("domain", domain), field("currency", currency)]),
-      current, bankFields, credentialField, actions,
-    ]);
+      scopeRow,
+      isBuilding ? null : current,
+      bankFields, credentialField, actions,
+    ].filter(Boolean));
     setChildren(body, [form]);
 
     function updateIrisEvidence() {
@@ -142,20 +154,26 @@ export function createPaymentProfilesDialog({ hostContainer }) {
     }
 
     function updateSelection() {
-      const domainProfiles = target.profiles.filter((item) => item.payment_domain === domain.value);
-      const methods = domainProfiles.filter((item) => item.currency === currency.value);
+      const domainProfiles = isBuilding
+        ? target.profiles.filter((item) => item.payment_domain === "common_charges")
+        : target.profiles.filter((item) => item.payment_domain === domain.value);
+      const effectiveProfiles = isBuilding && domainProfiles.length === 0 ? target.profiles : domainProfiles;
+      const selectedCur = isBuilding ? target.currency : currency.value;
+      const methods = effectiveProfiles.filter((item) => item.currency === selectedCur);
       const bank = methods.find((item) => item.method !== "iris_static");
       const iris = methods.find((item) => item.method === "iris_static");
-      const euro = currency.value === "EUR";
-      setChildren(current, domainProfiles.length ? domainProfiles.map((item) => createEl("li", {
-        text: label("approved_method", {
-          method: label(item.method), beneficiary: item.beneficiary_name, currency: item.currency,
-          date: new Intl.DateTimeFormat(getLanguage(), { dateStyle: "medium" }).format(new Date(item.approved_at)),
-        }),
-      })) : [createEl("li", { text: label("empty") })]);
+      const euro = selectedCur === "EUR";
+      if (!isBuilding) {
+        setChildren(current, domainProfiles.length ? domainProfiles.map((item) => createEl("li", {
+          text: label("approved_method", {
+            method: label(item.method), beneficiary: item.beneficiary_name, currency: item.currency,
+            date: new Intl.DateTimeFormat(getLanguage(), { dateStyle: "medium" }).format(new Date(item.approved_at)),
+          }),
+        })) : [createEl("li", { text: label("empty") })]);
+      }
       name.value = target.beneficiary_name || bank?.beneficiary_name || iris?.beneficiary_name || "";
       name.readOnly = Boolean(target.beneficiary_name);
-      iban.value = "";
+      iban.value = prefillIban || "";
       credential.value = "";
       verified.checked = false;
       method.value = euro && bank?.method === "epc_sct" ? "epc_sct" : "bank_transfer";
@@ -172,7 +190,6 @@ export function createPaymentProfilesDialog({ hostContainer }) {
       revoke.hidden = !target.can_edit || methods.length === 0;
       credentialField.hidden = save.hidden && revoke.hidden;
       credential.disabled = credentialField.hidden;
-      actions.hidden = credentialField.hidden;
       errorEl.hidden = true;
     }
 
@@ -186,16 +203,17 @@ export function createPaymentProfilesDialog({ hostContainer }) {
 
     async function submit(revoking) {
       const button = revoking ? revoke : save;
-      const selectedDomain = domain.value;
-      const selectedCurrency = currency.value;
+      const selectedDomain = isBuilding ? "common_charges" : domain.value;
+      const selectedCurrency = isBuilding ? target.currency : currency.value;
       const file = irisMode.value === "replace" ? irisFile.files[0] : null;
       const payload = {
         payment_domain: selectedDomain, currency: selectedCurrency, approval: null,
+        ...(isBuilding ? { apply_to_all_domains: true } : {}),
         [target.requires_totp ? "totp_code" : "current_password"]: credential.value,
       };
       if (!revoking) {
         payload.approval = {
-          beneficiary_name: name.value.trim(), iban: iban.value, verified: verified.checked,
+          beneficiary_name: name.value.trim(), iban: prefillIban || iban.value, verified: verified.checked,
           bank_method: method.value, iris_mode: irisMode.value, iris_verified: irisVerified.checked,
         };
       }
@@ -223,9 +241,10 @@ export function createPaymentProfilesDialog({ hostContainer }) {
         if (signal.aborted) return;
         const updated = await savePaymentProfiles(target.target_uuid, payload, { signal });
         if (signal.aborted) return;
-        render(updated, signal, { domain: selectedDomain, currency: selectedCurrency });
+        render(updated, signal, { domain: selectedDomain, currency: selectedCurrency, prefillIban });
         dialog.querySelector("#payment-profile-domain")?.focus();
         showToast(label(revoking ? "revoked" : "saved"), { variant: "success" });
+        await onSaved?.(updated);
       } catch (error) {
         if (signal.aborted) return;
         errorEl.textContent = errorMessage(error);
@@ -247,7 +266,7 @@ export function createPaymentProfilesDialog({ hostContainer }) {
   }
 
   return {
-    async open(targetUuid, trigger) {
+    async open(targetUuid, trigger, { prefillIban = null } = {}) {
       controller?.abort();
       controller = new AbortController();
       const { signal } = controller;
@@ -255,7 +274,7 @@ export function createPaymentProfilesDialog({ hostContainer }) {
       openDialog(dialog, { returnFocusTo: trigger });
       try {
         const target = await fetchPaymentProfiles(targetUuid, { signal });
-        if (!signal.aborted) render(target, signal);
+        if (!signal.aborted) render(target, signal, { prefillIban });
       } catch (error) {
         if (!signal.aborted) setChildren(body, [createEl("p", { role: "alert", text: errorMessage(error) })]);
       }

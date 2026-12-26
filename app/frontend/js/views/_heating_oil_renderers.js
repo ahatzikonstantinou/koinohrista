@@ -28,7 +28,7 @@ export const FIELD_SPECS = [
     labelKey: "heating_oil_whatif.unit_price_label",
     placeholderKey: "heating_oil_whatif.unit_price_placeholder",
     outputLabelKey: "heating_oil_whatif.unit_price_preview",
-    decimals: 4,
+    decimals: 3,
   },
   {
     key: "total_cost",
@@ -58,7 +58,7 @@ function formatOutputValue(field, value, currency, lang) {
   }
   return formatCurrency(value, currency, lang, {
     minimumFractionDigits: 2,
-    maximumFractionDigits: field === "unit_price" ? 4 : 2,
+    maximumFractionDigits: field === "unit_price" ? 3 : 2,
   });
 }
 

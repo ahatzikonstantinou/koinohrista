@@ -44,6 +44,46 @@ python3.10.exe -m uvicorn app.main:app --port 8001 --reload --reload-dir app
 ```
 Open `http://127.0.0.1:8000` in your browser.
 
+### Encryption Master Key (`KOINOHRISTA_MASTER_KEY`)
+Sensitive fields (building/owner IBANs, tax IDs, 2FA TOTP secrets, and connected supply credentials) are encrypted at rest via `FieldCryptoService` (`MultiFernet` + HKDF-SHA256). Saving or updating any of these fields requires `KOINOHRISTA_MASTER_KEY` to be set in the server environment.
+
+1. **Generate a secure key:**
+   ```powershell
+   python3.10.exe -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+   ```
+2. **Set it before starting `uvicorn`:**
+   * **Current PowerShell session only:**
+     ```powershell
+     $env:KOINOHRISTA_MASTER_KEY = "<PASTE_GENERATED_KEY_HERE>"
+     ```
+   * **Persistent Windows user environment variable (restart terminals/IDE afterwards):**
+     ```powershell
+     [Environment]::SetEnvironmentVariable("KOINOHRISTA_MASTER_KEY", "<PASTE_GENERATED_KEY_HERE>", "User")
+     ```
+   * **Linux / macOS:**
+     ```bash
+     export KOINOHRISTA_MASTER_KEY="<PASTE_GENERATED_KEY_HERE>"
+     ```
+
+> **Important:** Keep this key stable across restarts. If you ever rotate keys, pass comma-separated keys (`new_key,old_key`) so existing encrypted records remain readable.
+
+### Inspecting Environment Variables
+On startup, the application logs all Koinohrista environment variables (with sensitive values masked) and emits a warning if `KOINOHRISTA_MASTER_KEY` or IANA time zone data is missing.
+
+To inspect the currently active environment variables in your shell:
+* **Windows PowerShell:**
+  ```powershell
+  Get-ChildItem Env: | Where-Object { $_.Name -match 'KOINOHRISTA|DATABASE_URL|PYTHONTZPATH|AUTH_PROVIDER|DEPLOYMENT_MODE|ENABLE_|RENT_|BILL_CONNECTOR|DB_' } | Sort-Object Name
+  # Or list every environment variable:
+  Get-ChildItem Env: | Sort-Object Name
+  ```
+* **Linux / macOS:**
+  ```bash
+  env | grep -E 'KOINOHRISTA|DATABASE_URL|PYTHONTZPATH|AUTH_PROVIDER|DEPLOYMENT_MODE|ENABLE_|RENT_|BILL_CONNECTOR|DB_' | sort
+  # Or list every environment variable:
+  printenv | sort
+  ```
+
 ### Time Zone Data (`PYTHONTZPATH`) on Windows
 Property jurisdiction, rent billing cutoffs, DST transitions, and schedulers resolve IANA time zones (such as `Europe/Athens` and `UTC`) through Python's standard-library `zoneinfo` module. Because Windows does not ship system TZif files and `tzdata` is not pinned in `requirements.txt`, starting the app or running tests on Windows without local IANA data fails with `EngineValidationError: IANA time zone '...' is unavailable`.
 
@@ -131,6 +171,7 @@ User=pi
 Group=pi
 WorkingDirectory=/opt/koinohrista
 Environment="KOINOHRISTA_DATA_DIR=/var/lib/koinohrista"
+Environment="KOINOHRISTA_MASTER_KEY=<your-generated-fernet-key>"
 Environment="PYTHONUNBUFFERED=1"
 ExecStart=/opt/koinohrista/.venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
 Restart=always

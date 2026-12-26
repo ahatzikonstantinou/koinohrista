@@ -60,6 +60,7 @@ class PaymentProfileUpdateIn(BaseModel):
     payment_domain: PaymentDomain
     currency: Currency
     approval: PaymentProfileApprovalIn | None
+    apply_to_all_domains: bool = False
     current_password: SecretStr | None = Field(default=None, max_length=1024)
     totp_code: SecretStr | None = Field(default=None, max_length=16)
 
@@ -209,6 +210,7 @@ def put_payment_profiles(
         PaymentProfileService(rent, iam, crypto).update(
             destination, payment_domain=payload.payment_domain, currency=payload.currency, user_id=user.id, now=now,
             ip_address=request.client.host if request.client else None,
+            apply_to_all_domains=payload.apply_to_all_domains,
             approval=PaymentProfileApproval(
                 beneficiary_name=approval.beneficiary_name, verified=approval.verified,
                 iban=approval.iban.get_secret_value(), bank_method=approval.bank_method, iris_mode=approval.iris_mode,
