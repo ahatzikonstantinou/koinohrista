@@ -8,6 +8,7 @@ or any specific database backend.
 from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
+from contextlib import AbstractContextManager
 from datetime import date, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
@@ -29,7 +30,9 @@ from app.domain.ledger import (
 from app.domain import (
     AllocationProfileRecord,
     AllocationProfileShareRecord,
+    ApartmentOccupancyPeriodRecord,
     ApartmentRecord,
+    BuildingLinkRequestRecord,
     BuildingRecord,
     CommonChargeAssessmentRecord,
     CommonChargeStatementRecord,
@@ -46,6 +49,7 @@ from app.domain import (
     PaymentAllocationRecord,
     PaymentRecord,
     ReserveFundEntryRecord,
+    UnitJoinCodeRecord,
     UnitOwnerRecord,
 )
 
@@ -292,6 +296,8 @@ class BuildingRepositoryPort(Protocol):
         organization_id: int | None = None,
     ) -> LeasePayerRecord | None: ...
 
+    def referenced_lease_payer_ids(self, payers: Sequence[LeasePayerRecord]) -> set[int]: ...
+
     def delete_lease_payer(
         self,
         public_uuid: str,
@@ -352,6 +358,13 @@ class BuildingRepositoryPort(Protocol):
         public_uuid: str,
         *,
         organization_id: int | None = None,
+    ) -> OilPurchaseRecord | None: ...
+
+    def get_oil_purchase_by_expense_bill_id(
+        self,
+        expense_bill_id: int,
+        *,
+        organization_id: int,
     ) -> OilPurchaseRecord | None: ...
 
     def list_oil_purchases(
@@ -541,10 +554,150 @@ class BuildingRepositoryPort(Protocol):
         organization_id: int | None = None,
     ) -> bool: ...
 
+    # --- Opt-in Address Discovery, Occupancy Periods, Unit Join Codes & Link Requests ---
+    def find_discoverable_buildings_by_address_key(
+        self,
+        normalized_address_key: str,
+        *,
+        country_code: str | None = None,
+        exclude_organization_id: int | None = None,
+    ) -> list[BuildingRecord]: ...
+
+    def create_occupancy_period(
+        self,
+        record: ApartmentOccupancyPeriodRecord,
+    ) -> ApartmentOccupancyPeriodRecord: ...
+
+    def get_occupancy_period_by_uuid(
+        self,
+        public_uuid: str,
+        *,
+        organization_id: int,
+        building_id: int | None = None,
+        apartment_id: int | None = None,
+    ) -> ApartmentOccupancyPeriodRecord | None: ...
+
+    def list_occupancy_periods_for_apartment(
+        self,
+        apartment_id: int,
+        *,
+        organization_id: int,
+        building_id: int | None = None,
+        on_date: date | None = None,
+    ) -> list[ApartmentOccupancyPeriodRecord]: ...
+
+    def list_occupancy_periods_for_building(
+        self,
+        building_id: int,
+        *,
+        organization_id: int,
+        on_date: date | None = None,
+    ) -> list[ApartmentOccupancyPeriodRecord]: ...
+
+    def update_occupancy_period(
+        self,
+        record: ApartmentOccupancyPeriodRecord,
+        *,
+        organization_id: int,
+    ) -> ApartmentOccupancyPeriodRecord | None: ...
+
+    def delete_occupancy_period(
+        self,
+        public_uuid: str,
+        *,
+        organization_id: int,
+    ) -> bool: ...
+
+    def create_unit_join_code(
+        self,
+        record: UnitJoinCodeRecord,
+    ) -> UnitJoinCodeRecord: ...
+
+    def get_unit_join_code_by_uuid(
+        self,
+        public_uuid: str,
+        *,
+        organization_id: int,
+        building_id: int | None = None,
+    ) -> UnitJoinCodeRecord | None: ...
+
+    def get_unit_join_code_by_hash(
+        self,
+        code_hash: str,
+        *,
+        organization_id: int | None = None,
+    ) -> UnitJoinCodeRecord | None: ...
+
+    def list_unit_join_codes_for_apartment(
+        self,
+        apartment_id: int,
+        *,
+        organization_id: int,
+        building_id: int | None = None,
+        active_only: bool = False,
+        as_of: datetime | None = None,
+    ) -> list[UnitJoinCodeRecord]: ...
+
+    def consume_unit_join_code(
+        self,
+        public_uuid: str,
+        *,
+        used_by_user_id: int,
+        used_at: datetime | None = None,
+        organization_id: int | None = None,
+    ) -> UnitJoinCodeRecord | None: ...
+
+    def revoke_unit_join_code(
+        self,
+        public_uuid: str,
+        *,
+        organization_id: int,
+        revoked_at: datetime | None = None,
+    ) -> UnitJoinCodeRecord | None: ...
+
+    def create_building_link_request(
+        self,
+        record: BuildingLinkRequestRecord,
+    ) -> BuildingLinkRequestRecord: ...
+
+    def get_building_link_request_by_uuid(
+        self,
+        public_uuid: str,
+        *,
+        organization_id: int | None = None,
+        building_id: int | None = None,
+    ) -> BuildingLinkRequestRecord | None: ...
+
+    def list_building_link_requests(
+        self,
+        building_id: int,
+        *,
+        organization_id: int,
+        status: str | None = None,
+    ) -> list[BuildingLinkRequestRecord]: ...
+
+    def list_building_link_requests_by_requester(
+        self,
+        requester_user_id: int,
+        *,
+        status: str | None = None,
+    ) -> list[BuildingLinkRequestRecord]: ...
+
+    def update_building_link_request(
+        self,
+        record: BuildingLinkRequestRecord,
+        *,
+        organization_id: int | None = None,
+    ) -> BuildingLinkRequestRecord | None: ...
+
 
 @runtime_checkable
 class LedgerRepositoryPort(Protocol):
     """Port for common-charge statements/assessments, expense bills, payments, and allocations."""
+
+    def payment_transaction(self, organization_uuid: str) -> AbstractContextManager[None]: ...
+
+    def archive_confirmed_lines(self, statement_id: int, *, organization_id: int) -> None: ...
 
     def load_oil_workbook_rows(self, organization_id: int, bundle: WorkbookBundle) -> dict[str, tuple]: ...
 
@@ -591,6 +744,7 @@ class LedgerRepositoryPort(Protocol):
         *,
         total_amount: Decimal | None = None,
         issued_at: datetime | None = None,
+        revision_number: int | None = None,
         organization_id: int | None = None,
     ) -> CommonChargeStatementRecord | None: ...
 
@@ -655,6 +809,14 @@ class LedgerRepositoryPort(Protocol):
         *,
         organization_id: int | None = None,
     ) -> ExpenseBillRecord | None: ...
+
+    def lock_expense_bill(self, bill_id: int, *, organization_id: int) -> ExpenseBillRecord | None:
+        """Lock and reload one expense before a financial change."""
+        ...
+
+    def expense_has_advance(self, bill_id: int, *, organization_id: int) -> bool:
+        """Return whether an advance reserves or has settled this bill."""
+        ...
 
     def get_expense_bill_by_uuid(
         self,
@@ -1074,6 +1236,10 @@ class FinanceLedgerRepositoryPort(Protocol):
         building_id: int | None = None,
         status: str | None = None,
     ) -> list[AdvanceRequestRecord]: ...
+
+    def delete_advance_request(self, public_uuid: str, *, organization_id: int) -> bool:
+        """Delete a locked, unused request."""
+        ...
 
     def update_advance_request(
         self,

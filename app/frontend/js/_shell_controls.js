@@ -2,27 +2,12 @@
  * Koinohrista v2 — Main Workspace Shell Controls & UI Bindings.
  * Cohesive internal module imported by `./main_shell.js` (unidirectional DAG).
  */
-import {
-  ApiError,
-  patchUiPreferences,
-  withButtonLock,
-} from "./core/api.js";
-import {
-  formatLocalizedMonth,
-  getLanguage,
-  setLanguage,
-  t,
-} from "./core/i18n.js";
+import { ApiError, patchUiPreferences, updateActiveRoles, withButtonLock } from "./core/api.js";
+import { getLanguage, setLanguage, t } from "./core/i18n.js";
 import { store } from "./core/store.js";
+import { createEl, openDialog, setChildren, showToast } from "./core/ui_primitives.js";
 import {
-  createEl,
-  openDialog,
-  setChildren,
-  showToast,
-} from "./core/ui_primitives.js";
-import { 
-  ensureMobileHamburgerDrawer, 
-  ensurePeriodStepButtons, 
+  ensureMobileHamburgerDrawer,
   populatePeriodControls,
   syncMobileTopbarSummary,
   syncTopbarHeightVar,
@@ -38,7 +23,10 @@ export function getShellDomRefs(doc = globalThis.document) {
     monthSelect: /** @type {HTMLSelectElement | null} */ (doc.getElementById("period-month-select")),
     yearSelect: /** @type {HTMLSelectElement | null} */ (doc.getElementById("period-year-select")),
     switcherWrap: doc.getElementById("workspace-switcher-wrap"),
-    switcherSelect: /** @type {HTMLSelectElement | null} */ (doc.getElementById("workspace-role-select")),
+    switcherBtn: /** @type {HTMLButtonElement | null} */ (doc.getElementById("workspace-roles-btn")),
+    switcherSummary: doc.getElementById("workspace-roles-summary"),
+    switcherPopover: doc.getElementById("workspace-roles-popover"),
+    switcherPopoverBody: doc.getElementById("workspace-roles-popover-body"),
     topbarControls: doc.querySelector(".topbar-controls"),
     organizationSwitcherWrap: doc.getElementById("organization-switcher-wrap"),
     organizationSwitcherSelect:
@@ -138,67 +126,154 @@ export function renderBuildingSelector(refs, ctx) {
   syncMobileTopbarSummary(refs);
 }
 export function renderWorkspaceSwitcher(refs, ctx) {
-  if (!refs.switcherWrap || !refs.switcherSelect) {
-    return;
-  }
+  if (!refs.switcherWrap || !refs.switcherBtn || !refs.switcherPopover || !refs.switcherPopoverBody) return;
   const switcher = ctx?.workspace_switcher;
-  if (!switcher?.show || !Array.isArray(switcher.options) || switcher.options.length < 2) {
+  const options = Array.isArray(switcher?.options) ? switcher.options : [];
+  if (!switcher?.show || options.length < 2) {
     refs.switcherWrap.hidden = true;
-    setChildren(refs.switcherSelect, []);
+    if (refs.switcherPopover.matches?.(":popover-open")) refs.switcherPopover.hidePopover?.();
+    setChildren(refs.switcherPopoverBody, []);
     return;
   }
-  const opts = switcher.options.map((opt) =>
-    createEl("option", { value: opt.role, text: t(opt.label_key, {}, opt.role) }),
-  );
-  setChildren(refs.switcherSelect, opts);
-  refs.switcherSelect.value = switcher.active_role || ctx.active_role || "";
+  if (!refs.switcherPopover.dataset.positionedBound) {
+    refs.switcherPopover.dataset.positionedBound = "true";
+    refs.switcherPopover.addEventListener("toggle", (ev) => {
+      if (ev.newState !== "open" || !refs.switcherBtn) return;
+      const rect = refs.switcherBtn.getBoundingClientRect();
+      const vw = globalThis.window?.innerWidth || 1024;
+      const popW = refs.switcherPopover.getBoundingClientRect().width || Math.min(336, vw - 16);
+      const left = Math.max(8, Math.min(rect.right - popW, vw - popW - 8));
+      refs.switcherPopover.style.top = `${Math.round(rect.bottom + 6)}px`;
+      refs.switcherPopover.style.left = `${Math.round(left)}px`;
+      refs.switcherPopover.style.right = "auto";
+    });
+  }
+  const activeList = Array.isArray(switcher.active_roles) && switcher.active_roles.length
+    ? switcher.active_roles
+    : [switcher.active_role || ctx?.active_role].filter(Boolean);
+  const activeSet = new Set(activeList);
+  const mgmtOpts = Array.isArray(switcher.management_role_options) && switcher.management_role_options.length
+    ? switcher.management_role_options
+    : options.filter((o) => o.is_management);
+  const portalOpts = Array.isArray(switcher.portal_options) && switcher.portal_options.length
+    ? switcher.portal_options
+    : options.filter((o) => !o.is_management);
+  const activeOpts = options.filter((o) => o.is_active || activeSet.has(o.role));
+  const shortLabel = (o) => t(`workspace_switcher.short_${o.role}`, {}, t(o.label_key, {}, o.role));
+  const summaryText = activeOpts.length === 0
+    ? t("workspace_switcher.label")
+    : activeOpts.length <= 2
+      ? activeOpts.map(shortLabel).join(" + ")
+      : `${shortLabel(activeOpts[0])} + ${shortLabel(activeOpts[1])} (+${activeOpts.length - 2})`;
+  const fullSummary = activeOpts.map((o) => t(o.label_key, {}, o.role)).join(" + ");
+  if (refs.switcherSummary) refs.switcherSummary.textContent = summaryText;
+  const btnTitle = fullSummary ? `${t("workspace_switcher.label")}: ${fullSummary}` : t("workspace_switcher.label");
+  refs.switcherBtn.title = btnTitle;
+  refs.switcherBtn.setAttribute("aria-label", btnTitle);
+
+  const applyRolesUpdate = async (nextRoles, { closePopover = false } = {}) => {
+    for (const ctrl of refs.switcherPopoverBody.querySelectorAll("input, button")) ctrl.disabled = true;
+    try {
+      const res = await updateActiveRoles(nextRoles);
+      if (closePopover && refs.switcherPopover.matches?.(":popover-open")) refs.switcherPopover.hidePopover?.();
+      if (res?.shell_url && res.shell_url !== "/") {
+        globalThis.location.assign(res.shell_url);
+        return;
+      }
+      globalThis.window?.dispatchEvent(
+        new globalThis.CustomEvent("buildingContextRefreshRequested", { detail: { buildingUuid: store.getState().buildingUuid } }),
+      );
+    } catch (err) {
+      renderWorkspaceSwitcher(refs, store.getState().context || ctx);
+      showToast(err instanceof ApiError ? err.userMessage : t("errors.forbidden"), { variant: "danger" });
+    }
+  };
+
+  const sections = [];
+  if (mgmtOpts.length > 0) {
+    const checkedMgmtCount = mgmtOpts.filter((o) => o.is_active || activeSet.has(o.role)).length;
+    const mgmtRows = mgmtOpts.map((opt) => {
+      const isChecked = Boolean(opt.is_active || activeSet.has(opt.role));
+      const isSoleActive = isChecked && checkedMgmtCount === 1;
+      const cb = createEl("input", {
+        type: "checkbox",
+        name: "workspace_active_role",
+        value: opt.role,
+        checked: isChecked,
+        disabled: isSoleActive,
+      });
+      cb.addEventListener("change", () => {
+        const selected = Array.from(
+          refs.switcherPopoverBody.querySelectorAll('input[name="workspace_active_role"]:checked'),
+        ).map((el) => el.value);
+        if (selected.length === 0) {
+          cb.checked = true;
+          return;
+        }
+        applyRolesUpdate(selected);
+      });
+      return createEl(
+        "label",
+        { className: "checkbox-field", title: isSoleActive ? t("workspace_switcher.min_one_role_hint") : null },
+        [cb, createEl("span", { text: t(opt.label_key, {}, opt.role) })],
+      );
+    });
+    sections.push(
+      createEl("div", { className: "workspace-roles-section" }, [
+        createEl("h3", { className: "workspace-roles-heading", text: t("workspace_switcher.management_roles_heading") }),
+        createEl("p", { className: "field-hint", text: t("workspace_switcher.management_roles_hint") }),
+        ...mgmtRows,
+      ]),
+    );
+  }
+  if (portalOpts.length > 0) {
+    const portalBtns = portalOpts.map((opt) => {
+      const isCurrent = Boolean(opt.is_active || activeSet.has(opt.role));
+      return createEl(
+        "button",
+        {
+          type: "button",
+          className: "btn btn-secondary btn-block workspace-portal-btn",
+          "data-portal-role": opt.role,
+          disabled: isCurrent,
+          onClick: () => applyRolesUpdate([opt.role], { closePopover: true }),
+        },
+        [createEl("span", { text: t(opt.label_key, {}, opt.role) }), createEl("span", { "aria-hidden": "true", text: isCurrent ? "✓" : "→" })],
+      );
+    });
+    sections.push(
+      createEl(
+        "div",
+        { className: mgmtOpts.length > 0 ? "workspace-roles-section workspace-roles-divider" : "workspace-roles-section" },
+        [createEl("h3", { className: "workspace-roles-heading", text: t("workspace_switcher.portals_heading") }), ...portalBtns],
+      ),
+    );
+  }
+  setChildren(refs.switcherPopoverBody, sections);
   refs.switcherWrap.hidden = false;
 }
 
 export function renderOrganizationSwitcher(refs, switcher) {
-  if (!refs.topbarControls) {
-    return;
-  }
+  if (!refs.topbarControls) return;
   const organizations = Array.isArray(switcher?.organizations)
     ? switcher.organizations.filter((org) => org?.is_active !== false)
     : [];
-  const canManage = switcher?.can_manage_platform_orgs === true;
-  if (!canManage || organizations.length < 2) {
-    if (refs.organizationSwitcherWrap) {
-      refs.organizationSwitcherWrap.hidden = true;
-    }
+  if (switcher?.can_manage_platform_orgs !== true || organizations.length < 2) {
+    if (refs.organizationSwitcherWrap) refs.organizationSwitcherWrap.hidden = true;
     return;
   }
   if (!refs.organizationSwitcherWrap || !refs.organizationSwitcherSelect) {
-    const label = createEl("label", {
-      className: "sr-only",
-      for: "organization-switcher-select",
-      text: t("settings.platform_name_label"),
-    });
-    const select = createEl("select", {
-      id: "organization-switcher-select",
-      "aria-label": t("settings.platform_name_label"),
-    });
-    const wrap = createEl(
-      "div",
-      {
-        id: "organization-switcher-wrap",
-        className: "cluster",
-        "data-guide-id": "organization-switcher",
-      },
-      [label, select],
-    );
+    const label = createEl("label", { className: "sr-only", for: "organization-switcher-select", text: t("settings.platform_name_label") });
+    const select = createEl("select", { id: "organization-switcher-select", "aria-label": t("settings.platform_name_label") });
+    const wrap = createEl("div", { id: "organization-switcher-wrap", className: "cluster", "data-guide-id": "organization-switcher" }, [label, select]);
     refs.topbarControls.insertBefore(wrap, refs.guideBtn || null);
     refs.organizationSwitcherWrap = wrap;
     refs.organizationSwitcherSelect = select;
   }
-  const opts = organizations.map((org) =>
-    createEl("option", {
-      value: org.organization_uuid,
-      text: org.name || org.organization_uuid,
-    }),
+  setChildren(
+    refs.organizationSwitcherSelect,
+    organizations.map((org) => createEl("option", { value: org.organization_uuid, text: org.name || org.organization_uuid })),
   );
-  setChildren(refs.organizationSwitcherSelect, opts);
   refs.organizationSwitcherSelect.value = switcher.active_organization_uuid || "";
   refs.organizationSwitcherWrap.hidden = false;
 }
@@ -215,12 +290,8 @@ export function renderNavigation(refs, ctx, activeViewId, onReloadView) {
     const guideId = item.guide_id || "nav-" + item.id.replace(/_/g, "-");
     const label = t(item.label_key, {}, item.id);
     const onSelect = () => {
-      if (drawerEl?.open) {
-        drawerEl.close();
-      }
-      if (refs.mobileMorePopover?.matches(":popover-open")) {
-        refs.mobileMorePopover.hidePopover();
-      }
+      if (drawerEl?.open) drawerEl.close();
+      if (refs.mobileMorePopover?.matches(":popover-open")) refs.mobileMorePopover.hidePopover();
       if (item.route && item.route.startsWith("/")) {
         globalThis.location.assign(item.route);
         return;
@@ -235,38 +306,23 @@ export function renderNavigation(refs, ctx, activeViewId, onReloadView) {
     sidebarButtons.push(
       createEl(
         "button",
-        {
-          type: "button",
-          className: "nav-item",
-          "data-nav-id": item.id,
-          "data-guide-id": guideId,
-          "aria-current": isActive ? "page" : null,
-          onClick: onSelect,
-        },
+        { type: "button", className: "nav-item", "data-nav-id": item.id, "data-guide-id": guideId, "aria-current": isActive ? "page" : null, onClick: onSelect },
         [createEl("span", { text: label })],
       ),
     );
     drawerButtons.push(
       createEl(
         "button",
-        {
-          type: "button",
-          className: "nav-item",
-          "data-nav-id": item.id,
-          "aria-current": isActive ? "page" : null,
-          onClick: onSelect,
-        },
+        { type: "button", className: "nav-item", "data-nav-id": item.id, "aria-current": isActive ? "page" : null, onClick: onSelect },
         [createEl("span", { text: label })],
       ),
     );
   }
 
   setChildren(refs.sidebarNav, sidebarButtons);
-  if (drawerNavEl) {
-    setChildren(drawerNavEl, drawerButtons);
-  }
+  if (drawerNavEl) setChildren(drawerNavEl, drawerButtons);
   if (refs.fabQuickAction) {
-    const canWrite = items.some((it) => !it.is_read_only && (it.id === "units" || it.id === "payments"));
+    const canWrite = items.some((it) => !it.is_read_only && (it.id === "units" || it.id === "payments" || it.id === "common_charges"));
     refs.fabQuickAction.hidden = !canWrite;
   }
 }
@@ -274,9 +330,7 @@ export function renderNavigation(refs, ctx, activeViewId, onReloadView) {
 export function updateNavActiveState(refs, activeViewId) {
   const drawerNavEl = globalThis.document?.getElementById("mobile-drawer-nav");
   for (const container of [refs.sidebarNav, drawerNavEl, refs.mobileNav, refs.mobileMoreNav]) {
-    if (!container) {
-      continue;
-    }
+    if (!container) continue;
     for (const btn of container.querySelectorAll("[data-nav-id]")) {
       if (btn.getAttribute("data-nav-id") === activeViewId) {
         btn.setAttribute("aria-current", "page");
@@ -287,44 +341,25 @@ export function updateNavActiveState(refs, activeViewId) {
   }
 }
 
-
 export function syncAccessibilityControls(refs, prefs) {
-  if (!prefs) {
-    return;
-  }
+  if (!prefs) return;
   const isHighContrast = prefs.theme_mode === "high_contrast";
-  if (refs.prefTheme) {
-    refs.prefTheme.value = prefs.theme_mode || "light";
-  }
+  if (refs.prefTheme) refs.prefTheme.value = prefs.theme_mode || "light";
   if (refs.prefAccent) {
     refs.prefAccent.value = prefs.accent_preset || "warm";
     refs.prefAccent.disabled = isHighContrast;
   }
-  if (refs.prefHcNote) {
-    refs.prefHcNote.hidden = !isHighContrast;
-  }
-  const showCustom = !isHighContrast && prefs.accent_preset === "custom";
-  if (refs.prefCustomHexWrap) {
-    refs.prefCustomHexWrap.hidden = !showCustom;
-  }
+  if (refs.prefHcNote) refs.prefHcNote.hidden = !isHighContrast;
+  if (refs.prefCustomHexWrap) refs.prefCustomHexWrap.hidden = isHighContrast || prefs.accent_preset !== "custom";
   const hexValue = prefs.accent_custom_hex || "#C2410C";
-  if (refs.prefCustomColor) {
-    refs.prefCustomColor.value = HEX_COLOR_RE.test(hexValue) ? hexValue : "#C2410C";
-  }
-  if (refs.prefCustomHex) {
-    refs.prefCustomHex.value = hexValue;
-  }
-  if (refs.prefFontScale) {
-    refs.prefFontScale.value = String(prefs.font_scale_pct || 100);
-  }
-  if (refs.prefLanguage) {
-    refs.prefLanguage.value = prefs.ui_language || getLanguage();
-  }
+  if (refs.prefCustomColor) refs.prefCustomColor.value = HEX_COLOR_RE.test(hexValue) ? hexValue : "#C2410C";
+  if (refs.prefCustomHex) refs.prefCustomHex.value = hexValue;
+  if (refs.prefFontScale) refs.prefFontScale.value = String(prefs.font_scale_pct || 100);
+  if (refs.prefLanguage) refs.prefLanguage.value = prefs.ui_language || getLanguage();
 }
+
 export function showLoginPrompt(refs, message = "") {
-  if (!refs.loginDialog) {
-    return;
-  }
+  if (!refs.loginDialog) return;
   if (refs.loginErrorAlert) {
     refs.loginErrorAlert.textContent = message;
     refs.loginErrorAlert.hidden = !message;
@@ -332,6 +367,7 @@ export function showLoginPrompt(refs, message = "") {
   openDialog(refs.loginDialog, { closeOnBackdrop: false });
   refs.loginEmail?.focus();
 }
+
 export async function handlePreferenceUpdate(refs, patch, onLanguageSwitched) {
   const nextPrefs = store.setAccessibility(patch, { persistCache: true, syncLocale: true });
   syncAccessibilityControls(refs, nextPrefs);
@@ -341,22 +377,14 @@ export async function handlePreferenceUpdate(refs, patch, onLanguageSwitched) {
     onLanguageSwitched?.();
   }
   const state = store.getState();
-  if (!state.authenticated || state.isMagicLink) {
-    return;
-  }
+  if (!state.authenticated || state.isMagicLink) return;
   try {
-    const updatedCtx = await patchUiPreferences({
-      ...patch,
-      building_uuid: state.buildingUuid,
-      screen: state.activeView,
-    });
+    const updatedCtx = await patchUiPreferences({ ...patch, building_uuid: state.buildingUuid, screen: state.activeView });
     store.applyUiContext(updatedCtx);
     syncAccessibilityControls(refs, updatedCtx.accessibility);
   } catch (err) {
     if (!(err instanceof ApiError && err.isAuthError)) {
-      showToast(err instanceof ApiError ? err.userMessage : t("errors.server_error"), {
-        variant: "danger",
-      });
+      showToast(err instanceof ApiError ? err.userMessage : t("errors.server_error"), { variant: "danger" });
     }
   }
 }

@@ -125,7 +125,7 @@ def test_apartment_dialogs_and_drawer_do_not_expose_apartment_mills() -> None:
             assert token not in text, f"Legacy mill field {token!r} found in {path.name}"
 
     crud_text = unit_files[0].read_text(encoding="utf-8")
-    assert "allocation_profiles_notice" in crud_text
+    assert "allocation_profiles_notice" not in crud_text
 
 
 def test_data_guide_id_hooks_only_in_main_workspace_dom_never_in_modals_or_portals() -> None:
@@ -222,9 +222,9 @@ def test_lease_oil_lifecycle_summary_and_settlement_dialog_contract() -> None:
     assert "lease_move_in_btn" in leases and "lease_move_out_btn" in leases
     assert "settlementType: \"move_in\"" in leases
     assert "settlementType: \"move_out\"" in leases
-    assert "onOilSettlement" in settlement
+    assert "onOilSettlement" not in settlement
     assert '"lease-oil-ledger"' in settlement
-    assert "oil_settlements" in settlement and "open_oil_expenses" in settlement
+    assert "oil_settlements" not in settlement and "open_oil_expenses" in settlement
     assert "fetchOilSettlements" in oil and "updateOilSettlement" in oil
 
 
@@ -601,11 +601,10 @@ def test_phase5e_ledger_views_contract() -> None:
 
 def test_payments_history_filters_targets_and_rent_entry_contract() -> None:
     payments = (JS_DIR / "views" / "payments.js").read_text(encoding="utf-8")
+    leases = (JS_DIR / "views" / "leases.js").read_text(encoding="utf-8")
     modals = (JS_DIR / "views" / "_payments_modals.js").read_text(encoding="utf-8")
     rent_dialog = (JS_DIR / "views" / "_rent_payment_dialog.js").read_text(encoding="utf-8")
     for token in (
-        "createRentPaymentDialog",
-        "payments.add_rent_btn",
         "verificationStatus",
         "DOMAIN_SPECS",
         "payment_domain === domain",
@@ -626,9 +625,10 @@ def test_payments_history_filters_targets_and_rent_entry_contract() -> None:
     ):
         assert token in modals, f"Missing payment modal token: {token}"
     assert "createPayment(payload, { idempotencyKey })" in rent_dialog
+    assert "createRentPaymentDialog(" in leases and "rentPayment.open(" in leases
     for language in ("el", "en"):
         locale = json.loads((LOCALES_DIR / f"{language}.json").read_text(encoding="utf-8"))["payments"]
-        assert {"add_rent_btn", "col_allocations", "modal_edit_title", "allocations_title", "allocation_target_rent"} <= locale.keys()
+        assert {"col_allocations", "modal_edit_title", "allocations_title", "allocation_target_rent"} <= locale.keys()
 
 
 def test_phase5f2_onboarding_data_io_settings_and_portal_contract() -> None:
@@ -670,6 +670,18 @@ def test_phase5f2_onboarding_data_io_settings_and_portal_contract() -> None:
     assert "upgradeMagicLink" in tenant_portal_js
     assert "is_magic_link" in tenant_renderers_js
     assert "renderUpgradeCard" in tenant_renderers_js
+
+
+def test_manual_payment_shows_amount_editor_only_for_selected_periods() -> None:
+    modals = (JS_DIR / "views" / "_payments_modals.js").read_text(encoding="utf-8")
+    for token in (
+        'const amountEditor = createEl("div", { hidden: true }, [input]);',
+        "amountEditor.hidden = !checkbox.checked",
+        "input.disabled = !checkbox.checked",
+        "if (!checkbox.checked) continue;",
+        "payload.selected_amounts = selectedAmounts;",
+    ):
+        assert token in modals
 
 
 def test_tenant_portal_payment_instruction_cards_contract() -> None:
@@ -819,7 +831,7 @@ def test_oil_settlement_dialog_and_api_client_contract() -> None:
         "AbortController",
         "requestSequence",
         "oil_purchase_allocation",
-        "N-${index}",
+        "formatLocalizedDate(layer.purchase_date, lang)",
         "data-lease-payer-uuid",
         "manual_override",
         "alert-warning",
@@ -867,7 +879,7 @@ def test_expenses_and_building_reserve_ui_contract() -> None:
 
     expenses_contract = expenses + expense_renderers
     for token in (
-        "expense_allocations",
+        "data-expense-allocation-uuid",
         "entry_direction",
         "manual_override",
         "desync_warning",
@@ -904,9 +916,66 @@ def test_expenses_and_building_reserve_ui_contract() -> None:
     assert el["reserve_fund"].keys() == en["reserve_fund"].keys()
 
 
+def test_workspace_management_roles_and_exclusive_portals_contract() -> None:
+    html = (FRONTEND_DIR / "index.html").read_text(encoding="utf-8")
+    controls = (JS_DIR / "_shell_controls.js").read_text(encoding="utf-8")
+    api = (JS_DIR / "core" / "api.js").read_text(encoding="utf-8")
+    assert 'popovertarget="workspace-roles-popover"' in html
+    assert re.search(r'<[^>]+id="workspace-roles-popover"[^>]+\bpopover(?=[\s=>])', html)
+    assert 'id="workspace-role-select"' not in html
+    for token in (
+        "management_role_options", "portal_options", 'type: "checkbox"',
+        'name="workspace_active_role"]:checked', "disabled: isSoleActive",
+        "applyRolesUpdate(selected)", "applyRolesUpdate([opt.role]", "updateActiveRoles(nextRoles)",
+    ):
+        assert token in controls, token
+    for token in ("/auth/active-roles", 'method: "PUT"', "active_roles: activeRoles"):
+        assert token in api, token
+
+
+def test_unified_common_charges_tabs_and_collections_labels_contract() -> None:
+    workflow = (JS_DIR / "views" / "common_charges.js").read_text(encoding="utf-8")
+    shell = (JS_DIR / "main_shell.js").read_text(encoding="utf-8")
+    assert re.findall(r'\{ id: "(\w+)", label: "([\w.]+)", mount: (\w+) \}', workflow) == [
+        ("expenses", "finance_v2.tab_expenses_list", "mountExpensesTab"),
+        ("issue", "common_charges.tab_issue", "mountIssueTab"),
+        ("collections", "nav.payments", "mountCollectionsTab"),
+    ]
+    for token in ('role: "tablist"', 'role: "tabpanel"', '"aria-selected"', "ArrowLeft",
+                  "ArrowRight", 'params.get("tab")', "#common-charges?tab=${tab.id}"):
+        assert token in workflow, token
+    for token in ('viewId === "expenses" ? "expenses" : "collections"',
+                  'params.set("tab", tab)', '#common-charges?${params}'):
+        assert token in shell, token
+    for locale, label in (("el", "Εισπράξεις"), ("en", "Collections")):
+        messages = json.loads((LOCALES_DIR / f"{locale}.json").read_text(encoding="utf-8"))
+        assert messages["nav"]["payments"] == label
+
+
+def test_collections_subtabs_and_bilingual_credit_labels_contract() -> None:
+    from app.domain.ledger import CREDIT_SOURCE_TYPES
+
+    payments = (JS_DIR / "views" / "payments.js").read_text(encoding="utf-8")
+    for token in (
+        '["uncollected", "history", "credits"]', 'role: "tablist"', 'role: "tabpanel"',
+        "ArrowLeft", "ArrowRight", "renderPanel[activeTab]()", "finance_v2.inter_silo_help",
+        "finance_v2.credit_source_${src.source_type}", "finance_v2.offset_silo_${st.from_silo}",
+        "finance_v2.offset_silo_${st.to_silo}",
+    ):
+        assert token in payments
+    assert 'createEl("details"' not in payments
+    for language in ("el", "en"):
+        locale = json.loads((LOCALES_DIR / f"{language}.json").read_text(encoding="utf-8"))
+        for key in ("tab_uncollected", "tab_history", "tab_credits", "inter_silo_help",
+                    "offset_silo_building", "offset_silo_ownership",
+                    *(f"credit_source_{source}" for source in CREDIT_SOURCE_TYPES)):
+            assert locale["finance_v2"][key]
+        assert "advanced_tools" not in locale["payments"]
+
+
 def test_common_charges_filters_and_bilingual_selectors_contract() -> None:
-    """Step 37: Common charges status filters (all/unpaid/paid), keyboard tablist & bilingual keys."""
-    cc_js = (JS_DIR / "views" / "common_charges.js").read_text(encoding="utf-8")
+    """The issuance tab owns status filters and their keyboard interaction."""
+    issue_js = (JS_DIR / "views" / "_common_charges_issue.js").read_text(encoding="utf-8")
     renderers_js = (JS_DIR / "views" / "_common_charges_renderers.js").read_text(encoding="utf-8")
     for token in (
         "STATUS_FILTER_KEYS",
@@ -915,16 +984,17 @@ def test_common_charges_filters_and_bilingual_selectors_contract() -> None:
         "ArrowRight",
         "ArrowLeft",
         "filterApartmentsByStatus",
-        "filterAssessmentsByStatus",
-        "buildAssessmentsTable",
+        "buildApartmentsTable",
+        "onShareNotice: shareNotice",
         "common-charges-filters",
     ):
-        assert token in cc_js, f"Missing common_charges.js token: {token}"
+        assert token in issue_js, f"Missing _common_charges_issue.js token: {token}"
     for token in (
         '["all", "unpaid", "paid"]',
         "data-settlement-status",
         "data-assessment-uuid",
-        "common-charges-assessments-table",
+        "common_charges.apartment_total",
+        "common-charges-apartments-table",
         "aria_status_badge",
     ):
         assert token in renderers_js, f"Missing _common_charges_renderers.js token: {token}"
@@ -933,7 +1003,15 @@ def test_common_charges_filters_and_bilingual_selectors_contract() -> None:
     en = json.loads((LOCALES_DIR / "en.json").read_text(encoding="utf-8"))
     assert el["common_charges"].keys() == en["common_charges"].keys()
     assert el["finance_v2"].keys() == en["finance_v2"].keys()
-    assert {"filter_all", "filter_unpaid", "filter_paid", "aria_status_badge"} <= el["finance_v2"].keys()
+    assert {"filter_all", "filter_unpaid", "filter_paid"} <= el["common_charges"].keys()
+    assert "col_reserve" not in el["common_charges"]
+    assert el["common_charges"]["occupancy_open"] == "Ανοικτό"
+    assert el["common_charges"]["occupancy_closed"] == "Κλειστό"
+    assert el["rent_ledger"]["leases"] == "Μισθώσεις"
+    assert el["payments"]["add_btn"] == el["payments"]["modal_create_title"] == "Είσπραξη"
+    assert el["finance_v2"]["expense_record_payment_action"] == el["finance_v2"]["expense_record_payment_title"] == "Είσπραξη"
+    assert "buildAssessmentsTable" not in issue_js
+    assert "common_charges.col_heating" not in renderers_js
 
 
 def test_quick_payment_and_lease_settlement_dialogs_contract() -> None:
@@ -1011,10 +1089,8 @@ def test_oil_purchase_linked_tank_levels_ui_contract() -> None:
 
     for token in (
         "tankDimensions",
-        "oil-p-before-cm",
-        "oil-p-before-liters",
-        "oil-p-after-cm",
-        "oil-p-after-liters",
+        'createLevelPair("before",',
+        'createLevelPair("after",',
         "level_before_cm",
         "liters_before",
         "level_after_cm",
@@ -1072,5 +1148,66 @@ def test_oil_purchase_linked_tank_levels_ui_contract() -> None:
         "linked_balance_type_locked",
     }
     assert required_keys <= el.keys()
+
+
+def test_advance_expense_selection_and_owner_confirmation_contract() -> None:
+    views = JS_DIR / "views"
+    expenses = (views / "expenses.js").read_text(encoding="utf-8")
+    advances = (views / "_expenses_advances.js").read_text(encoding="utf-8")
+    settlement = (views / "_expenses_advances_settle.js").read_text(encoding="utf-8")
+    assert 'let advanceScope = "all"' in expenses
+    assert 'expense_bill_uuid: expenseSelect.value' in advances
+    assert '"data-field": "purpose_type"' not in advances
+    for token in ("bill.bill_date == null", 'scope: "all"', 'collectionMode: "standalone"',
+                  "deleteAdvanceRequest", "window.confirm", "req.can_delete", "missingBreakdown"):
+        assert token in advances
+    for dialog in (advances, settlement):
+        assert "openDialog(dialog)" in dialog
+        assert '"dialog-footer"' in dialog
+        assert ".toFixed(" not in dialog
+        assert "withOwnerConfirmation" in dialog
+    assert "confirmed_owner_apartments" in settlement
+    assert "actual_total_amount: actual" in settlement
+
+
+def test_oil_single_bill_credit_advances_and_expense_payment_ui_contract() -> None:
+    """Credit apply modal supports earmarked advances and Expenses supports standalone payment recording."""
+    credit_modals = (JS_DIR / "views" / "_payments_credit_modals.js").read_text(encoding="utf-8")
+    expenses_js = (JS_DIR / "views" / "expenses.js").read_text(encoding="utf-8")
+    expenses_renderers = (JS_DIR / "views" / "_expenses_renderers.js").read_text(encoding="utf-8")
+
+    for token in (
+        "matchingAdvancesForParty",
+        "vm.earmarked_advances",
+        "remaining_requested",
+        "advance_request_payer",
+        "advance_commitment_uuid",
+        "applyCredit(",
+    ):
+        assert token in credit_modals, f"Missing {token!r} in _payments_credit_modals.js"
+
+    for token in (
+        "getOpenStandaloneAllocations",
+        "record-expense-payment",
+        "openExpensePaymentDialog",
+        "parseDecimalInput",
+        "specific_bill",
+        "expense-linked-payment",
+        "createPayment(",
+    ):
+        assert token in expenses_renderers, f"Missing {token!r} in _expenses_renderers.js"
+
+    assert "openExpensePaymentDialog" in expenses_js
+
+    el = json.loads((LOCALES_DIR / "el.json").read_text(encoding="utf-8"))["finance_v2"]
+    en = json.loads((LOCALES_DIR / "en.json").read_text(encoding="utf-8"))["finance_v2"]
+    assert el.keys() == en.keys()
+    assert {
+        "credit_target_advance_label",
+        "expense_record_payment_action",
+        "expense_record_payment_title",
+        "expense_payment_allocation_label",
+        "expense_payment_no_open_allocations",
+    } <= el.keys()
 
 

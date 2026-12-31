@@ -1,7 +1,4 @@
-"""Read-side report and payer-ledger projections for authorized finance records.
-
-Pure hexagonal helpers — zero SQLAlchemy, zero FastAPI, zero Starlette imports.
-"""
+"""Framework-independent report and payer-ledger projections for authorized finance records."""
 
 from __future__ import annotations
 
@@ -112,6 +109,7 @@ class EarmarkedCurrencyTotalViewModel(BaseModel):
 class PayerCreditSourceItemViewModel(_PayerScopedModel):
     public_uuid: str
     source_type: str
+    payment_payer_name: str | None = None
     silo: Literal["building", "ownership", "tenancy"]
     beneficiary_type: Literal["building", "unit_owner"]
     beneficiary_uuid: str
@@ -212,6 +210,7 @@ class ReportBeneficiaryReceipt(ReportCurrencyMonth):
 class ReportRentCycleItem(ReportCurrencyMonth):
     assessed: Decimal
     payments_applied: Decimal
+    credits_applied: Decimal
     historical: Decimal
     deposit_offset: Decimal
     correction: Decimal
@@ -239,6 +238,7 @@ def project_rent_cycles(repo: RentRepositoryPort, charges: Sequence[RentChargeRe
         return ()
     cycle_by_charge = {c.id: (c.period_start.month, c.currency) for c in charges if c.id is not None}
     charge_ids = tuple(cycle_by_charge)
+    applied_credit = repo.list_applied_rent_credit(charge_ids, organization_id=org_id)
     paid: dict[int, Decimal] = defaultdict(Decimal)
     for payment, alloc in repo.list_payments_by_charge_ids(charge_ids, organization_id=org_id):
         if payment.verification_status == "verified":
@@ -251,10 +251,12 @@ def project_rent_cycles(repo: RentRepositoryPort, charges: Sequence[RentChargeRe
         row = totals[cycle_by_charge[share.rent_charge_id]]
         row["assessed"] += share.amount_responsible
         row["payments_applied"] += paid[share.id]
+        credit = applied_credit.get(share.id, ZERO)
+        row["credits_applied"] += credit
         entries = settlements[share.id]
         for kind in ("historical", "deposit_offset", "correction"):
             row[kind] += entries[kind]
-        bal = share.amount_responsible - paid[share.id] - sum(entries.values(), ZERO)
+        bal = share.amount_responsible - paid[share.id] - credit - sum(entries.values(), ZERO)
         row["outstanding"] += max(bal, ZERO)
         row["credit_balance"] += max(-bal, ZERO)
     return tuple(ReportRentCycleItem(month=m, currency=c, **amts) for (m, c), amts in sorted(totals.items()))
@@ -317,7 +319,7 @@ def project_open_receivables(
     keyed: list[tuple[tuple, OpenReceivableItemViewModel]] = []
     if ctx.filter_domain in (None, "common_charges"):
         for stmt in statements:
-            if stmt.id is None or stmt.status == "void":
+            if stmt.id is None or stmt.status not in {"issued", "partially_paid", "paid"}:
                 continue
             for a in assessments_by_stmt.get(stmt.id, ()):
                 if a.apartment_id not in ctx.apts_by_id or not (ctx.has_bld_read or a.apartment_id in ctx.ownership_read_ids) or not ctx.match_party(a.apartment_id, a.lease_payer_id, a.unit_owner_id):
@@ -328,14 +330,15 @@ def project_open_receivables(
                     continue
                 apt = ctx.apts_by_id[a.apartment_id]
                 ls_u, lp_u, own_u, p_name, b_u, b_name = ctx.party_refs(lease_id=a.lease_id, lease_payer_id=a.lease_payer_id, unit_owner_id=a.unit_owner_id, beneficiary_type="building", beneficiary_id=ctx.building_id)
-                can_w = ctx.can_write_building or (not ctx.is_ro_role and a.apartment_id in ctx.ownership_write_ids)
+                can_apply_credit = ctx.can_write_building or (not ctx.is_ro_role and a.apartment_id in ctx.ownership_write_ids)
                 key = (a.apartment_id, a.payer_responsibility, a.lease_payer_id, a.unit_owner_id, "building", "building", ctx.building_id, a.currency)
                 keyed.append((key, OpenReceivableItemViewModel(
                     target_type="common_charge_assessment", target_uuid=a.public_uuid, apartment_uuid=apt.public_uuid, apartment_name=apt.name,
                     payer_responsibility=a.payer_responsibility, lease_uuid=ls_u, lease_payer_uuid=lp_u, unit_owner_uuid=own_u, payer_name=p_name,
                     silo="building", beneficiary_type="building", beneficiary_uuid=b_u, beneficiary_name=b_name, collection_mode="common_charges",
                     billing_year=stmt.year, billing_month=stmt.month, due_date=a.due_date, currency=a.currency,
-                    amount_due=due, amount_paid=paid, balance_due=bal, can_record_payment=can_w, can_apply_credit=can_w,
+                    amount_due=due, amount_paid=paid, balance_due=bal,
+                    can_record_payment=ctx.can_write_building, can_apply_credit=can_apply_credit,
                 )))
     if ctx.filter_domain in (None, "private_bill"):
         for ea in ledger_repo.list_expense_allocations(organization_id=ctx.org_id, collection_mode="standalone", unpaid_only=True):
@@ -368,6 +371,7 @@ def project_credit_summaries(
     ctx: LedgerProjectionScope, *, payment_status_by_id: Mapping[int, str],
     keyed_receivables: Sequence[tuple[tuple, OpenReceivableItemViewModel]],
     finance_repo: FinanceLedgerRepositoryPort | None,
+    payment_payer_name: Callable[[CreditSourceRecord, set[int]], str | None],
 ) -> tuple[PayerCreditBeneficiarySummaryViewModel, ...]:
     """Group isolated free/restricted credits and open receivables per relationship & beneficiary."""
     buckets: dict[tuple, dict] = {}
@@ -382,23 +386,21 @@ def project_credit_summaries(
                 continue
             if s.reverses_source_id is not None:
                 rev_src_totals[s.reverses_source_id] += s.original_amount
-                continue
-            if s.payment_id is not None and payment_status_by_id.get(s.payment_id) != "verified":
-                continue
-            eligible.append(s)
-        elig_ids = [s.id for s in eligible if s.id is not None]
-        if elig_ids:
+            elif s.payment_id is None or payment_status_by_id.get(s.payment_id) == "verified":
+                eligible.append(s)
+        if elig_ids := [s.id for s in eligible if s.id is not None]:
             for r in finance_repo.list_reversal_entries(organization_id=ctx.org_id, original_entity_type="credit_source"):
                 rev_src_totals[r.original_entity_id] += r.amount
             entries_by_src: dict[int, list[CreditEntryRecord]] = defaultdict(list)
+            credited_assessment_ids: set[int] = set()
             for e in finance_repo.list_credit_entries(organization_id=ctx.org_id, credit_source_ids=elig_ids):
                 entries_by_src[e.credit_source_id].append(e)
+                if e.entry_type == "application" and e.target is not None and e.target.target_type == "common_charge_assessment":
+                    credited_assessment_ids.add(e.target.target_id)
             for s in eligible:
                 rel = s.relationship
-                if rel.apartment_id not in ctx.apts_by_id:
-                    continue
                 can_r, can_w = ctx.can_access_silo(rel.silo, rel.apartment_id)
-                if not can_r or not ctx.match_party(rel.apartment_id, rel.lease_payer_id, rel.unit_owner_id):
+                if not can_r or rel.apartment_id not in ctx.apts_by_id or not ctx.match_party(rel.apartment_id, rel.lease_payer_id, rel.unit_owner_id):
                     continue
                 if (ctx.filter_domain == "common_charges" and rel.silo != "building") or (ctx.filter_domain == "rent" and rel.silo not in ("ownership", "tenancy")):
                     continue
@@ -412,6 +414,7 @@ def project_credit_summaries(
                 can_is = avail > ZERO and not s.is_restricted and not ctx.is_ro_role and ctx.dual_silo_check(rel.apartment_id, apt.public_uuid, ben_arg, True)
                 src_vm = PayerCreditSourceItemViewModel(
                     public_uuid=s.public_uuid, source_type=s.source_type, silo=rel.silo,
+                    payment_payer_name=payment_payer_name(s, credited_assessment_ids),
                     apartment_uuid=apt.public_uuid, apartment_name=apt.name, payer_responsibility=rel.payer_responsibility,
                     lease_uuid=ls_u, lease_payer_uuid=lp_u, unit_owner_uuid=own_u, payer_name=p_name,
                     beneficiary_type=rel.beneficiary_type, beneficiary_uuid=b_u, beneficiary_name=b_name,
@@ -426,8 +429,7 @@ def project_credit_summaries(
                 b["restricted" if s.is_restricted else "free"] += avail
                 b["sources"].append(src_vm)
     out: list[PayerCreditBeneficiarySummaryViewModel] = []
-    for k in sorted(buckets, key=lambda key: (buckets[key]["meta"][1], buckets[key]["meta"][6], buckets[key]["meta"][7], buckets[key]["meta"][10], buckets[key]["meta"][11])):
-        b = buckets[k]
+    for b in sorted(buckets.values(), key=lambda b: (b["meta"][1], b["meta"][6], b["meta"][7], b["meta"][10], b["meta"][11])):
         apt_u, apt_n, resp, ls_u, lp_u, own_u, p_name, silo, b_t, b_u, b_n, cur = b["meta"]
         free, rest, opn = quantize_money(b["free"], currency=cur), quantize_money(b["restricted"], currency=cur), quantize_money(b["open"], currency=cur)
         out.append(PayerCreditBeneficiarySummaryViewModel(

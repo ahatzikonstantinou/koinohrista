@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 from app.countries import CountryRegistry, ModuleDisabledError
 from app.db.models import IamOrganization
 from app.domain.building import (
+    ApartmentOccupancyPeriodRecord,
     AllocationProfileRecord,
     AllocationProfileShareRecord,
     ApartmentRecord,
@@ -299,7 +300,7 @@ def test_oil_service_bidirectional_purchases_tank_balance_and_silo(
 def test_lease_service_lifecycle_payers_overlap_and_silos(
     db_session: Session, default_org: IamOrganization
 ) -> None:
-    """LeaseService enforces OWNERSHIP_SILO/TENANCY_SILO, overlap guards, renew/terminate & LeasePayer CRUD."""
+    """LeaseService enforces silo boundaries, lease overlap guards, and payer lifecycle rules."""
     _, lease_svc, building_repo, iam_repo, pwd_svc = _make_services(db_session)
     bld, apt1, apt2 = _seed_building_and_apartments(building_repo, org_id=default_org.id, has_oil_tank=False)
     assert bld.id is not None and apt1.id is not None and apt2.id is not None
@@ -368,15 +369,16 @@ def test_lease_service_lifecycle_payers_overlap_and_silos(
     with pytest.raises(SiloAccessDeniedError):
         lease_svc.create_lease_payer(tenant_actor, created.lease.public_uuid, full_name="Hacker")
 
-    # 5. Renew lease
-    renewed = lease_svc.renew_lease(
-        owner1, created.lease.public_uuid, new_end_date=date(2027, 12, 31), new_monthly_rent=Decimal("700.00")
+    # 5. Extend the lease and change the rent from the next term.
+    renewed = lease_svc.update_lease(
+        owner1, created.lease.public_uuid, end_date=date(2027, 12, 31),
+        monthly_rent=Decimal("700.00"), effective_from=date(2027, 1, 1),
     )
     assert renewed.lease.end_date == date(2027, 12, 31)
     assert renewed.lease.monthly_rent == Decimal("650.00")  # New rent starts in January.
 
     with pytest.raises(LeaseValidationError):
-        lease_svc.renew_lease(owner1, created.lease.public_uuid, new_end_date=date(2027, 6, 1))
+        lease_svc.update_lease(owner1, created.lease.public_uuid, end_date=date(2027, 6, 1), change_intent="extension")
 
     # 6. LeasePayer CRUD
     payer3 = lease_svc.create_lease_payer(
@@ -400,14 +402,14 @@ def test_lease_service_lifecycle_payers_overlap_and_silos(
             owner1, created.lease.public_uuid, full_name="Invalid", split_type="percentage", split_value=Decimal("120")
         )
 
-    # 7. Terminate lease -> cannot renew afterwards, but can create new lease after termination_date
+    # 7. Termination prevents extension and allows a subsequent lease.
     terminated = lease_svc.terminate_lease(
         owner1, created.lease.public_uuid, termination_date=date(2026, 12, 15)
     )
     assert terminated.status == "terminated"
     assert terminated.lease.is_active is False
     with pytest.raises(LeaseConflictError):
-        lease_svc.renew_lease(owner1, created.lease.public_uuid, new_end_date=date(2028, 12, 31))
+        lease_svc.update_lease(owner1, created.lease.public_uuid, end_date=date(2028, 12, 31), change_intent="extension")
 
     next_lease = lease_svc.create_lease(
         owner1, apartment_uuid=apt1.public_uuid, start_date=date(2026, 12, 16), monthly_rent=Decimal("750.00")
@@ -418,7 +420,7 @@ def test_lease_service_lifecycle_payers_overlap_and_silos(
     actions = {a.action for a in iam_repo.list_audit_logs(default_org.id)}
     assert {
         "lease.create",
-        "lease.renew",
+        "lease.update",
         "lease.terminate",
         "lease_payer.create",
         "lease_payer.update",
@@ -547,7 +549,7 @@ def test_initial_coverage_uses_property_day_and_currency(contract):
     assert current.clause_code == "index"
 
 
-def test_extension_and_dated_renewal_keep_the_correct_projection(contract):
+def test_extension_and_dated_amendment_keep_the_correct_projection(contract):
     service, actor, apt, rent, buildings = contract
     start = date(2026, 12, 14)
     lease = service.create_lease(
@@ -556,9 +558,9 @@ def test_extension_and_dated_renewal_keep_the_correct_projection(contract):
     org = lease.organization_id
     original, = rent.list_rent_terms(org, lease_id=lease.id)
     assert original.coverage_from == start
-    service.renew_lease(actor, lease.public_uuid, new_end_date=date(2027, 1, 31), new_monthly_rent=500)
+    service.update_lease(actor, lease.public_uuid, end_date=date(2027, 1, 31), monthly_rent=500, effective_from=date(2027, 1, 1))
     assert rent.list_rent_terms(org, lease_id=lease.id) == [original]
-    service.renew_lease(actor, lease.public_uuid, new_end_date=date(2027, 4, 30), new_monthly_rent=700)
+    service.update_lease(actor, lease.public_uuid, end_date=date(2027, 4, 30), monthly_rent=700, effective_from=date(2027, 2, 1))
     assert buildings.get_lease_by_uuid(lease.public_uuid, organization_id=org).monthly_rent == 500
     before, after = rent.list_rent_terms(org, lease_id=lease.id)
     assert before.valid_to == after.valid_from == after.coverage_from == date(2027, 2, 1)
@@ -788,6 +790,10 @@ def test_oil_purchase_creates_allocations_expense_bills_and_payer_splits(
         )
     )
     # apt1 has an active lease with 2 roommates (60% / 40%)
+    building_repo.create_occupancy_period(ApartmentOccupancyPeriodRecord(
+        organization_id=default_org.id, building_id=bld.id, apartment_id=apt1.id,
+        valid_from=date(2026, 1, 1),
+    ))
     lease1 = building_repo.create_lease(
         LeaseRecord(
             organization_id=default_org.id,
@@ -855,35 +861,69 @@ def test_oil_purchase_creates_allocations_expense_bills_and_payer_splits(
     assert by_apt[apt2.id].allocated_liters == Decimal("120.00")
     assert by_apt[apt2.id].expense_bill_id is not None
 
-    # Verify ExpenseBills & ExpenseAllocations
-    bill1 = ledger_repo.get_expense_bill_by_id(by_apt[apt1.id].expense_bill_id, organization_id=default_org.id)
-    assert bill1 is not None
-    assert bill1.origin_type == "oil_purchase"
-    assert bill1.collection_mode == "standalone"
-    assert bill1.status == "issued"
-    assert bill1.issued_at is not None
-    assert bill1.silo == "building"
-    assert bill1.beneficiary_type == "building"
-    assert bill1.lease_id == lease1.id
-    assert bill1.amount_base == Decimal("880.00")
+    # Verify single unified ExpenseBill & per-apartment/per-obligor ExpenseAllocations
+    assert view.purchase.expense_bill_id is not None
+    assert by_apt[apt1.id].expense_bill_id == view.purchase.expense_bill_id
+    assert by_apt[apt2.id].expense_bill_id == view.purchase.expense_bill_id
 
-    ea1 = ledger_repo.list_expense_allocations(organization_id=default_org.id, expense_bill_id=bill1.id)
-    assert len(ea1) == 2
-    assert all(e.collection_mode == "standalone" and e.building_id == bld.id for e in ea1)
-    ea1_by_payer = {e.lease_payer_id: e for e in ea1}
+    all_oil_bills = ledger_repo.list_expense_bills(bld.id, organization_id=default_org.id)
+    assert len(all_oil_bills) == 1
+    bill = all_oil_bills[0]
+    assert bill.id == view.purchase.expense_bill_id
+    assert bill.origin_type == "oil_purchase"
+    assert bill.collection_mode == "standalone"
+    assert bill.status == "issued"
+    assert bill.issued_at is not None
+    assert bill.silo == "building"
+    assert bill.beneficiary_type == "building"
+    assert bill.apartment_id is None
+    assert bill.lease_id is None
+    assert bill.allocation_profile_id == heating_prof.id
+    assert bill.payer_responsibility == "tenant"
+    assert bill.amount_base == Decimal("1000.00")
+
+    eas = ledger_repo.list_expense_allocations(organization_id=default_org.id, expense_bill_id=bill.id)
+    assert len(eas) == 3
+    assert all(e.collection_mode == "standalone" and e.building_id == bld.id for e in eas)
+    ea1_by_payer = {e.lease_payer_id: e for e in eas if e.apartment_id == apt1.id}
+    assert ea1_by_payer[p_a.id].lease_id == lease1.id
     assert ea1_by_payer[p_a.id].amount_due == Decimal("528.00")
+    assert ea1_by_payer[p_b.id].lease_id == lease1.id
     assert ea1_by_payer[p_b.id].amount_due == Decimal("352.00")
 
-    bill2 = ledger_repo.get_expense_bill_by_id(by_apt[apt2.id].expense_bill_id, organization_id=default_org.id)
-    assert bill2 is not None
-    assert bill2.lease_id is None
-    assert bill2.payer_responsibility == "owner"
-    ea2 = ledger_repo.list_expense_allocations(organization_id=default_org.id, expense_bill_id=bill2.id)
+    ea2 = [e for e in eas if e.apartment_id == apt2.id]
     assert len(ea2) == 1
+    assert ea2[0].lease_id is None
+    assert ea2[0].payer_responsibility == "owner"
     assert ea2[0].unit_owner_id == owner2.id
     assert ea2[0].amount_due == Decimal("120.00")
 
-    # Custom weights override
+    # BuildingPresenter exposes expense_bill_uuid on BuildingOilPurchaseItem when ledger_repo is provided
+    from app.presenters.building_presenter import BuildingPresenter
+
+    presenter = BuildingPresenter(
+        iam_repo=iam_repo,
+        building_repo=building_repo,
+        policy_engine=SiloPolicyEngine(iam_repo=iam_repo, building_repo=building_repo),
+        ledger_repo=ledger_repo,
+    )
+    vm = presenter.present(admin, building_uuid=bld.public_uuid, year=2026, month=12)
+    assert vm.oil is not None
+    p_item = next(p for p in vm.oil.purchases if p.public_uuid == view.purchase.public_uuid)
+    assert p_item.expense_bill_uuid == bill.public_uuid
+
+    # project_oil_closeout reads only lease1 tenant allocations from the shared multi-unit bill
+    from app.services._rent_oil_closeout import project_oil_closeout
+
+    open_oil, _ = project_oil_closeout(building_repo, ledger_repo, lease1)
+    assert len(open_oil) == 2
+    assert {item.lease_payer_uuid: item.outstanding_amount for item in open_oil} == {
+        p_a.public_uuid: Decimal("528.00"),
+        p_b.public_uuid: Decimal("352.00"),
+    }
+    assert all(item.expense_bill_uuid == bill.public_uuid for item in open_oil)
+
+    # Custom weights override creates 1 single bill; zero-weight apt has expense_bill_id=None
     view_custom = oil_svc.create_oil_purchase(
         admin,
         bld.public_uuid,
@@ -893,9 +933,12 @@ def test_oil_purchase_creates_allocations_expense_bills_and_payer_splits(
         custom_weights={apt1.public_uuid: Decimal("100"), apt2.public_uuid: Decimal("0")},
     )
     custom_by_apt = {a.apartment_id: a for a in view_custom.allocations}
+    assert view_custom.purchase.expense_bill_id is not None
     assert custom_by_apt[apt1.id].allocated_amount == Decimal("100.00")
+    assert custom_by_apt[apt1.id].expense_bill_id == view_custom.purchase.expense_bill_id
     assert custom_by_apt[apt2.id].allocated_amount == Decimal("0.00")
     assert custom_by_apt[apt2.id].expense_bill_id is None
+    assert len(ledger_repo.list_expense_bills(bld.id, organization_id=default_org.id)) == 2
 
 
 def test_oil_purchase_update_and_delete_payment_guards(
@@ -945,11 +988,11 @@ def test_oil_purchase_update_and_delete_payment_guards(
     )
     alloc1 = next(a for a in view.allocations if a.apartment_id == apt1.id)
     assert alloc1.expense_bill_id is not None
+    assert alloc1.expense_bill_id == view.purchase.expense_bill_id
     exp_allocs = ledger_repo.list_expense_allocations(
         organization_id=default_org.id, expense_bill_id=alloc1.expense_bill_id
     )
-    assert len(exp_allocs) == 1
-    ea = exp_allocs[0]
+    ea = next(e for e in exp_allocs if e.apartment_id == apt1.id)
     assert ea.id is not None
 
     # Record a verified payment against the expense_allocation
@@ -1010,8 +1053,8 @@ def test_oil_purchase_update_and_delete_payment_guards(
         liters=Decimal("100"),
         price_per_liter=Decimal("1.00"),
     )
-    unpaid_bill_ids = [a.expense_bill_id for a in unpaid_view.allocations if a.expense_bill_id is not None]
-    assert len(unpaid_bill_ids) == 2
+    unpaid_bill_ids = {a.expense_bill_id for a in unpaid_view.allocations if a.expense_bill_id is not None}
+    assert unpaid_bill_ids == {unpaid_view.purchase.expense_bill_id}
     reduced = oil_svc.update_oil_purchase(
         admin, bld.public_uuid, unpaid_view.purchase.public_uuid, liters=Decimal("80")
     )
@@ -1052,7 +1095,7 @@ def test_oil_settlement_move_in_preview_confirm_idempotency_and_silo(
         scope_type="unit", scope_id=apt1.id,
     )
 
-    building_repo.create_allocation_profile(
+    profile = building_repo.create_allocation_profile(
         AllocationProfileRecord(
             organization_id=default_org.id,
             building_id=bld.id,
@@ -1115,6 +1158,12 @@ def test_oil_settlement_move_in_preview_confirm_idempotency_and_silo(
         )
     )
 
+    with pytest.raises(OilValidationError, match="Move-In requires"):
+        settlement_svc.preview_move_in(
+            bld_admin, bld.public_uuid, lease_uuid=lease.public_uuid,
+            settlement_date=date(2026, 12, 1), level_cm=Decimal("25"),
+        )
+
     # 1. Read-only preview: 25 cm * 20 L/cm = 500 L @ 1.50 = 750.00 -> 40% share = 300.00 (180 + 120)
     preview = settlement_svc.preview_move_in(
         bld_admin,
@@ -1123,6 +1172,7 @@ def test_oil_settlement_move_in_preview_confirm_idempotency_and_silo(
         settlement_date=date(2026, 12, 1),
         level_cm=Decimal("25"),
         due_date=date(2026, 12, 10),
+        allocation_profile_uuid=profile.public_uuid,
     )
     assert preview.settlement_type == "move_in"
     assert preview.direction == "charge"
@@ -1149,6 +1199,7 @@ def test_oil_settlement_move_in_preview_confirm_idempotency_and_silo(
             preview_fingerprint=preview.fingerprint,
             level_cm=Decimal("25"),
             due_date=date(2026, 12, 10),
+            allocation_profile_uuid=profile.public_uuid,
         )
 
     # 3. Stale fingerprint rejected (409)
@@ -1161,6 +1212,7 @@ def test_oil_settlement_move_in_preview_confirm_idempotency_and_silo(
             preview_fingerprint="stale-fingerprint",
             level_cm=Decimal("25"),
             due_date=date(2026, 12, 10),
+            allocation_profile_uuid=profile.public_uuid,
         )
 
     # 4. Confirmed commit creates balance + settlement + ExpenseBill(oil_move_in) + ExpenseAllocations (no reserve entries)
@@ -1172,6 +1224,7 @@ def test_oil_settlement_move_in_preview_confirm_idempotency_and_silo(
         preview_fingerprint=preview.fingerprint,
         level_cm=Decimal("25"),
         due_date=date(2026, 12, 10),
+        allocation_profile_uuid=profile.public_uuid,
         idempotency_key="mvin-key-1",
     )
     assert view.settlement.settlement_type == "move_in"
@@ -1203,6 +1256,7 @@ def test_oil_settlement_move_in_preview_confirm_idempotency_and_silo(
         preview_fingerprint=preview.fingerprint,
         level_cm=Decimal("25"),
         due_date=date(2026, 12, 10),
+        allocation_profile_uuid=profile.public_uuid,
         idempotency_key="mvin-key-1",
     )
     assert replay.settlement.public_uuid == view.settlement.public_uuid
@@ -1216,6 +1270,7 @@ def test_oil_settlement_move_in_preview_confirm_idempotency_and_silo(
             preview_fingerprint=preview.fingerprint,
             level_cm=Decimal("30"),
             due_date=date(2026, 12, 10),
+            allocation_profile_uuid=profile.public_uuid,
             idempotency_key="mvin-key-1",
         )
 
@@ -1291,6 +1346,10 @@ def test_oil_settlement_move_out_layers_isolated_offsets_reserve_sync_and_manual
         admin, bld.public_uuid, purchase_date=date(2026, 10, 1), liters=Decimal("500"), price_per_liter=Decimal("1.00")
     )
 
+    building_repo.create_occupancy_period(ApartmentOccupancyPeriodRecord(
+        organization_id=default_org.id, building_id=bld.id, apartment_id=apt1.id,
+        valid_from=date(2026, 11, 1),
+    ))
     lease = building_repo.create_lease(
         LeaseRecord(
             organization_id=default_org.id,
@@ -1344,9 +1403,11 @@ def test_oil_settlement_move_out_layers_isolated_offsets_reserve_sync_and_manual
         mvin_eas[p_eleni.id].public_uuid, amount_paid=Decimal("32.00"), status="paid", organization_id=default_org.id
     )
 
-    # Purchase during lease (apt2 closed -> apt1 open gets 400/(400+0.3*600) = 68.97% approx -> let's use custom weights 50/50 -> 50% for clean math!)
-    # Custom weights 50/50 with apt2 closed -> apt1 open = 50/(50+0.3*50) = 50/65 = 76.92%... instead open apt2 or pass custom_weights={apt1: 60, apt2: 0} -> 100%!
-    # Use custom_weights={apt1: 60, apt2: 0} => apt1 gets 60% if apt2 is open, or lease apt2 first? Even simpler: create lease on apt2 so both open -> 40%/60% or custom 60/40!
+    # Mark apt2 occupied for the purchase using explicit 60/40 weights.
+    building_repo.create_occupancy_period(ApartmentOccupancyPeriodRecord(
+        organization_id=default_org.id, building_id=bld.id, apartment_id=apt2.id,
+        valid_from=date(2026, 11, 1),
+    ))
     building_repo.create_lease(
         LeaseRecord(
             organization_id=default_org.id, apartment_id=apt2.id, tenant_name="Ένοικος Β",
@@ -1390,6 +1451,7 @@ def test_oil_settlement_move_out_layers_isolated_offsets_reserve_sync_and_manual
         for ea in ledger_repo.list_expense_allocations(
             organization_id=default_org.id, expense_bill_id=p2_apt1_alloc.expense_bill_id
         )
+        if ea.apartment_id == apt1.id
     }
     ledger_repo.update_expense_allocation_settlement(
         p2_eas[p_eleni.id].public_uuid, amount_paid=Decimal("120.00"), status="paid", organization_id=default_org.id
@@ -1547,6 +1609,10 @@ def test_reserve_fund_manual_crud_and_settlement_coupling_guards(
     # Coupled entry guard on oil-enabled building
     bld, apt1, _ = _seed_building_and_apartments(building_repo, org_id=default_org.id, has_oil_tank=True)
     assert bld.id is not None and apt1.id is not None
+    building_repo.create_occupancy_period(ApartmentOccupancyPeriodRecord(
+        organization_id=default_org.id, building_id=bld.id, apartment_id=apt1.id,
+        valid_from=date(2026, 11, 1),
+    ))
     lease = building_repo.create_lease(
         LeaseRecord(
             organization_id=default_org.id, apartment_id=apt1.id, tenant_name="Τάσος",
@@ -1563,11 +1629,12 @@ def test_reserve_fund_manual_crud_and_settlement_coupling_guards(
     )
     prev = settlement_svc.preview_move_out(
         admin, bld.public_uuid, lease_uuid=lease.public_uuid, settlement_date=date(2026, 12, 1),
-        remaining_liters=Decimal("200"), share_pct=Decimal("50"),
+        remaining_liters=Decimal("200"),
     )
+    assert prev.layers[0].share_source == "oil_purchase_allocation"
     view = settlement_svc.confirm_move_out(
         admin, bld.public_uuid, lease_uuid=lease.public_uuid, settlement_date=date(2026, 12, 1),
-        preview_fingerprint=prev.fingerprint, remaining_liters=Decimal("200"), share_pct=Decimal("50"),
+        preview_fingerprint=prev.fingerprint, remaining_liters=Decimal("200"),
     )
     assert len(view.reserve_entries) == 2
     coupled_uuid = view.reserve_entries[0].public_uuid
@@ -1645,6 +1712,10 @@ def test_oil_purchase_with_advance_settlement_and_no_double_charge(
     )
     for apt, name in ((apt_a, "Ένοικος Α"), (apt_b, "Ένοικος Β"), (apt_c, "Ένοικος Γ")):
         assert apt.id is not None
+        building_repo.create_occupancy_period(ApartmentOccupancyPeriodRecord(
+            organization_id=default_org.id, building_id=bld.id, apartment_id=apt.id,
+            valid_from=date(2026, 1, 1),
+        ))
         lease = building_repo.create_lease(
             LeaseRecord(
                 organization_id=default_org.id,

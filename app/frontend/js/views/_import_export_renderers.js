@@ -186,6 +186,7 @@ function _issueItem(item) {
   const messageKeys = {
     iban_confirmation_required: "import_export.stepup_desc",
     building_scope_mismatch: "import_export.building_scope_mismatch",
+    ledger_replace_requires_org_admin: "import_export.ledger_replace_requires_org_admin",
   };
   const where = [
     item.sheet_name,

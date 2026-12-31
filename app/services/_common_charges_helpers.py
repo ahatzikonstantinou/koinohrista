@@ -15,10 +15,9 @@ from typing import Any, Literal
 from app.countries import CountryRegistry, EffectiveConfig
 from app.domain.building import (
     AllocationProfileRecord,
+    ApartmentOccupancyPeriodRecord,
     ApartmentRecord,
     BuildingRecord,
-    LeasePayerRecord,
-    LeaseRecord,
     UnitOwnerRecord,
 )
 from app.domain.iam import IamOrganizationRecord, IamUserRecord
@@ -28,7 +27,7 @@ from app.domain.ledger import (
     ExpenseBillRecord,
 )
 from app.engines._billing_rules import validate_period_bounds
-from app.engines._common import EngineValidationError, quantize_money, to_decimal
+from app.engines._common import EngineValidationError, currency_minor_units, quantize_money, to_decimal
 from app.iam.interfaces import ActorContext, SiloAccessDeniedError
 from app.iam.policy_engine import AccessMode, DataSilo, PolicyDecision, PolicyTarget, SiloPolicyEngine
 from app.repositories.iam_interfaces import IAMRepositoryPort
@@ -87,7 +86,7 @@ class CommonChargeAssessmentView:
 
 @dataclass(frozen=True, slots=True)
 class StatementCalculationView:
-    """Result of calculating or issuing a building's monthly common-charge statement."""
+    """Result of calculating, issuing, or reissuing a building's monthly common-charge statement."""
 
     statement: CommonChargeStatementRecord
     building_uuid: str
@@ -96,6 +95,7 @@ class StatementCalculationView:
     total_tenant_charge: Decimal
     total_owner_charge: Decimal
     bill_count: int
+    post_issue_correction_mode: Literal["reissue", "carryover_adjustment"] = "reissue"
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,14 +147,11 @@ class BuildingCalculationInputs:
 
     effective_config: EffectiveConfig
     apartments: tuple[ApartmentRecord, ...]
-    leases: tuple[LeaseRecord, ...]
+    occupancy_periods: tuple[ApartmentOccupancyPeriodRecord, ...]
     profiles: tuple[AllocationProfileRecord, ...]
     unit_owners: tuple[UnitOwnerRecord, ...]
-    lease_payers: tuple[LeasePayerRecord, ...]
     bills: tuple[ExpenseBillRecord, ...]
     apt_uuid_by_id: dict[int, str]
-    lease_uuid_by_id: dict[int, str]
-    payer_uuid_by_id: dict[int, str]
     owner_uuid_by_id: dict[int, str]
 
 
@@ -258,20 +255,67 @@ def build_assessment_views(
     *,
     assessments: list[CommonChargeAssessmentRecord] | tuple[CommonChargeAssessmentRecord, ...],
     apt_uuid_by_id: Mapping[int, str],
-    lease_uuid_by_id: Mapping[int, str],
-    payer_uuid_by_id: Mapping[int, str],
     owner_uuid_by_id: Mapping[int, str],
+    lease_uuid_by_id: Mapping[int, str] | None = None,
+    payer_uuid_by_id: Mapping[int, str] | None = None,
 ) -> tuple[CommonChargeAssessmentView, ...]:
     """Project assessment records into public-UUID views."""
+    lease_map = lease_uuid_by_id or {}
+    payer_map = payer_uuid_by_id or {}
     return tuple(
         CommonChargeAssessmentView(
             assessment=a,
             apartment_uuid=apt_uuid_by_id.get(a.apartment_id, ""),
-            lease_uuid=lease_uuid_by_id.get(a.lease_id) if a.lease_id is not None else None,
-            lease_payer_uuid=payer_uuid_by_id.get(a.lease_payer_id) if a.lease_payer_id is not None else None,
+            lease_uuid=lease_map.get(a.lease_id) if a.lease_id is not None else None,
+            lease_payer_uuid=payer_map.get(a.lease_payer_id) if a.lease_payer_id is not None else None,
             unit_owner_uuid=owner_uuid_by_id.get(a.unit_owner_id) if a.unit_owner_id is not None else None,
         )
         for a in assessments
+    )
+
+
+def build_statement_view(
+    *,
+    statement: CommonChargeStatementRecord,
+    building: BuildingRecord,
+    assessments: list[CommonChargeAssessmentRecord] | tuple[CommonChargeAssessmentRecord, ...],
+    inputs: BuildingCalculationInputs,
+    total_amount: Decimal | None = None,
+    total_tenant_charge: Decimal | None = None,
+    total_owner_charge: Decimal | None = None,
+) -> StatementCalculationView:
+    """Build a ``StatementCalculationView`` from persisted statement and assessments."""
+    decimals = currency_minor_units(statement.currency)
+    zero = quantize_money(_ZERO_MONEY, decimals=decimals)
+    resolved_tenant = (
+        total_tenant_charge
+        if total_tenant_charge is not None
+        else quantize_money(sum((a.amount_due for a in assessments if a.payer_responsibility == "tenant"), zero), decimals=decimals)
+    )
+    resolved_owner = (
+        total_owner_charge
+        if total_owner_charge is not None
+        else quantize_money(sum((a.amount_due for a in assessments if a.payer_responsibility == "owner"), zero), decimals=decimals)
+    )
+    resolved_total = quantize_money(
+        total_amount if total_amount is not None else statement.total_amount, decimals=decimals
+    )
+    mode: Literal["reissue", "carryover_adjustment"] = (
+        "carryover_adjustment" if building.post_issue_correction_mode == "carryover_adjustment" else "reissue"
+    )
+    return StatementCalculationView(
+        statement=statement,
+        building_uuid=building.public_uuid,
+        assessments=build_assessment_views(
+            assessments=assessments,
+            apt_uuid_by_id=inputs.apt_uuid_by_id,
+            owner_uuid_by_id=inputs.owner_uuid_by_id,
+        ),
+        total_amount=resolved_total,
+        total_tenant_charge=resolved_tenant,
+        total_owner_charge=resolved_owner,
+        bill_count=len(inputs.bills),
+        post_issue_correction_mode=mode,
     )
 
 

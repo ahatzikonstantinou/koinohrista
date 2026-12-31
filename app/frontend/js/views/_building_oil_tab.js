@@ -2,8 +2,10 @@ import { ApiError, previewHeatingOilWhatIf, withButtonLock } from "../core/api.j
 import { getLanguage, t } from "../core/i18n.js";
 import { createEl, renderSkeleton, setChildren } from "../core/ui_primitives.js";
 import { formatCurrency, formatDecimalDisplay, parseDecimalInput } from "../utils.js";
-import { createBalanceModalController, createCalcIconSvg, createPurchaseModalController } from "./_building_oil_modals.js";
-import { buildBalancesTable, buildPurchasesTable } from "./_building_oil_tables.js";
+import { createBalanceModalController, createPurchaseModalController } from "./_building_oil_modals.js";
+import { createCalcIconSvg } from "./_building_oil_modal_fields.js";
+import { buildBalancesTable, buildOilSettlementHistory, buildPurchasesTable } from "./_building_oil_tables.js";
+import { createOilSettlementDialog } from "./_oil_settlement_dialog.js";
 import {
   FIELD_BY_KEY,
   FIELD_SPECS,
@@ -14,10 +16,11 @@ import {
 } from "./_heating_oil_renderers.js";
 
 /**
- * Render the Heating Oil tab inside `host` with 3 segmented sub-tabs:
+ * Render the Heating Oil tab inside `host`:
  * - `calculator`: What-If calculator + Apartment Distribution Preview
  * - `purchases`: Oil Purchases history + Add/Edit/Delete
  * - `balances`: Tank Measurements history + Add
+ * - `settlements`: financial settlement history
  */
 export function renderOilTab({
   host,
@@ -32,7 +35,9 @@ export function renderOilTab({
   const lang = getLanguage();
   const currency = detail.base_currency || state.baseCurrency || "EUR";
   const oil = detail.oil || { summary: null, purchases: [], balances: [] };
-  let currentSubTab = ["calculator", "purchases", "balances"].includes(activeSubTab) ? activeSubTab : "calculator";
+  const currentSubTab = ["calculator", "purchases", "balances", "settlements"].includes(activeSubTab)
+    ? activeSubTab : "calculator";
+  const settlementDialog = canEdit ? createOilSettlementDialog({ dialogHost, onSaved: onRefresh }) : null;
 
   const tankDimensions = {
     lengthCm: detail.oil_tank_length_cm,
@@ -357,6 +362,7 @@ export function renderOilTab({
     onRefresh,
     {
       hasLinkedRecords: (oil.purchases || []).length > 0,
+      currency,
       onNavigateToPurchase: (purchaseUuid) =>
         focusLinkedRow("purchases", `tr[data-purchase-uuid="${purchaseUuid}"]`),
     },
@@ -365,9 +371,9 @@ export function renderOilTab({
     { id: "calculator", label: t("heating_oil_whatif.title") },
     { id: "purchases", label: t("oil_crud.purchases_history_title") },
     { id: "balances", label: t("oil_crud.balances_history_title") },
+    { id: "settlements", label: t("oil_settlement.list_title") },
   ];
   function activateSubTab(subId) {
-    currentSubTab = subId;
     onSubTabChange?.(subId);
     for (const [id, btn] of subTabButtons.entries()) {
       const selected = id === subId;
@@ -378,6 +384,16 @@ export function renderOilTab({
       setChildren(subTabPanel, [purchasesTable]);
     } else if (subId === "balances") {
       setChildren(subTabPanel, [balancesTable]);
+    } else if (subId === "settlements") {
+      setChildren(subTabPanel, [buildOilSettlementHistory({
+        buildingUuid: detail.building_uuid,
+        apartments: detail.apartments ?? [],
+        lang,
+        onEdit: settlementDialog ? (settlement, apartmentName) => settlementDialog.open({
+          settlement, apartmentName, buildingUuid: detail.building_uuid,
+          allocationProfiles: detail.allocation_profiles, tankDimensions,
+        }) : null,
+      })]);
     } else {
       setChildren(subTabPanel, [calculatorSection, previewHost]);
     }
@@ -415,5 +431,6 @@ export function renderOilTab({
     }
     purchaseModal?.destroy();
     balanceModal?.destroy();
+    settlementDialog?.destroy();
   };
 }

@@ -2,17 +2,15 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 from decimal import Decimal
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Header, Query, Request, status
+from fastapi import APIRouter, Depends, Header, Query, Request, Response, status
 from sqlalchemy.orm import Session
 
 from app.countries import CountryPackError
 from app.database import get_db
 from app.domain.building import OilPurchaseRecord
-from app.domain.ledger import ExpenseBillRecord
 from app.engines._common import EngineError, EngineValidationError, quantize_money
 from app.engines.inventory_settlement_engine import calculate_oil_purchase_fields
 from app.iam._auth_helpers import utcnow
@@ -120,8 +118,7 @@ def create_advance_request(
     try:
         view = service.create_draft(
             actor, building_uuid=payload.building_uuid, title=payload.title, total_requested=amount,
-            purpose_type=payload.purpose_type, payer_responsibility=payload.payer_responsibility,
-            allocation_profile_uuid=payload.allocation_profile_uuid, due_date=payload.due_date,
+            expense_bill_uuid=payload.expense_bill_uuid, due_date=payload.due_date,
             notes=payload.notes, idempotency_key=payload.idempotency_key or idempotency_key_header,
             ip_address=_client_ip(request),
         )
@@ -170,9 +167,7 @@ def update_advance_request(
             actor, request_uuid=advance_uuid,
             title=payload.title if "title" in f and payload.title is not None else UNSET,
             total_requested=payload.total_requested if "total_requested" in f and payload.total_requested is not None else UNSET,
-            purpose_type=payload.purpose_type if "purpose_type" in f and payload.purpose_type is not None else UNSET,
-            payer_responsibility=payload.payer_responsibility if "payer_responsibility" in f and payload.payer_responsibility is not None else UNSET,
-            allocation_profile_uuid=(payload.allocation_profile_uuid or None) if "allocation_profile_uuid" in f else UNSET,
+            expense_bill_uuid=payload.expense_bill_uuid or UNSET,
             due_date=payload.due_date if "due_date" in f else UNSET,
             notes=payload.notes if "notes" in f else UNSET,
             ip_address=_client_ip(request),
@@ -182,6 +177,23 @@ def update_advance_request(
         raise _handle_expense_error(exc) from exc
     db.commit()
     return advance_view_to_out(view, building_repo=building_repo, ledger_repo=ledger_repo)
+
+
+@router.delete("/advances/{advance_uuid}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_advance_request(
+    request: Request,
+    advance_uuid: str,
+    actor: Annotated[ActorContext, Depends(get_current_actor)],
+    db: Annotated[Session, Depends(get_db)],
+    service: Annotated[AdvanceService, Depends(_get_advance_service)],
+) -> Response:
+    try:
+        service.delete_request(actor, request_uuid=advance_uuid, ip_address=_client_ip(request))
+    except (SiloAccessDeniedError, AdvanceError, EngineError) as exc:
+        db.rollback()
+        raise _handle_expense_error(exc) from exc
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.post("/advances/{advance_uuid}/issue", response_model=AdvanceRequestViewOut)
@@ -202,6 +214,7 @@ def issue_advance_request(
             actor, request_uuid=advance_uuid, issue_date=body.issue_date,
             amount_by_apartment=body.amount_by_apartment,
             fallback_closed_to_owner=body.fallback_closed_to_owner, ip_address=_client_ip(request),
+            confirmed_owner_apartments=body.confirmed_owner_apartments,
         )
     except (SiloAccessDeniedError, AdvanceError, EngineError) as exc:
         db.rollback()
@@ -296,6 +309,11 @@ def record_advance_purchase(
             if payload.auto_settle:
                 oil_view = oil_svc.create_oil_purchase(
                     actor, bld.public_uuid, purchase_date=payload.purchase_date,
+                    confirmed_owner_apartments=payload.confirmed_owner_apartments,
+                    allocation_profile_uuid=(
+                        maps["profiles"][req.allocation_profile_id].public_uuid
+                        if req.allocation_profile_id in maps["profiles"] else None
+                    ),
                     liters=payload.liters, price_per_liter=payload.price_per_liter,
                     total_cost=payload.total_cost or payload.amount_base,
                     supplier_name=payload.supplier_name, invoice_number=payload.invoice_number,
@@ -307,6 +325,7 @@ def record_advance_purchase(
                 plan, _ = service._build_settlement_plan(
                     org_id=req.organization_id, bld=bld, req=refreshed.request, actual_total=actual_total,
                     settlement_date=payload.purchase_date, actual_shares_by_apartment=None, fallback_closed_to_owner=True,
+                    confirmed_owner_apartments=payload.confirmed_owner_apartments,
                 )
             else:
                 org_id, _, _, _ = oil_svc._require_building_with_oil(actor, bld.public_uuid, mode=AccessMode.WRITE, ip_address=ip)
@@ -331,6 +350,7 @@ def record_advance_purchase(
                 oil_uuid, actual_total = oil_rec.public_uuid, calc.total_cost
                 plan = service.preview_settlement(
                     actor, request_uuid=advance_uuid, oil_purchase_uuid=oil_uuid,
+                    confirmed_owner_apartments=payload.confirmed_owner_apartments,
                     settlement_date=payload.purchase_date, ip_address=ip,
                 )
                 refreshed = current
@@ -340,19 +360,18 @@ def record_advance_purchase(
             if raw_amt is None:
                 raise AdvanceValidationError("Provide total_cost or amount_base for purchase.")
             actual_total = quantize_money(raw_amt, currency=req.currency)
-            created_bill = ledger_repo.create_expense_bill(ExpenseBillRecord(
-                organization_id=req.organization_id, building_id=bld.id, title=(payload.title or req.title).strip(),
-                billing_year=payload.purchase_date.year, billing_month=payload.purchase_date.month,
-                amount_base=actual_total, amount_original=actual_total, currency_original=req.currency,
-                base_currency=req.currency, payer_responsibility=req.payer_responsibility,
-                allocation_profile_id=req.allocation_profile_id, bill_date=payload.purchase_date,
-                due_date=payload.due_date or req.due_date, origin_type="manual", collection_mode="standalone",
-                status="issued", issued_at=utcnow(), silo="building", beneficiary_type="building", notes=payload.notes,
-            ))
-            bill_uuid = created_bill.public_uuid
+            if req.expense_bill_id is None:
+                raise AdvanceValidationError("Select an expense for this advance.",
+                                             error_key="finance_v2.advance_invalid_expense")
+            bill = ledger_repo.get_expense_bill_by_id(req.expense_bill_id, organization_id=req.organization_id)
+            if bill is None:
+                raise SiloAccessDeniedError("Target not found.")
+            bill_uuid = bill.public_uuid
             if payload.auto_settle:
                 settled = service.settle(
                     actor, request_uuid=advance_uuid, expense_bill_uuid=bill_uuid,
+                    confirmed_owner_apartments=payload.confirmed_owner_apartments,
+                    actual_total_amount=actual_total,
                     settlement_date=payload.purchase_date, receivable_due_date=payload.due_date,
                     notes=payload.notes, idempotency_key=idem, ip_address=ip,
                 )
@@ -360,6 +379,8 @@ def record_advance_purchase(
             else:
                 plan = service.preview_settlement(
                     actor, request_uuid=advance_uuid, expense_bill_uuid=bill_uuid,
+                    confirmed_owner_apartments=payload.confirmed_owner_apartments,
+                    actual_total_amount=actual_total,
                     settlement_date=payload.purchase_date, ip_address=ip,
                 )
                 refreshed = current
@@ -392,6 +413,7 @@ def preview_advance_settlement(
             oil_purchase_uuid=payload.oil_purchase_uuid, actual_total_amount=payload.actual_total_amount,
             actual_shares_by_apartment=payload.actual_shares_by_apartment,
             settlement_date=payload.settlement_date, fallback_closed_to_owner=payload.fallback_closed_to_owner,
+            confirmed_owner_apartments=payload.confirmed_owner_apartments,
             ip_address=_client_ip(request),
         )
     except (SiloAccessDeniedError, AdvanceError, EngineError) as exc:
@@ -421,12 +443,9 @@ def settle_advance_request(
             actual_shares_by_apartment=payload.actual_shares_by_apartment,
             settlement_date=payload.settlement_date, receivable_due_date=payload.receivable_due_date,
             fallback_closed_to_owner=payload.fallback_closed_to_owner, notes=payload.notes,
+            confirmed_owner_apartments=payload.confirmed_owner_apartments,
             idempotency_key=payload.idempotency_key or idempotency_key_header, ip_address=_client_ip(request),
         )
-        if res.request.expense_bill_id is not None:
-            linked = ledger_repo.get_expense_bill_by_id(res.request.expense_bill_id, organization_id=res.request.organization_id)
-            if linked is not None and linked.status == "draft":
-                ledger_repo.update_expense_bill(replace(linked, status="issued", issued_at=utcnow()), organization_id=res.request.organization_id)
         updated = service.get_advance_request(actor, request_uuid=advance_uuid, ip_address=_client_ip(request))
     except (SiloAccessDeniedError, AdvanceError, EngineError) as exc:
         db.rollback()

@@ -99,6 +99,24 @@ class OilSummaryCard(BaseModel):
     guide_id: str = "dashboard-oil-summary"
 
 
+class LeaseFilingReminder(BaseModel):
+    change_uuid: str
+    lease_uuid: str
+    apartment_name: str
+    effective_from: date
+    action: str
+    authority: str | None
+
+
+class LeaseExpiryReminder(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    lease_uuid: str
+    apartment_name: str
+    end_date: date
+    days_remaining: int
+
+
 class DashboardViewModel(BaseModel):
     """Top-level Silo-scoped dashboard ViewModel for ``(building_uuid, year, month)``."""
 
@@ -125,4 +143,6 @@ class DashboardViewModel(BaseModel):
     kpis: tuple[DashboardKpiCard, ...] = ()
     pending_actions: tuple[PendingActionItem, ...] = ()
     pending_actions_count: int = 0
+    lease_filing_reminders: tuple[LeaseFilingReminder, ...] = ()
+    lease_expiry_reminders: tuple[LeaseExpiryReminder, ...] = ()
     oil_summary: OilSummaryCard | None = None

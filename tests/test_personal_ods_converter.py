@@ -647,15 +647,32 @@ def test_parse_personal_ods_extracts_all_operational_sheets_and_excludes_helpers
     assert gas_totals_by_apt == {"4ος": Decimal("184.14"), "Γκαρσονιέρα": Decimal("322.56")}
     assert any("20/09/2026" in w and "14.87" in w for w in conv.warnings)
 
-    # Payments: 2 from Ισόγειο (rent + common_charge_assessment), 1 from Ποσειδώνος 65 (rent), 2 oil
-    assert len(bundle.payments) == 3
+    # Payments: 2 from Ισόγειο (rent + common_charge_assessment), 1 from Ποσειδώνος 65 (rent), 1 regular oil payment
+    # The `Προκαταβολή` oil row is converted into an AdvanceRequestRow (not a PaymentRow).
+    assert len(bundle.payments) == 2
     target_types = [p.target_type for p in bundle.payments]
     assert "rent" not in target_types
     assert len(bundle.rent_payments) == len(bundle.rent_payment_allocations) == 2
     assert len(bundle.lease_payers) == len(bundle.leases) == 5
     assert {r.period_start for r in bundle.rent_charges} == {date(2026, 12, 1), date(2026, 11, 15)}
     assert target_types.count("common_charge_assessment") == 1
-    assert target_types.count("oil") == 2
+    assert target_types.count("oil") == 1
+
+    assert len(bundle.advance_requests) == 1
+    adv_req = bundle.advance_requests[0]
+    assert adv_req.status == "issued"
+    assert adv_req.total_amount == Decimal("50.00")
+    assert adv_req.currency == "EUR"
+    assert adv_req.billing_year == 2026 and adv_req.billing_month == 12
+    assert adv_req.allocation_profile_uuid is not None
+    heating_uuids = {
+        s.profile_public_uuid
+        for s in bundle.allocation_shares
+        if s.building_address == "Ευδόξου 26" and s.profile_code == "heating"
+    }
+    assert adv_req.allocation_profile_uuid in heating_uuids
+    assert adv_req.notes is not None and "Παπαγεωργίου Σόνια" in adv_req.notes
+    assert len(bundle.advance_settlements) == 0
 
     # Carryovers, oil purchases, and oil tank balances
     assert len(bundle.carryovers) == 1
@@ -667,6 +684,15 @@ def test_parse_personal_ods_extracts_all_operational_sheets_and_excludes_helpers
     assert bundle.oil_tank_balances[0].level_cm == Decimal("15")
     assert bundle.oil_tank_balances[0].liters == Decimal("300")
     assert bundle.oil_tank_balances[0].reference_purchase_date == date(2026, 11, 15)
+    measurement, = bundle.oil_tank_balances
+    settlement, = bundle.oil_tank_settlements
+    payer, = bundle.oil_tank_settlement_payers
+    assert measurement.apartment_name is None and measurement.lease_uuid is None
+    assert measurement.tenant_name is None and measurement.measurement_type == "periodic"
+    assert settlement.oil_tank_balance_uuid == measurement.public_uuid
+    assert settlement.share_pct == 14 and settlement.net_amount == Decimal("47.88")
+    assert settlement.status == "settled" and settlement.settlement_type == "move_in"
+    assert payer.settlement_uuid == settlement.public_uuid and payer.net_amount == settlement.net_amount
 
 
 def test_verify_parity_direct_vs_canonical_xlsx_roundtrip(
@@ -688,9 +714,12 @@ def test_verify_parity_direct_vs_canonical_xlsx_roundtrip(
     assert report.direct_counts["submeter_participants"] == 2
     assert report.direct_counts["meter_readings"] == 14
     assert report.direct_counts["expense_allocations"] == 12
-    assert report.direct_counts["payments"] == 5
+    assert report.direct_counts["payments"] == 4
+    assert report.direct_counts["advance_requests"] == 1
+    assert report.direct_counts["advance_settlements"] == 0
     assert report.direct_counts["oil_purchases"] == 1
     assert report.direct_counts["oil_tank_balances"] == 1
+    assert report.direct_counts["oil_tank_settlements"] == 1
     assert report.direct_counts["statements"] >= 1
     assert report.direct_counts["assessments"] >= 1
     assert report.direct_owner_users == 2
@@ -727,10 +756,6 @@ def test_cli_to_xlsx_verify_parity_and_import_direct(
     assert len(parsed.bundle.buildings) == 2
     assert len(parsed.bundle.leases) == 5
     assert len(parsed.bundle.expense_bills) == 8
-    replay = import_bundle_direct(
-        parsed.bundle, database_url=db_url, organization_name="Personal Migration Org",
-    )
-    assert replay.payments_created == 0
 
     # Direct DB target must contain the committed v2 data
     eng = create_db_engine(db_url)
@@ -750,7 +775,12 @@ def test_cli_to_xlsx_verify_parity_and_import_direct(
                 (o.user_id, o.apartment_id, "unit_owner", "unit") for o in owners
             }
             assert session.query(LeasePayer).filter(LeasePayer.user_id.is_not(None)).count() == 0
-            assert session.query(Payment).count() == 5
+            assert session.query(Payment).count() == 4
+            from app.db.models.ledger import AdvanceRequest
+            adv_reqs = session.query(AdvanceRequest).all()
+            assert len(adv_reqs) == 1
+            assert adv_reqs[0].status == "issued"
+            assert adv_reqs[0].total_requested == Decimal("50.00")
             b_repo = SQLAlchemyBuildingRepository(session)
             l_repo = SQLAlchemyLedgerRepository(session)
             buildings = b_repo.list_buildings(organization_id=org.id, active_only=False)
@@ -760,8 +790,32 @@ def test_cli_to_xlsx_verify_parity_and_import_direct(
             assert len(l_repo.list_expense_bills(eudoxou.id, organization_id=org.id)) == 8
             assert len(b_repo.list_oil_purchases(eudoxou.id, organization_id=org.id)) == 1
             assert len(b_repo.list_oil_tank_balances(eudoxou.id, organization_id=org.id)) == 1
+
+            december = l_repo.get_statement_by_period(eudoxou.id, 2026, 12, organization_id=org.id)
+            assert december is not None and december.id is not None
+            assert december.status == "partially_paid"
+            apartments = b_repo.list_apartments_for_building(eudoxou.id, organization_id=org.id)
+            apartment_names = {apt.id: apt.name for apt in apartments}
+            assessments = l_repo.list_assessments_for_statement(december.id, organization_id=org.id)
+            exterior = next(a for a in assessments if apartment_names[a.apartment_id] == "1ος εξωτερικό")
+            assert exterior.payer_responsibility == "tenant"
+            assert exterior.amount_due == Decimal("44.12")
+            ground_floor = next(a for a in assessments if apartment_names[a.apartment_id] == "Ισόγειο")
+            assert ground_floor.amount_paid == Decimal("45.00")
+            payment = session.query(Payment).filter_by(
+                organization_id=org.id, apartment_id=ground_floor.apartment_id,
+                payment_date=date(2026, 12, 10), payment_domain="common_charges",
+            ).one()
+            (allocation,) = l_repo.list_allocations_for_payment(payment.id, organization_id=org.id)
+            assert allocation.common_charge_assessment_id == ground_floor.id
+            assert allocation.allocated_amount == Decimal("45.00")
     finally:
         eng.dispose()
+
+    replay = import_bundle_direct(
+        parsed.bundle, database_url=db_url, organization_name="Personal Migration Org",
+    )
+    assert replay.payments_created == 0
 
 
 def test_cli_requires_at_least_one_action_flag(synthetic_single_file_ods: Path) -> None:
@@ -815,6 +869,7 @@ def test_credit_offset_on_renewal_is_non_cash_and_replayable(
     synthetic_single_file_ods: Path, tmp_path: Path,
 ) -> None:
     from dataclasses import replace
+    from app.importer import OccupancyPeriodRow
 
     source = parse_personal_ods(synthetic_single_file_ods).bundle
     payment = source.payments[0]
@@ -823,7 +878,11 @@ def test_credit_offset_on_renewal_is_non_cash_and_replayable(
                   end_date=date(2023, 12, 31), is_active=False)
     offset = replace(payment, amount_base=Decimal(0), amount_original=Decimal(0),
                      payment_method="credit_offset", notes="Υπόλοιπο -12.50 EUR")
-    bundle = replace(source, leases=(old, *source.leases), payments=(offset,))
+    occupancy = OccupancyPeriodRow(
+        building_address=current.building_address, apartment_name=current.apartment_name,
+        valid_from=current.start_date, status="occupied",
+    )
+    bundle = replace(source, leases=(old, *source.leases), payments=(offset,), occupancy_periods=(occupancy,))
     db_url = f"sqlite:///{(tmp_path / 'offset.db').as_posix()}"
     for _ in range(2):
         import_bundle_direct(bundle, database_url=db_url)
@@ -831,11 +890,11 @@ def test_credit_offset_on_renewal_is_non_cash_and_replayable(
     try:
         with sessionmaker(bind=engine)() as session:
             marker = session.query(Payment).filter_by(payment_method="credit_offset").one()
-            assert marker.lease.public_uuid == current.public_uuid
+            assert marker.lease_id is None and marker.lease_payer_id is None
             assert marker.amount_base == 0 and not marker.allocations
             assert marker.notes == offset.notes
             charge = session.query(CommonChargeAssessment).filter_by(
-                lease_payer_id=marker.lease_payer_id,
+                apartment_id=marker.apartment_id, payer_responsibility="tenant", lease_payer_id=None,
             ).filter(CommonChargeAssessment.statement.has(month=12)).one()
             assert charge.amount_due == charge.amount_paid > 0
             assert charge.status == "paid"
@@ -1032,6 +1091,14 @@ def test_ods_double_import_documented_credit_explicit_owner_approval_and_real_db
             assert not parsed.has_errors, parsed.warnings
 
             with SessionMaker() as session:
+                from sqlalchemy import event
+
+                retained_orm: list[object] = []
+
+                @event.listens_for(session, "after_flush")
+                def _retain_identity_map(sess, _flush_ctx) -> None:
+                    retained_orm.extend(sess.identity_map.values())
+
                 iam = SQLAlchemyIAMRepository(session)
                 org = IamOrganization(name=f"Org-{lang}", subscription_tier="pro")
                 session.add(org)
@@ -1126,6 +1193,152 @@ def test_ods_double_import_documented_credit_explicit_owner_approval_and_real_db
 
     assert _db_stamp(DATABASE_PATH) == real_db_before
     assert not os.path.exists("koinohrista.db") or real_db_before[0]
+
+
+def test_oil_advances_grouped_and_settled_against_purchase_with_parity(tmp_path: Path) -> None:
+    """Oil `Προκαταβολή` rows group into AdvanceRequestRow & AdvanceSettlementRow without duplicate PaymentRow."""
+    from app.db.models.building import AllocationProfile, OilPurchase
+    from app.db.models.ledger import AdvanceRequest, AdvanceSettlement
+
+    sheets = {
+        "Ενοικιαστές": [
+            [("string", "ΡΥΘΜΙΣΕΙΣ ΚΤΗΡΙΩΝ")],
+            [
+                ("string", "Οδός"),
+                ("string", "Πόλη"),
+                ("string", "Περιλαμβάνει Κοινόχρηστα"),
+                ("string", "Κανόνας Περιόδου"),
+                ("string", "Δεξαμενή Πετρελαίου"),
+            ],
+            [
+                ("string", "Ευδόξου 26"),
+                ("string", "Αθήνα"),
+                ("string", "Ναι"),
+                ("string", "Ημερολογιακός μήνας"),
+                ("string", "Ναι"),
+            ],
+            [],
+            [("string", "Τρέχουσα Κατάσταση")],
+            [
+                ("string", "Οδός"),
+                ("string", "Διαμέρισμα"),
+                ("string", "Ιδιοκτήτης"),
+                ("string", "Όροφος"),
+            ],
+            [("string", "Ευδόξου 26"), ("string", "Ισόγειο"), ("string", "Αντώνης"), ("string", "Ισόγειο")],
+            [("string", "Ευδόξου 26"), ("string", "1ος εξωτερικό"), ("string", "Αχιλλέας"), ("string", "1ος")],
+            [],
+            [("string", "Ιστορικό Μισθωτηρίων")],
+            [
+                ("string", "Οδός"),
+                ("string", "Διαμέρισμα"),
+                ("string", "Ενοικιαστής"),
+                ("string", "Ημ/νία Έναρξης"),
+                ("string", "Ημ/νία Λήξης"),
+                ("string", "Ενοίκιο"),
+            ],
+            [("string", "Ευδόξου 26"), ("string", "Ισόγειο"), ("string", "Κοσσίδας Γ."), ("date", "2024-01-01"), ("string", None), ("currency", "400.00")],
+            [("string", "Ευδόξου 26"), ("string", "1ος εξωτερικό"), ("string", "Παπαγεωργίου Σ."), ("date", "2024-06-01"), ("string", None), ("currency", "450.00")],
+        ],
+        "Αγορές πετρελαίου": [
+            [
+                ("string", "Ημ/νία αγοράς"),
+                ("string", "Λίτρα"),
+                ("string", "Τιμή/λίτρο"),
+                ("string", "Συνολικό κόστος"),
+                ("string", "Προμηθευτής"),
+                ("string", "Αρ. Τιμολογίου"),
+            ],
+            [
+                ("date", "2026-11-15"),
+                ("float", 700),
+                ("float", 1.14),
+                ("currency", "798.00"),
+                ("string", "EKO"),
+                ("string", "INV-700"),
+            ],
+        ],
+        "Πληρωμές πετρελαίου": [
+            [
+                ("string", "Τύπος"),
+                ("string", "Οδός"),
+                ("string", "Διαμέρισμα"),
+                ("string", "Ένοικος"),
+                ("string", "Ημ/νία"),
+                ("string", "Ποσό"),
+                ("string", "Ημ/νία αγοράς που αφορά"),
+            ],
+            [("string", "Προκαταβολή"), ("string", "Ευδόξου 26"), ("string", "Ισόγειο"), ("string", "Κοσσίδας Γ."), ("date", "2026-11-10"), ("currency", "60.00"), ("date", "2026-11-15")],
+            [("string", "Προκαταβολή"), ("string", "Ευδόξου 26"), ("string", "1ος εξωτερικό"), ("string", "Παπαγεωργίου Σ."), ("date", "2026-11-12"), ("currency", "40.00"), ("date", "2026-11-15")],
+            [("string", "Προκαταβολή"), ("string", "Ευδόξου 26"), ("string", "Ισόγειο"), ("string", "Κοσσίδας Γ."), ("date", "2026-12-01"), ("currency", "35.00"), ("string", None)],
+            [("string", "Προκαταβολή"), ("string", "Ευδόξου 26"), ("string", "1ος εξωτερικό"), ("string", "Παπαγεωργίου Σ."), ("date", "2026-12-05"), ("currency", "25.00"), ("string", None)],
+            [("string", "Πληρωμή"), ("string", "Ευδόξου 26"), ("string", "Ισόγειο"), ("string", "Κοσσίδας Γ."), ("date", "2026-11-20"), ("currency", "80.00"), ("date", "2026-11-15")],
+        ],
+    }
+    ods_path = tmp_path / "oil_advances.ods"
+    ods_path.write_bytes(_build_ods_bytes(sheets))
+
+    conv = parse_personal_ods(ods_path)
+    bundle = conv.bundle
+
+    # Only the 1 regular `Πληρωμή` stays in bundle.payments
+    assert len(bundle.payments) == 1
+    assert bundle.payments[0].amount_base == Decimal("80.00")
+    assert bundle.payments[0].target_type == "oil"
+
+    # Two grouped AdvanceRequestRows: one settled (2026-11-15), one issued (12/2026)
+    assert len(bundle.advance_requests) == 2
+    by_status = {r.status: r for r in bundle.advance_requests}
+    assert set(by_status) == {"settled", "issued"}
+    settled_req = by_status["settled"]
+    issued_req = by_status["issued"]
+    assert settled_req.total_amount == Decimal("100.00")
+    assert issued_req.total_amount == Decimal("60.00")
+    assert settled_req.allocation_profile_uuid is not None
+    assert settled_req.allocation_profile_uuid == issued_req.allocation_profile_uuid
+
+    # One AdvanceSettlementRow linked to the 2026-11-15 oil purchase
+    assert len(bundle.advance_settlements) == 1
+    settlement = bundle.advance_settlements[0]
+    assert settlement.advance_request_uuid == settled_req.public_uuid
+    assert settlement.expense_bill_uuid is None
+    assert settlement.oil_purchase_uuid == bundle.oil_purchases[0].public_uuid
+    assert settlement.actual_amount == Decimal("798.00")
+    assert settlement.collected_amount == Decimal("100.00")
+    assert settlement.settled_date == date(2026, 11, 15)
+
+    # Full 2-pass parity between Direct DB Import and Canonical .xlsx Roundtrip
+    report = verify_parity(bundle, passes=2)
+    assert report.is_identical is True, f"Parity differences: {report.differences}"
+    assert report.direct_counts["payments"] == 1
+    assert report.direct_counts["advance_requests"] == 2
+    assert report.direct_counts["advance_settlements"] == 1
+    assert report.direct_counts["oil_purchases"] == 1
+
+    # Verify direct DB persistence and FK links
+    db_url = f"sqlite:///{(tmp_path / 'adv.db').as_posix()}"
+    import_bundle_direct(bundle, database_url=db_url)
+    eng = create_db_engine(db_url)
+    try:
+        with sessionmaker(bind=eng)() as session:
+            heating = session.query(AllocationProfile).filter_by(code="heating").one()
+            oil_p = session.query(OilPurchase).one()
+            reqs = {r.status: r for r in session.query(AdvanceRequest).all()}
+            assert len(reqs) == 2
+            assert reqs["settled"].allocation_profile_id == heating.id
+            assert reqs["settled"].oil_purchase_id == oil_p.id
+            assert reqs["settled"].total_requested == Decimal("100.00")
+            assert reqs["issued"].allocation_profile_id == heating.id
+            assert reqs["issued"].oil_purchase_id is None
+            assert reqs["issued"].total_requested == Decimal("60.00")
+            st = session.query(AdvanceSettlement).one()
+            assert st.advance_request_id == reqs["settled"].id
+            assert st.oil_purchase_id == oil_p.id
+            assert st.actual_total_amount == Decimal("798.00")
+            assert st.collected_total_amount == Decimal("100.00")
+            assert session.query(Payment).count() == 1
+    finally:
+        eng.dispose()
 
 
 def test_optional_original_single_file_ods_parity_in_temp_dbs() -> None:

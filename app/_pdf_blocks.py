@@ -436,6 +436,9 @@ def resolve_recipient(
     assessment: CommonChargeAssessmentRecord | None,
     lang: str,
     labels: Mapping[str, str],
+    *,
+    occupant_name: str | None = None,
+    is_closed: bool | None = None,
 ) -> dict[str, Any]:
     """Resolve recipient name, role, salutation, and share percentage for receipts/notices."""
     resp = (
@@ -455,6 +458,11 @@ def resolve_recipient(
         role_code = unit_owner.ownership_type
         gender = None
         effective_resp = "owner"
+    elif is_closed is not None:
+        raw_name = (occupant_name if resp == "tenant" else None) or apartment.name
+        role_code = "primary_tenant" if resp == "tenant" else "owner"
+        gender = None
+        effective_resp = "tenant" if resp == "tenant" else "owner"
     elif lease is not None:
         raw_name = lease.tenant_name
         role_code = "owner_occupied" if lease.is_owner_occupied else "primary_tenant"
@@ -475,7 +483,7 @@ def resolve_recipient(
     else:
         share_pct = _HUNDRED
 
-    is_closed = lease is None
+    is_closed = lease is None if is_closed is None else is_closed
     apt_display = f"{apartment.name} ({labels['closed_suffix']})" if is_closed else apartment.name
     salutation = i18n_loader.format_salutation(raw_name, gender, lang=lang)
     return {
@@ -546,6 +554,8 @@ def build_common_context(
     credit_applied_amount: Decimal = _ZERO,
     surplus_credit_amount: Decimal = _ZERO,
     payment_targets: Sequence[PaymentTargetItem] = (),
+    occupant_name: str | None = None,
+    is_closed: bool | None = None,
 ) -> dict[str, Any]:
     """Assemble shared Jinja2 template context for v2 receipts and common-charge notices."""
     currency = (
@@ -555,7 +565,8 @@ def build_common_context(
         or building.base_currency
     ).upper()
     recipient = resolve_recipient(
-        building, apartment, lease, lease_payer, unit_owner, payer_share, assessment, base, labels
+        building, apartment, lease, lease_payer, unit_owner, payer_share, assessment, base, labels,
+        occupant_name=occupant_name, is_closed=is_closed,
     )
     balance = resolve_period_balance(
         responsibility=recipient["responsibility"],

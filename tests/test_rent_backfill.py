@@ -21,7 +21,7 @@ from app.engines._common import EngineValidationError
 from app.repositories.building_repo import SQLAlchemyBuildingRepository
 from app.repositories.ledger_repo import SQLAlchemyLedgerRepository
 from app.repositories.rent_repo import SQLAlchemyRentRepository
-from app.services._lease_helpers import LeaseConflictError
+from app.services._lease_rules import LeaseConflictError
 from app.services.rent_backfill_service import RentBackfillService, RentBackfillTarget
 from app.services.rent_billing_service import RentBillingNotFoundError, RentBillingService
 

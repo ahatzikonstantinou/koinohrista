@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import ast
+from dataclasses import replace
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 from sqlalchemy.orm import Session
@@ -578,6 +580,107 @@ def test_payments_presenter_building_admin_silo_and_filters(db_session: Session,
         )
 
 
+def test_payments_history_resolves_unlinked_common_charge_payer_in_billed_month(db_session: Session, default_org):
+    iam_repo, building_repo, ledger_repo, presenter, _ = _setup(db_session)
+    finance_repo = SQLAlchemyFinanceRepository(db_session)
+    org_id = default_org.id
+    data = _seed_scenario(iam_repo, building_repo, ledger_repo, org_id=org_id, org_uuid=default_org.public_uuid)
+    apt = data["a1"]
+    building = data["building"]
+    former_lease = building_repo.list_leases_for_apartment(apt.id, organization_id=org_id)[0]
+    building_repo.update_lease(
+        replace(former_lease, end_date=date(2026, 1, 31), is_active=False), organization_id=org_id,
+    )
+    building_repo.create_lease(
+        LeaseRecord(organization_id=org_id, apartment_id=apt.id, tenant_name="New Tenant", start_date=date(2026, 2, 1)),
+    )
+    payment_uuid = str(uuid4())
+    payment = ledger_repo.create_payment(PaymentRecord(
+        organization_id=org_id,
+        building_id=building.id,
+        apartment_id=apt.id,
+        public_uuid=payment_uuid,
+        payer_type="tenant",
+        payment_date=date(2026, 2, 10),
+        payment_method="bank_transfer",
+        amount_base=Decimal("10.00"),
+        reference_code=f"CC-202601-{payment_uuid}",
+    ))
+    statement = ledger_repo.get_or_create_statement(building.id, 2026, 3, organization_id=org_id)
+    assessment = ledger_repo.create_assessment(CommonChargeAssessmentRecord(
+        organization_id=org_id, statement_id=statement.id, apartment_id=apt.id,
+        payer_responsibility="tenant", amount_due=Decimal("9.00"),
+    ))
+    ledger_repo.create_payment_allocation(PaymentAllocationRecord(
+        organization_id=org_id,
+        payment_id=payment.id,
+        target_type="common_charge_assessment",
+        common_charge_assessment_id=assessment.id,
+        billing_year=2026,
+        billing_month=3,
+        allocated_amount=Decimal("10.00"),
+    ))
+
+    history = presenter.present(
+        data["admin"], building_uuid=building.public_uuid, year=2026, month=2,
+        as_of=datetime(2026, 2, 15, tzinfo=timezone.utc),
+    )
+    item = next(item for item in history.items if item.public_uuid == payment.public_uuid)
+    assert item.payer_name == "Tenant One"
+    assert item.lease_uuid is None
+    assert item.lease_payer_uuid is None
+
+    relationship = FinancialRelationshipKey(
+        organization_id=org_id, building_id=building.id, apartment_id=apt.id,
+        payer_responsibility="tenant", payer_role="tenant", silo="building",
+        beneficiary_type="building", beneficiary_id=building.id,
+    )
+    installment_uuid = str(uuid4())
+    installment = ledger_repo.create_payment(PaymentRecord(
+        organization_id=org_id, building_id=building.id, apartment_id=apt.id,
+        public_uuid=installment_uuid, payment_date=date(2026, 2, 12), amount_base=Decimal("4.00"),
+        reference_code=f"CC-202601-{installment_uuid}",
+    ))
+    ledger_repo.create_payment_allocation(PaymentAllocationRecord(
+        organization_id=org_id, payment_id=installment.id, allocated_amount=Decimal("4.00"),
+        common_charge_assessment_id=assessment.id, billing_year=2026, billing_month=3,
+    ))
+    reissue = finance_repo.create_credit_source(CreditSourceRecord(
+        organization_id=org_id, relationship=relationship, source_type="overpayment",
+        original_amount=Decimal("5.00"), effective_date=date(2026, 2, 20),
+        idempotency_key=f"reissue_overpayment:{statement.public_uuid}:v2:{assessment.public_uuid}",
+    ))
+    other_payment = ledger_repo.create_payment(PaymentRecord(
+        organization_id=org_id, building_id=building.id, apartment_id=apt.id,
+        payment_date=date(2026, 2, 15), amount_base=Decimal("6.00"),
+        actual_payer=ActualPayerRef(display_name="Family Member", party_kind="third_party"),
+    ))
+    linked_credit = finance_repo.create_credit_source(CreditSourceRecord(
+        organization_id=org_id, relationship=relationship, source_type="overpayment",
+        original_amount=Decimal("3.00"), effective_date=other_payment.payment_date,
+        payment_id=other_payment.id,
+    ))
+
+    def credit_rows():
+        view = presenter.present(data["admin"], building_uuid=building.public_uuid, year=2026, month=4)
+        assert not {payment.public_uuid, other_payment.public_uuid} & {item.public_uuid for item in view.items}
+        return {source.public_uuid: source for summary in view.credit_summaries for source in summary.sources}
+
+    sources = credit_rows()
+    assert sources[reissue.public_uuid].payment_payer_name == "Tenant One"
+    assert sources[linked_credit.public_uuid].payment_payer_name == "Family Member"
+    for source in sources.values():
+        assert source.payer_name == ""
+        assert source.lease_uuid is None
+        assert source.lease_payer_uuid is None
+
+    ledger_repo.create_payment_allocation(PaymentAllocationRecord(
+        organization_id=org_id, payment_id=other_payment.id, allocated_amount=Decimal("3.00"),
+        common_charge_assessment_id=assessment.id, billing_year=2026, billing_month=3,
+    ))
+    assert credit_rows()[reissue.public_uuid].payment_payer_name is None
+
+
 def test_payments_presenter_owner_isolation_and_accountant_read_only(db_session: Session, default_org):
     iam_repo, building_repo, ledger_repo, payments_presenter, _ = _setup(db_session)
     data = _seed_scenario(
@@ -933,6 +1036,7 @@ def test_payments_presenter_credits_per_beneficiary_restricted_and_zero_net_with
         original_amount=Decimal("50.00"), effective_date=date(2026, 2, 1), currency="EUR",
     ))
     stmt_feb = [s for s in ledger_repo.list_statements_for_building(bld.id, organization_id=org_id) if s.month == 2][0]
+    ledger_repo.update_statement_status(stmt_feb.public_uuid, "issued", organization_id=org_id)
     assess_feb_a1 = [a for a in ledger_repo.list_assessments_for_statement(stmt_feb.id, organization_id=org_id) if a.apartment_id == a1.id][0]
     finance_repo.create_credit_entry(CreditEntryRecord(
         organization_id=org_id, credit_source_id=src_bld.id, entry_type="application",
@@ -1353,7 +1457,7 @@ def test_presenters_reexports_and_ast_purity():
 
     forbidden = {"sqlalchemy", "fastapi", "starlette"}
     root = Path(__file__).resolve().parents[1] / "app" / "presenters"
-    for filename in ("payments_presenter.py", "reports_presenter.py", "_report_ledger.py"):
+    for filename in ("payments_presenter.py", "_payment_parties.py", "reports_presenter.py", "_report_ledger.py"):
         path = root / filename
         source = path.read_text(encoding="utf-8")
         lines = source.splitlines()

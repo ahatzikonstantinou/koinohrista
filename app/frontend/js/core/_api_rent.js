@@ -1,15 +1,16 @@
 import { apiGet, apiPost, apiRequest } from "./_api_http.js";
 
-function paymentProfilesPath(targetUuid) {
-  return `/api/v2/payment-profiles/${encodeURIComponent(targetUuid)}`;
+function paymentProfilesPath(targetUuid, rentOnly) {
+  const path = `/api/v2/payment-profiles/${encodeURIComponent(targetUuid)}`;
+  return rentOnly ? `${path}?rent_only=true` : path;
 }
 
-export function fetchPaymentProfiles(targetUuid, options = {}) {
-  return apiGet(paymentProfilesPath(targetUuid), {}, options);
+export function fetchPaymentProfiles(targetUuid, { rentOnly = false, ...options } = {}) {
+  return apiGet(paymentProfilesPath(targetUuid, rentOnly), {}, options);
 }
 
-export function savePaymentProfiles(targetUuid, payload, options = {}) {
-  return apiRequest(paymentProfilesPath(targetUuid), { ...options, method: "PUT", body: payload });
+export function savePaymentProfiles(targetUuid, payload, { rentOnly = false, ...options } = {}) {
+  return apiRequest(paymentProfilesPath(targetUuid, rentOnly), { ...options, method: "PUT", body: payload });
 }
 
 export function fetchRentTabOverview(

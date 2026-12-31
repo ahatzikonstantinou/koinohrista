@@ -507,6 +507,7 @@ def test_verify_and_reject_pending_review_payments_with_reconciliation_and_silos
             target_type="specific_bill", target_uuid=specific_shared.public_uuid,
         )
     next_stmt = l_repo.get_or_create_statement(bld1.id, 2027, 1, organization_id=default_org.id, currency="EUR")
+    l_repo.update_statement_status(next_stmt.public_uuid, "issued", organization_id=default_org.id)
     next_assessment = l_repo.create_assessment(CommonChargeAssessmentRecord(
         organization_id=default_org.id, statement_id=next_stmt.id, apartment_id=apt1.id,
         lease_id=assess_tenant.lease_id, lease_payer_id=assess_tenant.lease_payer_id,
@@ -742,6 +743,7 @@ def test_reducing_multiple_assessments_removes_zero_lines_and_unlink_reopens_sta
     apt, payer = w["apt1"], w["lp1"]
     org_id = apt.organization_id
     statement = ledger.get_or_create_statement(apt.building_id, 2026, 11, organization_id=org_id, currency="EUR")
+    ledger.update_statement_status(statement.public_uuid, "issued", organization_id=org_id)
     earlier = ledger.create_assessment(CommonChargeAssessmentRecord(
         organization_id=org_id, statement_id=statement.id, apartment_id=apt.id,
         lease_id=payer.lease_id, lease_payer_id=payer.id, amount_due=Decimal("10"),
@@ -910,6 +912,34 @@ def test_service_rejects_fractional_minor_units_and_wrong_payer(payment_world):
     assert [a.target_uuid for a in payment.allocations] == [w["assess_owner"].public_uuid]
 
 
+def test_common_charge_collection_requires_building_write_for_owner_assessments(payment_world):
+    service, ledger, _, w = payment_world
+    apartment = w["apt1"]
+    assessment = w["assess_owner"]
+    request = {
+        "apartment_uuid": apartment.public_uuid,
+        "amount": "60.00",
+        "unit_owner_uuid": w["owner1_rec"].public_uuid,
+        "year": 2026,
+        "month": 12,
+    }
+    for allocation in (
+        {"target_type": "common_charge_assessment", "target_uuid": assessment.public_uuid},
+        {"target_type": "common_charge_assessment", "selected_amounts": {assessment.public_uuid: "60.00"}},
+        {"target_type": "mixed", "selected_amounts": {assessment.public_uuid: "60.00"}},
+        {"target_type": "mixed"},
+    ):
+        with pytest.raises(SiloAccessDeniedError):
+            service.record_payment(w["owner1"], **request, **allocation)
+    assert ledger.list_payments(w["bld1"].id, organization_id=apartment.organization_id) == []
+
+    receipt = service.record_payment(
+        w["b1_admin"], **request, target_type="common_charge_assessment", target_uuid=assessment.public_uuid,
+    )
+    assert receipt.payment.verification_status == "verified"
+    assert receipt.allocations[0].target_uuid == assessment.public_uuid
+
+
 def test_three_decimal_rent_payment_round_trip_and_replay(payment_world, db_session):
     service, ledger, rent, w = payment_world
     building = w["bld1"]
@@ -983,6 +1013,7 @@ def test_common_charge_fifo_preserves_last_cent_and_month_cutoff(payment_world):
     stmt = ledger.get_or_create_statement(
         apt.building_id, 2026, 11, organization_id=apt.organization_id, currency="EUR",
     )
+    ledger.update_statement_status(stmt.public_uuid, "issued", organization_id=apt.organization_id)
     earlier = ledger.create_assessment(CommonChargeAssessmentRecord(
         organization_id=apt.organization_id, statement_id=stmt.id, apartment_id=apt.id,
         lease_id=payer.lease_id, lease_payer_id=payer.id, amount_due=Decimal("10.01"),
@@ -1520,7 +1551,10 @@ def test_combined_payment_dual_silo_and_expired_role_rejection(payment_world, db
         scope_type="building", scope_id=bld1.id,
         expires_at=datetime(2027, 1, 1, tzinfo=timezone.utc),
     ))
-    verified = service.verify_payment(w["owner1"], pmt.public_uuid)
+    with pytest.raises(SiloAccessDeniedError):
+        service.verify_payment(w["owner1"], pmt.public_uuid)
+    active_dual = w["owner1"].model_copy(update={"active_roles": ("unit_owner", "building_admin")})
+    verified = service.verify_payment(active_dual, pmt.public_uuid)
     assert verified.payment.verification_status == "verified"
     assert ledger.get_assessment_by_uuid(assess_tenant.public_uuid, organization_id=org_id).status == "paid"
     assert {a.target_uuid for a in verified.allocations} == {assess_tenant.public_uuid, charge.public_uuid}
@@ -1690,6 +1724,7 @@ def _seed_eudoxou_451_world(db_session: Session, default_org: IamOrganization):
         user_id=dual_user.id, organization_id=org_id, role="building_admin",
         scope_type="building", scope_id=bld.id,
     ))
+    dual_owner = dual_owner.model_copy(update={"active_roles": ("unit_owner", "building_admin")})
     dual_owner_rec = b_repo.create_unit_owner(UnitOwnerRecord(
         organization_id=org_id, apartment_id=apt_studio.id, user_id=dual_user.id,
         owner_name="Διπλός Διαχειριστής", ownership_share_pct=Decimal("100.00"),
@@ -2093,3 +2128,101 @@ def test_payment_replay_helpers_preserve_currency_precision_and_domain() -> None
     assert replayed.idempotent_replay is True
     assert [a.allocation.payment_domain for a in replayed.allocations] == ["common_charges", "rent"]
     assert [a.allocation.allocated_amount for a in replayed.allocations] == [Decimal("0.400"), Decimal("0.600")]
+
+
+def test_mixed_selected_amounts_matches_unlinked_tenant_assessment(payment_world):
+    """Occupancy-based tenant assessments (no lease/payer FK) must match mixed payments when a tenant payer is selected."""
+    service, ledger, _, w = payment_world
+    apt, bld, lease, payer = w["apt1"], w["bld1"], w["lease1"], w["lp1"]
+    org_id = apt.organization_id
+    stmt = ledger.get_or_create_statement(bld.id, 2027, 2, organization_id=org_id, currency="EUR")
+    ledger.update_statement_status(stmt.public_uuid, "issued", organization_id=org_id)
+    unlinked = ledger.create_assessment(CommonChargeAssessmentRecord(
+        organization_id=org_id, statement_id=stmt.id, apartment_id=apt.id,
+        lease_id=None, lease_payer_id=None, payer_responsibility="tenant",
+        amount_due=Decimal("42.50"),
+    ))
+    with pytest.raises(SiloAccessDeniedError):
+        service.record_payment(
+            w["org_admin"], building_uuid=bld.public_uuid, apartment_uuid=apt.public_uuid,
+            unit_owner_uuid=w["owner1_rec"].public_uuid, amount="42.50", target_type="mixed",
+            selected_amounts={unlinked.public_uuid: "42.50"},
+        )
+    receipt = service.record_payment(
+        w["org_admin"], building_uuid=bld.public_uuid, apartment_uuid=apt.public_uuid,
+        lease_uuid=lease.public_uuid, lease_payer_uuid=payer.public_uuid,
+        amount="42.50", target_type="mixed",
+        selected_amounts={unlinked.public_uuid: "42.50"},
+    )
+    assert receipt.payment.verification_status == "verified"
+    assert receipt.payment.payment_domain == "common_charges"
+    assert [(a.target_uuid, a.allocation.allocated_amount) for a in receipt.allocations] == [
+        (unlinked.public_uuid, Decimal("42.50")),
+    ]
+
+
+def test_mixed_selected_amounts_matches_unlinked_owner_assessment(payment_world):
+    """Closed-unit owner assessments (unit_owner_id=None) must match mixed payments when an owner is selected."""
+    service, ledger, _, w = payment_world
+    apt, bld, owner = w["apt1"], w["bld1"], w["owner1_rec"]
+    org_id = apt.organization_id
+    stmt = ledger.get_or_create_statement(bld.id, 2027, 3, organization_id=org_id, currency="EUR")
+    ledger.update_statement_status(stmt.public_uuid, "issued", organization_id=org_id)
+    unlinked_owner = ledger.create_assessment(CommonChargeAssessmentRecord(
+        organization_id=org_id, statement_id=stmt.id, apartment_id=apt.id,
+        lease_id=None, lease_payer_id=None, unit_owner_id=None,
+        payer_responsibility="owner", amount_due=Decimal("31.00"),
+    ))
+    with pytest.raises(SiloAccessDeniedError):
+        service.record_payment(
+            w["tenant1"], building_uuid=bld.public_uuid, apartment_uuid=apt.public_uuid,
+            lease_uuid=w["lease1"].public_uuid, lease_payer_uuid=w["lp1"].public_uuid,
+            amount="31.00", target_type="mixed",
+            selected_amounts={unlinked_owner.public_uuid: "31.00"},
+        )
+    receipt = service.record_payment(
+        w["b1_admin"], building_uuid=bld.public_uuid, apartment_uuid=apt.public_uuid,
+        unit_owner_uuid=owner.public_uuid, amount="31.00", target_type="mixed",
+        selected_amounts={unlinked_owner.public_uuid: "31.00"},
+    )
+    assert receipt.payment.verification_status == "verified"
+    assert receipt.payment.payment_domain == "common_charges"
+    assert receipt.payment.payer_type == "owner"
+    assert [(a.target_uuid, a.allocation.allocated_amount) for a in receipt.allocations] == [
+        (unlinked_owner.public_uuid, Decimal("31.00")),
+    ]
+
+
+def test_building_admin_pays_closed_unit_owner_building_silo_standalone_bill(payment_world):
+    """building_admin must be allowed to collect a building-silo standalone bill (e.g. oil) whose closed-unit share is owner-paid."""
+    from app.domain.ledger import ExpenseAllocationRecord, ExpenseBillRecord
+
+    service, ledger, _, w = payment_world
+    apt, bld, owner = w["apt1"], w["bld1"], w["owner1_rec"]
+    org_id = apt.organization_id
+    oil_bill = ledger.create_expense_bill(ExpenseBillRecord(
+        organization_id=org_id, building_id=bld.id, apartment_id=None,
+        title="Oil purchase", billing_year=2027, billing_month=3,
+        collection_mode="standalone", status="issued", silo="building",
+        beneficiary_type="building", payer_responsibility="tenant",
+        amount_base=Decimal("100.00"), base_currency="EUR",
+        currency_original="EUR", amount_original=Decimal("100.00"),
+    ))
+    ea = ledger.create_expense_allocation(ExpenseAllocationRecord(
+        organization_id=org_id, building_id=bld.id, expense_bill_id=oil_bill.id,
+        apartment_id=apt.id, collection_mode="standalone",
+        payer_responsibility="owner", unit_owner_id=owner.id,
+        beneficiary_type="building", amount_due=Decimal("50.00"), currency="EUR",
+    ))
+    receipt = service.record_payment(
+        w["b1_admin"], building_uuid=bld.public_uuid, apartment_uuid=apt.public_uuid,
+        unit_owner_uuid=owner.public_uuid, amount="50.00", target_type="mixed",
+        selected_amounts={ea.public_uuid: "50.00"},
+    )
+    assert receipt.payment.verification_status == "verified"
+    assert receipt.payment.payment_domain == "private_bill"
+    assert receipt.payment.payer_type == "owner"
+    assert [(a.target_uuid, a.allocation.allocated_amount) for a in receipt.allocations] == [
+        (ea.public_uuid, Decimal("50.00")),
+    ]
+

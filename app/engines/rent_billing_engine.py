@@ -10,7 +10,7 @@ from fractions import Fraction
 from typing import Any, TypeVar
 from uuid import UUID
 
-from app.domain.building import LeasePayerRecord, LeaseRecord, UnitOwnerRecord
+from app.domain.building import IssuedRentSplit, LeasePayerRecord, LeaseRecord, UnitOwnerRecord
 from app.domain.rent import LeaseRentTermRecord
 
 from ._billing_rules import adjust_business_date, clamped_date, ym_from_index, ym_index
@@ -21,6 +21,7 @@ from ._split_ledger_payers import (
     matches_charge_category,
     ownership_weight,
     reconcile_fractional_shares,
+    rent_rule_amounts,
     tenant_split_amounts,
 )
 
@@ -72,6 +73,8 @@ class RentPayerAllocation:
     grace_days: int
     overdue_from: date
     coverage: tuple[_Coverage, ...]
+    allocation_type: str
+    allocation_value: Decimal
 
 
 @dataclass(frozen=True, slots=True)
@@ -326,12 +329,12 @@ def _party_windows(
 
 def _allocation_slices(
     charge: RentChargeCalculation, windows: Sequence[tuple[date, date, _Party]],
+    *, boundaries: set[date] | None = None,
 ) -> Iterator[tuple[_Coverage, Fraction, tuple[_Party, ...]]]:
     """Distribute the rounded charge using the contractual amount-day weights."""
-    boundaries = {charge.coverage_from, charge.coverage_to}
-    for start, end, _ in windows:
-        boundaries.update((start, end))
-    ordered = sorted(boundaries)
+    if boundaries is None:
+        boundaries = {day for start, end, _ in windows for day in (start, end)}
+    ordered = sorted(boundaries | {charge.coverage_from, charge.coverage_to})
     segments = [(s.start, s.end, Fraction(s.cycle_amount)) for s in charge.segments]
     total_weight = sum(amount * (end - start).days for start, end, amount in segments)
     if total_weight <= 0:
@@ -348,43 +351,103 @@ def _allocation_slices(
 
 def _payer_allocation(
     charge: RentChargeCalculation, payer: LeasePayerRecord | None,
-    amount: Decimal, coverage: Sequence[_Coverage],
+    amount: Decimal, coverage: Sequence[_Coverage], split: tuple[str, Decimal],
 ) -> RentPayerAllocation:
+    if payer is not None and (type(payer.grace_days) is not int or payer.grace_days < 0):
+        raise EngineValidationError("Invalid lease payer grace_days")
     grace = charge.grace_days + (payer.grace_days if payer is not None else 0)
     try:
         overdue_from = charge.due_date + timedelta(days=grace + 1)
     except OverflowError as exc:
         raise EngineValidationError("Payer deadline outside the supported date range") from exc
-    return RentPayerAllocation(payer, amount, charge.due_date, grace, overdue_from, tuple(coverage))
+    return RentPayerAllocation(payer, amount, charge.due_date, grace, overdue_from, tuple(coverage), *split)
+
+
+def contractual_rent_payer(
+    lease: LeaseRecord, payers: Iterable[LeasePayerRecord], start: date, stop: date,
+) -> LeasePayerRecord:
+    tenant = " ".join(lease.tenant_name.split()).casefold()
+    matches = [
+        payer for payer in payers
+        if payer.id is not None and payer.organization_id == lease.organization_id
+        and payer.lease_id == lease.id and payer.payer_role == "primary_tenant"
+        and " ".join(payer.payer_name.split()).casefold() == tenant
+        and (payer.is_active or payer.valid_to is not None)
+        and payer.is_valid_on(start) and payer.is_valid_on(stop - timedelta(days=1))
+    ]
+    if len(matches) != 1:
+        raise EngineValidationError("The contractual tenant must match exactly one persisted lease payer")
+    return matches[0]
 
 
 def _rent_payers(
     lease: LeaseRecord, charge: RentChargeCalculation, payers: Iterable[LeasePayerRecord], decimals: int,
+    rules: Sequence[IssuedRentSplit],
 ) -> tuple[RentPayerAllocation, ...]:
+    scoped = tuple(p for p in payers if (p.organization_id, p.lease_id) == (lease.organization_id, lease.id))
+    member_ids = {member.lease_payer_id for rule in rules for member in rule.members}
     windows = _party_windows((
-        p for p in payers if p.organization_id == lease.organization_id and p.lease_id == lease.id
-        and matches_charge_category(p.charge_category, "rent")
+        p for p in scoped if p.id in member_ids or matches_charge_category(p.charge_category, "rent")
     ), charge)
-    if not windows:
+    contractual_windows = [(a, b, p) for a, b, p in windows if matches_charge_category(p.charge_category, "rent")]
+    full_share = ("percentage", Decimal(100))
+    if not contractual_windows and not rules:
         if lease.tenant_name.strip() in {"", "—"}:
             raise EngineValidationError("Rent has no identified contractual tenant")
         return (_payer_allocation(
-            charge, None, charge.amount_due, [(charge.coverage_from, charge.coverage_to)],
+            charge, None, charge.amount_due, [(charge.coverage_from, charge.coverage_to)], full_share,
         ),)
 
+    rule_windows = [
+        (max(charge.coverage_from, r.valid_from), min(charge.coverage_to, r.valid_to or date.max), r)
+        for r in rules
+    ]
+    boundaries = {d for a, b, _ in rule_windows for d in (a, b)}
+    boundaries.update(
+        d for start, stop, _ in contractual_windows for d in (start, stop)
+        if not any(a < d < b for a, b, _ in rule_windows)
+    )
+    by_id = {p.id: (a, b, p) for a, b, p in windows}
     totals: dict[LeasePayerRecord, Fraction] = {}
     coverage: dict[LeasePayerRecord, list[_Coverage]] = {}
+    splits: dict[LeasePayerRecord, set[tuple[str, Decimal]]] = {}
     days = (charge.coverage_to - charge.coverage_from).days
-    for interval, amount, active in _allocation_slices(charge, windows):
-        if not active:
-            raise EngineValidationError(f"Gap in rent payer coverage on {interval[0].isoformat()}")
-        fraction = Fraction((interval[1] - interval[0]).days, days)
-        for payer, share in zip(active, tenant_split_amounts(amount, active, fixed_fraction=fraction)):
+    for interval, amount, active in _allocation_slices(charge, contractual_windows, boundaries=boundaries):
+        start, stop = interval
+        fraction = Fraction((stop - start).days, days)
+        matching = [rule for a, b, rule in rule_windows if a <= start and stop <= b]
+        if len(matching) > 1:
+            raise EngineValidationError(f"Overlapping rent split rules on {start.isoformat()}")
+        if matching:
+            rule, = matching
+            active = tuple(by_id[m.lease_payer_id][2] for m in rule.members if m.lease_payer_id in by_id)
+            if len(active) != len(rule.members) or any(
+                not (a <= start and stop <= b) for a, b, _ in (by_id[p.id] for p in active)
+            ):
+                raise EngineValidationError(f"Gap in rent rule payer coverage on {start.isoformat()}")
+            shares = rent_rule_amounts(amount, rule, fixed_fraction=fraction)
+            inputs = [(rule.split_type, m.split_value) for m in rule.members]
+        elif active:
+            shares = tenant_split_amounts(amount, active, fixed_fraction=fraction)
+            inputs = [(p.split_type, p.split_value) for p in active]
+        elif not contractual_windows:
+            active = (contractual_rent_payer(lease, scoped, start, stop),)
+            shares, inputs = [amount], [full_share]
+        else:
+            raise EngineValidationError(f"Gap in rent payer coverage on {start.isoformat()}")
+        for payer, share, split in zip(active, shares, inputs):
             totals[payer] = totals.get(payer, Fraction(0)) + share
             coverage.setdefault(payer, []).append(interval)
-    ordered = [payer for _, _, payer in windows if payer in totals]
+            splits.setdefault(payer, set()).add(split)
+    ordered = sorted(totals, key=lambda p: (p.id is None, p.id or 0, p.public_uuid))
     amounts = reconcile_fractional_shares(charge.amount_due, [totals[p] for p in ordered], decimals=decimals)
-    return tuple(_payer_allocation(charge, p, a, coverage[p]) for p, a in zip(ordered, amounts))
+    with money_calculation_context():
+        return tuple(_payer_allocation(
+            charge, p, a, coverage[p],
+            next(iter(splits[p])) if len(splits[p]) == 1 else (
+                "percentage", quantize_money(100 * a / charge.amount_due, decimals=4),
+            ),
+        ) for p, a in zip(ordered, amounts))
 
 
 def _rent_beneficiaries(
@@ -428,9 +491,11 @@ def allocate_rent_charge(
     lease: LeaseRecord, charge: RentChargeCalculation,
     lease_payers: Iterable[LeasePayerRecord], unit_owners: Iterable[UnitOwnerRecord], *,
     rental_settings: Mapping[str, Any], approved_collector_uuid: str | None = None,
+    issued_rules: Iterable[IssuedRentSplit] = (),
 ) -> RentChargeAllocations:
     """Calculate both sides of one charge made by calculate_rent_charges for the lease.
 
+    Corrections of historical charges can replay the rules frozen at issuance.
     Fixed splits are per charge and scale by the days each composition covers.
     Payer validity is half-open. Ownership validity has an inclusive final day.
     A charge without applicable payer splits targets the lease's named tenant.
@@ -449,7 +514,9 @@ def allocate_rent_charge(
     ):
         raise EngineValidationError("Invalid rent beneficiary_rights")
     decimals = currency_minor_units(charge.currency)
-    payers = _rent_payers(lease, charge, lease_payers, decimals)
+    rules = tuple(r for r in issued_rules
+                  if r.valid_from < charge.coverage_to and (r.valid_to or date.max) > charge.coverage_from)
+    payers = _rent_payers(lease, charge, lease_payers, decimals, rules)
     beneficiaries = _rent_beneficiaries(lease, charge, unit_owners, frozenset(rights), decimals)
     collector = None
     if approved_collector_uuid is not None:

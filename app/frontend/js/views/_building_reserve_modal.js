@@ -5,7 +5,7 @@ import {
   withButtonLock,
 } from "../core/api.js";
 import { getLanguage, t } from "../core/i18n.js";
-import { closeDialog, createEl, openDialog, setupDialog, showToast } from "../core/ui_primitives.js";
+import { closeDialog, createEl, createInfoIconSvg, openDialog, setupDialog, showToast } from "../core/ui_primitives.js";
 import { formatDecimalDisplay, parseDecimalInput } from "../utils.js";
 
 const ENTRY_TYPES = ["contribution", "withdrawal", "offset_recovery", "replenishment"];
@@ -20,38 +20,6 @@ function optionList(values, keyPrefix) {
     value,
     text: t(`${keyPrefix}_${value}`),
   }));
-}
-
-function createInfoIconSvg() {
-  const svgNs = ["http:", "", "www.w3.org", "2000", "svg"].join("/");
-  const svg = document.createElementNS(svgNs, "svg");
-  svg.setAttribute("viewBox", "0 0 24 24");
-  svg.setAttribute("fill", "none");
-  svg.setAttribute("stroke", "currentColor");
-  svg.setAttribute("stroke-width", "2.25");
-  svg.setAttribute("stroke-linecap", "round");
-  svg.setAttribute("stroke-linejoin", "round");
-  svg.setAttribute("aria-hidden", "true");
-
-  const circle = document.createElementNS(svgNs, "circle");
-  circle.setAttribute("cx", "12");
-  circle.setAttribute("cy", "12");
-  circle.setAttribute("r", "10");
-
-  const line = document.createElementNS(svgNs, "line");
-  line.setAttribute("x1", "12");
-  line.setAttribute("y1", "16");
-  line.setAttribute("x2", "12");
-  line.setAttribute("y2", "12");
-
-  const dot = document.createElementNS(svgNs, "line");
-  dot.setAttribute("x1", "12");
-  dot.setAttribute("y1", "8");
-  dot.setAttribute("x2", "12.01");
-  dot.setAttribute("y2", "8");
-
-  svg.append(circle, line, dot);
-  return svg;
 }
 
 function createFieldHelp({ popoverId, labelFor, labelKey, ariaKey, titleKey, summaryKey, items, noteKey = null }) {

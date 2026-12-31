@@ -7,15 +7,14 @@ import {
   withButtonLock,
 } from "../core/api.js";
 import { formatLocalizedDate, getLanguage, onLanguageChange, t } from "../core/i18n.js";
-import { createEl, renderSkeleton, setChildren, showToast } from "../core/ui_primitives.js";
+import { createEl, makeFieldHelp, renderSkeleton, setChildren, showToast } from "../core/ui_primitives.js";
 import { createTableWithViewToggle } from "../core/view_mode_toggle.js";
 import { formatCurrency } from "../utils.js";
-import { createRentPaymentDialog } from "./_rent_payment_dialog.js";
+import { openCreatePaymentDialog, openEditPaymentDialog, openReversePaymentDialog } from "./_payments_modals.js";
 import {
-  openApplyCreditDialog, openCreatePaymentDialog, openEditPaymentDialog,
-  openInterSiloCashDialog, openInterSiloOffsetDialog, openRefundCreditDialog,
-  openReverseCreditSourceDialog, openReverseInterSiloDialog, openReversePaymentDialog,
-} from "./_payments_modals.js";
+  openApplyCreditDialog, openInterSiloCashDialog, openInterSiloOffsetDialog, openRefundCreditDialog,
+  openReverseCreditSourceDialog, openReverseInterSiloDialog,
+} from "./_payments_credit_modals.js";
 import { renderUncollectedSection } from "./_payments_uncollected.js";
 
 const FILTER_SPECS = [
@@ -27,9 +26,14 @@ const FILTER_SPECS = [
 const DOMAIN_SPECS = [
   { key: "all", domain: null, labelKey: "payments.domain_all" },
   { key: "common_charges", domain: "common_charges", labelKey: "payments.domain_common_charges" },
-  { key: "private_bill", domain: "private_bill", labelKey: "payments.domain_private_bill" },
   { key: "rent", domain: "rent", labelKey: "payments.domain_rent" },
+  { key: "private_bill", domain: "private_bill", labelKey: "payments.domain_private_bill" },
 ];
+
+function collectionHelp(id, labelKey, helpKeys) {
+  return createEl("div", { className: "field-label-row" },
+    makeFieldHelp(id, t(labelKey), helpKeys.map((helpKey) => t(helpKey))));
+}
 
 function statusBadgeClass(status) {
   if (status === "verified") return "status-badge is-verified";
@@ -119,8 +123,12 @@ function buildPaymentsTable(items, lang, { onVerify, onReject, onEdit, onReverse
         onClick: (ev) => { if (item.can_delete) onDelete(item, ev.currentTarget); },
       }));
     }
-    const payerText = item.payer_name || item.payer_type;
-    const referenceSub = item.reference_code
+    const payerText = item.actual_payer_name || item.payer_name
+      || (item.payer_type ? t(`payments.payer_type_${item.payer_type}`) : "");
+    const hasImportReference = item.payment_domain === "common_charges"
+      && /^CC-[0-9]{6}-/.test(item.reference_code ?? "")
+      && item.reference_code.slice(10) === item.public_uuid;
+    const referenceSub = item.reference_code && !hasImportReference
       ? createEl("div", { className: "text-xs text-muted", text: item.reference_code })
       : null;
     return createEl("tr", {}, [
@@ -143,54 +151,23 @@ function buildPaymentsTable(items, lang, { onVerify, onReject, onEdit, onReverse
   ]);
 }
 
-export async function mount({ root, store }) {
+export function mountCollectionsTab({ root, store }) {
   const mainArea = createEl("div", { className: "stack" });
   const dialogHost = createEl("div", {});
-  const rentDialogHost = createEl("div", {});
-  setChildren(root, [mainArea, dialogHost, rentDialogHost]);
+  setChildren(root, [mainArea, dialogHost]);
 
   let unmounted = false;
-  let activeTab = "uncollected";
+  let requestId = 0;
+  const tabs = ["uncollected", "history", "credits"];
+  let activeTab = tabs[0];
+  const pendingCollections = new Map();
   let activeFilter = "all";
   let activeDomain = "all";
   let activeScope = "period";
   let dateFrom = "";
   let dateTo = "";
-  let uncollectedFilters = { kind: "all", apartmentUuid: "", party: "", period: "all_open" };
+  let uncollectedFilters = { kind: "all", apartmentUuid: "", party: "", period: "current" };
   let lastVm = null;
-
-  const rentPayment = createRentPaymentDialog({
-    hostContainer: rentDialogHost,
-    formatCoverage: (from, to, lang) => {
-      const lastDay = new Date(`${to}T00:00:00Z`);
-      lastDay.setUTCDate(lastDay.getUTCDate() - 1);
-      return `${formatLocalizedDate(from, lang)} – ${formatLocalizedDate(lastDay.toISOString().slice(0, 10), lang)}`;
-    },
-    onCommitted: () => loadAndRender(),
-  });
-
-  function openRentPayment(vm) {
-    const state = store.getState();
-    const year = state.year ?? vm.billing_year;
-    const month = state.month ?? vm.billing_month;
-    const apartment = (vm.apartments || []).find((apt) =>
-      apt.can_write && (apt.payers || []).some((payer) => payer.lease_uuid && payer.lease_payer_uuid),
-    );
-    const payer = apartment?.payers?.find((candidate) => candidate.lease_uuid && candidate.lease_payer_uuid);
-    if (!apartment || !payer) return;
-    const nextMonth = month === 12 ? 1 : month + 1;
-    const nextYear = month === 12 ? year + 1 : year;
-    rentPayment.open({
-      lease: {
-        public_uuid: payer.lease_uuid, apartment_uuid: apartment.public_uuid,
-        apartment_name: apartment.name, tenant_name: payer.payer_name,
-      },
-      buildingUuid: vm.building_uuid, year, month,
-      windowEnd: `${nextYear}-${String(nextMonth).padStart(2, "0")}-01`,
-      currency: vm.base_currency || "EUR",
-      propertyToday: new Date().toISOString().slice(0, 10),
-    });
-  }
 
   async function handleVerify(item, btn) {
     await withButtonLock(btn, async () => {
@@ -219,6 +196,10 @@ export async function mount({ root, store }) {
   }
 
   function renderHistoryBody(vm, lang) {
+    const domains = DOMAIN_SPECS.filter((spec) =>
+      spec.key !== "rent" || store.getState().activeRole !== "building_admin",
+    );
+    if (!domains.some((spec) => spec.key === activeDomain)) activeDomain = "all";
     const filterButtons = FILTER_SPECS.map((spec) =>
       createEl("button", {
         type: "button",
@@ -228,7 +209,7 @@ export async function mount({ root, store }) {
         onClick: () => { activeFilter = spec.key; loadAndRender(); },
       }),
     );
-    const domainButtons = DOMAIN_SPECS.map((spec) =>
+    const domainButtons = domains.map((spec) =>
       createEl("button", {
         type: "button",
         className: "filter-pill",
@@ -262,10 +243,14 @@ export async function mount({ root, store }) {
       );
     }
     const toolbar = createEl("div", { className: "card filter-toolbar", "data-guide-id": "payments-filters" }, [
-      createEl("div", { className: "filter-pills" }, [...filterButtons, ...domainButtons]),
+      createEl("div", { className: "filter-pills" }, [
+        ...filterButtons,
+        createEl("span", { className: "history-filter-divider", "aria-hidden": "true" }),
+        ...domainButtons,
+      ]),
       createEl("div", { className: "cluster" }, scopeControls),
     ]);
-    const domain = DOMAIN_SPECS.find((spec) => spec.key === activeDomain)?.domain;
+    const domain = domains.find((spec) => spec.key === activeDomain)?.domain;
     const items = domain ? vm.items.filter((item) => item.payment_domain === domain) : vm.items;
     const tableOrEmpty = Array.isArray(items) && items.length > 0
       ? createTableWithViewToggle({
@@ -299,31 +284,45 @@ export async function mount({ root, store }) {
   function renderCreditsBody(vm, lang) {
     const refresh = () => loadAndRender();
     const sources = (vm.credit_summaries || []).flatMap((sum) => sum.sources || []);
-    const creditCard = !sources.length
-      ? createEl("div", { className: "card empty-state" }, [createEl("p", { className: "text-muted", text: t("finance_v2.credits_empty") })])
-      : createEl("div", { className: "card stack-sm" }, [
-          createEl("h2", { className: "section-title", text: t("finance_v2.payer_credit_title") }),
-          ...sources.map((src) => createEl("div", { className: "cluster-between" }, [
-            createEl("div", { className: "stack-2xs" }, [
-              createEl("span", { text: `${src.apartment_name} · ${src.payer_name} (${src.source_type})` }),
-              createEl("span", { className: "text-xs text-muted", text: `${t("finance_v2.payer_credit_available")}: ${formatCurrency(src.available_amount, src.currency, lang)}` }),
-            ]),
-            createEl("div", { className: "cluster" }, [
-              ...(src.can_apply ? [createEl("button", { type: "button", className: "btn btn-primary btn-sm", text: t("finance_v2.payer_credit_apply"), onClick: () => void openApplyCreditDialog({ dialogHost, source: src, vm, onCommitted: refresh }) })] : []),
-              ...(src.can_refund ? [createEl("button", { type: "button", className: "btn btn-secondary btn-sm", text: t("finance_v2.payer_credit_refund"), onClick: () => void openRefundCreditDialog({ dialogHost, source: src, onCommitted: refresh }) })] : []),
-              ...(src.can_inter_silo_settle ? [createEl("button", { type: "button", className: "btn btn-secondary btn-sm", text: t("finance_v2.manual_offset_title"), onClick: () => void openInterSiloOffsetDialog({ dialogHost, source: src, vm, onCommitted: refresh }) })] : []),
-              ...(src.can_reverse ? [createEl("button", { type: "button", className: "btn btn-danger btn-sm", text: t("finance_v2.payer_credit_reverse"), onClick: () => openReverseCreditSourceDialog({ dialogHost, source: src, onCommitted: refresh }) })] : []),
-            ]),
-          ])),
-        ]);
+    const headers = ["payments.col_payer", "finance_v2.credit_origin", "payments.col_amount", "payments.col_actions"].map((key) => t(key));
+    const rows = sources.map((src) => createEl("tr", {}, [
+      createEl("td", { "data-label": headers[0], text: [
+        src.payment_payer_name || src.payer_name,
+        src.apartment_name,
+      ].filter(Boolean).join(" · ") }),
+      createEl("td", { "data-label": headers[1], text: t(`finance_v2.credit_source_${src.source_type}`) }),
+      createEl("td", { "data-label": headers[2], className: "numeric", text: formatCurrency(src.available_amount, src.currency, lang) }),
+      createEl("td", { "data-label": headers[3] }, [createEl("div", { className: "cluster" }, [
+        ...(src.can_apply ? [createEl("button", { type: "button", className: "btn btn-primary btn-sm", text: t("finance_v2.payer_credit_apply"), onClick: () => void openApplyCreditDialog({ dialogHost, source: src, vm, onCommitted: refresh }) })] : []),
+        ...(src.can_refund ? [createEl("button", { type: "button", className: "btn btn-secondary btn-sm", text: t("finance_v2.payer_credit_refund"), onClick: () => void openRefundCreditDialog({ dialogHost, source: src, onCommitted: refresh }) })] : []),
+        ...(src.can_reverse ? [createEl("button", { type: "button", className: "btn btn-danger btn-sm", text: t("finance_v2.payer_credit_reverse"), onClick: () => openReverseCreditSourceDialog({ dialogHost, source: src, onCommitted: refresh }) })] : []),
+        ...(src.can_inter_silo_settle ? [createEl("button", { type: "button", className: "btn btn-secondary btn-sm", text: t("finance_v2.credit_offset_action"), onClick: () => void openInterSiloOffsetDialog({ dialogHost, source: src, vm, onCommitted: refresh }) })] : []),
+      ])]),
+    ]));
+    const creditTable = createEl("table", { className: "table table-responsive-cards" }, [
+      createEl("thead", {}, [createEl("tr", {}, headers.map((header) => createEl("th", { scope: "col", text: header })))]),
+      createEl("tbody", {}, rows),
+    ]);
+    const creditCard = createEl("section", { className: "card stack-sm" }, [
+      createEl("div", { className: "cluster" }, [
+        createEl("h2", { className: "section-title", text: t("finance_v2.payer_credit_title") }),
+        collectionHelp("credit-actions-help", "finance_v2.payer_credit_title",
+          ["apply", "refund", "reverse", "offset"].map((action) => `finance_v2.credit_help_${action}`)),
+      ]),
+      sources.length
+        ? createTableWithViewToggle({ tableKey: "payments_credits", tableEl: creditTable })
+        : createEl("p", { className: "text-muted", text: t("finance_v2.credits_empty") }),
+    ]);
     const offsets = vm.inter_silo_settlements || [];
-    const offsetCard = !offsets.length
-      ? createEl("div", { className: "card empty-state" }, [createEl("p", { className: "text-muted", text: t("finance_v2.inter_silo_empty") })])
-      : createEl("div", { className: "card stack-sm" }, [
-          createEl("h2", { className: "section-title", text: t("finance_v2.inter_silo_title") }),
+    const offsetCard = createEl("div", { className: "card stack-sm" }, [
+          createEl("div", { className: "cluster" }, [
+            createEl("h2", { className: "section-title", text: t("finance_v2.inter_silo_title") }),
+            collectionHelp("offset-help", "finance_v2.inter_silo_title", ["finance_v2.inter_silo_help"]),
+          ]),
+          ...(!offsets.length ? [createEl("p", { className: "text-muted", text: t("finance_v2.inter_silo_empty") })] : []),
           ...offsets.map((st) => createEl("div", { className: "cluster-between" }, [
             createEl("div", { className: "stack-2xs" }, [
-              createEl("span", { text: `${st.apartment_name} · ${st.from_silo} → ${st.to_silo} · ${formatCurrency(st.amount, st.currency, lang)}` }),
+              createEl("span", { text: `${st.apartment_name} · ${t(`finance_v2.offset_silo_${st.from_silo}`)} → ${t(`finance_v2.offset_silo_${st.to_silo}`)} · ${formatCurrency(st.amount, st.currency, lang)}` }),
               createEl("span", { className: "badge badge-neutral", text: t(`finance_v2.offset_status_${st.cash_status}`) }),
             ]),
             createEl("div", { className: "cluster" }, [
@@ -353,72 +352,68 @@ export async function mount({ root, store }) {
         onClick: () => openCreatePaymentDialog({ dialogHost, vm, onCommitted: () => loadAndRender() }),
       }));
     }
-    const hasRentPayer = (vm.apartments || []).some((apt) =>
-      apt.can_write && (apt.payers || []).some((payer) => payer.lease_uuid && payer.lease_payer_uuid),
-    );
-    if (hasRentPayer) {
-      headerActions.push(createEl("button", {
-        type: "button", className: "btn btn-secondary", text: t("payments.add_rent_btn"),
-        onClick: () => openRentPayment(vm),
-      }));
-    }
-
-    const header = createEl("div", { className: "page-header", "data-guide-id": "payments-header" }, [
-      createEl("div", { className: "page-header-main" }, [
-        createEl("h1", { className: "view-title", text: t("payments.title") }),
-        createEl("p", { className: "text-muted", text: t("payments.subtitle") }),
-      ]),
-      createEl("div", { className: "page-header-actions" }, headerActions),
+    const tabBar = createEl("div", {
+      className: "oil-subtabs collections-tabs", role: "tablist", "aria-label": t("nav.payments"),
+    }, tabs.map((id, index) => {
+      const selected = id === activeTab;
+      return createEl("button", {
+        id: `collections-tab-${id}`, type: "button",
+        className: selected ? "oil-subtab-btn is-active" : "oil-subtab-btn", role: "tab",
+        "aria-selected": String(selected), "aria-controls": "collections-panel",
+        tabindex: selected ? "0" : "-1", text: t(`finance_v2.tab_${id}`),
+        onClick: () => selectTab(id),
+        onKeydown: (event) => {
+          const last = tabs.length - 1;
+          const next = {
+            ArrowLeft: (index + last) % tabs.length,
+            ArrowRight: (index + 1) % tabs.length,
+            Home: 0,
+            End: last,
+          }[event.key];
+          if (next === undefined) return;
+          event.preventDefault();
+          selectTab(tabs[next]);
+        },
+      });
+    }));
+    const toolbar = createEl("div", { className: "collections-toolbar", "data-guide-id": "payments-header" }, [
+      tabBar, createEl("div", { className: "cluster" }, headerActions),
     ]);
-
-    const openCount = (vm.open_receivables?.length || 0)
-      + (vm.earmarked_advances || []).filter((a) => a.status === "issued" && Number(a.remaining_requested || 0) > 0).length;
-    const tabBar = createEl("div", { className: "page-tabs", role: "tablist" }, [
-      createEl("button", {
-        type: "button", role: "tab", "aria-selected": String(activeTab === "uncollected"),
-        "data-tab": "uncollected",
-        className: "page-tab",
-        text: `${t("finance_v2.tab_uncollected")} (${openCount})`,
-        onClick: () => { activeTab = "uncollected"; renderView(); },
+    const renderPanel = {
+      uncollected: () => renderUncollectedSection({
+        vm,
+        state: store.getState(),
+        filters: uncollectedFilters,
+        onFilterChange: (patch) => {
+          uncollectedFilters = { ...uncollectedFilters, ...patch };
+          renderView();
+        },
+        dialogHost,
+        pendingCollections,
+        onCommitted: loadAndRender,
       }),
-      createEl("button", {
-        type: "button", role: "tab", "aria-selected": String(activeTab === "history"),
-        "data-tab": "history",
-        className: "page-tab",
-        text: `${t("finance_v2.tab_history")} (${vm.items?.length || 0})`,
-        onClick: () => { activeTab = "history"; renderView(); },
-      }),
-      createEl("button", {
-        type: "button", role: "tab", "aria-selected": String(activeTab === "credits"),
-        "data-tab": "credits",
-        className: "page-tab",
-        text: t("finance_v2.tab_credits"),
-        onClick: () => { activeTab = "credits"; renderView(); },
-      }),
-    ]);
+      history: () => renderHistoryBody(vm, lang),
+      credits: () => renderCreditsBody(vm, lang),
+    };
+    const panel = createEl("div", {
+      id: "collections-panel", role: "tabpanel",
+      "aria-labelledby": `collections-tab-${activeTab}`,
+    }, [renderPanel[activeTab]()]);
+    setChildren(mainArea, [toolbar, panel]);
+  }
 
-    const body = activeTab === "uncollected"
-      ? renderUncollectedSection({
-          vm,
-          state: store.getState(),
-          filters: uncollectedFilters,
-          onFilterChange: (patch) => {
-            uncollectedFilters = { ...uncollectedFilters, ...patch };
-            renderView();
-          },
-          dialogHost,
-          onCommitted: () => loadAndRender(),
-        })
-      : activeTab === "credits"
-        ? renderCreditsBody(vm, lang)
-        : renderHistoryBody(vm, lang);
-
-    setChildren(mainArea, [header, tabBar, body]);
+  function selectTab(id) {
+    if (activeTab === id) return;
+    activeTab = id;
+    renderView();
+    mainArea.querySelector('[aria-selected="true"]')?.focus();
   }
 
   async function loadAndRender() {
     if (unmounted) return;
+    const loadId = ++requestId;
     const state = store.getState();
+    lastVm = null;
     if (!state.buildingUuid) return;
     renderSkeleton(mainArea, 4, "card");
     try {
@@ -432,11 +427,11 @@ export async function mount({ root, store }) {
         dateTo: activeScope === "range" && dateTo ? dateTo : null,
         verificationStatus: spec?.status || null,
       });
-      if (unmounted) return;
+      if (unmounted || loadId !== requestId) return;
       lastVm = vm;
       renderView();
     } catch (err) {
-      if (unmounted) return;
+      if (unmounted || loadId !== requestId) return;
       setChildren(mainArea, [
         createEl("div", { className: "alert alert-danger" }, [
           createEl("span", { text: err instanceof ApiError ? err.userMessage : t("errors.unknown_error") }),
@@ -448,13 +443,12 @@ export async function mount({ root, store }) {
   const unsubPeriod = store.on("periodChanged", () => loadAndRender());
   const unsubBuilding = store.on("buildingChanged", () => loadAndRender());
   const unsubLang = onLanguageChange(() => renderView());
-  await loadAndRender();
+  void loadAndRender();
 
   return () => {
     unmounted = true;
     unsubPeriod();
     unsubBuilding();
     unsubLang();
-    rentPayment.destroy();
   };
 }

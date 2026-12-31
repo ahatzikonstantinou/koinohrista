@@ -97,6 +97,19 @@
       }
     }
   ],
+  "lease_filing": {
+    "authority": "myAADE",
+    "version": "gr-aade-2025-01",
+    "categories": ["residential"],
+    "source": "https://aade.gr/polites/eisodima/misthotiria-akiniton",
+    "rules": [
+      {"intent": "amendment", "any_fields": ["tenant_names"], "action": "new_filing"},
+      {"intent": "amendment", "any_fields": ["monthly_rent"], "action": "amendment_filing"},
+      {"intent": "extension", "only_fields": ["end_date"], "action": "none", "lease_started_from": "2020-06-13"},
+      {"intent": "termination", "action": "end_filing"},
+      {"intent": "new_lease", "action": "initial_filing"}
+    ]
+  },
   "tax_year": {
     "start_month": 1,
     "start_day": 1,

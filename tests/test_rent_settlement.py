@@ -39,7 +39,7 @@ from app.presenters import LeasesPresenter
 from app.repositories import SQLAlchemyBuildingRepository, SQLAlchemyIAMRepository, SQLAlchemyLedgerRepository
 from app.repositories.finance_repo import SQLAlchemyFinanceRepository
 from app.repositories.rent_repo import SQLAlchemyRentRepository
-from app.services._lease_helpers import LeaseConflictError, LeaseValidationError
+from app.services._lease_rules import LeaseConflictError, LeaseValidationError
 from app.services.lease_service import LeaseService
 from app.services.rent_billing_service import RentBillingService
 from app.services.rent_settlement_service import RentSettlementService, SettlementDeduction

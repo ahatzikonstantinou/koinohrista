@@ -14,11 +14,13 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Index,
     Integer,
+    JSON,
     String,
     Text,
     UniqueConstraint,
     and_,
     false,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -69,6 +71,7 @@ class CommonChargeStatement(Base):
             "status IN ('draft', 'issued', 'partially_paid', 'paid', 'void')",
             name="status",
         ),
+        CheckConstraint("revision_number >= 1", name="positive_revision_number"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -104,6 +107,12 @@ class CommonChargeStatement(Base):
         nullable=False,
         default=utcnow,
         onupdate=utcnow,
+    )
+    revision_number: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=1,
+        server_default=text("1"),
     )
 
     building: Mapped[Building] = relationship()
@@ -422,6 +431,7 @@ class ExpenseBill(Base):
         default="manual",
         server_default="manual",
     )
+    manual_amounts: Mapped[dict[str, str] | None] = mapped_column(JSON(none_as_null=True), nullable=True)
     manual_override: Mapped[bool] = mapped_column(
         Boolean,
         nullable=False,
@@ -631,6 +641,7 @@ class ExpenseAllocation(Base):
 
     __tablename__ = "expense_allocations"
     __table_args__ = (
+        Index("ux_expense_allocations_revision_scope", "id", "statement_revision", "apartment_id", "organization_id", unique=True),
         Index("ux_expense_allocations_org_scope", "id", "organization_id", unique=True),
         Index("ux_expense_allocations_scope", "id", "organization_id", "expense_bill_id", unique=True),
         Index(
@@ -822,6 +833,8 @@ class ExpenseAllocation(Base):
     beneficiary_unit_owner_id: Mapped[int | None] = mapped_column(Integer, index=True, nullable=True)
     common_charge_assessment_id: Mapped[int | None] = mapped_column(Integer, index=True, nullable=True)
     meter_reading_snapshot_id: Mapped[int | None] = mapped_column(Integer, index=True, nullable=True)
+    category_key: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    statement_revision: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     expense_bill: Mapped[ExpenseBill] = relationship(
         back_populates="allocations",
@@ -1371,7 +1384,9 @@ class CreditSource(Base):
         CheckConstraint("length(trim(payer_role)) > 0", name="required_payer_role"),
         CheckConstraint(
             "(payer_responsibility = 'tenant' AND lease_id IS NOT NULL AND lease_payer_id IS NOT NULL AND unit_owner_id IS NULL) OR "
-            "(payer_responsibility = 'owner' AND unit_owner_id IS NOT NULL AND lease_id IS NULL AND lease_payer_id IS NULL)",
+            "(payer_responsibility = 'owner' AND unit_owner_id IS NOT NULL AND lease_id IS NULL AND lease_payer_id IS NULL) OR "
+            "(silo = 'building' AND beneficiary_type = 'building' AND "
+            "lease_id IS NULL AND lease_payer_id IS NULL AND unit_owner_id IS NULL)",
             name="relationship_payer_target",
         ),
         CheckConstraint(
@@ -2444,3 +2459,37 @@ class AdvanceCommitment(Base):
         passive_deletes="all",
         overlaps="advance_request,apartment,beneficiary_unit_owner,commitments,lease,lease_payer,settled_credit_source,settled_expense_allocation,unit_owner",
     )
+
+
+class CommonChargeLineShare(Base):
+    __tablename__ = "common_charge_line_shares"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["expense_allocation_id", "statement_revision", "apartment_id", "organization_id"],
+            ["expense_allocations.id", "expense_allocations.statement_revision", "expense_allocations.apartment_id", "expense_allocations.organization_id"],
+            name="fk_common_charge_line_shares_source", ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["lease_id", "apartment_id", "organization_id"],
+            ["leases.id", "leases.apartment_id", "leases.organization_id"],
+            name="fk_common_charge_line_shares_lease_scope", ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["rule_id", "lease_payer_id", "lease_id", "organization_id"],
+            ["lease_charge_rule_members.rule_id", "lease_charge_rule_members.lease_payer_id", "lease_charge_rule_members.lease_id", "lease_charge_rule_members.organization_id"],
+            name="fk_common_charge_line_shares_member_scope", ondelete="RESTRICT",
+        ),
+        UniqueConstraint("expense_allocation_id", "statement_revision", "lease_payer_id", name="uq_common_charge_line_shares_issued_share"),
+        CheckConstraint("statement_revision >= 1", name="revision"),
+        CheckConstraint("amount >= 0", name="amount"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    organization_id: Mapped[int] = mapped_column(Integer)
+    apartment_id: Mapped[int] = mapped_column(Integer)
+    lease_id: Mapped[int] = mapped_column(Integer)
+    expense_allocation_id: Mapped[int] = mapped_column(Integer)
+    statement_revision: Mapped[int] = mapped_column(Integer)
+    rule_id: Mapped[int] = mapped_column(Integer)
+    lease_payer_id: Mapped[int] = mapped_column(Integer)
+    amount: Mapped[Decimal] = mapped_column(MoneyDecimal(14, 4))

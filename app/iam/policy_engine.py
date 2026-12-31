@@ -179,11 +179,11 @@ class SiloPolicyEngine:
 
         resolved = self._resolve_target(org.id, target or PolicyTarget())
         if not resolved.is_empty and parsed_silo in {DataSilo.OWNERSHIP_SILO, DataSilo.TENANCY_SILO}:
-            if resolved.apartment is None and actor.active_role != "org_admin":
+            if resolved.apartment is None and not actor.has_role("org_admin"):
                 raise SiloAccessDeniedError("Target not found.")
 
         if actor.is_magic_link:
-            if actor.active_role == "emergency_delegate":
+            if actor.has_role("emergency_delegate"):
                 raise SiloAccessDeniedError("Magic links cannot use Break-Glass emergency role.")
             is_ro = evaluate_magic_link_policy(
                 iam_repo=self._iam_repo,
@@ -203,7 +203,7 @@ class SiloPolicyEngine:
             )
             return self._finalize_decision(parsed_silo, parsed_mode, actor.active_role, is_ro)
 
-        if actor.active_role == "emergency_delegate":
+        if actor.has_role("emergency_delegate"):
             delegate_user = self._require_active_user(actor.user_uuid)
             effective_role, is_ro, delegation_uuid = evaluate_break_glass_policy(
                 iam_repo=self._iam_repo, building_repo=self._building_repo,
@@ -222,17 +222,44 @@ class SiloPolicyEngine:
 
         user = self._require_active_user(actor.user_uuid)
         assert user.id is not None
-        active_roles = [
-            r for r in self._iam_repo.list_active_user_roles(user.id, organization_id=org.id, as_of=now)
-            if r.role == actor.active_role
+        granted_roles = [
+            r
+            for r in self._iam_repo.list_active_user_roles(user.id, organization_id=org.id, as_of=now)
+            if r.role in actor.active_roles
         ]
-        if not active_roles:
-            raise SiloAccessDeniedError("Actor holds no active role matching active_role.")
+        if not granted_roles:
+            raise SiloAccessDeniedError("Actor holds no active role matching active_roles.")
 
-        return self._evaluate_user_roles(
-            org_id=org.id, user=user, active_role=actor.active_role, roles=active_roles,
-            silo=parsed_silo, resolved=resolved, mode=parsed_mode, now=now,
-        )
+        roles_by_name: dict[str, list[IamUserRoleRecord]] = {}
+        for role_record in granted_roles:
+            roles_by_name.setdefault(role_record.role, []).append(role_record)
+
+        best_decision: PolicyDecision | None = None
+        for role_name in actor.active_roles:
+            matching_roles = roles_by_name.get(role_name)
+            if not matching_roles:
+                continue
+            try:
+                decision = self._evaluate_user_roles(
+                    org_id=org.id,
+                    user=user,
+                    active_role=role_name,
+                    roles=matching_roles,
+                    silo=parsed_silo,
+                    resolved=resolved,
+                    mode=parsed_mode,
+                    now=now,
+                )
+            except SiloAccessDeniedError:
+                continue
+            if not decision.is_read_only:
+                return decision
+            if best_decision is None:
+                best_decision = decision
+
+        if best_decision is not None:
+            return best_decision
+        raise SiloAccessDeniedError("Target not found.")
 
     def evaluate_insurance(
         self,
@@ -276,11 +303,11 @@ class SiloPolicyEngine:
         if actor.is_magic_link or target.apartment_uuid is None or not managers:
             raise SiloAccessDeniedError("Target not found.")
         silo, eligible_roles = management_silo, managers
-        if actor.active_role in _TENANT_ROLES:
+        if actor.has_any_role(_TENANT_ROLES):
             if not tenant_submission or target.lease_payer_id is None:
                 raise SiloAccessDeniedError("Target not found.")
             silo, eligible_roles = DataSilo.TENANCY_SILO, _TENANT_ROLES
-        elif actor.active_role not in managers and actor.active_role != "emergency_delegate":
+        elif not actor.has_any_role(managers) and not actor.has_role("emergency_delegate"):
             raise SiloAccessDeniedError("Target not found.")
         decision = self.evaluate(actor, silo, target, AccessMode.WRITE, as_of=as_of, ip_address=ip_address)
         if decision.effective_role not in eligible_roles:
@@ -295,6 +322,7 @@ class SiloPolicyEngine:
         *,
         beneficiary_uuid: str | None = None,
         as_of: datetime | None = None,
+        session_roles_only: bool = False,
     ) -> DualSiloDecision:
         """Authorize a combined BUILDING_SILO + OWNERSHIP_SILO action for one building/unit.
 
@@ -302,13 +330,14 @@ class SiloPolicyEngine:
         target building and an active owner role (``unit_owner``/``co_owner``) backed by
         a current ``full_ownership`` or ``usufruct`` record on the target apartment.
         ``org_admin`` alone, magic links, and Break-Glass delegates are never sufficient.
+        Payment operations restrict those grants to the current session roles.
         """
         parsed_mode = _parse_enum(mode, AccessMode, uppercase=False)
         now = ensure_utc(as_of or utcnow())
         org = self._require_active_org(actor.organization_uuid)
         assert org.id is not None
 
-        if actor.is_magic_link or actor.active_role not in ({"building_admin", "org_admin"} | _OWNER_ROLES):
+        if actor.is_magic_link or not actor.has_any_role({"building_admin", "org_admin"} | _OWNER_ROLES):
             raise SiloAccessDeniedError("Target not found.")
 
         resolved = self._resolve_target(org.id, target)
@@ -323,8 +352,11 @@ class SiloPolicyEngine:
         user = self._require_active_user(actor.user_uuid)
         assert user.id is not None
         active_roles = self._iam_repo.list_active_user_roles(user.id, organization_id=org.id, as_of=now)
-        if not any(r.role == actor.active_role for r in active_roles):
-            raise SiloAccessDeniedError("Actor holds no active role matching active_role.")
+        session_roles = [r for r in active_roles if r.role in actor.active_roles]
+        if not session_roles:
+            raise SiloAccessDeniedError("Actor holds no active role matching active_roles.")
+        if session_roles_only:
+            active_roles = session_roles
 
         building_roles = [r for r in active_roles if r.role == "building_admin"]
         building_allowed_scopes = _SCOPED_ROLE_MATRIX[("building_admin", DataSilo.BUILDING_SILO)][0]
@@ -350,10 +382,11 @@ class SiloPolicyEngine:
             raise SiloAccessDeniedError("Target not found.")
         ownership_is_ro = all(r.is_read_only for r in owner_covering)
         chosen_owner_roles = [r for r in owner_covering if not r.is_read_only] or owner_covering
-        if actor.active_role in {r.role for r in chosen_owner_roles}:
-            effective_owner_role = actor.active_role
-        else:
-            effective_owner_role = chosen_owner_roles[0].role
+        chosen_owner_role_names = {r.role for r in chosen_owner_roles}
+        effective_owner_role = next(
+            (role for role in actor.active_roles if role in chosen_owner_role_names),
+            chosen_owner_roles[0].role,
+        )
 
         resolved_ben_uuid: str | None = None
         resolved_ben_kind: str | None = None
@@ -461,6 +494,10 @@ class SiloPolicyEngine:
             if not org_roles:
                 raise SiloAccessDeniedError("Target not found.")
             return self._finalize_decision(silo, mode, active_role, all(r.is_read_only for r in org_roles))
+
+        if not resolved.is_empty and silo in {DataSilo.OWNERSHIP_SILO, DataSilo.TENANCY_SILO}:
+            if resolved.apartment is None:
+                raise SiloAccessDeniedError("Target not found.")
 
         if resolved.is_empty:
             is_ro = self._evaluate_empty_target_roles(active_role, roles, silo, mode)

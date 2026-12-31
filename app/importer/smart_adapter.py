@@ -22,6 +22,7 @@ from typing import Any, BinaryIO
 
 from app.importer._cell_parsers import clean_cell_value, parse_date_cell, parse_decimal_cell
 from app.importer._smart_extractors import (
+    derive_occupancy_from_leases,
     extract_allocation_shares,
     extract_apartments_and_owners,
     extract_buildings,
@@ -721,6 +722,7 @@ class SmartHeuristicAdapter:
         filename: str | None = None,
         default_building_address: str | None = None,
         mapping_overrides: Mapping[str, Any] | SmartMappingOverrides | None = None,
+        as_of: date | None = None,
     ) -> SmartParseResult:
         """Read a spreadsheet file/bytes and run heuristic mapping & extraction."""
         wb = read_spreadsheet(source, filename=filename)
@@ -728,6 +730,7 @@ class SmartHeuristicAdapter:
             wb,
             default_building_address=default_building_address,
             mapping_overrides=mapping_overrides,
+            as_of=as_of,
         )
 
     def preview_file(
@@ -738,6 +741,7 @@ class SmartHeuristicAdapter:
         default_building_address: str | None = None,
         mapping_overrides: Mapping[str, Any] | SmartMappingOverrides | None = None,
         import_strategy: str = "append_upsert",
+        as_of: date | None = None,
     ) -> ImportPreview:
         """Read a spreadsheet and build a standalone dry-run `ImportPreview`."""
         return self.parse_file(
@@ -745,6 +749,7 @@ class SmartHeuristicAdapter:
             filename=filename,
             default_building_address=default_building_address,
             mapping_overrides=mapping_overrides,
+            as_of=as_of,
         ).to_import_preview(import_strategy=import_strategy)
 
     def preview_workbook(
@@ -754,12 +759,14 @@ class SmartHeuristicAdapter:
         default_building_address: str | None = None,
         mapping_overrides: Mapping[str, Any] | SmartMappingOverrides | None = None,
         import_strategy: str = "append_upsert",
+        as_of: date | None = None,
     ) -> ImportPreview:
         """Analyze an in-memory `RawWorkbook` and build a standalone dry-run `ImportPreview`."""
         return self.parse_workbook(
             workbook,
             default_building_address=default_building_address,
             mapping_overrides=mapping_overrides,
+            as_of=as_of,
         ).to_import_preview(import_strategy=import_strategy)
 
     def parse_workbook(
@@ -768,6 +775,7 @@ class SmartHeuristicAdapter:
         *,
         default_building_address: str | None = None,
         mapping_overrides: Mapping[str, Any] | SmartMappingOverrides | None = None,
+        as_of: date | None = None,
     ) -> SmartParseResult:
         """Heuristically classify sheets/columns, apply user overrides, and build `WorkbookBundle`."""
         overrides = _normalize_overrides(mapping_overrides)
@@ -913,12 +921,14 @@ class SmartHeuristicAdapter:
                 oil_p.extend(op_rows)
                 oil_b.extend(ob_rows)
 
+        occupancy_periods = derive_occupancy_from_leases(leases, as_of=as_of)
         bundle = WorkbookBundle(
             schema_version=SCHEMA_VERSION,
             source_format=f"smart_{workbook.source_format}",
             buildings=tuple(buildings),
             apartments=tuple(apartments),
             owners=tuple(owners),
+            occupancy_periods=occupancy_periods,
             allocation_shares=tuple(alloc_shares),
             leases=tuple(leases),
             expense_bills=tuple(bills),

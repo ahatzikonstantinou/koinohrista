@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
@@ -11,6 +12,8 @@ from uuid import NAMESPACE_URL, uuid5
 
 from app.engines.allocation_engine import MeteredUtilityReading, allocate_metered_utility
 from app.importer.schema import (
+    AdvanceRequestRow,
+    AdvanceSettlementRow,
     AllocationShareRow,
     CreditSourceRow,
     ExpenseAllocationRow,
@@ -19,6 +22,7 @@ from app.importer.schema import (
     LeaseRentTermRow,
     LeaseRow,
     MeterReadingRow,
+    OilPurchaseRow,
     PaymentRow,
     RentChargeBeneficiaryRow,
     RentChargePayerRow,
@@ -31,7 +35,7 @@ from app.importer.schema import (
 from scripts._personal_cells import _norm
 
 if TYPE_CHECKING:
-    from scripts._personal_expenses import ParsedNaturalGas
+    from scripts._personal_expenses import ParsedNaturalGas, ParsedOilAdvance
 
 _ZERO = Decimal("0.0000")
 _OFFSET_MOVEMENT_RE = re.compile(r"κίνηση\s+(-?\d+(?:[.,]\d+)?)\s*EUR", re.IGNORECASE)
@@ -307,11 +311,142 @@ def _build_gas_ledger(
     )
 
 
+def _assign_oil_purchase_uuids(
+    oil_purchases: tuple[OilPurchaseRow, ...],
+) -> tuple[OilPurchaseRow, ...]:
+    """Assign deterministic UUIDs to oil purchases that do not already carry one."""
+    occurrences: dict[tuple[str, date, Decimal, Decimal, str], int] = defaultdict(int)
+    result: list[OilPurchaseRow] = []
+    for op in oil_purchases:
+        inv = op.invoice_number or ""
+        nat_k = (op.building_address, op.purchase_date, op.liters, op.total_cost, inv)
+        occ = occurrences[nat_k]
+        occurrences[nat_k] += 1
+        op_uuid = op.public_uuid or identity(
+            "oil-purchase", op.building_address, op.purchase_date, op.liters, op.total_cost, inv, occ,
+        )
+        result.append(replace(op, public_uuid=op_uuid))
+    return tuple(result)
+
+
+def _build_oil_advances(
+    oil_advances: Sequence[ParsedOilAdvance],
+    *,
+    bld_by_addr: dict[str, object],
+    allocation_shares: tuple[AllocationShareRow, ...],
+    oil_purchases: tuple[OilPurchaseRow, ...],
+) -> tuple[tuple[AdvanceRequestRow, ...], tuple[AdvanceSettlementRow, ...]]:
+    """Group legacy oil `Προκαταβολή` entries into canonical `AdvanceRequestRow` / `AdvanceSettlementRow`."""
+    if not oil_advances:
+        return (), ()
+
+    profile_uuid_by_bld: dict[str, str] = {}
+    for share in allocation_shares:
+        if share.profile_code == "heating" and share.profile_public_uuid:
+            profile_uuid_by_bld[share.building_address] = share.profile_public_uuid
+    for share in allocation_shares:
+        if (
+            share.building_address not in profile_uuid_by_bld
+            and share.is_default
+            and share.profile_public_uuid
+        ):
+            profile_uuid_by_bld[share.building_address] = share.profile_public_uuid
+
+    purchases_by_bld_date: dict[tuple[str, date], list[OilPurchaseRow]] = defaultdict(list)
+    for op in oil_purchases:
+        purchases_by_bld_date[(op.building_address, op.purchase_date)].append(op)
+
+    grouped: dict[tuple[object, ...], list[ParsedOilAdvance]] = defaultdict(list)
+    for adv in oil_advances:
+        if adv.reference_purchase_date is not None:
+            key: tuple[object, ...] = (adv.building_address, "purchase", adv.reference_purchase_date)
+        else:
+            key = (adv.building_address, "period", adv.payment_date.year, adv.payment_date.month)
+        grouped[key].append(adv)
+
+    requests: list[AdvanceRequestRow] = []
+    settlements: list[AdvanceSettlementRow] = []
+    used_purchase_uuids: set[str] = set()
+
+    for key in sorted(grouped, key=lambda k: tuple(str(x) for x in k)):
+        group = sorted(
+            grouped[key],
+            key=lambda a: (a.payment_date, a.apartment_name, a.payer_name or "", a.amount),
+        )
+        bld_addr = str(key[0])
+        kind = str(key[1])
+        bld = bld_by_addr[bld_addr]
+        assert bld.public_uuid
+        currency = group[0].currency or "EUR"
+        total_amount = sum((a.amount for a in group), _ZERO).quantize(Decimal("0.01"))
+        if total_amount <= _ZERO:
+            continue
+
+        matched_purchase: OilPurchaseRow | None = None
+        if kind == "purchase":
+            ref_date = key[2]
+            assert isinstance(ref_date, date)
+            for candidate in purchases_by_bld_date.get((bld_addr, ref_date), ()):
+                if candidate.public_uuid and candidate.public_uuid not in used_purchase_uuids:
+                    matched_purchase = candidate
+                    used_purchase_uuids.add(candidate.public_uuid)
+                    break
+            req_uuid = identity("advance-request", bld_addr, "purchase", ref_date)
+            title = f"Προκαταβολή πετρελαίου {ref_date.strftime('%d/%m/%Y')}"
+            due_date = ref_date
+        else:
+            billing_year = int(key[2])
+            billing_month = int(key[3])
+            req_uuid = identity("advance-request", bld_addr, "period", billing_year, billing_month)
+            title = f"Προκαταβολή πετρελαίου {billing_month:02d}/{billing_year}"
+            due_date = group[0].payment_date
+
+        detail_lines = [
+            f"{a.apartment_name}"
+            + (f" ({a.payer_name})" if a.payer_name else "")
+            + f": {a.amount:.2f} {a.currency} ({a.payment_date.strftime('%d/%m/%Y')})"
+            for a in group
+        ]
+        status = "settled" if matched_purchase is not None else "issued"
+        requests.append(
+            AdvanceRequestRow(
+                public_uuid=req_uuid,
+                building_uuid=bld.public_uuid,
+                allocation_profile_uuid=profile_uuid_by_bld.get(bld_addr),
+                title=title,
+                status=status,
+                currency=currency,
+                total_amount=total_amount,
+                billing_year=due_date.year,
+                billing_month=due_date.month,
+                due_date=due_date,
+                notes="\n".join(detail_lines),
+            )
+        )
+        if matched_purchase is not None and matched_purchase.public_uuid is not None:
+            settlements.append(
+                AdvanceSettlementRow(
+                    public_uuid=identity("advance-settlement", req_uuid, matched_purchase.public_uuid),
+                    advance_request_uuid=req_uuid,
+                    expense_bill_uuid=None,
+                    oil_purchase_uuid=matched_purchase.public_uuid,
+                    currency=currency,
+                    actual_amount=matched_purchase.total_cost.quantize(Decimal("0.01")),
+                    collected_amount=total_amount,
+                    settled_date=matched_purchase.purchase_date,
+                    notes=f"Εκκαθάριση προκαταβολών ({len(group)} καταβολές)",
+                )
+            )
+
+    return tuple(requests), tuple(settlements)
+
+
 def with_ledger(
     bundle: WorkbookBundle,
     movements: list[PaymentRow],
     *,
     gas: ParsedNaturalGas | None = None,
+    oil_advances: Sequence[ParsedOilAdvance] | None = None,
 ) -> WorkbookBundle:
     buildings = tuple(
         replace(b, public_uuid=b.public_uuid or identity("building", b.address.strip() or b.name.strip()))
@@ -459,7 +594,17 @@ def with_ledger(
             notes="\n".join(dict.fromkeys(row.notes for row, _ in group if row.notes)) or None,
         ))
 
-    allocation_shares = bundle.allocation_shares
+    allocation_shares = tuple(
+        replace(
+            s,
+            profile_public_uuid=(
+                s.profile_public_uuid
+                or identity("profile", s.building_address, s.profile_code)
+            ),
+        )
+        for s in bundle.allocation_shares
+    )
+    oil_purchases = _assign_oil_purchase_uuids(bundle.oil_purchases)
     submeter_participants = bundle.submeter_participants
     meter_readings = bundle.meter_readings
     expense_bills = bundle.expense_bills
@@ -478,6 +623,18 @@ def with_ledger(
         submeter_participants = (*submeter_participants, *gas_participants)
         meter_readings = (*meter_readings, *gas_readings)
         expense_allocations = (*expense_allocations, *gas_allocs)
+
+    advance_requests = bundle.advance_requests
+    advance_settlements = bundle.advance_settlements
+    if oil_advances:
+        new_reqs, new_settlements = _build_oil_advances(
+            oil_advances,
+            bld_by_addr=bld_by_addr,
+            allocation_shares=allocation_shares,
+            oil_purchases=oil_purchases,
+        )
+        advance_requests = (*advance_requests, *new_reqs)
+        advance_settlements = (*advance_settlements, *new_settlements)
 
     return replace(
         bundle,
@@ -498,5 +655,8 @@ def with_ledger(
         submeter_participants=submeter_participants,
         meter_readings=meter_readings,
         credit_sources=tuple(credit_sources),
+        advance_requests=advance_requests,
+        advance_settlements=advance_settlements,
+        oil_purchases=oil_purchases,
         payments=tuple(common) + bundle.payments,
     )

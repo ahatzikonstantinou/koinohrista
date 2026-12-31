@@ -330,10 +330,6 @@ export function updateLease(leaseUuid, payload, options = {}) {
   return apiPatch(`/api/v2/leases/${encodeURIComponent(leaseUuid)}`, payload, options);
 }
 
-export function renewLease(leaseUuid, payload, options = {}) {
-  return apiPost(`/api/v2/leases/${encodeURIComponent(leaseUuid)}/renew`, payload, options);
-}
-
 export function previewLeaseSettlement(leaseUuid, payload, options = {}) {
   return apiPost(`/api/v2/leases/${encodeURIComponent(leaseUuid)}/settlement/preview`, payload, options);
 }
@@ -344,23 +340,4 @@ export function recordLeaseDepositReceipt(leaseUuid, payload, options = {}) {
 
 export function terminateLease(leaseUuid, payload, options = {}) {
   return apiPost(`/api/v2/leases/${encodeURIComponent(leaseUuid)}/terminate`, payload, options);
-}
-
-export function createLeasePayer(leaseUuid, payload, options = {}) {
-  return apiPost(`/api/v2/leases/${encodeURIComponent(leaseUuid)}/payers`, payload, options);
-}
-
-export function updateLeasePayer(leaseUuid, payerUuid, payload, options = {}) {
-  return apiPatch(
-    `/api/v2/leases/${encodeURIComponent(leaseUuid)}/payers/${encodeURIComponent(payerUuid)}`,
-    payload,
-    options,
-  );
-}
-
-export function deleteLeasePayer(leaseUuid, payerUuid, options = {}) {
-  return apiDelete(
-    `/api/v2/leases/${encodeURIComponent(leaseUuid)}/payers/${encodeURIComponent(payerUuid)}`,
-    options,
-  );
 }

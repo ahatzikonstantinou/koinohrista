@@ -58,6 +58,7 @@ export function syncMobileTopbarSummary(refs) {
           topbar.setAttribute("data-mobile-expanded", String(next));
           toggleBtn.setAttribute("aria-expanded", String(next));
           caretEl.textContent = next ? "▴" : "▾";
+          syncTopbarHeightVar(refs);
         },
       },
       [caretEl, summaryEl],

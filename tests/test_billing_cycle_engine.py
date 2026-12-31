@@ -19,8 +19,7 @@ from app.domain.building import (
     AllocationProfileShareRecord,
     ApartmentRecord,
     BuildingRecord,
-    LeasePayerRecord,
-    LeaseRecord,
+    ApartmentOccupancyPeriodRecord,
     UnitOwnerRecord,
 )
 from app.domain.ledger import (
@@ -251,25 +250,29 @@ def _evdoxou_profile_shares(code: str) -> tuple[AllocationProfileShareRecord, ..
     )
 
 
-def _evdoxou_leases(closed_ids: set[int] | None = None) -> list[LeaseRecord]:
-    closed = closed_ids or set()
-    leases: list[LeaseRecord] = []
-    for apt_id in range(1, 12):
-        if apt_id in closed:
-            continue
-        is_owner_occ = apt_id in (2, 3, 10)
-        leases.append(
-            LeaseRecord(
-                id=100 + apt_id,
-                organization_id=10,
-                apartment_id=apt_id,
-                tenant_name=f"Ένοικος {apt_id}",
-                start_date=date(2024, 1, 1),
-                monthly_rent=Decimal("0.00") if is_owner_occ else Decimal("450.00"),
-                is_owner_occupied=is_owner_occ,
-            )
+def _occupied_period(
+    apartment_id: int,
+    display_name: str,
+    *,
+    valid_from: date = date(2025, 1, 1),
+    valid_to: date | None = None,
+    status: str = "occupied",
+) -> ApartmentOccupancyPeriodRecord:
+    return ApartmentOccupancyPeriodRecord(
+        organization_id=10, building_id=1, apartment_id=apartment_id,
+        status=status, valid_from=valid_from, valid_to=valid_to,
+        occupant_display_name=display_name,
+    )
+
+
+def _evdoxou_occupancy(closed_ids: set[int]) -> list[ApartmentOccupancyPeriodRecord]:
+    return [
+        _occupied_period(
+            apt_id, f"Ένοικος {apt_id}", valid_from=date(2024, 1, 1),
+            status="owner_occupied" if apt_id in (2, 3, 10) else "occupied",
         )
-    return leases
+        for apt_id in range(1, 12) if apt_id not in closed_ids
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -305,7 +308,7 @@ def test_validate_expense_bill_future_allows_null_bill_date_and_reminder_bounds(
     assert res_active.is_future_period is True
 
 
-def test_validate_expense_bill_current_and_past_require_bill_date() -> None:
+def test_validate_expense_bill_allows_undated_drafts_in_current_and_past_periods() -> None:
     ref = date(2026, 3, 15)
 
     current_missing_date = ExpenseBillRecord(
@@ -317,8 +320,9 @@ def test_validate_expense_bill_current_and_past_require_bill_date() -> None:
         bill_date=None,
         amount_base=Decimal("80.00"),
     )
+    assert validate_expense_bill(current_missing_date, ref).is_future
     with pytest.raises(EngineValidationError, match="bill_date is required"):
-        validate_expense_bill(current_missing_date, ref)
+        validate_expense_bill(replace(current_missing_date, status="issued"), ref)
 
     past_missing_date = ExpenseBillRecord(
         organization_id=10,
@@ -329,8 +333,9 @@ def test_validate_expense_bill_current_and_past_require_bill_date() -> None:
         bill_date=None,
         amount_base=Decimal("120.00"),
     )
+    assert validate_expense_bill(past_missing_date, ref).is_future
     with pytest.raises(EngineValidationError, match="bill_date is required"):
-        validate_expense_bill(past_missing_date, ref)
+        validate_expense_bill(replace(past_missing_date, status="issued"), ref)
 
     # Current-period bill with future bill_date (> ref) is valid and marked is_future=True
     current_future_dated = ExpenseBillRecord(
@@ -663,7 +668,7 @@ def test_recurring_template_validation_errors() -> None:
 def test_build_monthly_actual_statement_evdoxou_ordering_and_zero_hiding() -> None:
     building = _building(billing_model="monthly_actual")
     apts = _evdoxou_apartments()
-    leases = _evdoxou_leases(closed_ids={6, 8})
+    occupancy_periods = _evdoxou_occupancy(closed_ids={6, 8})
     gr_config = CountryRegistry.resolve("GR")
 
     profiles = [
@@ -762,7 +767,7 @@ def test_build_monthly_actual_statement_evdoxou_ordering_and_zero_hiding() -> No
     result = build_monthly_actual_statement(
         building,
         apts,
-        leases,
+        occupancy_periods,
         bills,
         year=2025,
         month=11,
@@ -834,8 +839,8 @@ def test_build_monthly_actual_statement_owner_bill_and_single_apartment_bill() -
         ApartmentRecord(id=1, organization_id=10, building_id=1, name="Α1"),
         ApartmentRecord(id=2, organization_id=10, building_id=1, name="Α2"),
     ]
-    leases = [
-        LeaseRecord(id=1, organization_id=10, apartment_id=1, tenant_name="T1", start_date=date(2025, 1, 1)),
+    occupancy_periods = [
+        _occupied_period(1, "T1"),
         # Α2 closed
     ]
     bills = [
@@ -885,7 +890,7 @@ def test_build_monthly_actual_statement_owner_bill_and_single_apartment_bill() -
     res = build_monthly_actual_statement(
         building,
         apts,
-        leases,
+        occupancy_periods,
         bills,
         year=2025,
         month=11,
@@ -939,17 +944,10 @@ def test_reconcile_annual_budget_advance_with_bills_and_verification_guard() -> 
         ApartmentRecord(id=3, organization_id=10, building_id=1, name="W3", sqm=Decimal("50")),
     ]
     # W1 & W2 open all year, W3 open Jan-Jun and closed Jul-Dec
-    leases = [
-        LeaseRecord(id=1, organization_id=10, apartment_id=1, tenant_name="T1", start_date=date(2025, 1, 1)),
-        LeaseRecord(id=2, organization_id=10, apartment_id=2, tenant_name="T2", start_date=date(2025, 1, 1)),
-        LeaseRecord(
-            id=3,
-            organization_id=10,
-            apartment_id=3,
-            tenant_name="T3",
-            start_date=date(2025, 1, 1),
-            end_date=date(2026, 6, 15),
-        ),
+    occupancy_periods = [
+        _occupied_period(1, "T1"),
+        _occupied_period(2, "T2"),
+        _occupied_period(3, "T3", valid_to=date(2026, 6, 15)),
     ]
     # Total sqm = 200 -> W1=25%, W2=50%, W3=25%
     actual_bills = [
@@ -1038,7 +1036,7 @@ def test_reconcile_annual_budget_advance_with_bills_and_verification_guard() -> 
         2026,
         advances,
         actual_bills=actual_bills,
-        leases=leases,
+        occupancy_periods=occupancy_periods,
         country_config=de_style_config,
         advance_installments=12,
     )
@@ -1236,9 +1234,9 @@ def test_build_monthly_actual_statement_per_sqm_without_profiles() -> None:
         ApartmentRecord(id=1, organization_id=10, building_id=1, name="Α1", sqm=Decimal("50")),
         ApartmentRecord(id=2, organization_id=10, building_id=1, name="Α2", sqm=Decimal("100")),
     ]
-    leases = [
-        LeaseRecord(id=1, organization_id=10, apartment_id=1, tenant_name="T1", start_date=date(2025, 1, 1)),
-        LeaseRecord(id=2, organization_id=10, apartment_id=2, tenant_name="T2", start_date=date(2025, 1, 1)),
+    occupancy_periods = [
+        _occupied_period(1, "T1"),
+        _occupied_period(2, "T2"),
     ]
     bills = [
         ExpenseBillRecord(
@@ -1257,7 +1255,7 @@ def test_build_monthly_actual_statement_per_sqm_without_profiles() -> None:
     res = build_monthly_actual_statement(
         building,
         apts,
-        leases,
+        occupancy_periods,
         bills,
         year=2026,
         month=2,
@@ -1276,9 +1274,9 @@ def test_reconcile_annual_budget_custom_fiscal_year_and_payment_dates() -> None:
         ApartmentRecord(id=1, organization_id=10, building_id=1, name="Flat 1", sqm=Decimal("60")),
         ApartmentRecord(id=2, organization_id=10, building_id=1, name="Flat 2", sqm=Decimal("40")),
     ]
-    leases = [
-        LeaseRecord(id=1, organization_id=10, apartment_id=1, tenant_name="A", start_date=date(2025, 1, 1)),
-        LeaseRecord(id=2, organization_id=10, apartment_id=2, tenant_name="B", start_date=date(2025, 1, 1)),
+    occupancy_periods = [
+        _occupied_period(1, "A"),
+        _occupied_period(2, "B"),
     ]
     fiscal_start = date(2026, 4, 6)
     fiscal_end = date(2027, 4, 5)
@@ -1347,7 +1345,7 @@ def test_reconcile_annual_budget_custom_fiscal_year_and_payment_dates() -> None:
         2026,
         advances,
         actual_bills=bills,
-        leases=leases,
+        occupancy_periods=occupancy_periods,
         country_config=config,
         period_start=fiscal_start,
         period_end=fiscal_end,
@@ -1411,9 +1409,9 @@ def test_monthly_statement_excludes_standalone_ownership_and_void_bills() -> Non
         ApartmentRecord(id=1, organization_id=10, building_id=1, name="Α1"),
         ApartmentRecord(id=2, organization_id=10, building_id=1, name="Α2"),
     ]
-    leases = [
-        LeaseRecord(id=1, organization_id=10, apartment_id=1, tenant_name="T1", start_date=date(2025, 1, 1)),
-        LeaseRecord(id=2, organization_id=10, apartment_id=2, tenant_name="T2", start_date=date(2025, 1, 1)),
+    occupancy_periods = [
+        _occupied_period(1, "T1"),
+        _occupied_period(2, "T2"),
     ]
     profile = AllocationProfileRecord(
         id=1,
@@ -1479,7 +1477,7 @@ def test_monthly_statement_excludes_standalone_ownership_and_void_bills() -> Non
             status="void",
         ),
     ]
-    res = build_monthly_actual_statement(building, apts, leases, bills, year=2026, month=4, profiles=[profile])
+    res = build_monthly_actual_statement(building, apts, occupancy_periods, bills, year=2026, month=4, profiles=[profile])
     assert [ln.bill.id for ln in res.bill_lines] == [1]
     assert [b.id for b in res.excluded_bills] == [2, 3, 4]
     assert res.total_amount == Decimal("100.00")
@@ -1487,7 +1485,7 @@ def test_monthly_statement_excludes_standalone_ownership_and_void_bills() -> Non
     # Mismatched currency raises
     usd_bill = replace(bills[0], id=5, base_currency="USD")
     with pytest.raises(EngineValidationError, match="currency"):
-        build_monthly_actual_statement(building, apts, leases, [usd_bill], year=2026, month=4, profiles=[profile])
+        build_monthly_actual_statement(building, apts, occupancy_periods, [usd_bill], year=2026, month=4, profiles=[profile])
 
 
 def test_monthly_statement_with_precomputed_submeter_allocation_and_assessments() -> None:
@@ -1497,15 +1495,10 @@ def test_monthly_statement_with_precomputed_submeter_allocation_and_assessments(
         ApartmentRecord(id=2, organization_id=10, building_id=1, name="4ος"),
         ApartmentRecord(id=3, organization_id=10, building_id=1, name="Γκαρσονιέρα"),
     ]
-    leases = [
-        LeaseRecord(id=101, organization_id=10, apartment_id=1, tenant_name="T1", start_date=date(2025, 1, 1)),
-        LeaseRecord(id=102, organization_id=10, apartment_id=2, tenant_name="T2", start_date=date(2025, 1, 1)),
-        LeaseRecord(id=103, organization_id=10, apartment_id=3, tenant_name="T3", start_date=date(2025, 1, 1)),
-    ]
-    payers = [
-        LeasePayerRecord(id=201, organization_id=10, lease_id=101, payer_name="P1", split_type="percentage", split_value=Decimal("100")),
-        LeasePayerRecord(id=202, organization_id=10, lease_id=102, payer_name="P2", split_type="percentage", split_value=Decimal("100")),
-        LeasePayerRecord(id=203, organization_id=10, lease_id=103, payer_name="P3", split_type="percentage", split_value=Decimal("100")),
+    occupancy_periods = [
+        _occupied_period(1, "T1"),
+        _occupied_period(2, "T2"),
+        _occupied_period(3, "T3"),
     ]
     profiles = [
         AllocationProfileRecord(
@@ -1575,7 +1568,7 @@ def test_monthly_statement_with_precomputed_submeter_allocation_and_assessments(
     stmt_res = build_monthly_actual_statement(
         building,
         apts,
-        leases,
+        occupancy_periods,
         bills,
         year=2026,
         month=3,
@@ -1590,12 +1583,12 @@ def test_monthly_statement_with_precomputed_submeter_allocation_and_assessments(
     assert by_apt[2].total_tenant_charge == Decimal("120.86")  # 50.00 + 70.86
     assert by_apt[3].total_tenant_charge == Decimal("168.54")  # 30.00 + 138.54
 
-    assess_res = build_period_assessments(stmt_res, [], payers, statement_id=77)
-    # Exactly ONE consolidated receivable assessment per (period, apartment, obligor)
+    assess_res = build_period_assessments(stmt_res, statement_id=77)
+    # Exactly ONE consolidated receivable assessment per apartment and responsibility
     assert [(a.apartment_id, a.lease_payer_id, a.amount_due) for a in assess_res.assessments] == [
-        (1, 201, Decimal("20.00")),
-        (2, 202, Decimal("120.86")),
-        (3, 203, Decimal("168.54")),
+        (1, None, Decimal("20.00")),
+        (2, None, Decimal("120.86")),
+        (3, None, Decimal("168.54")),
     ]
     assert assess_res.total_amount_due == Decimal("309.40")
     # Cost-breakdown lines are non-receivable common_charges lines with zero paid
@@ -1609,7 +1602,7 @@ def test_monthly_statement_with_precomputed_submeter_allocation_and_assessments(
     bad_total = replace(submeter_alloc, total_allocated=Decimal("200.00"))
     with pytest.raises(EngineValidationError, match="expected bill amount|inconsistent"):
         build_monthly_actual_statement(
-            building, apts, leases, bills, year=2026, month=3, profiles=profiles,
+            building, apts, occupancy_periods, bills, year=2026, month=3, profiles=profiles,
             precomputed_allocations={11: replace(bad_total, lines=(submeter_alloc.lines[0],))},
         )
     unknown_apt = replace(
@@ -1621,7 +1614,7 @@ def test_monthly_statement_with_precomputed_submeter_allocation_and_assessments(
     )
     with pytest.raises(EngineValidationError, match="unknown apartment_id"):
         build_monthly_actual_statement(
-            building, apts, leases, bills, year=2026, month=3, profiles=profiles,
+            building, apts, occupancy_periods, bills, year=2026, month=3, profiles=profiles,
             precomputed_allocations={11: unknown_apt},
         )
 
@@ -1629,7 +1622,7 @@ def test_monthly_statement_with_precomputed_submeter_allocation_and_assessments(
 def test_frozen_per_obligor_expense_allocations_aggregate_and_reject_direct_payments() -> None:
     building = _building(billing_model="monthly_actual")
     apts = [ApartmentRecord(id=1, organization_id=10, building_id=1, name="Α1")]
-    leases = [LeaseRecord(id=101, organization_id=10, apartment_id=1, tenant_name="Roommates", start_date=date(2025, 1, 1))]
+    occupancy_periods = [_occupied_period(1, "Roommates")]
     bills = [
         ExpenseBillRecord(
             id=1, organization_id=10, building_id=1, title="ΔΕΗ", billing_year=2026, billing_month=5,
@@ -1664,13 +1657,11 @@ def test_frozen_per_obligor_expense_allocations_aggregate_and_reject_direct_paym
     ]
 
     stmt_res = build_monthly_actual_statement(
-        building, apts, leases, bills, year=2026, month=5, expense_allocations=frozen_rows
+        building, apts, occupancy_periods, bills, year=2026, month=5, expense_allocations=frozen_rows
     )
-    # Empty lease_payers list proves assessments used the frozen per-obligor rows directly
-    assess_res = build_period_assessments(stmt_res, [], [], statement_id=88)
+    assess_res = build_period_assessments(stmt_res, statement_id=88)
     assert [(a.apartment_id, a.lease_payer_id, a.amount_due) for a in assess_res.assessments] == [
-        (1, 11, Decimal("50.00")),
-        (1, 12, Decimal("25.00")),
+        (1, None, Decimal("75.00")),
     ]
     assert len(assess_res.cost_breakdown_lines) == 4
     assert all(cb.collection_mode == "common_charges" and cb.amount_paid == Decimal("0.00") for cb in assess_res.cost_breakdown_lines)
@@ -1679,7 +1670,7 @@ def test_frozen_per_obligor_expense_allocations_aggregate_and_reject_direct_paym
     bad_mode = replace(frozen_rows[0], collection_mode="standalone")
     with pytest.raises(EngineValidationError, match="common_charges"):
         build_monthly_actual_statement(
-            building, apts, leases, [bills[0]], year=2026, month=5,
+            building, apts, occupancy_periods, [bills[0]], year=2026, month=5,
             expense_allocations=[bad_mode, frozen_rows[1]],
         )
 
@@ -1688,7 +1679,7 @@ def test_frozen_per_obligor_expense_allocations_aggregate_and_reject_direct_paym
     object.__setattr__(bad_paid, "amount_paid", Decimal("10.00"))
     with pytest.raises(EngineValidationError, match="payment allocations"):
         build_monthly_actual_statement(
-            building, apts, leases, [bills[0]], year=2026, month=5,
+            building, apts, occupancy_periods, [bills[0]], year=2026, month=5,
             expense_allocations=[bad_paid, frozen_rows[1]],
         )
 
@@ -1696,7 +1687,7 @@ def test_frozen_per_obligor_expense_allocations_aggregate_and_reject_direct_paym
     precomp = stmt_res.bill_lines[0].allocation
     with pytest.raises(EngineValidationError, match="both precomputed_allocations and expense_allocations"):
         build_monthly_actual_statement(
-            building, apts, leases, [bills[0]], year=2026, month=5,
+            building, apts, occupancy_periods, [bills[0]], year=2026, month=5,
             precomputed_allocations={1: precomp},
             expense_allocations=frozen_rows[:2],
         )
@@ -1707,7 +1698,7 @@ def test_frozen_per_obligor_expense_allocations_aggregate_and_reject_direct_paym
         bill=replace(bills[0], collection_mode="standalone", include_in_monthly_sheet=False, track_settlement=True),
     )
     with pytest.raises(EngineValidationError, match="non-common-charges"):
-        build_period_assessments(replace(stmt_res, bill_lines=(standalone_line,)), [], [], statement_id=88)
+        build_period_assessments(replace(stmt_res, bill_lines=(standalone_line,)), statement_id=88)
 
     # Reject common_charges cost-breakdown lines passed into reconcile_expense_allocations
     standalone_bill = replace(
@@ -1740,7 +1731,7 @@ def test_frozen_per_obligor_expense_allocations_aggregate_and_reject_direct_paym
 def test_monthly_statement_kwd_three_decimal_precision() -> None:
     building = _building(billing_model="monthly_actual", base_currency="KWD")
     apts = [ApartmentRecord(id=1, organization_id=10, building_id=1, name="Α1")]
-    leases = [LeaseRecord(id=1, organization_id=10, apartment_id=1, tenant_name="T1", start_date=date(2025, 1, 1))]
+    occupancy_periods = [_occupied_period(1, "T1")]
     bill = ExpenseBillRecord(
         id=1, organization_id=10, building_id=1, title="Utility",
         billing_year=2026, billing_month=5, base_currency="KWD", currency_original="KWD",
@@ -1753,11 +1744,11 @@ def test_monthly_statement_kwd_three_decimal_precision() -> None:
         collection_mode="common_charges",
     )
     res = build_monthly_actual_statement(
-        building, apts, leases, [bill], year=2026, month=5, expense_allocations=[kwd_alloc]
+        building, apts, occupancy_periods, [bill], year=2026, month=5, expense_allocations=[kwd_alloc]
     )
     assert res.statement.currency == "KWD"
     assert res.total_amount == Decimal("10.125")
     assert res.by_apartment()[1].total_tenant_charge == Decimal("10.125")
-    assess_res = build_period_assessments(res, [], [], statement_id=99)
+    assess_res = build_period_assessments(res, statement_id=99)
     assert assess_res.total_amount_due == Decimal("10.125")
     assert assess_res.assessments[0].amount_due == Decimal("10.125")

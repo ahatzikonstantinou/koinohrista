@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import inspect
 from dataclasses import FrozenInstanceError, replace
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
 import pytest
@@ -10,11 +10,13 @@ from sqlalchemy import Engine, event
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.db.models import IamOrganization
+from app.db.models import ExpenseBill, IamOrganization, IamUser
 from app.domain.building import (
     AllocationProfileRecord,
     AllocationProfileShareRecord,
+    ApartmentOccupancyPeriodRecord,
     ApartmentRecord,
+    BuildingLinkRequestRecord,
     BuildingRecord,
     LeasePayerRecord,
     LeaseRecord,
@@ -27,10 +29,13 @@ from app.domain.building import (
     ReserveFundEntryRecord,
     SubmeterParticipantRecord,
     SubmeterRecord,
+    UnitJoinCodeRecord,
     UnitOwnerRecord,
 )
+from app.domain.ledger import CommonChargeStatementRecord
 from app.repositories.building_repo import SQLAlchemyBuildingRepository
 from app.repositories.interfaces import BuildingRepositoryPort
+from app.repositories.ledger_repo import SQLAlchemyLedgerRepository
 
 
 def test_building_repository_conforms_to_port(db_session: Session) -> None:
@@ -44,8 +49,15 @@ def test_building_repository_method_signatures_match_port() -> None:
         for name, value in BuildingRepositoryPort.__dict__.items()
         if not name.startswith("_") and callable(value)
     }
-    assert len(protocol_methods) == 71
+    assert len(protocol_methods) == 91
     assert "count_buildings" in protocol_methods
+    assert "find_discoverable_buildings_by_address_key" in protocol_methods
+    assert "create_occupancy_period" in protocol_methods
+    assert "list_occupancy_periods_for_building" in protocol_methods
+    assert "create_unit_join_code" in protocol_methods
+    assert "consume_unit_join_code" in protocol_methods
+    assert "create_building_link_request" in protocol_methods
+    assert "get_oil_purchase_by_expense_bill_id" in protocol_methods
     assert "update_oil_tank_balance" in protocol_methods
     assert "list_oil_tank_balances_for_purchase" in protocol_methods
     assert "list_oil_tank_balances_for_purchases" in protocol_methods
@@ -1847,3 +1859,496 @@ def test_oil_tank_balances_linked_to_purchase_and_cascade_delete(
         repo.get_oil_tank_balance_by_uuid(periodic.public_uuid, organization_id=default_org.id)
         is not None
     )
+
+
+def test_oil_purchase_expense_bill_id_persistence_lookup_and_org_isolation(
+    db_session: Session,
+    default_org: IamOrganization,
+    second_org: IamOrganization,
+) -> None:
+    repo = SQLAlchemyBuildingRepository(db_session)
+    building = repo.create_building(
+        BuildingRecord(name="Ευδόξου 26 Πετρέλαιο", organization_id=default_org.id)
+    )
+    second_building = repo.create_building(
+        BuildingRecord(name="Κτήριο 2ου Οργανισμού", organization_id=second_org.id)
+    )
+    assert building.id is not None and second_building.id is not None
+
+    bill_1 = ExpenseBill(
+        organization_id=default_org.id,
+        building_id=building.id,
+        title="Αγορά Πετρελαίου Ιανουαρίου",
+        billing_year=2026,
+        billing_month=1,
+        amount_base=Decimal("1250.0000"),
+        collection_mode="standalone",
+        status="issued",
+        silo="building",
+        beneficiary_type="building",
+        origin_type="oil_purchase",
+        issued_at=datetime(2026, 1, 10, 10, 0, tzinfo=timezone.utc),
+    )
+    bill_2 = ExpenseBill(
+        organization_id=default_org.id,
+        building_id=building.id,
+        title="Αγορά Πετρελαίου Φεβρουαρίου",
+        billing_year=2026,
+        billing_month=2,
+        amount_base=Decimal("900.0000"),
+        collection_mode="standalone",
+        status="issued",
+        silo="building",
+        beneficiary_type="building",
+        origin_type="oil_purchase",
+        issued_at=datetime(2026, 2, 10, 10, 0, tzinfo=timezone.utc),
+    )
+    other_org_bill = ExpenseBill(
+        organization_id=second_org.id,
+        building_id=second_building.id,
+        title="Δαπάνη Άλλου Οργανισμού",
+        billing_year=2026,
+        billing_month=1,
+        amount_base=Decimal("500.0000"),
+        collection_mode="standalone",
+        status="issued",
+        silo="building",
+        beneficiary_type="building",
+        origin_type="oil_purchase",
+        issued_at=datetime(2026, 1, 10, 10, 0, tzinfo=timezone.utc),
+    )
+    db_session.add_all([bill_1, bill_2, other_org_bill])
+    db_session.flush()
+
+    # Create purchase directly linked to bill_1, plus two unlinked purchases (NULL allowed multiple times)
+    linked_purchase = repo.create_oil_purchase(
+        OilPurchaseRecord(
+            organization_id=default_org.id,
+            building_id=building.id,
+            purchase_date=date(2026, 1, 10),
+            liters=Decimal("1000.0000"),
+            price_per_liter=Decimal("1.2500"),
+            total_cost=Decimal("1250.0000"),
+            expense_bill_id=bill_1.id,
+        )
+    )
+    unlinked_purchase_a = repo.create_oil_purchase(
+        OilPurchaseRecord(
+            organization_id=default_org.id,
+            building_id=building.id,
+            purchase_date=date(2026, 2, 10),
+            liters=Decimal("750.0000"),
+            price_per_liter=Decimal("1.2000"),
+            total_cost=Decimal("900.0000"),
+        )
+    )
+    unlinked_purchase_b = repo.create_oil_purchase(
+        OilPurchaseRecord(
+            organization_id=default_org.id,
+            building_id=building.id,
+            purchase_date=date(2026, 3, 10),
+            liters=Decimal("500.0000"),
+            price_per_liter=Decimal("1.2000"),
+            total_cost=Decimal("600.0000"),
+        )
+    )
+    db_session.commit()
+
+    assert linked_purchase.expense_bill_id == bill_1.id
+    assert unlinked_purchase_a.expense_bill_id is None
+    assert unlinked_purchase_b.expense_bill_id is None
+
+    # Lookup by expense_bill_id & org-scope isolation
+    found = repo.get_oil_purchase_by_expense_bill_id(
+        bill_1.id, organization_id=default_org.id
+    )
+    assert found is not None
+    assert found.public_uuid == linked_purchase.public_uuid
+    assert found.expense_bill_id == bill_1.id
+
+    assert (
+        repo.get_oil_purchase_by_expense_bill_id(bill_1.id, organization_id=second_org.id)
+        is None
+    )
+    assert (
+        repo.get_oil_purchase_by_expense_bill_id(bill_2.id, organization_id=default_org.id)
+        is None
+    )
+
+    # Update purchase to link bill_2, then clear expense_bill_id back to None
+    updated_to_bill_2 = repo.update_oil_purchase(
+        replace(unlinked_purchase_a, expense_bill_id=bill_2.id),
+        organization_id=default_org.id,
+    )
+    db_session.commit()
+    assert updated_to_bill_2 is not None
+    assert updated_to_bill_2.expense_bill_id == bill_2.id
+    found_2 = repo.get_oil_purchase_by_expense_bill_id(
+        bill_2.id, organization_id=default_org.id
+    )
+    assert found_2 is not None
+    assert found_2.public_uuid == unlinked_purchase_a.public_uuid
+
+    cleared = repo.update_oil_purchase(
+        replace(updated_to_bill_2, expense_bill_id=None),
+        organization_id=default_org.id,
+    )
+    db_session.commit()
+    assert cleared is not None
+    assert cleared.expense_bill_id is None
+    assert (
+        repo.get_oil_purchase_by_expense_bill_id(bill_2.id, organization_id=default_org.id)
+        is None
+    )
+
+    # Cross-organization link rejected by composite FK
+    with pytest.raises(IntegrityError):
+        repo.update_oil_purchase(
+            replace(unlinked_purchase_b, expense_bill_id=other_org_bill.id),
+            organization_id=default_org.id,
+        )
+    db_session.rollback()
+
+
+def test_v2_0022_occupancy_contacts_statement_revision_and_discovery_linking(
+    db_session: Session,
+    default_org: IamOrganization,
+    second_org: IamOrganization,
+) -> None:
+    repo = SQLAlchemyBuildingRepository(db_session)
+    ledger_repo = SQLAlchemyLedgerRepository(db_session)
+
+    admin_user = IamUser(email="bldg.admin@example.com")
+    owner_user = IamUser(email="unit.owner@example.com")
+    db_session.add_all([admin_user, owner_user])
+    db_session.flush()
+    assert admin_user.id is not None and owner_user.id is not None
+
+    # 1. Building post_issue_correction_mode & normalized_address_key + Opt-in Address Discovery
+    b_hidden = repo.create_building(
+        BuildingRecord(
+            organization_id=default_org.id,
+            name="Ευδόξου 26 (White-Label)",
+            country_code="GR",
+            post_issue_correction_mode="carryover_adjustment",
+            normalized_address_key="  gr|attica|athens|evdoxou|26  ",
+        )
+    )
+    second_org.allow_address_discovery = True
+    db_session.flush()
+    b_discoverable = repo.create_building(
+        BuildingRecord(
+            organization_id=second_org.id,
+            name="Ευδόξου 26 (Opt-In)",
+            country_code="GR",
+            post_issue_correction_mode="reissue",
+            normalized_address_key="gr|attica|athens|evdoxou|26",
+        )
+    )
+    b_inactive = repo.create_building(
+        BuildingRecord(
+            organization_id=second_org.id,
+            name="Ανενεργό",
+            country_code="GR",
+            is_active=False,
+            normalized_address_key="gr|attica|athens|evdoxou|26",
+        )
+    )
+    db_session.commit()
+    assert b_hidden.id is not None and b_discoverable.id is not None and b_inactive.id is not None
+    assert b_hidden.post_issue_correction_mode == "carryover_adjustment"
+    assert b_hidden.normalized_address_key == "gr|attica|athens|evdoxou|26"
+    assert b_discoverable.post_issue_correction_mode == "reissue"
+
+    # Discovery MUST only return active buildings in active orgs with allow_address_discovery=True
+    matches = repo.find_discoverable_buildings_by_address_key("gr|attica|athens|evdoxou|26")
+    assert [m.public_uuid for m in matches] == [b_discoverable.public_uuid]
+    assert (
+        repo.find_discoverable_buildings_by_address_key(
+            "gr|attica|athens|evdoxou|26", country_code="CY"
+        )
+        == []
+    )
+    assert (
+        repo.find_discoverable_buildings_by_address_key(
+            "gr|attica|athens|evdoxou|26", exclude_organization_id=second_org.id
+        )
+        == []
+    )
+    assert repo.find_discoverable_buildings_by_address_key("   ") == []
+
+    second_org.is_active = False
+    db_session.flush()
+    assert repo.find_discoverable_buildings_by_address_key("gr|attica|athens|evdoxou|26") == []
+    second_org.is_active = True
+    db_session.flush()
+
+    updated_b = repo.update_building(
+        replace(b_hidden, post_issue_correction_mode="reissue", normalized_address_key="   "),
+        organization_id=default_org.id,
+    )
+    assert updated_b is not None
+    assert updated_b.post_issue_correction_mode == "reissue"
+    assert updated_b.normalized_address_key is None
+
+    # 2. UnitOwner contact fields & CommonChargeStatement revision_number
+    apt_1 = repo.create_apartment(
+        ApartmentRecord(organization_id=default_org.id, building_id=b_hidden.id, name="Α1")
+    )
+    apt_2 = repo.create_apartment(
+        ApartmentRecord(organization_id=default_org.id, building_id=b_hidden.id, name="Β1")
+    )
+    assert apt_1.id is not None and apt_2.id is not None
+
+    owner = repo.create_unit_owner(
+        UnitOwnerRecord(
+            organization_id=default_org.id,
+            apartment_id=apt_1.id,
+            owner_name="Νίκος Παπαδόπουλος",
+            contact_email="nikos@example.com",
+            contact_phone="+306900000001",
+            postal_address="Ευδόξου 26, 11743 Αθήνα",
+            preferred_delivery="email",
+        )
+    )
+    assert owner.contact_email == "nikos@example.com"
+    assert owner.contact_phone == "+306900000001"
+    assert owner.postal_address == "Ευδόξου 26, 11743 Αθήνα"
+    assert owner.preferred_delivery == "email"
+
+    updated_owner = repo.update_unit_owner(
+        replace(owner, preferred_delivery="messaging", contact_phone="+306900000099"),
+        organization_id=default_org.id,
+    )
+    assert updated_owner is not None
+    assert updated_owner.preferred_delivery == "messaging"
+    assert updated_owner.contact_phone == "+306900000099"
+
+    stmt_rec = ledger_repo.get_or_create_statement(
+        b_hidden.id, 2026, 10, organization_id=default_org.id
+    )
+    assert isinstance(stmt_rec, CommonChargeStatementRecord)
+    assert stmt_rec.revision_number == 1
+    reissued_stmt = ledger_repo.update_statement_status(
+        stmt_rec.public_uuid,
+        "issued",
+        revision_number=2,
+        issued_at=datetime(2026, 10, 5, 10, 0, tzinfo=timezone.utc),
+        organization_id=default_org.id,
+    )
+    assert reissued_stmt is not None
+    assert reissued_stmt.revision_number == 2
+
+    # 3. ApartmentOccupancyPeriod CRUD, date lookup & isolation
+    p_vacant = repo.create_occupancy_period(
+        ApartmentOccupancyPeriodRecord(
+            organization_id=default_org.id,
+            building_id=b_hidden.id,
+            apartment_id=apt_1.id,
+            status="vacant",
+            valid_from=date(2026, 1, 1),
+            valid_to=date(2026, 3, 31),
+            notes="Κενό τρίμηνο",
+        )
+    )
+    p_occupied = repo.create_occupancy_period(
+        ApartmentOccupancyPeriodRecord(
+            organization_id=default_org.id,
+            building_id=b_hidden.id,
+            apartment_id=apt_1.id,
+            status="occupied",
+            valid_from=date(2026, 4, 1),
+            valid_to=None,
+            occupant_display_name="Μαρία Κ.",
+            contact_email="maria@example.com",
+            contact_phone="+306911111111",
+            preferred_delivery="email",
+        )
+    )
+    p_apt2 = repo.create_occupancy_period(
+        ApartmentOccupancyPeriodRecord(
+            organization_id=default_org.id,
+            building_id=b_hidden.id,
+            apartment_id=apt_2.id,
+            status="owner_occupied",
+            valid_from=date(2026, 1, 1),
+        )
+    )
+    db_session.commit()
+
+    assert p_vacant.is_active_on(date(2026, 2, 1)) is True
+    assert p_vacant.is_active_on(date(2026, 4, 1)) is False
+    assert (
+        repo.get_occupancy_period_by_uuid(p_occupied.public_uuid, organization_id=second_org.id)
+        is None
+    )
+    assert (
+        repo.get_occupancy_period_by_uuid(
+            p_occupied.public_uuid, organization_id=default_org.id, apartment_id=apt_2.id
+        )
+        is None
+    )
+    assert [
+        p.status
+        for p in repo.list_occupancy_periods_for_apartment(
+            apt_1.id, organization_id=default_org.id
+        )
+    ] == ["vacant", "occupied"]
+    assert [
+        p.status
+        for p in repo.list_occupancy_periods_for_apartment(
+            apt_1.id, organization_id=default_org.id, on_date=date(2026, 3, 1)
+        )
+    ] == ["vacant"]
+    assert [
+        (p.apartment_id, p.status)
+        for p in repo.list_occupancy_periods_for_building(
+            b_hidden.id, organization_id=default_org.id, on_date=date(2026, 5, 1)
+        )
+    ] == [(apt_1.id, "occupied"), (apt_2.id, "owner_occupied")]
+
+    updated_occ = repo.update_occupancy_period(
+        replace(p_occupied, occupant_display_name="Μαρία Κωνσταντίνου"),
+        organization_id=default_org.id,
+    )
+    assert updated_occ is not None and updated_occ.occupant_display_name == "Μαρία Κωνσταντίνου"
+    assert repo.update_occupancy_period(updated_occ, organization_id=second_org.id) is None
+    assert repo.delete_occupancy_period(p_apt2.public_uuid, organization_id=second_org.id) is False
+    assert repo.delete_occupancy_period(p_apt2.public_uuid, organization_id=default_org.id) is True
+
+    # 4. UnitJoinCode single-use consumption, revocation, expiry & hash lookup
+    now = datetime(2026, 10, 1, 12, 0, tzinfo=timezone.utc)
+    code_1 = repo.create_unit_join_code(
+        UnitJoinCodeRecord(
+            organization_id=default_org.id,
+            building_id=b_hidden.id,
+            apartment_id=apt_1.id,
+            code_hash="A" * 64,
+            expires_at=now + timedelta(days=7),
+            created_by_user_id=admin_user.id,
+        )
+    )
+    code_2 = repo.create_unit_join_code(
+        UnitJoinCodeRecord(
+            organization_id=default_org.id,
+            building_id=b_hidden.id,
+            apartment_id=apt_1.id,
+            code_hash="b" * 64,
+            expires_at=now + timedelta(days=7),
+            created_by_user_id=admin_user.id,
+        )
+    )
+    code_expired = repo.create_unit_join_code(
+        UnitJoinCodeRecord(
+            organization_id=default_org.id,
+            building_id=b_hidden.id,
+            apartment_id=apt_1.id,
+            code_hash="c" * 64,
+            expires_at=now - timedelta(minutes=1),
+            created_by_user_id=admin_user.id,
+        )
+    )
+    db_session.commit()
+
+    assert code_1.code_hash == "a" * 64
+    assert repo.get_unit_join_code_by_hash("  " + "A" * 64 + " ") == code_1
+    assert repo.get_unit_join_code_by_uuid(code_1.public_uuid, organization_id=second_org.id) is None
+    assert len(
+        repo.list_unit_join_codes_for_apartment(
+            apt_1.id, organization_id=default_org.id, active_only=True, as_of=now
+        )
+    ) == 2
+
+    # Expired code cannot be consumed
+    assert (
+        repo.consume_unit_join_code(
+            code_expired.public_uuid, used_by_user_id=owner_user.id, used_at=now
+        )
+        is None
+    )
+    # Valid single-use consumption succeeds once and rejects replay or revocation
+    consumed = repo.consume_unit_join_code(
+        code_1.public_uuid, used_by_user_id=owner_user.id, used_at=now
+    )
+    assert consumed is not None
+    assert consumed.used_at == now
+    assert consumed.used_by_user_id == owner_user.id
+    assert (
+        repo.consume_unit_join_code(
+            code_1.public_uuid, used_by_user_id=owner_user.id, used_at=now
+        )
+        is None
+    )
+    assert (
+        repo.revoke_unit_join_code(
+            code_1.public_uuid, organization_id=default_org.id, revoked_at=now
+        )
+        is None
+    )
+
+    # Revoked code cannot be consumed
+    revoked = repo.revoke_unit_join_code(
+        code_2.public_uuid, organization_id=default_org.id, revoked_at=now
+    )
+    assert revoked is not None and revoked.revoked_at == now
+    assert (
+        repo.consume_unit_join_code(
+            code_2.public_uuid, used_by_user_id=owner_user.id, used_at=now
+        )
+        is None
+    )
+    assert (
+        repo.list_unit_join_codes_for_apartment(
+            apt_1.id, organization_id=default_org.id, active_only=True, as_of=now
+        )
+        == []
+    )
+
+    # 5. BuildingLinkRequest lifecycle & org isolation
+    req = repo.create_building_link_request(
+        BuildingLinkRequestRecord(
+            organization_id=second_org.id,
+            building_id=b_discoverable.id,
+            apartment_label="  Διαμ. 3ου (Α2)  ",
+            requester_user_id=owner_user.id,
+            notes="Είμαι ιδιοκτήτης του Α2",
+        )
+    )
+    db_session.commit()
+    assert req.apartment_label == "Διαμ. 3ου (Α2)"
+    assert req.status == "pending"
+    assert (
+        repo.get_building_link_request_by_uuid(req.public_uuid, organization_id=default_org.id)
+        is None
+    )
+    assert [
+        r.public_uuid
+        for r in repo.list_building_link_requests(
+            b_discoverable.id, organization_id=second_org.id, status="pending"
+        )
+    ] == [req.public_uuid]
+    assert [
+        r.public_uuid
+        for r in repo.list_building_link_requests_by_requester(owner_user.id, status="pending")
+    ] == [req.public_uuid]
+
+    decided_at = now + timedelta(hours=2)
+    approved = repo.update_building_link_request(
+        replace(
+            req,
+            status="approved",
+            decided_by_user_id=admin_user.id,
+            decided_at=decided_at,
+        ),
+        organization_id=second_org.id,
+    )
+    assert approved is not None
+    assert approved.status == "approved"
+    assert approved.decided_at == decided_at
+    assert approved.decided_by_user_id == admin_user.id
+    assert (
+        repo.update_building_link_request(approved, organization_id=default_org.id)
+        is None
+    )
+
+

@@ -362,3 +362,25 @@ export async function shareContent(shareData, options = {}) {
   }
   return { shared: false, cancelled: false, copiedFallback: copied };
 }
+
+export function createInfoIconSvg() {
+  const svgNs = ["http:", "", "www.w3.org", "2000", "svg"].join("/");
+  const svg = document.createElementNS(svgNs, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "2.25");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  for (const [tag, attrs] of [
+    ["circle", { cx: "12", cy: "12", r: "10" }],
+    ["line", { x1: "12", y1: "16", x2: "12", y2: "12" }],
+    ["line", { x1: "12", y1: "8", x2: "12.01", y2: "8" }],
+  ]) {
+    const el = document.createElementNS(svgNs, tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+    svg.append(el);
+  }
+  return svg;
+}

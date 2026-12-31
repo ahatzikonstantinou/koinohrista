@@ -29,7 +29,7 @@ export function renderFabActionMenu(refs, store) {
   const canUse = (id) => Boolean(items.find((item) => item.id === id && !item.is_read_only));
   const actions = [];
 
-  if (canUse("payments")) {
+  if (canUse("units")) {
     actions.push(createEl("button", {
       type: "button",
       className: "fab-action-menu-item",
@@ -40,7 +40,7 @@ export function renderFabActionMenu(refs, store) {
       },
     }));
   }
-  if (canUse("expenses")) {
+  if (canUse("common_charges") || canUse("ingestion")) {
     actions.push(createEl("button", {
       type: "button",
       className: "fab-action-menu-item",
@@ -52,11 +52,11 @@ export function renderFabActionMenu(refs, store) {
         } catch {
           // Ignore sessionStorage restrictions.
         }
-        globalThis.location.hash = "#expenses";
-        if (store.getState().activeView === "expenses") {
-          globalThis.window?.dispatchEvent(
-            new globalThis.CustomEvent("expenseCreateRequested", { cancelable: true }),
-          );
+        const expenseRoute = "#common-charges?tab=expenses";
+        if (globalThis.location.hash === expenseRoute) {
+          globalThis.window?.dispatchEvent(new globalThis.CustomEvent("expenseCreateRequested"));
+        } else {
+          globalThis.location.hash = expenseRoute;
         }
       },
     }));

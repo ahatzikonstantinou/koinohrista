@@ -267,15 +267,14 @@ class CreditService:
         apt: ApartmentRecord,
         rel: FinancialRelationshipKey,
     ) -> None:
-        if rel.payer_responsibility == "tenant":
-            assert rel.lease_id is not None and rel.lease_payer_id is not None
+        if rel.lease_id is not None:
             payers = self._building_repo.list_lease_payers(
                 rel.lease_id, organization_id=org_id, active_only=False,
             )
             if not any(p.id == rel.lease_payer_id for p in payers):
                 raise CreditValidationError("lease_payer_id does not belong to the specified lease.")
-        else:
-            assert rel.unit_owner_id is not None and apt.id is not None
+        if rel.unit_owner_id is not None:
+            assert apt.id is not None
             owners = self._building_repo.list_unit_owners_for_apartment(
                 apt.id, organization_id=org_id, active_only=False,
             )

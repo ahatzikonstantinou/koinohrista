@@ -100,13 +100,17 @@ export function createApartmentCrudDialog({ hostContainer, onSaved }) {
   let ctx = null;
 
   function renderForm() {
-    const { apartment, countryCode, canEditBuildingFields, canEditOwnershipFields } = ctx;
+    const { apartment, countryCode, canEditBuildingFields, canViewOwnershipFields, canEditOwnershipFields } = ctx;
     const isEdit = Boolean(apartment);
     const bldDisabled = !canEditBuildingFields;
-    const ownDisabled = !canEditBuildingFields && !canEditOwnershipFields;
+    const showOwnershipFields = canViewOwnershipFields || canEditOwnershipFields;
+    const ownDisabled = !canEditOwnershipFields;
+    const canSave = canEditBuildingFields || canEditOwnershipFields;
     const ids = apartment?.property_identifiers || {};
 
-    titleEl.textContent = isEdit ? t("unit_crud.edit_title") : t("unit_crud.add_title");
+    titleEl.textContent = t(!isEdit ? "unit_crud.add_title" : canSave ? "unit_crud.edit_title" : "unit_crud.view_apartment");
+    saveBtn.hidden = !canSave;
+    saveBtn.disabled = !canSave;
     deleteBtn.hidden = !(isEdit && canEditBuildingFields);
     errorEl.hidden = true;
 
@@ -127,68 +131,79 @@ export function createApartmentCrudDialog({ hostContainer, onSaved }) {
       value: apartment?.floor || "",
     });
     const sqmInput = makeDecimalInput("apt-crud-sqm", apartment?.sqm, { disabled: bldDisabled, decimals: 2 });
-    const occInput = makeDecimalInput("apt-crud-occupants", apartment?.occupant_count ?? 1, { disabled: ownDisabled, decimals: 0 });
+    const occInput = showOwnershipFields
+      ? makeDecimalInput("apt-crud-occupants", apartment?.occupant_count ?? 1, { disabled: ownDisabled, decimals: 0 })
+      : null;
 
     const isGr = (countryCode || "GR").toUpperCase() === "GR";
-    const kaekInput = isGr
+    const kaekInput = showOwnershipFields && isGr
       ? createEl("input", { type: "text", id: "apt-crud-kaek", maxlength: "12", disabled: ownDisabled, value: ids.kaek || "" })
       : null;
-    const atakInput = isGr
+    const atakInput = showOwnershipFields && isGr
       ? createEl("input", { type: "text", id: "apt-crud-atak", maxlength: "11", disabled: ownDisabled, value: ids.atak || "" })
       : null;
-    const propNumInput = createEl("input", {
-      type: "text",
-      id: "apt-crud-prop-num",
-      maxlength: "64",
-      disabled: ownDisabled,
-      value: ids.property_number || "",
-    });
+    const propNumInput = showOwnershipFields
+      ? createEl("input", {
+          type: "text",
+          id: "apt-crud-prop-num",
+          maxlength: "64",
+          disabled: ownDisabled,
+          value: ids.property_number || "",
+        })
+      : null;
 
-    const idFields = isGr
-      ? [
-          makeField("apt-crud-kaek", t("unit_crud.id_kaek"), kaekInput),
-          makeField("apt-crud-atak", t("unit_crud.id_atak"), atakInput),
-          makeField("apt-crud-prop-num", t("unit_crud.id_property_number"), propNumInput),
-        ]
-      : [makeField("apt-crud-prop-num", t("unit_crud.id_property_number"), propNumInput)];    
+    const idFields = showOwnershipFields
+      ? isGr
+        ? [
+            makeField("apt-crud-kaek", t("unit_crud.id_kaek"), kaekInput),
+            makeField("apt-crud-atak", t("unit_crud.id_atak"), atakInput),
+            makeField("apt-crud-prop-num", t("unit_crud.id_property_number"), propNumInput),
+          ]
+        : [makeField("apt-crud-prop-num", t("unit_crud.id_property_number"), propNumInput)]
+      : [];
 
-    setChildren(bodyHost, [
+    const sqmRow = showOwnershipFields
+      ? createEl("div", { className: "form-grid-2" }, [
+          makeField("apt-crud-sqm", t("unit_crud.sqm_label"), sqmInput),
+          makeField("apt-crud-occupants", t("unit_crud.occupants_label"), occInput),
+        ])
+      : makeField("apt-crud-sqm", t("unit_crud.sqm_label"), sqmInput);
+
+    const bodyNodes = [
       errorEl,
       createEl("div", { className: "form-grid-2" }, [
         makeField("apt-crud-name", t("unit_crud.name_label"), nameInput),
         makeField("apt-crud-floor", t("unit_crud.floor_label"), floorInput),
       ]),
-      createEl("div", { className: "form-grid-2" }, [
-        makeField("apt-crud-sqm", t("unit_crud.sqm_label"), sqmInput),
-        makeField("apt-crud-occupants", t("unit_crud.occupants_label"), occInput),
-      ]),
-      createEl("p", {
-        className: "text-sm text-secondary",
-        text: t("unit_crud.allocation_profiles_notice"),
-      }),
-      createEl("div", { className: "form-grid-3" }, idFields),
-    ]);
+      sqmRow,
+    ];
+    if (idFields.length > 0) {
+      bodyNodes.push(createEl("div", { className: "form-grid-3" }, idFields));
+    }
+    setChildren(bodyHost, bodyNodes);
 
-    ctx.collect = () => {
-      const occParsed = parseOptionalNonNegDecimal(occInput.value, { integer: true });
-      if (occParsed.error || occParsed.empty) {
-        return { error: t("unit_crud.invalid_number") };
+    ctx.collect = canSave ? () => {
+      const payload = {};
+
+      if (canEditOwnershipFields) {
+        const occParsed = parseOptionalNonNegDecimal(occInput.value, { integer: true });
+        if (occParsed.error || occParsed.empty) {
+          return { error: t("unit_crud.invalid_number") };
+        }
+
+        const nextIds = { ...(apartment?.property_identifiers || {}) };
+        if (isGr) {
+          if (kaekInput.value.trim()) nextIds.kaek = kaekInput.value.trim();
+          else delete nextIds.kaek;
+          if (atakInput.value.trim()) nextIds.atak = atakInput.value.trim();
+          else delete nextIds.atak;
+        }
+        if (propNumInput.value.trim()) nextIds.property_number = propNumInput.value.trim();
+        else delete nextIds.property_number;
+
+        payload.occupant_count = occParsed.value;
+        payload.property_identifiers = nextIds;
       }
-
-      const nextIds = { ...(apartment?.property_identifiers || {}) };
-      if (isGr) {
-        if (kaekInput.value.trim()) nextIds.kaek = kaekInput.value.trim();
-        else delete nextIds.kaek;
-        if (atakInput.value.trim()) nextIds.atak = atakInput.value.trim();
-        else delete nextIds.atak;
-      }
-      if (propNumInput.value.trim()) nextIds.property_number = propNumInput.value.trim();
-      else delete nextIds.property_number;      
-
-      const payload = {
-        occupant_count: occParsed.value,
-        property_identifiers: nextIds,
-      };
 
       if (canEditBuildingFields) {
         const cleanName = nameInput.value.trim();
@@ -205,7 +220,7 @@ export function createApartmentCrudDialog({ hostContainer, onSaved }) {
       }
 
       return { payload };
-    };
+    } : null;
   }
 
   formEl.addEventListener("submit", async (event) => {
@@ -256,13 +271,13 @@ export function createApartmentCrudDialog({ hostContainer, onSaved }) {
   });
 
   return {
-    openCreate({ buildingUuid, countryCode = "GR" }, returnFocusTo = null) {
-      ctx = { buildingUuid, countryCode, apartment: null, canEditBuildingFields: true, canEditOwnershipFields: true, collect: null };
+    openCreate({ buildingUuid, countryCode = "GR", canEditOwnershipFields = false }, returnFocusTo = null) {
+      ctx = { buildingUuid, countryCode, apartment: null, canEditBuildingFields: true, canEditOwnershipFields: Boolean(canEditOwnershipFields), collect: null };
       renderForm();
       openDialog(dialogEl, { closeOnBackdrop: true, returnFocusTo });
     },
-    openEdit({ buildingUuid, countryCode = "GR", apartment, canEditBuildingFields, canEditOwnershipFields }, returnFocusTo = null) {
-      ctx = { buildingUuid, countryCode, apartment, canEditBuildingFields, canEditOwnershipFields, collect: null };
+    openEdit({ buildingUuid, countryCode = "GR", apartment, canEditBuildingFields, canViewOwnershipFields, canEditOwnershipFields }, returnFocusTo = null) {
+      ctx = { buildingUuid, countryCode, apartment, canEditBuildingFields, canViewOwnershipFields, canEditOwnershipFields, collect: null };
       renderForm();
       openDialog(dialogEl, { closeOnBackdrop: true, returnFocusTo });
     },

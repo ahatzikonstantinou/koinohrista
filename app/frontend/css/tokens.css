@@ -60,7 +60,8 @@
   --transition-base: 200ms ease;
 
   /* Contextual Guide & Sticky Layout Offsets */
-  --topbar-height: 4rem;
+  --topbar-min-height: 4rem;
+  --topbar-height: var(--topbar-min-height);
   --guide-bar-height: 3.5rem;
   --guide-offset-top: calc(var(--topbar-height) + var(--guide-bar-height) + 0.75rem);
 

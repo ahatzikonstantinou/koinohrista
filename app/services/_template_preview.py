@@ -13,6 +13,7 @@ from typing import Any
 from app._pdf_blocks import PaymentTargetItem
 from app._pdf_i18n import PLACEHOLDER_CATALOG, base_lang, format_period_text
 from app.domain.building import (
+    ApartmentOccupancyPeriodRecord,
     AllocationProfileRecord,
     AllocationProfileShareRecord,
     ApartmentRecord,
@@ -290,7 +291,9 @@ def load_preview_sample(
                 stmt_res = build_monthly_actual_statement(
                     building=bld,
                     apartments=apts,
-                    leases=[active_lease] if active_lease else [],
+                    occupancy_periods=building_repo.list_occupancy_periods_for_building(
+                        bld.id, organization_id=org_id
+                    ),
                     bills=bills,
                     year=year,
                     month=month,
@@ -298,7 +301,7 @@ def load_preview_sample(
                 )
                 breakdown = stmt_res.by_apartment().get(apt.id)
             if breakdown is None and combined_mode:
-                breakdown = _demo_statement_breakdown(bld, apt, active_lease, year, month, lang)
+                breakdown = _demo_statement_breakdown(bld, apt, year, month, lang)
 
             cur_charges = breakdown.total_tenant_charge if breakdown is not None else Decimal("45.00")
             balance = calculate_period_balance(
@@ -378,7 +381,6 @@ def _demo_payment_targets(
 def _demo_statement_breakdown(
     bld: BuildingRecord,
     apt: ApartmentRecord,
-    lease: LeaseRecord | None,
     year: int,
     month: int,
     lang: str,
@@ -413,7 +415,10 @@ def _demo_statement_breakdown(
     stmt = build_monthly_actual_statement(
         building=bld,
         apartments=[apt],
-        leases=[lease] if lease is not None else [],
+        occupancy_periods=[ApartmentOccupancyPeriodRecord(
+            organization_id=bld.organization_id, building_id=bld.id or 1,
+            apartment_id=apt.id, valid_from=date(year, month, 1),
+        )],
         bills=bills,
         year=year,
         month=month,
@@ -469,7 +474,7 @@ def _build_full_demo_sample(*, org_id: int, lang: str) -> dict[str, Any]:
         ownership_share_pct=Decimal("100.00"),
         ownership_type="full_ownership",
     )
-    breakdown = _demo_statement_breakdown(bld, apt, lease, today.year, today.month, lang)
+    breakdown = _demo_statement_breakdown(bld, apt, today.year, today.month, lang)
     balance = calculate_period_balance(
         previous_carryover=Decimal("0.00"),
         current_period_charges=breakdown.total_tenant_charge,

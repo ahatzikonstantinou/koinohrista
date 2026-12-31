@@ -225,6 +225,8 @@ def load_finance_rows(
             for req in reqs:
                 if req.id is None:
                     continue
+                if req.expense_bill_id is not None and req.expense_bill_id not in bill_uuids:
+                    continue
                 if req.allocation_profile_id is not None and req.allocation_profile_id not in profile_uuids:
                     continue
                 bld_adv_uuids[req.id] = req.public_uuid
@@ -251,6 +253,7 @@ def load_finance_rows(
                         billing_month=billing_month,
                         due_date=req.due_date,
                         notes=req.notes,
+                        expense_bill_uuid=bill_uuids.get(req.expense_bill_id) if req.expense_bill_id else None,
                     )
                 )
             if bld_adv_uuids:
@@ -322,7 +325,11 @@ def scoped_finance_rows(
     apt_uuids = {a.public_uuid for a in apartments if a.public_uuid}
     owner_uuids = {o.public_uuid for o in owners if o.public_uuid}
     lease_uuids = {l.public_uuid for l in leases if l.public_uuid}
-    visible_bill_uuids = {eb.public_uuid for eb in expense_bills if eb.public_uuid}
+    # Advance due dates and settlements can fall outside their bill's period.
+    scoped_bill_uuids = {eb.public_uuid for eb in expense_bills if eb.public_uuid}
+    visible_bill_uuids = {
+        eb.public_uuid for eb in expense_bills if eb.public_uuid and matches_period(eb.billing_year, eb.billing_month)
+    }
 
     profile_uuids = {
         s.profile_public_uuid for s in allocation_shares if s.profile_public_uuid
@@ -473,6 +480,8 @@ def scoped_finance_rows(
         for row in bundle.advance_requests:
             if row.building_uuid not in bld_uuids:
                 continue
+            if row.expense_bill_uuid is not None and row.expense_bill_uuid not in scoped_bill_uuids:
+                continue
             if (
                 row.allocation_profile_uuid is not None
                 and profile_uuids
@@ -490,6 +499,7 @@ def scoped_finance_rows(
         row for row in bundle.advance_settlements
         if silo in ("ALL", "BUILDING_SILO")
         and schema.SHEET_ADVANCE_SETTLEMENTS in sheets
+        and (row.expense_bill_uuid is None or row.expense_bill_uuid in scoped_bill_uuids)
         and (
             row.advance_request_uuid in building_adv_uuids
             if has_period

@@ -36,6 +36,7 @@ from app.db.models.ledger import (
 from app.db.models.rent import RentChargeBeneficiary, RentChargePayer
 from app.domain.ledger import CreditEntryRecord, ReceivableTargetRef
 from app.engines._common import currency_minor_units, quantize_money
+from app.engines.advance_engine import is_future_advance_bill
 from app.importer._service_guards import (
     ZERO_ENUMERATION_ERROR_MSG,
     AuthorizedImportContext,
@@ -43,6 +44,7 @@ from app.importer._service_guards import (
     ImportValidationError,
 )
 from app.importer.schema import FINANCE_LEDGER_SHEETS, WorkbookBundle
+from app.repositories._ledger_mappers import to_expense_bill_record
 from app.repositories.finance_repo import SQLAlchemyFinanceRepository
 
 _INVALID_LINK = "Μη έγκυρη σύνδεση στο οικονομικό αρχείο §9."
@@ -263,20 +265,20 @@ class FinanceWorkbookImport:
 
         settled_by_req = {s.advance_request_uuid: s for s in bundle.advance_settlements}
         seen_settle_reqs: set[str] = set()
-        seen_settle_bills: set[str] = set()
+        bill_requests: dict[str, str] = {}
         seen_settle_oils: set[str] = set()
         for row in bundle.advance_settlements:
             _require(row.actual_amount > _ZERO and row.collected_amount >= _ZERO)
             _check_currency_scale(row.actual_amount, row.currency)
             has_bill = row.expense_bill_uuid is not None
             has_oil = row.oil_purchase_uuid is not None
-            _require(has_bill != has_oil, "Η εκκαθάριση προκαταβολής απαιτεί ακριβώς μία δαπάνη ή αγορά.")
+            _require(has_bill or has_oil, "Η εκκαθάριση προκαταβολής απαιτεί δαπάνη ή αγορά.")
             _require(row.advance_request_uuid not in seen_settle_reqs, "Διπλή εκκαθάριση προκαταβολής.")
             seen_settle_reqs.add(row.advance_request_uuid)
             if has_bill:
                 assert row.expense_bill_uuid is not None
-                _require(row.expense_bill_uuid not in seen_settle_bills, "Η δαπάνη έχει ήδη συνδεθεί.")
-                seen_settle_bills.add(row.expense_bill_uuid)
+                _require(row.expense_bill_uuid not in bill_requests, "Η δαπάνη έχει ήδη συνδεθεί.")
+                bill_requests[row.expense_bill_uuid] = row.advance_request_uuid
             if has_oil:
                 assert row.oil_purchase_uuid is not None
                 _require(row.oil_purchase_uuid not in seen_settle_oils, "Η αγορά πετρελαίου έχει ήδη συνδεθεί.")
@@ -286,6 +288,14 @@ class FinanceWorkbookImport:
             _require(row.status in _VALID_ADVANCE_STATUSES and row.total_amount > _ZERO and row.title.strip())
             _require(1 <= row.billing_month <= 12)
             _check_currency_scale(row.total_amount, row.currency)
+            if row.expense_bill_uuid:
+                _require(row.status != "cancelled")
+                settlement = settled_by_req.get(row.public_uuid)
+                _require(settlement is None or settlement.expense_bill_uuid == row.expense_bill_uuid)
+                _require(
+                    bill_requests.setdefault(row.expense_bill_uuid, row.public_uuid) == row.public_uuid,
+                    "Η δαπάνη έχει ήδη συνδεθεί.",
+                )
             if row.status == "settled" and row.public_uuid not in settled_by_req:
                 existing = self._find(AdvanceRequest, row.public_uuid)
                 _require(existing is not None and existing.status == "settled")
@@ -431,6 +441,7 @@ class FinanceWorkbookImport:
         )
         self.session.add(item)
         self.session.flush()
+        self.session.expire(profile, ["submeter_participants"])
         self.cache[SubmeterParticipant, row.public_uuid] = item
         return True
 
@@ -477,12 +488,39 @@ class FinanceWorkbookImport:
         self.cache[MeterReadingSnapshot, row.public_uuid] = item
         return True
 
+    def _advance_bill(self, bill_uuid, building_id, currency, request_uuid):
+        bill = self._get(ExpenseBill, bill_uuid)
+        _require(bill.building_id == building_id and bill.silo == "building")
+        _require(bill.collection_mode == "standalone" and bill.status != "void")
+        _require((bill.currency_original if bill.amount_original is not None else bill.base_currency) == currency)
+        other = self.session.scalar(select(AdvanceRequest.id).where(
+            AdvanceRequest.organization_id == self.org_id,
+            AdvanceRequest.expense_bill_id == bill.id,
+            AdvanceRequest.public_uuid != request_uuid,
+        ))
+        _require(other is None, "Η δαπάνη έχει ήδη συνδεθεί.")
+        return bill
+
     def _write_advance_request(self, row, settlement_row) -> bool:
         bld = self._get(Building, row.building_uuid)
         prof = self._get(AllocationProfile, row.allocation_profile_uuid) if row.allocation_profile_uuid else None
         _require(prof is None or prof.building_id == bld.id)
         existing = self._find(AdvanceRequest, row.public_uuid)
+        bill_uuid = row.expense_bill_uuid
+        if row.status == "settled" and settlement_row:
+            bill_uuid = settlement_row.expense_bill_uuid
+        bill = self._advance_bill(bill_uuid, bld.id, row.currency, row.public_uuid) if bill_uuid else None
+        if bill and row.status in {"draft", "issued"}:
+            _require(is_future_advance_bill(to_expense_bill_record(bill), currency=row.currency))
+            _require(bill.allocation_profile_id == (prof.id if prof else None))
+            _require(prof is None or prof.allocation_method != "submeter")
+            _require(self.session.scalar(select(ExpenseAllocation.id).where(
+                ExpenseAllocation.organization_id == self.org_id,
+                ExpenseAllocation.expense_bill_id == bill.id,
+            )) is None)
         if existing is not None:
+            if row.expense_bill_uuid:
+                _require(existing.expense_bill_id == bill.id, _CONFLICT)
             self._assert_replay(existing, {
                 "building_id": bld.id,
                 "allocation_profile_id": prof.id if prof else None,
@@ -492,11 +530,6 @@ class FinanceWorkbookImport:
             })
             return False
         settled_at = _as_utc(settlement_row.settled_date) if row.status == "settled" and settlement_row else None
-        bill_id = (
-            self._get(ExpenseBill, settlement_row.expense_bill_uuid).id
-            if row.status == "settled" and settlement_row and settlement_row.expense_bill_uuid
-            else None
-        )
         oil_id = (
             self._get(OilPurchase, settlement_row.oil_purchase_uuid).id
             if row.status == "settled" and settlement_row and settlement_row.oil_purchase_uuid
@@ -517,7 +550,9 @@ class FinanceWorkbookImport:
             cancelled_at=_as_utc(row.due_date) if row.status == "cancelled" and row.due_date else (
                 datetime.now(timezone.utc) if row.status == "cancelled" else None
             ),
-            expense_bill_id=bill_id,
+            expense_bill_id=bill.id if bill else None,
+            purpose_type="other" if bill and oil_id is None else "oil_purchase",
+            payer_responsibility=bill.payer_responsibility if bill else "tenant",
             oil_purchase_id=oil_id,
             created_by_user_id=self.auth.user.id,
             notes=row.notes,
@@ -529,11 +564,20 @@ class FinanceWorkbookImport:
 
     def _write_advance_settlement(self, row) -> bool:
         req = self._get(AdvanceRequest, row.advance_request_uuid)
-        bill = self._get(ExpenseBill, row.expense_bill_uuid) if row.expense_bill_uuid else None
+        bill = self._advance_bill(
+            row.expense_bill_uuid, req.building_id, req.currency, req.public_uuid
+        ) if row.expense_bill_uuid else None
         oil = self._get(OilPurchase, row.oil_purchase_uuid) if row.oil_purchase_uuid else None
         _require(row.currency == req.currency)
-        _require(bill is None or bill.building_id == req.building_id)
+        _require(req.expense_bill_id is None or (bill is not None and bill.id == req.expense_bill_id))
+        _require(req.oil_purchase_id is None or (oil is not None and oil.id == req.oil_purchase_id))
         _require(oil is None or oil.building_id == req.building_id)
+        if oil and bill:
+            # A purchase settled through an advance uses the request's bill,
+            # without a second, independently billed oil purchase.
+            _require(req.expense_bill_id == bill.id and oil.expense_bill_id is None)
+            _require(oil.total_cost == row.actual_amount and bill.status == "issued")
+            _require(bill.origin_type in {"oil_purchase", "advance_settlement"})
         expected = {
             "building_id": req.building_id,
             "advance_request_id": req.id,
@@ -553,6 +597,8 @@ class FinanceWorkbookImport:
         req.settled_at = settled_dt
         req.expense_bill_id = bill.id if bill else None
         req.oil_purchase_id = oil.id if oil else None
+        if oil:
+            req.purpose_type = "oil_purchase"
         item = AdvanceSettlement(
             public_uuid=row.public_uuid,
             organization_id=self.org_id,

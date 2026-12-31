@@ -12,9 +12,9 @@ from typing import Any
 
 from app._pdf_i18n import format_decimal, format_money
 from app.domain.building import (
+    ApartmentOccupancyPeriodRecord,
     ApartmentRecord,
     BuildingRecord,
-    LeaseRecord,
     UnitOwnerRecord,
 )
 from app.domain.ledger import CommonChargeAssessmentRecord
@@ -111,8 +111,8 @@ def build_utilities_table_data(
             else apt_stmt.apartment_name
         )
         status_display = labels["status_closed_short"] if is_closed else labels["status_open_short"]
-        if not is_closed and apt_stmt.occupancy.tenant_name:
-            payer_display = apt_stmt.occupancy.tenant_name
+        if not is_closed and apt_stmt.occupancy.occupant_display_name:
+            payer_display = apt_stmt.occupancy.occupant_display_name
         else:
             owner_names = owners_by_apt.get(apt_stmt.apartment_id, [])
             payer_display = (
@@ -236,27 +236,25 @@ def build_utilities_table_data(
 def build_doorbell_labels(
     *,
     apartments: Sequence[ApartmentRecord],
-    leases: Sequence[LeaseRecord],
+    occupancy_periods: Sequence[ApartmentOccupancyPeriodRecord],
     year: int,
     month: int,
     include_inactive_apartments: bool = False,
 ) -> list[dict[str, Any]]:
     """Build doorbell nameplate text entries per §2.6 for all apartments in a period."""
     target_apts = [apt for apt in apartments if include_inactive_apartments or apt.is_active]
-    occupancy_map = resolve_apartment_occupancy(target_apts, leases, year, month)
+    occupancy_map = resolve_apartment_occupancy(target_apts, occupancy_periods, year, month)
 
     entries: list[dict[str, Any]] = []
     for apt in target_apts:
         assert apt.id is not None
         occ = occupancy_map[apt.id]
-        lease = occ.active_lease
-        if occ.is_closed or lease is None or not lease.tenant_name.strip():
+        full_name = (occ.occupant_display_name or "").strip()
+        if occ.is_closed or not full_name:
             entries.append(
                 {
                     "apartment_id": apt.id,
                     "apartment_name": apt.name,
-                    "tenant_name": "",
-                    "extra_doorbell_name": "",
                     "floor_label": "",
                     "text": "",
                     "closed": True,
@@ -264,17 +262,12 @@ def build_doorbell_labels(
             )
             continue
 
-        tenant = lease.tenant_name.strip()
-        extra = (lease.extra_doorbell_name or "").strip()
-        full_name = f"{tenant}\n{extra}" if extra else tenant
         floor_label = apt.name[:6] if len(apt.name) > 12 else apt.name
         separator = " " if len(full_name) > 15 else "\n"
         entries.append(
             {
                 "apartment_id": apt.id,
                 "apartment_name": apt.name,
-                "tenant_name": tenant,
-                "extra_doorbell_name": extra,
                 "floor_label": floor_label,
                 "text": f"{full_name}{separator}{floor_label}",
                 "closed": False,

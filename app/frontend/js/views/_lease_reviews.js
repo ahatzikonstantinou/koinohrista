@@ -1,6 +1,6 @@
 import { decideRentReview } from "../core/api.js";
 import { formatLocalizedDate, t } from "../core/i18n.js";
-import { createEl } from "../core/ui_primitives.js";
+import { createEl, makeFieldHelp } from "../core/ui_primitives.js";
 import { formatCurrency } from "../utils.js";
 
 const DECISION_KEYS = {
@@ -122,16 +122,14 @@ function renderReview(entry, { lang, onChanged }) {
 }
 
 export function renderLeaseReviews(entries, { lang, unavailable = false, onChanged = () => {} }) {
-  if (unavailable) {
-    return createEl("section", { id: "rent-review", className: "card stack" }, [
-      createEl("h2", { text: t("rent_ledger.revisions") }),
-      createEl("p", { className: "text-secondary", text: t("rent_ledger.review_unavailable") }),
-    ]);
-  }
-  return createEl("section", { id: "rent-review", className: "stack" }, [
-    createEl("h2", { text: t("rent_ledger.revisions") }),
-    entries.length
+  const title = t("rent_ledger.revisions");
+  return createEl("section", { id: "rent-review", className: "card stack" }, [
+    createEl("div", { className: "field-label-row" }, [
+      createEl("h2", { text: title }),
+      ...makeFieldHelp("rent-review-help", title, t("rent_ledger.help.revisions")),
+    ]),
+    !unavailable && entries.length
       ? entries.map((entry) => renderReview(entry, { lang, onChanged }))
-      : createEl("p", { className: "card text-secondary", text: t("rent_ledger.review_none") }),
+      : createEl("p", { className: "text-secondary", text: t(unavailable ? "rent_ledger.review_unavailable" : "rent_ledger.review_none") }),
   ]);
 }

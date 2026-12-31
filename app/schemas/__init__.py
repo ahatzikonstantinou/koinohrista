@@ -19,7 +19,6 @@ from app.schemas.leases import (
     LeasePayerCreateRequest,
     LeasePayerOut,
     LeasePayerUpdateRequest,
-    LeaseRenewRequest,
     LeaseTerminateRequest,
     LeaseUpdateRequest,
 )
@@ -154,7 +153,6 @@ __all__ = [
     "LeasePayerCreateRequest",
     "LeasePayerOut",
     "LeasePayerUpdateRequest",
-    "LeaseRenewRequest",
     "LeaseTerminateRequest",
     "LeaseUpdateRequest",
     "OilPurchaseCreateRequest",

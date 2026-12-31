@@ -35,6 +35,7 @@ COMMON_CHARGE_STATEMENT_FIELDS = (
     "issued_at",
     "due_date",
     "notes",
+    "revision_number",
 )
 
 COMMON_CHARGE_ASSESSMENT_FIELDS = (
@@ -56,6 +57,7 @@ EXPENSE_BILL_FIELDS = (
     "apartment_id",
     "common_charge_statement_id",
     "allocation_profile_id",
+    "manual_amounts",
     "title",
     "payer_responsibility",
     "billing_year",
@@ -108,6 +110,8 @@ EXPENSE_ALLOCATION_FIELDS = (
     "beneficiary_type",
     "beneficiary_unit_owner_id",
     "common_charge_assessment_id",
+    "category_key",
+    "statement_revision",
     "meter_reading_snapshot_id",
 )
 

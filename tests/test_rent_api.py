@@ -16,7 +16,7 @@ from fastapi.routing import APIRoute
 import pytest
 from sqlalchemy.exc import IntegrityError
 
-from app.domain.building import ApartmentRecord, BuildingRecord, LeaseRecord, UnitOwnerRecord
+from app.domain.building import ApartmentRecord, BuildingRecord, LeasePayerRecord, LeaseRecord, UnitOwnerRecord
 from app.domain.iam import IamUserRecord, IamUserRoleRecord
 from app.domain.rent import LeaseRentTermRecord
 from app.engines.rent_review_engine import RentReviewClause
@@ -181,18 +181,18 @@ def payment_destination(db_session, default_org, sign_in, monkeypatch):
 
 def _profile_request(beneficiary="Payment recipient", **approval):
     return {
-        "payment_domain": "common_charges", "currency": "EUR", "current_password": PROFILE_PASSWORD,
+        "currency": "EUR", "current_password": PROFILE_PASSWORD,
         "approval": {"beneficiary_name": beneficiary, "iban": PROFILE_IBAN, "verified": True, **approval},
     }
 
 
-def _static_png():
+def _static_png(pixel=0):
     def chunk(kind, data):
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", crc32(kind + data))
 
     return b64encode(
         b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 25, 25, 8, 0, 0, 0, 0))
-        + chunk(b"IDAT", compress(bytes(25 * 26))) + chunk(b"IEND", b"")
+        + chunk(b"IDAT", compress((bytes(1) + bytes([pixel]) * 25) * 25)) + chunk(b"IEND", b"")
     ).decode("ascii")
 
 
@@ -212,6 +212,12 @@ def test_payment_profile_first_put_retry_and_revocation(client, db_session, paym
     bank, = first.json()["profiles"]
     assert bank["method"] == "bank_transfer"
     assert bank["beneficiary_name"] == "Payment recipient"
+    assert bank["covers_all"] is True
+    rent = SQLAlchemyRentRepository(db_session)
+    scope = {"organization_id": building.organization_id, "building_id": building.id}
+    assert {row.payment_domain for row in rent.list_approved_payment_profiles(**scope)} == {
+        "common_charges", "oil", "reserve_fund", "private_bill",
+    }
     assert client.put(path, json=body).json() == first.json()
     assert PROFILE_IBAN not in first.text and "destination_hmac" not in first.text
 
@@ -221,6 +227,7 @@ def test_payment_profile_first_put_retry_and_revocation(client, db_session, paym
     revoked = client.put(path, json={**body, "approval": None})
     assert revoked.status_code == 200 and revoked.json()["profiles"] == []
     assert client.get(path).json()["profiles"] == []
+    assert rent.list_approved_payment_profiles(**scope) == []
     logs = SQLAlchemyIAMRepository(db_session).list_audit_logs(
         building.organization_id, entity_type="payment_profile", entity_uuid=building.public_uuid,
     )
@@ -251,9 +258,10 @@ def test_payment_profile_iris_requires_evidence_and_preserves_provider_image(cli
     iris = next(record for record in stored if record.method == "iris_static")
     assert iris.static_qr_encrypted != qr
     assert crypto.decrypt_field(iris.static_qr_encrypted) == qr
+    assert {row.static_qr_encrypted for row in stored if row.method == "iris_static"} == {iris.static_qr_encrypted}
     retry = client.put(path, json=_profile_request(**fields, iris_verified=True))
     assert [profile["method"] for profile in retry.json()["profiles"]] == ["bank_transfer", "iris_static"]
-    assert next(item for item in retry.json()["profiles"] if item["method"] == "iris_static")["public_uuid"] == iris.public_uuid
+    assert all(profile["covers_all"] for profile in retry.json()["profiles"])
     assert qr not in retry.text and iris.static_qr_encrypted not in retry.text
     assert client.put(path, json=_profile_request()).json() == retry.json()
     assert client.put(path, json=_profile_request(iris_mode="remove")).status_code == 200
@@ -266,7 +274,7 @@ def test_payment_profile_rejects_bad_account_payload_and_step_up(client, db_sess
     failures = (
         (_profile_request(iban="GR1601101250000000012300696"), 422, "error_iban_match"),
         (_profile_request("Someone else"), 422, "error_beneficiary"),
-        ({**_profile_request(), "payment_domain": "rent"}, 422, "error_domain"),
+        ({**_profile_request(), "payment_domain": "rent"}, 422, "error_request"),
         ({**_profile_request(), "currency": "ZZZ"}, 422, "error_currency"),
         ({**_profile_request(), "current_password": "wrong"}, 403, "error_step_up"),
         ({**_profile_request(), "irrelevant": PROFILE_IBAN}, 422, "error_request"),
@@ -323,10 +331,86 @@ def test_payment_profile_enforces_organization_and_individual_owner_scope(
     db_session.commit()
     owner_path = f"{PAYMENT_PROFILES}/{owner.public_uuid}"
     other_path = f"{PAYMENT_PROFILES}/{other_owner.public_uuid}"
-    approval = {**_profile_request("Owner"), "payment_domain": "rent"}
+    approval = _profile_request("Owner")
     assert client.get(other_path).status_code == client.put(other_path, json=approval).status_code == 404
-    assert client.get(owner_path).json()["allowed_domains"] == ["rent", "deposit", "private_bill"]
-    assert client.put(owner_path, json=approval).status_code == 200
+    assert client.get(owner_path).json()["profiles"] == []
+    response = client.put(owner_path, json=approval)
+    assert response.status_code == 200
+    assert response.json()["profiles"][0]["covers_all"] is True
+    rent = SQLAlchemyRentRepository(db_session)
+    scope = {"organization_id": default_org.id, "unit_owner_id": owner.id}
+    assert {row.payment_domain for row in rent.list_approved_payment_profiles(**scope)} == {
+        "rent", "deposit", "private_bill",
+    }
+    rent_only = {"rent_only": "true"}
+    assert client.get(path, params=rent_only).status_code == 404
+    assert client.get(other_path, params=rent_only).status_code == 404
+    assert client.get(owner_path, params=rent_only).json()["can_edit"] is True
+    revoked = client.put(owner_path, params=rent_only, json={**approval, "approval": None})
+    assert revoked.status_code == 200 and revoked.json()["profiles"] == []
+    assert {row.payment_domain for row in rent.list_approved_payment_profiles(**scope)} == {"deposit", "private_bill"}
+
+    iam.grant_user_role(IamUserRoleRecord(
+        user_id=user.id, organization_id=default_org.id, role="building_admin",
+        scope_type="building", scope_id=building.id,
+    ))
+    db_session.commit()
+    app.dependency_overrides[get_current_actor] = lambda: actor.model_copy(
+        update={"active_roles": ("building_admin", "co_owner")},
+    )
+    assert client.get(owner_path).json()["can_edit"] is True
+    assert client.get(owner_path, params=rent_only).json()["can_edit"] is True
+    assert client.put(owner_path, json={**approval, "currency": "USD"}).status_code == 200
+    assert client.put(owner_path, json={**approval, "approval": None}).json()["profiles"][0]["currency"] == "USD"
+    assert {row.currency for row in rent.list_approved_payment_profiles(**scope)} == {"USD"}
+    assert client.get(other_path).status_code == client.put(other_path, json=approval).status_code == 404
+
+
+def test_payment_profile_reapproval_extends_partial_profile_and_preserves_iris(client, db_session, payment_destination):
+    building, _, crypto = payment_destination
+    path = f"{PAYMENT_PROFILES}/{building.public_uuid}"
+    qr = _static_png()
+    initial = _profile_request(iris_mode="replace", iris_png=qr, iris_verified=True)
+    assert client.put(path, json=initial).status_code == 200
+    rent = SQLAlchemyRentRepository(db_session)
+    scope = {"organization_id": building.organization_id, "building_id": building.id, "currency": "EUR"}
+    for domain in ("common_charges", "oil", "reserve_fund"):
+        rent.replace_payment_profiles((), **scope, unit_owner_id=None, payment_domain=domain)
+    db_session.commit()
+    partial = client.get(path).json()["profiles"]
+    assert partial and all(not row["covers_all"] for row in partial)
+
+    updated = client.put(path, json=_profile_request())
+    assert updated.status_code == 200
+    assert all(row["covers_all"] for row in updated.json()["profiles"])
+    profiles = rent.list_approved_payment_profiles(**scope)
+    iris = {row.payment_domain: crypto.decrypt_field(row.static_qr_encrypted)
+            for row in profiles if row.method == "iris_static"}
+    assert iris == dict.fromkeys(("common_charges", "oil", "reserve_fund", "private_bill"), qr)
+
+
+def test_payment_profile_requires_explicit_choice_if_saved_iris_images_disagree(client, db_session, payment_destination):
+    building, _, crypto = payment_destination
+    path = f"{PAYMENT_PROFILES}/{building.public_uuid}"
+    initial = _profile_request(iris_mode="replace", iris_png=_static_png(), iris_verified=True)
+    assert client.put(path, json=initial).status_code == 200
+    rent = SQLAlchemyRentRepository(db_session)
+    scope = {
+        "organization_id": building.organization_id, "building_id": building.id,
+        "unit_owner_id": None, "currency": "EUR", "payment_domain": "oil",
+    }
+    bank, iris = rent.list_approved_payment_profiles(**scope)
+    alternate = crypto.encrypt_field(_static_png(pixel=125))
+    rent.replace_payment_profiles((bank, replace(iris, static_qr_encrypted=alternate)), **scope)
+    db_session.commit()
+
+    rejected = client.put(path, json=_profile_request())
+    assert rejected.status_code == 422
+    assert rejected.json()["detail"] == "payment_profiles.error_iris_reconfirm"
+    assert rent.list_approved_payment_profiles(**scope)[1].static_qr_encrypted == alternate
+    resolved = client.put(path, json=_profile_request(iris_mode="remove"))
+    assert resolved.status_code == 200
+    assert [row["method"] for row in resolved.json()["profiles"]] == ["bank_transfer"]
 
 
 def test_payment_profile_rolls_back_if_audit_fails(client, payment_destination, monkeypatch):
@@ -412,6 +496,57 @@ def _review_paths(proposal):
     lease, _, review = proposal
     path = f"/api/v2/leases/{lease.public_uuid}/rent-reviews"
     return path, f"{path}/{review.public_uuid}/decision"
+
+
+def test_backfill_requires_write_access_to_the_leases_apartment(
+    client, db_session, default_org, second_org, sign_in, proposal,
+):
+    lease, _, _ = proposal
+    buildings = SQLAlchemyBuildingRepository(db_session)
+    buildings.create_lease_payer(LeasePayerRecord(
+        organization_id=default_org.id, lease_id=lease.id, payer_name="Tenant",
+    ))
+    buildings.create_unit_owner(UnitOwnerRecord(
+        organization_id=default_org.id, apartment_id=lease.apartment_id, owner_name="Owner",
+    ))
+    iam = SQLAlchemyIAMRepository(db_session)
+    grantor = iam.get_user_by_uuid(sign_in(default_org).user_uuid)
+    actor = sign_in(default_org, role="property_manager")
+    user = iam.get_user_by_uuid(actor.user_uuid)
+    grant = IamUserRoleRecord(
+        organization_id=default_org.id, user_id=user.id, role="property_manager",
+        scope_type="unit", scope_id=lease.apartment_id, is_read_only=True, granted_by_user_id=grantor.id,
+    )
+    iam.grant_user_role(grant)
+    db_session.commit()
+    path = f"/api/v2/leases/{lease.public_uuid}/backfill"
+    payload = {"window_start": START.isoformat(), "window_end": (START + timedelta(days=1)).isoformat()}
+    headers = {"Idempotency-Key": "backfill-test"}
+
+    def assert_denied():
+        denied_preview = client.post(f"{path}/preview", json=payload)
+        assert denied_preview.status_code == 404, denied_preview.text
+        denied = client.post(
+            f"{path}/commit", json={**payload, "preview_fingerprint": "0" * 64}, headers=headers,
+        )
+        assert denied.status_code == 404
+
+    assert_denied()
+    sign_in(second_org)
+    assert_denied()
+    sign_in(default_org, role="property_manager")
+    assert_denied()
+
+    manager = sign_in(default_org, role="property_manager")
+    iam.grant_user_role(replace(grant, user_id=iam.get_user_by_uuid(manager.user_uuid).id, is_read_only=False))
+    db_session.commit()
+    preview = client.post(f"{path}/preview", json=payload)
+    assert preview.status_code == 200, preview.text
+    committed = client.post(
+        f"{path}/commit", json={**payload, "preview_fingerprint": preview.json()["fingerprint"]}, headers=headers,
+    )
+    assert committed.status_code == 200, committed.text
+    assert len(committed.json()["charge_uuids"]) == 1
 
 
 def test_review_api_validates_approval_and_publishes_allowed_actions(client, sign_in, default_org, proposal):

@@ -18,7 +18,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from app.domain.building import AllocationProfileRecord, ApartmentRecord, LeaseRecord
+from app.domain.building import AllocationProfileRecord, ApartmentRecord
 from app.engines import (
     calculate_oil_purchase_fields,
     preview_oil_purchase_allocation,
@@ -249,13 +249,6 @@ class HeatingOilWhatIfPresenter:
             )
             if apt.id is not None
         ]
-        all_leases: list[LeaseRecord] = []
-        for apt in all_apts:
-            assert apt.id is not None
-            all_leases.extend(
-                self._building_repo.list_leases_for_apartment(apt.id, organization_id=org.id)
-            )
-
         mapped_overrides = self._resolve_manual_overrides(
             overrides=request.manual_share_overrides,
             scope=scope,
@@ -313,7 +306,7 @@ class HeatingOilWhatIfPresenter:
 
         preview_res = preview_oil_purchase_allocation(
             all_apts,
-            all_leases,
+            self._building_repo.list_occupancy_periods_for_building(building.id, organization_id=org.id),
             year=target_year,
             month=target_month,
             liters=request.liters,

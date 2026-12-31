@@ -2,14 +2,14 @@
  * Koinohrista v2 — Lazy Adaptive Units View (Vanilla ES6+).
  * Switches seamlessly between Bento Cards (1-4 units) and Compact Data Grid +
  * Side Drawer (5+ units, Table-to-Card < 768px), persists density overrides via
- * `PATCH /api/v2/ui/preferences`, and provides 1-tap Smart Pre-filled Quick Payment.
+ * `PATCH /api/v2/ui/preferences`, and opens scoped collection dialogs.
  */
 
 import { ApiError, fetchUnits, patchUiPreferences } from "../core/api.js";
 import { formatLocalizedMonth, getLanguage, onLanguageChange, t } from "../core/i18n.js";
 import { createEl, renderSkeleton, setChildren, showToast } from "../core/ui_primitives.js";
 import { formatCurrency } from "../utils.js";
-import { createQuickPaymentController } from "./_quick_payment_dialog.js";
+import { createUnitCollections } from "./_unit_collections.js";
 import { createApartmentCrudDialog } from "./_unit_crud_modals.js";
 import { createUnitDrawerController } from "./_unit_drawer.js";
 import { buildUnitBentoCard, buildUnitsCompactGrid } from "./_units_renderers.js";
@@ -44,7 +44,8 @@ function canCreateApartmentForData(data) {
 export async function mount({ root, store }) {
   const mainArea = createEl("div", { className: "stack" });
   const dialogHost = createEl("div", {});
-  setChildren(root, [mainArea, dialogHost]);
+  const paymentDialogHost = createEl("div", {});
+  setChildren(root, [mainArea, dialogHost, paymentDialogHost]);
 
   let unmounted = false;
   let activeController = null;
@@ -55,14 +56,17 @@ export async function mount({ root, store }) {
   let densityOverride = null;
   let pendingConsumed = false;
 
-  const quickPaymentCtrl = createQuickPaymentController({
-    hostContainer: dialogHost,
+  const collections = createUnitCollections({
+    dialogHost: paymentDialogHost,
+    rentHost: dialogHost,
     store,
-    onPaymentCommitted: (apartmentUuid) => {
+    getData: () => lastData,
+    onCommitted: (apartmentUuid) => {
       loadUnits();
       drawerCtrl.refreshIfOpen(apartmentUuid);
     },
   });
+  const openCollection = collections.open;
 
   const apartmentCrudCtrl = createApartmentCrudDialog({
     hostContainer: dialogHost,
@@ -78,10 +82,8 @@ export async function mount({ root, store }) {
   const drawerCtrl = createUnitDrawerController({
     hostContainer: dialogHost,
     store,
-    getPaymentTargetTypes: quickPaymentCtrl.getTargetTypes,
-    onRecordPayment: (prefill, triggerBtn) => {
-      quickPaymentCtrl.open(prefill, triggerBtn);
-    },
+    onRecordPayment: (prefill, trigger) => { void openCollection(prefill, trigger); },
+    onCollectRent: (options) => { void collections.openRent(options); },
     onEditApartment: (card, perms, triggerBtn) => {
       apartmentCrudCtrl.openEdit(
         {
@@ -89,6 +91,7 @@ export async function mount({ root, store }) {
           countryCode: card.country_code || "GR",
           apartment: card,
           canEditBuildingFields: perms.canEditBuildingFields,
+          canViewOwnershipFields: perms.canViewOwnershipFields,
           canEditOwnershipFields: perms.canEditOwnershipFields,
         },
         triggerBtn,
@@ -99,7 +102,9 @@ export async function mount({ root, store }) {
 
   const rendererActions = {
     onOpenDrawer: (apartmentUuid, triggerBtn) => drawerCtrl.open(apartmentUuid, triggerBtn),
-    onQuickPayment: (prefill, triggerBtn) => quickPaymentCtrl.open(prefill, triggerBtn),
+    onRentCollection: (apartmentUuid, triggerBtn) => drawerCtrl.open(apartmentUuid, triggerBtn, { tab: "rent" }),
+    onLinkOwner: (apartmentUuid, triggerBtn) => drawerCtrl.open(apartmentUuid, triggerBtn, { tab: "occupancy", linkOwner: true }),
+    onQuickPayment: (prefill, trigger) => { void openCollection(prefill, trigger); },
   };
 
   async function handleDensityChange(nextDensity) {
@@ -144,8 +149,17 @@ export async function mount({ root, store }) {
       type: "button",
       className: primary ? "btn btn-primary" : "btn btn-secondary",
       text: t("unit_crud.add_apartment"),
-      onClick: (ev) =>
-        apartmentCrudCtrl.openCreate({ buildingUuid: data.building_uuid, countryCode: data.country_code || "GR" }, ev.currentTarget),
+      onClick: (ev) => {
+        const switcherRoles = store.getState().workspaceSwitcher?.active_roles;
+        const activeRoles = Array.isArray(switcherRoles) && switcherRoles.length
+          ? switcherRoles
+          : [data.active_role || store.getState().activeRole].filter(Boolean);
+        const canEditOwnershipFields = activeRoles.some((r) => ["org_admin", "unit_owner", "co_owner"].includes(r));
+        apartmentCrudCtrl.openCreate(
+          { buildingUuid: data.building_uuid, countryCode: data.country_code || "GR", canEditOwnershipFields },
+          ev.currentTarget,
+        );
+      },
     });
   }
 
@@ -219,23 +233,28 @@ export async function mount({ root, store }) {
     const lang = getLanguage();
     const activeDensity = densityOverride || data.density || "bento_cards";
     const items = filterItemsBySearch(data.items || []);
-    const hasWritableUnit = (data.items || []).some((it) => !it.is_read_only && it.show_financials);
     const periodLabel = `${formatLocalizedMonth(data.month, lang)} ${data.year}`;
 
     const headerActions = [];
     if (canCreateApartmentForData(data)) {
       headerActions.push(makeAddApartmentButton(data, true));
     }
-    if (hasWritableUnit) {
+    if (data.can_collect_common_charges) {
       headerActions.push(
         createEl("button", {
           type: "button",
           className: "btn btn-secondary",
           "data-guide-id": "units-quick-payment-btn",
-          text: t("actions.record_payment"),
-          onClick: (ev) => quickPaymentCtrl.open({}, ev.currentTarget),
+          text: t("actions.record_common_collection"),
+          onClick: (event) => { void openCollection({ target_type: "common_charge_assessment" }, event.currentTarget); },
         }),
       );
+    }
+    if (data.can_collect_rent) {
+      headerActions.push(createEl("button", {
+        type: "button", className: "btn btn-secondary", text: t("actions.record_rent_collection"),
+        onClick: (event) => { void openCollection({ target_type: "rent" }, event.currentTarget); },
+      }));
     }
 
     const searchInput = createEl("input", {
@@ -341,56 +360,37 @@ export async function mount({ root, store }) {
   }
 
   function consumePendingNavigationIntents() {
-    if (pendingConsumed || !lastData) {
-      return;
-    }
+    if (pendingConsumed || !lastData) return;
     pendingConsumed = true;
     const prefill = consumeSessionKey(PENDING_QUICK_PAYMENT_PREFILL_KEY, true);
     if (prefill && typeof prefill === "object") {
       consumeSessionKey(PENDING_QUICK_PAYMENT_KEY, false);
-      quickPaymentCtrl.open(prefill);
+      void openCollection(prefill);
       return;
     }
-    if (consumeSessionKey(PENDING_QUICK_PAYMENT_KEY, false)) {
-      quickPaymentCtrl.open({});
-      return;
-    }
+    if (consumeSessionKey(PENDING_QUICK_PAYMENT_KEY, false)) { void openCollection(); return; }
     const drawerReq = consumeSessionKey(PENDING_UNIT_DRAWER_KEY, true);
-    if (drawerReq?.apartment_uuid) {
-      drawerCtrl.open(drawerReq.apartment_uuid);
-    }
+    if (drawerReq?.apartment_uuid) drawerCtrl.open(drawerReq.apartment_uuid);
   }
 
   async function loadUnits() {
-    if (unmounted) {
-      return;
-    }
+    if (unmounted) return;
     const { buildingUuid } = store.getState();
-    if (!buildingUuid) {
-      return;
-    }
+    if (!buildingUuid) return;
     const { year, month } = store.getPeriod();
-
     activeController?.abort();
     const controller = new AbortController();
     activeController = controller;
-    if (!lastData) {
-      renderSkeleton(mainArea, 4, "card");
-    }
+    if (!lastData) renderSkeleton(mainArea, 4, "card");
 
     try {
       const data = await fetchUnits({ buildingUuid, year, month, sort: activeSort, overdueOnly }, { signal: controller.signal });
-      if (unmounted || controller.signal.aborted) {
-        return;
-      }
+      if (unmounted || controller.signal.aborted) return;
       lastData = data;
-      quickPaymentCtrl.setContext(data);
       renderView();
       consumePendingNavigationIntents();
     } catch (err) {
-      if (unmounted || (err instanceof ApiError && (err.isAborted || err.isAuthError))) {
-        return;
-      }
+      if (unmounted || (err instanceof ApiError && (err.isAborted || err.isAuthError))) return;
       setChildren(mainArea, [
         createEl("section", { className: "card stack empty-state-card" }, [
           createEl("div", { className: "alert alert-danger", role: "alert", text: err instanceof ApiError ? err.userMessage : t("errors.unknown_error") }),
@@ -403,20 +403,29 @@ export async function mount({ root, store }) {
   }
 
   const onQuickPaymentRequested = (ev) => {
-    if (unmounted) {
-      return;
-    }
+    if (unmounted) return;
     ev.preventDefault();
-    quickPaymentCtrl.open({});
+    void openCollection();
   };
 
   const unsubPeriod = store.on("periodChanged", () => {
+    collections.close();
     loadUnits();
     drawerCtrl.refreshIfOpen();
   });
+  const reloadScope = () => {
+    activeController?.abort();
+    collections.close();
+    drawerCtrl.close();
+    lastData = null;
+    densityOverride = null;
+    setChildren(mainArea, []);
+    loadUnits();
+  };
+  const unsubBuilding = store.on("buildingChanged", reloadScope);
+  const unsubRole = store.on("roleChanged", reloadScope);
   const unsubLanguage = onLanguageChange(() => {
     if (!unmounted) {
-      quickPaymentCtrl.rerenderLocale();
       drawerCtrl.rerenderLocale();
       renderView();
     }
@@ -429,11 +438,13 @@ export async function mount({ root, store }) {
     unmounted = true;
     activeController?.abort();
     unsubPeriod();
+    unsubBuilding();
+    unsubRole();
     unsubLanguage();
     globalThis.window?.removeEventListener("quickPaymentRequested", onQuickPaymentRequested);
     drawerCtrl.destroy();
     apartmentCrudCtrl.destroy();
-    quickPaymentCtrl.destroy();
+    collections.destroy();
   };
 }
 

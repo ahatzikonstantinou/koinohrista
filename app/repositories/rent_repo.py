@@ -10,14 +10,15 @@ from datetime import date
 from decimal import Decimal
 from typing import TypeVar
 
-from sqlalchemy import Select, and_, false, or_, select, update
+from sqlalchemy import Select, and_, false, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from sqlalchemy.orm import aliased
 from sqlalchemy.sql.elements import ColumnElement
 
 from app.db.models.building import Apartment, Building, Lease, LeasePayer, UnitOwner
 from app.db.models.iam import IamAuditLog
-from app.db.models.ledger import Payment, PaymentAllocation
+from app.db.models.ledger import CreditEntry, CreditSource, Payment, PaymentAllocation
 from app.db.models.rent import (
     DepositMovement,
     IndicatorObservation,
@@ -335,6 +336,16 @@ class SQLAlchemyRentRepository:
         self, public_uuid: str, *, organization_id: int
     ) -> RentChargeRecord | None:
         return self._get_by_uuid(RentCharge, RentChargeRecord, public_uuid, organization_id)
+
+    def latest_rent_coverage_by_lease(self, organization_id: int, lease_ids: Sequence[int]) -> dict[int, date]:
+        if not lease_ids:
+            return {}
+        stmt = (
+            select(RentCharge.lease_id, func.max(RentCharge.coverage_to))
+            .where(RentCharge.organization_id == organization_id, RentCharge.lease_id.in_(lease_ids))
+            .group_by(RentCharge.lease_id)
+        )
+        return {lease_id: end for lease_id, end in self.session.execute(stmt) if end is not None}
 
     def list_rent_charges(
         self,
@@ -666,6 +677,49 @@ class SQLAlchemyRentRepository:
             balance = balances.get(payer_id, amount_due)
             balances[payer_id] = balance if settled is None else balance - settled
         return {payer_id: balance for payer_id, balance in balances.items() if balance > 0}
+
+    def list_applied_rent_credit(
+        self, rent_charge_ids: Sequence[int], *, organization_id: int,
+    ) -> dict[int, Decimal]:
+        if not rent_charge_ids:
+            return {}
+        reversal = aliased(CreditEntry)
+        statement = (
+            select(CreditEntry.id, CreditEntry.rent_charge_payer_id, CreditEntry.amount, reversal.amount)
+            .join(RentChargePayer, and_(
+                RentChargePayer.id == CreditEntry.rent_charge_payer_id,
+                RentChargePayer.organization_id == CreditEntry.organization_id,
+            ))
+            .join(CreditSource, and_(
+                CreditSource.id == CreditEntry.credit_source_id,
+                CreditSource.organization_id == CreditEntry.organization_id,
+            ))
+            .outerjoin(Payment, and_(
+                Payment.id == CreditSource.payment_id, Payment.organization_id == CreditSource.organization_id,
+            ))
+            .outerjoin(reversal, and_(
+                reversal.reverses_entry_id == CreditEntry.id,
+                reversal.organization_id == CreditEntry.organization_id,
+                reversal.entry_type == "reversal",
+            ))
+            .where(
+                CreditEntry.organization_id == organization_id,
+                CreditEntry.entry_type == "application",
+                CreditEntry.target_type == "rent_charge_payer",
+                RentChargePayer.rent_charge_id.in_(rent_charge_ids),
+                CreditSource.reverses_source_id.is_(None),
+                or_(CreditSource.payment_id.is_(None), Payment.verification_status == "verified"),
+            )
+        )
+        totals: dict[int, Decimal] = {}
+        seen_entries: set[int] = set()
+        for entry_id, payer_id, amount, reversed_amount in self.session.execute(statement):
+            if entry_id not in seen_entries:
+                totals[payer_id] = totals.get(payer_id, Decimal(0)) + amount
+                seen_entries.add(entry_id)
+            if reversed_amount is not None:
+                totals[payer_id] -= reversed_amount
+        return totals
 
     @staticmethod
     def _review_scope(organization_id: int, lease_id: int) -> Select:

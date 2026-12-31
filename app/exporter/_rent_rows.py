@@ -16,12 +16,14 @@ if TYPE_CHECKING:
     from app.exporter._scope import ExportScope
 
 
-def lease_payer_rows(leases, payers):
+def lease_payer_rows(leases, payers, *, include_contacts=False):
     return tuple(
         schema.LeasePayerRow(
             payer.public_uuid, leases[payer.lease_id].public_uuid, payer.payer_name,
             payer.payer_role, payer.charge_category, payer.split_type, payer.split_value,
             payer.grace_days, payer.preferred_currency, payer.is_active, payer.valid_from, payer.valid_to,
+            contact_email=payer.contact_email if include_contacts else None,
+            contact_phone=payer.contact_phone if include_contacts else None,
         )
         for payer in payers.values()
     )
@@ -72,7 +74,7 @@ def load_rent_rows(
             )
             for term in terms
         ),
-        "lease_payers": lease_payer_rows(leases, payers),
+        "lease_payers": lease_payer_rows(leases, payers, include_contacts=ownership_details),
         "rent_charges": tuple(
             schema.RentChargeRow(
                 charge.public_uuid, leases[charge.lease_id].public_uuid, term_uuids.get(charge.rent_term_id),

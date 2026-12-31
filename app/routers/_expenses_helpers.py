@@ -31,7 +31,7 @@ from app.repositories.interfaces import (
 from app.routers._ingestion_deps import get_ledger_repository
 from app.schemas.ledger import ExpenseAllocationOut, ExpenseBillOut
 from app.services import ExpenseError, ExpenseNotFoundError, ExpenseService, ExpenseView, OilError
-from app.services.advance_service import AdvanceError, AdvanceNotFoundError, AdvanceService
+from app.services.advance_service import AdvanceError, AdvanceNotFoundError, AdvanceOwnerConfirmation, AdvanceService
 from app.services.meter_service import MeteredAllocationPreview
 from app.services.provider_payments import ProviderPaymentSummary, ProviderPaymentView
 
@@ -88,6 +88,13 @@ def _handle_expense_error(exc: Exception) -> HTTPException:
         return _not_found_404()
     if isinstance(exc, (ExpenseError, AdvanceError, OilError, EngineError, IngestionGuardError, CountryPackError)):
         http_status = getattr(exc, "http_status", status.HTTP_400_BAD_REQUEST)
+        if isinstance(exc, AdvanceOwnerConfirmation):
+            return HTTPException(status_code=http_status, detail={
+                "error_key": exc.error_key,
+                "apartments": [{"public_uuid": a.public_uuid, "name": a.name} for a in exc.apartments],
+            })
+        if getattr(exc, "error_key", "").startswith("finance_v2.advance_"):
+            return HTTPException(status_code=http_status, detail={"error_key": exc.error_key})
         return HTTPException(status_code=http_status, detail=str(exc))
     return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
@@ -165,6 +172,7 @@ class MeteredExpenseIssueRequest(BaseModel):
     readings_by_apartment_uuid: dict[str, Decimal] = Field(..., min_length=1)
     currency: str = Field(default="EUR", min_length=3, max_length=3)
     payer_responsibility: Literal["tenant", "owner", "shared"] = "tenant"
+    collection_mode: Literal["common_charges", "standalone"] | None = None
     period_start: date | None = None
     period_end: date | None = None
     due_date: date | None = None

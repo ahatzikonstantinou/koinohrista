@@ -715,7 +715,7 @@ class SQLAlchemyFinanceRepository(BaseRepository[CreditSource]):
                 expected_unit_owner_id=rel.unit_owner_id,
                 actual_building_id=pmt.building_id,
                 actual_apartment_id=pmt.apartment_id,
-                actual_responsibility=("tenant" if pmt.lease_payer_id is not None else "owner"),
+                actual_responsibility=("owner" if pmt.payer_type == "owner" else "tenant"),
                 actual_lease_id=pmt.lease_id,
                 actual_lease_payer_id=pmt.lease_payer_id,
                 actual_unit_owner_id=pmt.unit_owner_id,
@@ -1374,6 +1374,9 @@ class SQLAlchemyFinanceRepository(BaseRepository[CreditSource]):
             organization_id=organization_id,
             order_by=(AdvanceRequest.id,),
         )
+
+    def delete_advance_request(self, public_uuid: str, *, organization_id: int) -> bool:
+        return self._delete_by_uuid(AdvanceRequest, public_uuid, organization_id=organization_id)
 
     def update_advance_request(
         self,

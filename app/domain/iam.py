@@ -35,6 +35,7 @@ class IamOrganizationRecord:
     property_subdivision: str | None = None
     property_time_zone: str = "Europe/Athens"
     allow_multi_country: bool = False
+    allow_address_discovery: bool = False
     created_at: datetime | None = None
     updated_at: datetime | None = None
 
@@ -136,11 +137,31 @@ class IamSessionRecord:
     expires_at: datetime
     id: int | None = None
     public_uuid: str = field(default_factory=_new_uuid)
+    active_roles: tuple[str, ...] = ()
     ip_address: str | None = None
     user_agent: str | None = None
     revoked_at: datetime | None = None
     created_at: datetime | None = None
     last_seen_at: datetime | None = None
+
+    def __post_init__(self) -> None:
+        primary = self.active_role.strip()
+        if not primary:
+            raise ValueError("active_role must not be empty")
+        object.__setattr__(self, "active_role", primary)
+        if not self.active_roles:
+            object.__setattr__(self, "active_roles", (primary,))
+            return
+        normalized: list[str] = []
+        for raw_role in self.active_roles:
+            role = raw_role.strip()
+            if not role:
+                raise ValueError("active_roles items must not be empty")
+            if role not in normalized:
+                normalized.append(role)
+        if primary not in normalized:
+            normalized.insert(0, primary)
+        object.__setattr__(self, "active_roles", tuple(normalized))
 
 
 @dataclass(frozen=True, slots=True)

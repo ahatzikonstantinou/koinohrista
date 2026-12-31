@@ -18,7 +18,6 @@ from app.services._oil_helpers import (
     balance_audit_snapshot,
     compute_tank_balance_metrics,
     purchase_level_measured_at,
-    resolve_purchase_level_action,
 )
 from app.services._property_auth import normalize_uuid_or_404
 from app.services._property_helpers import UNSET
@@ -173,61 +172,6 @@ class _OilTankBalancesMixin:
             if p.id == source_purchase_id:
                 return p.public_uuid
         return None
-
-    def _validate_purchase_level_inputs(
-        self,
-        *,
-        bld: BuildingRecord,
-        config: Any,
-        level_before_cm: Any,
-        liters_before: Any,
-        level_after_cm: Any,
-        liters_after: Any,
-        existing_before: OilTankBalanceRecord | None = None,
-        existing_after: OilTankBalanceRecord | None = None,
-        is_create: bool,
-    ) -> tuple[tuple[str, Any, Any], tuple[str, Any, Any]]:
-        before_plan = resolve_purchase_level_action(level_before_cm, liters_before, is_create=is_create)
-        after_plan = resolve_purchase_level_action(level_after_cm, liters_after, is_create=is_create)
-
-        before_liters: Decimal | None = existing_before.liters if existing_before is not None else None
-        after_liters: Decimal | None = existing_after.liters if existing_after is not None else None
-
-        if before_plan[0] == "delete":
-            before_liters = None
-        elif before_plan[0] == "upsert":
-            try:
-                _, before_liters, _, _, _ = compute_tank_balance_metrics(
-                    bld=bld,
-                    config=config,
-                    purchases=[],
-                    height_cm=before_plan[1],
-                    liters=before_plan[2],
-                    allow_reverse_cm=True,
-                )
-            except EngineValidationError as exc:
-                raise OilValidationError(str(exc)) from exc
-
-        if after_plan[0] == "delete":
-            after_liters = None
-        elif after_plan[0] == "upsert":
-            try:
-                _, after_liters, _, _, _ = compute_tank_balance_metrics(
-                    bld=bld,
-                    config=config,
-                    purchases=[],
-                    height_cm=after_plan[1],
-                    liters=after_plan[2],
-                    allow_reverse_cm=True,
-                )
-            except EngineValidationError as exc:
-                raise OilValidationError(str(exc)) from exc
-
-        if before_liters is not None and after_liters is not None and after_liters < before_liters:
-            raise OilValidationError(
-                f"Tank level after purchase ({after_liters} L) must be >= level before ({before_liters} L)."
-            )
-        return before_plan, after_plan
 
     def _sync_purchase_tank_balances(
         self,

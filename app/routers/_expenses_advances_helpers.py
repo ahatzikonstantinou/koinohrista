@@ -23,9 +23,7 @@ class AdvanceDraftCreateRequest(BaseModel):
     title: str = Field(..., min_length=1, max_length=200)
     total_requested: Decimal | None = Field(default=None, gt=Decimal("0"))
     amount_base: Decimal | None = Field(default=None, gt=Decimal("0"))
-    purpose_type: Literal["oil_purchase", "repair", "equipment", "other"] = "oil_purchase"
-    payer_responsibility: Literal["tenant", "owner", "shared"] = "tenant"
-    allocation_profile_uuid: str | None = Field(default=None, min_length=1, max_length=64)
+    expense_bill_uuid: str = Field(..., min_length=1, max_length=64)
     due_date: date | None = None
     notes: str | None = Field(default=None, max_length=1000)
     idempotency_key: str | None = Field(default=None, min_length=1, max_length=128)
@@ -41,15 +39,14 @@ class AdvanceDraftUpdateRequest(BaseModel):
     model_config = _Frozen
     title: str | None = Field(default=None, min_length=1, max_length=200)
     total_requested: Decimal | None = Field(default=None, gt=Decimal("0"))
-    purpose_type: Literal["oil_purchase", "repair", "equipment", "other"] | None = None
-    payer_responsibility: Literal["tenant", "owner", "shared"] | None = None
-    allocation_profile_uuid: str | None = Field(default=None, max_length=64)
+    expense_bill_uuid: str | None = Field(default=None, min_length=1, max_length=64)
     due_date: date | None = None
     notes: str | None = Field(default=None, max_length=1000)
 
 
 class AdvanceIssueRequest(BaseModel):
     model_config = _Frozen
+    confirmed_owner_apartments: frozenset[str] = frozenset()
     issue_date: date | None = None
     amount_by_apartment: dict[str, Decimal] | None = None
     fallback_closed_to_owner: bool = True
@@ -82,6 +79,7 @@ class AdvanceCollectionRequest(BaseModel):
 
 class AdvancePurchaseRequest(BaseModel):
     model_config = _Frozen
+    confirmed_owner_apartments: frozenset[str] = frozenset()
     purchase_kind: Literal["oil_purchase", "expense_bill"] = "expense_bill"
     purchase_date: date
     title: str | None = Field(default=None, min_length=1, max_length=200)
@@ -99,6 +97,7 @@ class AdvancePurchaseRequest(BaseModel):
 
 class AdvanceSettlePayload(BaseModel):
     model_config = _Frozen
+    confirmed_owner_apartments: frozenset[str] = frozenset()
     expense_bill_uuid: str | None = Field(default=None, min_length=1, max_length=64)
     oil_purchase_uuid: str | None = Field(default=None, min_length=1, max_length=64)
     actual_total_amount: Decimal | None = Field(default=None, gt=Decimal("0"))
@@ -157,6 +156,10 @@ class AdvanceRequestViewOut(BaseModel):
     total_collected: Decimal
     total_remaining_requested: Decimal
     due_date: date | None = None
+    expense_bill_uuid: str | None = None
+    expense_bill_title: str | None = None
+    expense_bill_amount: Decimal | None = None
+    can_delete: bool = False
     settled_expense_bill_uuid: str | None = None
     settled_oil_purchase_uuid: str | None = None
     notes: str | None = None
@@ -264,10 +267,11 @@ def advance_view_to_out(
     assert bld is not None
     m = maps or build_advance_party_maps(building_repo, bld)
     prof = m["profiles"].get(req.allocation_profile_id) if req.allocation_profile_id is not None else None
-    bill_uuid = None
+    bill = None
     if req.expense_bill_id is not None:
         bill = ledger_repo.get_expense_bill_by_id(req.expense_bill_id, organization_id=org_id)
-        bill_uuid = bill.public_uuid if bill is not None else None
+        if bill and (bill.silo != "building" or bill.building_id != req.building_id):
+            bill = None
     oil_uuid = None
     if req.oil_purchase_id is not None and bld.id is not None:
         oil = next((o for o in building_repo.list_oil_purchases(bld.id, organization_id=org_id) if o.id == req.oil_purchase_id), None)
@@ -302,7 +306,14 @@ def advance_view_to_out(
         status=req.status,  # type: ignore[arg-type]
         currency=req.currency, total_requested=view.request.total_requested,
         total_collected=view.total_collected, total_remaining_requested=view.total_remaining_requested,
-        due_date=req.due_date, settled_expense_bill_uuid=bill_uuid, settled_oil_purchase_uuid=oil_uuid,
+        due_date=req.due_date, expense_bill_uuid=bill.public_uuid if bill else None,
+        expense_bill_title=bill.title if bill else None,
+        expense_bill_amount=bill.amount_base if bill else None,
+        can_delete=can_write and req.status in {"draft", "cancelled"} and not (
+            req.issued_at or req.oil_purchase_id or view.commitments
+        ),
+        settled_expense_bill_uuid=bill.public_uuid if bill and req.status == "settled" else None,
+        settled_oil_purchase_uuid=oil_uuid,
         notes=req.notes, issued_at=req.issued_at, settled_at=req.settled_at, cancelled_at=req.cancelled_at,
         created_at=req.created_at, commitments=commit_out,
     )

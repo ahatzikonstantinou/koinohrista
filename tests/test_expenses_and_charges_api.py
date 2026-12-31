@@ -13,6 +13,7 @@ from pypdf import PdfWriter
 from sqlalchemy.orm import Session
 
 from app.domain.building import (
+    ApartmentOccupancyPeriodRecord,
     AllocationProfileRecord,
     AllocationProfileShareRecord,
     ApartmentRecord,
@@ -200,6 +201,10 @@ def _seed_building_world(db_session: Session, *, org_id: int, org_uuid: str) -> 
         )
     )
 
+    bld_repo.create_occupancy_period(ApartmentOccupancyPeriodRecord(
+        organization_id=org_id, building_id=apt_a.building_id, apartment_id=apt_a.id,
+        valid_from=date(2026, 1, 1), occupant_display_name="Ένοικος Α",
+    ))
     lease_a = bld_repo.create_lease(
         LeaseRecord(
             organization_id=org_id,
@@ -263,6 +268,132 @@ def test_unauthenticated_requests_return_401(client: TestClient) -> None:
     assert client.post("/api/v2/common-charges/some-uuid/issue").status_code == 401
     assert client.post("/api/v2/common-charges/recalculate-adjustment", json={}).status_code == 401
     assert client.post("/api/v2/common-charges/manual-adjustment", json={}).status_code == 401
+
+
+def test_expense_collection_mode_and_target_persist_across_draft_edits(
+    client: TestClient, db_session: Session, default_org,
+) -> None:
+    world = _seed_building_world(db_session, org_id=default_org.id, org_uuid=default_org.public_uuid)
+    headers = _bearer(world["admin_token"])
+    url = "/api/v2/expenses"
+    building = world["building"].public_uuid
+    profile = world["profile"].public_uuid
+    apartment = world["apt_a"].public_uuid
+    response = client.post(url, headers=headers, json={
+        "building_uuid": building, "title": "Scheduled repair", "amount_base": "40.00",
+        "billing_year": 2026, "billing_month": 3, "collection_mode": "common_charges",
+        "allocation_profile_uuid": profile, "silo": "building", "status": "draft", "bill_date": None,
+    })
+    assert response.status_code == 201, response.text
+    bill = response.json()
+    assert bill["collection_mode"] == "common_charges" and bill["bill_date"] is None
+    endpoint = f"{url}/{bill['public_uuid']}"
+    for mode, apt, prof in (
+        ("standalone", apartment, None), ("standalone", None, profile),
+        ("common_charges", None, profile), ("standalone", apartment, None),
+    ):
+        changed = client.patch(endpoint, headers=headers, json={
+            "collection_mode": mode, "apartment_uuid": apt, "allocation_profile_uuid": prof,
+        })
+        assert changed.status_code == 200, changed.text
+        listing = client.get(url, headers=headers, params={"building_uuid": building, "year": 2026, "month": 3})
+        row = next(item for item in listing.json()["items"] if item["public_uuid"] == bill["public_uuid"])
+        assert row["is_future"] and row["status"] == "draft" and row["silo"] == "building"
+        assert (row["collection_mode"], row["apartment_uuid"], row["allocation_profile_uuid"]) == (mode, apt, prof)
+        assert bool(row["lease_uuid"]) == bool(apt)
+    dated = client.patch(endpoint, headers=headers, json={"bill_date": "2026-03-15"})
+    assert dated.status_code == 200, dated.text
+    issued = client.post(f"{endpoint}/issue", headers=headers)
+    assert issued.status_code == 200, issued.text
+    assert issued.json()["apartment_uuid"] == apartment
+    assert Decimal(issued.json()["allocations"][0]["amount_due"]) == Decimal("40.00")
+
+
+def test_standalone_manual_amounts_survive_draft_and_recurring(
+    client: TestClient, db_session: Session, default_org,
+) -> None:
+    world = _seed_building_world(db_session, org_id=default_org.id, org_uuid=default_org.public_uuid)
+    headers = _bearer(world["admin_token"])
+    url = "/api/v2/expenses"
+    building = world["building"].public_uuid
+    amounts = {world["apt_a"].public_uuid: "60.00", world["apt_b"].public_uuid: "90.00"}
+    payload = {
+        "building_uuid": building, "title": "Shared repair", "amount_base": "150.00",
+        "billing_year": 2026, "billing_month": 12, "collection_mode": "standalone",
+        "payer_responsibility": "owner", "status": "draft", "manual_amounts": amounts,
+    }
+    assert client.post(url, headers=headers, json={**payload, "amount_base": "149.99"}).status_code == 422
+    assert client.post(url, headers=headers, json={**payload, "collection_mode": "common_charges"}).status_code == 422
+    created = client.post(url, headers=headers, json=payload)
+    assert created.status_code == 201, created.text
+    original = created.json()["public_uuid"]
+    recurring = client.post(f"{url}/recurring", headers=headers, json={
+        "source_expense_uuid": original, "interval_months": 1, "end_year": 2027, "end_month": 1,
+    })
+    assert recurring.status_code == 201, recurring.text
+    copy, = recurring.json()
+    assert copy["status"] == "draft" and not copy["allocations"]
+    for uuid, day in [(original, "2026-12-10"), (copy["public_uuid"], "2027-01-10")]:
+        dated = client.patch(f"{url}/{uuid}", headers=headers, json={"bill_date": day})
+        assert dated.status_code == 200, dated.text
+        issued = client.post(f"{url}/{uuid}/issue", headers=headers)
+        assert issued.status_code == 200, issued.text
+        bill = issued.json()
+        assert bill["apartment_uuid"] is None and bill["allocation_profile_uuid"] is None
+        listing = client.get(url, headers=headers, params={
+            "building_uuid": building, "year": int(day[:4]), "month": int(day[5:7]),
+        })
+        assert listing.status_code == 200, listing.text
+        visible = next(item for item in listing.json()["items"] if item["public_uuid"] == uuid)
+        assert {line["apartment_uuid"]: Decimal(line["amount_due"]) for line in visible["allocations"]} == {
+            uuid: Decimal(amount) for uuid, amount in amounts.items()
+        }
+
+
+def test_advance_can_link_and_settle_manual_expense(
+    client: TestClient, db_session: Session, default_org,
+) -> None:
+    world = _seed_building_world(db_session, org_id=default_org.id, org_uuid=default_org.public_uuid)
+    headers = _bearer(world["admin_token"])
+    url = "/api/v2/expenses"
+    building = world["building"].public_uuid
+    a, b = world["apt_a"].public_uuid, world["apt_b"].public_uuid
+    payload = {
+        "building_uuid": building, "title": "Shared repair", "amount_base": "150.00",
+        "billing_year": 2026, "billing_month": 6, "collection_mode": "standalone",
+        "payer_responsibility": "owner", "status": "draft", "manual_amounts": {a: "60", b: "90"},
+    }
+    bill = client.post(url, headers=headers, json=payload)
+    assert bill.status_code == 201, bill.text
+    bill_uuid = bill.json()["public_uuid"]
+    advance = client.post(f"{url}/advances", headers=headers, json={
+        "building_uuid": building, "title": "Advance", "total_requested": "200",
+        "expense_bill_uuid": bill_uuid,
+    })
+    assert advance.status_code == 201, advance.text
+    path = f"{url}/advances/{advance.json()['public_uuid']}"
+    edited = client.patch(path, headers=headers, json={"expense_bill_uuid": bill_uuid, "title": "Repair advance"})
+    assert edited.status_code == 200 and edited.json()["expense_bill_uuid"] == bill_uuid, edited.text
+    issued = client.post(f"{path}/issue", headers=headers, json={"issue_date": "2026-06-05"})
+    assert issued.status_code == 200, issued.text
+    assert {row["apartment_uuid"]: Decimal(row["requested_amount"]) for row in issued.json()["commitments"]} == {
+        a: Decimal("80.00"), b: Decimal("120.00"),
+    }
+    settled = client.post(f"{path}/settle", headers=headers, json={
+        "expense_bill_uuid": bill_uuid, "actual_total_amount": "125.00", "settlement_date": "2026-06-10",
+    })
+    assert settled.status_code == 200, settled.text
+    assert settled.json()["advance"]["settled_expense_bill_uuid"] == bill_uuid
+    items = client.get(url, headers=headers, params={
+        "building_uuid": building, "year": 2026, "month": 6,
+    }).json()["items"]
+    item, = (item for item in items if item["public_uuid"] == bill_uuid)
+    assert {key: Decimal(amount) for key, amount in item["manual_amounts"].items()} == {
+        a: Decimal("50.00"), b: Decimal("75.00"),
+    }
+    assert {row["apartment_uuid"]: Decimal(row["amount_due"]) for row in item["allocations"]} == {
+        a: Decimal("50.00"), b: Decimal("75.00"),
+    }
 
 
 def test_expenses_crud_recurring_split_and_receipt_flow(
@@ -1402,6 +1533,14 @@ def test_metered_expense_preview_issue_rollover_and_correct_api(
     assert corr.status_code == 201, corr.text
     assert corr.json()["expense"]["public_uuid"] != exp_uuid
     assert corr.json()["expense"]["origin_type"] == "correction"
+    monthly = client.post("/api/v2/expenses/metered/issue", headers=admin_headers, json={
+        **issue_payload, "collection_mode": "common_charges", "reading_date": "2026-03-01",
+        "readings_by_apartment_uuid": {apt_a.public_uuid: "15", apt_b.public_uuid: "125"},
+        "preview_fingerprint": None,
+    })
+    assert monthly.status_code == 201, monthly.text
+    assert monthly.json()["expense"]["collection_mode"] == "common_charges"
+    assert not monthly.json()["expense"]["allocations"]
 
     # Zero Enumeration 404 for unauthorized roles
     assert client.post("/api/v2/expenses/metered/preview", headers=tenant_headers, json=preview_payload).status_code == 404
@@ -1431,16 +1570,42 @@ def test_advances_full_lifecycle_and_cancellation_api(
     )
     other_org_headers = _bearer(other_org_token)
 
+    def future_expense(title, **changes):
+        created = client.post("/api/v2/expenses", headers=admin_headers, json={
+            "building_uuid": building.public_uuid, "title": title,
+            "billing_month": 6, "billing_year": 2026, "amount_base": "1000.00",
+            "allocation_profile_uuid": profile.public_uuid, "payer_responsibility": "tenant",
+            "collection_mode": "standalone", "status": "draft", "bill_date": None, **changes,
+        })
+        assert created.status_code == 201, created.text
+        return created.json()["public_uuid"]
+
+    bill_target = future_expense("Επισκευή")
+    second_target = future_expense("Εξοπλισμός")
+    dated = future_expense("Ημερομηνία", bill_date="2026-06-05")
+    monthly = future_expense("Μηνιαία", collection_mode="common_charges")
+    payload = {"building_uuid": building.public_uuid, "title": "Δοκιμή", "total_requested": "200.00"}
+    for fields in ({}, {"expense_bill_uuid": dated}, {"expense_bill_uuid": monthly}):
+        assert client.post("/api/v2/expenses/advances", headers=admin_headers,
+                           json={**payload, **fields}).status_code == 422
+    temp = client.post("/api/v2/expenses/advances", headers=admin_headers,
+                       json={**payload, "expense_bill_uuid": second_target})
+    assert temp.status_code == 201, temp.text
+    temp_path = "/api/v2/expenses/advances/" + temp.json()["public_uuid"]
+    assert temp.json()["can_delete"]
+    assert client.delete(temp_path, headers=owner_a_headers).status_code == 404
+    assert client.delete(temp_path, headers=other_org_headers).status_code == 404
+    assert client.delete(temp_path, headers=admin_headers).status_code == 204
+    assert client.get(temp_path, headers=admin_headers).status_code == 404
+
     # 1. Create draft advance (1000.00 EUR across 50/50 profile -> 500 each)
     draft = client.post(
         "/api/v2/expenses/advances",
         headers=admin_headers,
         json={
             "building_uuid": building.public_uuid,
-            "allocation_profile_uuid": profile.public_uuid,
-            "title": "Προκαταβολή Πετρελαίου",
-            "purpose_type": "repair",
-            "payer_responsibility": "tenant",
+            "expense_bill_uuid": second_target,
+            "title": "Προκαταβολή",
             "total_requested": "1000.00",
         },
     )
@@ -1460,15 +1625,28 @@ def test_advances_full_lifecycle_and_cancellation_api(
     upd = client.patch(
         f"/api/v2/expenses/advances/{adv_uuid}",
         headers=admin_headers,
-        json={"title": "Προκαταβολή Επισκευής"},
+        json={"title": "Προκαταβολή Επισκευής", "expense_bill_uuid": bill_target},
     )
     assert upd.status_code == 200, upd.text
     assert upd.json()["title"] == "Προκαταβολή Επισκευής"
+    assert upd.json()["expense_bill_uuid"] == bill_target
+    assert upd.json()["settled_expense_bill_uuid"] is None
+    assert upd.json()["allocation_profile_uuid"] == profile.public_uuid
+    assert client.post("/api/v2/expenses/advances", headers=admin_headers,
+                       json={**payload, "expense_bill_uuid": bill_target}).status_code == 409
+    bill_path = f"/api/v2/expenses/{bill_target}"
+    assert client.delete(bill_path, headers=admin_headers).status_code == 409
+    assert client.post(bill_path + "/issue", headers=admin_headers, json={}).status_code == 409
+    assert client.patch(bill_path, headers=admin_headers, json={"amount_base": "50.00"}).status_code == 409
 
     issued = client.post(f"/api/v2/expenses/advances/{adv_uuid}/issue", headers=admin_headers, json={})
     assert issued.status_code == 200, issued.text
     assert issued.json()["status"] == "issued"
     assert len(issued.json()["commitments"]) == 2
+    assert not issued.json()["can_delete"]
+    assert client.delete(f"/api/v2/expenses/advances/{adv_uuid}", headers=admin_headers).status_code == 409
+    assert client.post(f"/api/v2/expenses/advances/{adv_uuid}/settle", headers=admin_headers,
+                       json={"expense_bill_uuid": second_target}).status_code == 409
     by_apt = {c["apartment_uuid"]: c for c in issued.json()["commitments"]}
     c_a = by_apt[world["apt_a"].public_uuid]
 
@@ -1500,12 +1678,13 @@ def test_advances_full_lifecycle_and_cancellation_api(
     )
     assert purch.status_code == 201, purch.text
     bill_uuid = purch.json()["expense_bill_uuid"]
-    assert bill_uuid is not None
+    assert bill_uuid == bill_target
+    assert client.get(bill_path, headers=admin_headers).json()["status"] == "draft"
 
     prev = client.post(
         f"/api/v2/expenses/advances/{adv_uuid}/settle/preview",
         headers=admin_headers,
-        json={"expense_bill_uuid": bill_uuid, "settlement_date": "2026-06-10"},
+        json={"expense_bill_uuid": bill_uuid, "actual_total_amount": "700.00", "settlement_date": "2026-06-10"},
     )
     assert prev.status_code == 200, prev.text
     assert Decimal(prev.json()["actual_total_amount"]) == Decimal("700.00")
@@ -1514,10 +1693,19 @@ def test_advances_full_lifecycle_and_cancellation_api(
     settled = client.post(
         f"/api/v2/expenses/advances/{adv_uuid}/settle",
         headers=admin_headers,
-        json={"expense_bill_uuid": bill_uuid, "settlement_date": "2026-06-10"},
+        json={"expense_bill_uuid": bill_uuid, "actual_total_amount": "700.00", "settlement_date": "2026-06-10"},
     )
     assert settled.status_code == 200, settled.text
     assert settled.json()["advance"]["status"] == "settled"
+    assert settled.json()["advance"]["settled_expense_bill_uuid"] == bill_target
+    settled_bill = client.get(bill_path, headers=admin_headers).json()
+    assert settled_bill["status"] == "issued" and settled_bill["bill_date"] == "2026-06-10"
+    assert Decimal(settled_bill["amount_base"]) == Decimal("700.00")
+    # B is vacant. Its 30% rule leaves A's share above the 400 already collected.
+    remaining = sum(Decimal(row["amount_due"]) for row in settled_bill["allocations"])
+    assert remaining == Decimal(prev.json()["total_receivables"]) == Decimal("300.00")
+    assert remaining + Decimal(prev.json()["total_collected"]) == Decimal(settled_bill["amount_base"])
+    assert client.patch(bill_path, headers=admin_headers, json={"title": "Διπλή χρέωση"}).status_code == 409
 
     # Double settle rejected with 409
     assert (
@@ -1535,10 +1723,8 @@ def test_advances_full_lifecycle_and_cancellation_api(
         headers=admin_headers,
         json={
             "building_uuid": building.public_uuid,
-            "allocation_profile_uuid": profile.public_uuid,
+            "expense_bill_uuid": second_target,
             "title": "Προκαταβολή προς Ακύρωση",
-            "purpose_type": "equipment",
-            "payer_responsibility": "tenant",
             "total_requested": "200.00",
         },
     ).json()
@@ -1565,4 +1751,6 @@ def test_advances_full_lifecycle_and_cancellation_api(
     assert cancelled.json()["advance"]["status"] == "cancelled"
     assert len(cancelled.json()["released_credit_source_uuids"]) == 1
     assert Decimal(cancelled.json()["total_released_credit"]) == Decimal("50.00")
+    assert cancelled.json()["advance"]["expense_bill_uuid"] is None
+    assert client.delete(f"/api/v2/expenses/advances/{draft2['public_uuid']}", headers=admin_headers).status_code == 409
 

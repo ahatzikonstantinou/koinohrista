@@ -41,6 +41,7 @@ from app.presenters._dashboard_kpis import (
     evaluate_credit_and_advance_totals,
     evaluate_unpaid_provider_bills,
 )
+from app.presenters._dashboard_lease_reminders import build_lease_reminders
 from app.presenters._dashboard_models import (
     ActionSeverity,
     DashboardKpiCard,
@@ -158,8 +159,13 @@ class DashboardPresenter:
         )
 
         occ_leases = self._load_occupancy_leases(scope=scope, org_id=org.id)
+        occ_periods = (
+            self._building_repo.list_occupancy_periods_for_building(building.id, organization_id=org.id)
+            if scope.visible_apartments
+            else []
+        )
         occupied_count = self._count_occupied_apartments(
-            apartments=scope.visible_apartments, leases=occ_leases, year=target_year, month=target_month
+            apartments=scope.visible_apartments, occupancy_periods=occ_periods, year=target_year, month=target_month
         )
 
         has_oil_tank = effective_config.has_oil_tank
@@ -199,6 +205,10 @@ class DashboardPresenter:
         ordered_silos = tuple(
             silo for silo in ("BUILDING_SILO", "OWNERSHIP_SILO", "TENANCY_SILO") if silo in scope.allowed_silos
         )
+        lease_reminders, expiry_reminders = build_lease_reminders(
+            actor=actor, org_id=org.id, building=building, building_repo=self._building_repo,
+            policy_engine=self._policy_engine, iam_repo=self._iam_repo, now=now,
+        )
         return DashboardViewModel(
             organization_uuid=org.public_uuid,
             building_uuid=building.public_uuid,
@@ -221,6 +231,8 @@ class DashboardPresenter:
             kpis=kpis,
             pending_actions=pending_actions,
             pending_actions_count=len(pending_actions),
+            lease_filing_reminders=lease_reminders,
+            lease_expiry_reminders=expiry_reminders,
             oil_summary=oil_summary,
         )
 
@@ -235,11 +247,11 @@ class DashboardPresenter:
 
     @staticmethod
     def _count_occupied_apartments(
-        *, apartments: tuple[ApartmentRecord, ...], leases: tuple[LeaseRecord, ...], year: int, month: int
+        *, apartments: tuple[ApartmentRecord, ...], occupancy_periods: list, year: int, month: int
     ) -> int:
         if not apartments:
             return 0
-        occ = resolve_apartment_occupancy(apartments, leases, year, month)
+        occ = resolve_apartment_occupancy(apartments, occupancy_periods, year, month)
         return sum(1 for item in occ.values() if item.is_open)
 
     @staticmethod
@@ -515,7 +527,7 @@ class DashboardPresenter:
         my_payer_ids: frozenset[int],
         all_payments: list[PaymentRecord],
     ) -> tuple[tuple[DashboardKpiCard, ...], Decimal]:
-        is_tenant = scope.effective_role == "tenant"
+        is_tenant = "TENANCY_SILO" in scope.allowed_silos and "BUILDING_SILO" not in scope.allowed_silos and "OWNERSHIP_SILO" not in scope.allowed_silos
         if not is_tenant and "OWNERSHIP_SILO" not in scope.allowed_silos:
             return (), Decimal(0)
 

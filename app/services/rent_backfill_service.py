@@ -19,7 +19,7 @@ from app.engines._billing_rules import property_local_date, resolve_property_tim
 from app.engines._common import EngineValidationError
 from app.engines.rent_billing_engine import RentPeriod, calculate_rent_charges, rent_issue_date, rent_periods
 from app.repositories.interfaces import BuildingRepositoryPort
-from app.services._lease_helpers import LeaseConflictError
+from app.services._lease_rules import LeaseConflictError
 from app.services.rent_billing_service import (
     RentBillingNotFoundError,
     RentBillingService,
@@ -86,6 +86,7 @@ class RentBackfillPayer:
     payments: tuple[RentBackfillPayment, ...] = ()
     settlements: tuple[RentSettlementRecord, ...] = ()
     proposed_settlement: Decimal = _ZERO
+    applied_credit: Decimal = _ZERO
 
     @property
     def verified_paid(self) -> Decimal:
@@ -97,7 +98,7 @@ class RentBackfillPayer:
 
     @property
     def existing_settled(self) -> Decimal:
-        return sum((row.amount for row in self.settlements), _ZERO)
+        return sum((row.amount for row in self.settlements), self.applied_credit)
 
     @property
     def balance_before(self) -> Decimal:
@@ -306,7 +307,8 @@ class RentBackfillService:
             elif rent_issue_date(period, settings) > today:
                 row = RentBackfillCycle(period, issue=RentBackfillIssue("not_yet_issuable"))
             else:
-                row = _draft_cycle(lease, period, historical_terms, payers, owners, config, approved_collector_uuid)
+                row = _draft_cycle(lease, period, historical_terms, payers, owners, config,
+                                   approved_collector_uuid)
             rows[period.period_start] = row
 
         cycles = _select_settlements(tuple(rows[key] for key in sorted(rows)), settled_through_period, selected_payers)
@@ -452,11 +454,13 @@ class RentBackfillService:
         settlements: dict[int, list[RentSettlementRecord]] = defaultdict(list)
         for settlement in self._rent.list_settlements_by_charge_ids(charge_ids, organization_id=organization_id):
             settlements[settlement.rent_charge_payer_id].append(settlement)
+        applied_credit = self._rent.list_applied_rent_credit(charge_ids, organization_id=organization_id)
         shares: dict[int, list[RentBackfillPayer]] = defaultdict(list)
         for share in self._rent.list_charge_payers_by_charge_ids(charge_ids, organization_id=organization_id):
             shares[share.rent_charge_id].append(RentBackfillPayer(
                 payer_uuids[share.payer_id], share.amount_responsible, share.public_uuid,
                 tuple(payments.get(share.id, ())), tuple(settlements.get(share.id, ())),
+                applied_credit=applied_credit.get(share.id, _ZERO),
             ))
 
         rows = {}

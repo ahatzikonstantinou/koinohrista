@@ -7,7 +7,7 @@ from collections.abc import Mapping, Sequence, Set
 from datetime import date, timedelta
 from decimal import Decimal
 
-from app.domain.building import LeasePayerRecord, LeaseRecord
+from app.domain.building import ApartmentRecord, LeasePayerRecord, LeaseRecord
 from app.domain.rent import RentReviewProposalRecord
 from app.repositories.interfaces import BuildingRepositoryPort
 from app.repositories.rent_interfaces import RentRepositoryPort
@@ -25,6 +25,7 @@ from app.schemas.rent import (
     RentReviewOut,
     RentReviewRequirementsOut,
     RentSettlementOut,
+    RentTabChargeOut,
     RentTabLeaseItemOut,
     RentTabOverviewOut,
     RentWindow,
@@ -155,6 +156,7 @@ class RentPresenter:
             if entry.rent_charge_payer_id in shares:
                 settlements[entry.rent_charge_payer_id][entry.public_uuid] = RentSettlementOut.model_validate(entry)
 
+        applied_credit = self._rent.list_applied_rent_credit(charge_ids, organization_id=org_id)
         charges_by_id = {charge.id: charge for charge in charges}
         shares_by_charge = defaultdict(list)
         for share_id, share in shares.items():
@@ -165,7 +167,7 @@ class RentPresenter:
             pending = sum(
                 (row.allocated_amount for row in payment_rows if row.verification_status == "pending_review"), _ZERO,
             )
-            settled = sum((row.amount for row in settlement_rows), _ZERO)
+            settled = sum((row.amount for row in settlement_rows), applied_credit.get(share_id, _ZERO))
             due_date = share.due_date or charges_by_id[share.rent_charge_id].due_date
             overdue_from = due_date + timedelta(days=share.grace_days + 1) if due_date is not None else None
             balance = share.amount_responsible - paid - settled
@@ -220,6 +222,7 @@ class RentPresenter:
         *,
         organization_id: int,
         leases: Sequence[LeaseRecord],
+        apartments: Mapping[int, ApartmentRecord],
         reviews_by_lease: Mapping[int, Sequence[RentReviewProposalRecord]],
         can_decide_by_lease: Mapping[int, bool],
         as_of: date,
@@ -256,39 +259,34 @@ class RentPresenter:
             if charge_ids
             else {}
         )
-        payments = defaultdict(dict)
+        verified = defaultdict(lambda: _ZERO)
+        pending_payments = defaultdict(lambda: _ZERO)
         if charge_ids and shares:
             for payment, allocation in self._rent.list_payments_by_charge_ids(
                 charge_ids, organization_id=organization_id,
             ):
                 share_id = allocation.rent_charge_payer_id
                 if share_id in shares:
-                    payments[share_id][allocation.public_uuid] = RentPaymentOut(
-                        payment_uuid=payment.public_uuid,
-                        allocation_uuid=allocation.public_uuid,
-                        payment_date=payment.payment_date,
-                        verification_status=payment.verification_status,
-                        allocated_amount=allocation.allocated_amount,
-                    )
-        settlements = defaultdict(dict)
+                    if payment.verification_status == "verified":
+                        verified[share_id] += allocation.allocated_amount
+                    elif payment.verification_status == "pending_review":
+                        pending_payments[share_id] += allocation.allocated_amount
+        settlements = defaultdict(lambda: _ZERO)
         if charge_ids and shares:
             for entry in self._rent.list_settlements_by_charge_ids(
                 charge_ids, organization_id=organization_id,
             ):
                 if entry.rent_charge_payer_id in shares:
-                    settlements[entry.rent_charge_payer_id][entry.public_uuid] = RentSettlementOut.model_validate(entry)
+                    settlements[entry.rent_charge_payer_id] += entry.amount
 
+        applied_credit = self._rent.list_applied_rent_credit(charge_ids, organization_id=organization_id)
         charges_by_id = {charge.id: charge for charge in charges}
         shares_by_charge = defaultdict(list)
         for share_id, share in shares.items():
             payer = payers[share.payer_id]
-            payment_rows = tuple(payments[share_id].values())
-            settlement_rows = tuple(settlements[share_id].values())
-            paid = sum((row.allocated_amount for row in payment_rows if row.verification_status == "verified"), _ZERO)
-            pending = sum(
-                (row.allocated_amount for row in payment_rows if row.verification_status == "pending_review"), _ZERO,
-            )
-            settled = sum((row.amount for row in settlement_rows), _ZERO)
+            paid = verified[share_id]
+            pending = pending_payments[share_id]
+            settled = settlements[share_id] + applied_credit.get(share_id, _ZERO)
             due_date = share.due_date or charges_by_id[share.rent_charge_id].due_date
             overdue_from = due_date + timedelta(days=share.grace_days + 1) if due_date is not None else None
             balance = share.amount_responsible - paid - settled
@@ -299,7 +297,7 @@ class RentPresenter:
                 verified_paid=paid, pending_payment=pending, settled=settled, outstanding=outstanding,
                 credit=max(-balance, _ZERO),
                 overdue=outstanding if overdue_from is not None and as_of >= overdue_from else _ZERO,
-                payments=payment_rows, settlements=settlement_rows,
+                payments=(), settlements=(),
             ))
 
         charges_by_lease = defaultdict(list)
@@ -309,25 +307,26 @@ class RentPresenter:
         items: list[RentTabLeaseItemOut] = []
         for lease in valid_leases:
             assert lease.id is not None
-            rows, targets = [], []
+            rows, earlier_rows, targets = [], [], []
             current, earlier = defaultdict(list), defaultdict(list)
             payable_currencies: set[str] = set()
             for charge in charges_by_lease.get(lease.id, ()):
                 visible = shares_by_charge.get(charge.id)
                 if not visible:
                     continue
-                if can_pay and any(share.outstanding > _ZERO for share in visible):
+                can_collect = can_pay and can_decide_by_lease.get(lease.id, False)
+                open_shares = [share for share in visible if share.outstanding > _ZERO]
+                if can_collect and open_shares:
                     payable_currencies.add(charge.currency)
                 coverage_to = charge.coverage_to or charge.period_end
-                if win.window_start is not None and coverage_to <= win.window_start:
-                    earlier[charge.currency].extend(visible)
+                is_earlier = win.window_start is not None and coverage_to <= win.window_start
+                (earlier if is_earlier else current)[charge.currency].extend(visible)
+                if is_earlier and not open_shares:
                     continue
-                current[charge.currency].extend(visible)
-                rows.append(RentChargeOut(
-                    public_uuid=charge.public_uuid, currency=charge.currency, source=charge.source,
-                    issued_at=charge.issued_at, period_start=charge.period_start, period_end=charge.period_end,
+                (earlier_rows if is_earlier else rows).append(RentTabChargeOut(
+                    public_uuid=charge.public_uuid, currency=charge.currency,
                     coverage_from=charge.coverage_from or charge.period_start, coverage_to=coverage_to,
-                    payers=tuple(visible), **_totals(visible),
+                    **_totals(visible),
                 ))
                 targets.extend(
                     RentPaymentTargetOut(
@@ -335,7 +334,7 @@ class RentPresenter:
                         payer_uuid=share.payer_uuid, period_start=charge.period_start, period_end=charge.period_end,
                         currency=charge.currency, outstanding=share.outstanding,
                     )
-                    for share in visible if can_pay and share.outstanding > _ZERO
+                    for share in open_shares if can_collect
                 )
 
             totals = tuple(
@@ -353,7 +352,11 @@ class RentPresenter:
             )
             items.append(RentTabLeaseItemOut(
                 lease_uuid=lease.public_uuid,
+                apartment_uuid=apartments[lease.apartment_id].public_uuid,
+                apartment_name=apartments[lease.apartment_id].name,
+                tenant_name=lease.tenant_name or "",
                 charges=tuple(rows),
+                earlier_charges=tuple(earlier_rows),
                 targets=tuple(targets),
                 totals=totals,
                 payable_currencies=tuple(sorted(payable_currencies)),

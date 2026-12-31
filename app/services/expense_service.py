@@ -15,6 +15,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from app.services import _expense_manual as _manual
 from app.domain.building import AllocationProfileRecord, ApartmentRecord, BuildingRecord, MeterReadingSnapshotRecord
 from app.domain.iam import IamAuditLogRecord, IamOrganizationRecord, IamUserRecord
 from app.domain.ledger import ExpenseBillRecord, FinancialRelationshipKey
@@ -118,23 +119,6 @@ class ExpenseService:
             return replace(bill, common_charge_statement_id=stmt.id)
         return replace(bill, common_charge_statement_id=None)
 
-    def _resolve_beneficiary(self, *, org_id: int, apartment: ApartmentRecord | None, resolved_silo: str, beneficiary_unit_owner_uuid: str | None = None) -> tuple[str, int | None]:
-        if resolved_silo == "building":
-            return "building", None
-        if apartment is None or apartment.id is None:
-            raise ExpenseValidationError("Ownership-silo expenses require an apartment_uuid.")
-        owners = self._building_repo.list_unit_owners_for_apartment(apartment.id, organization_id=org_id, active_only=True)
-        if beneficiary_unit_owner_uuid is not None:
-            target_uuid = normalize_uuid_or_404(beneficiary_unit_owner_uuid)
-            match = next((o for o in owners if o.public_uuid == target_uuid and o.id is not None), None)
-            if match is None: raise SiloAccessDeniedError("Target not found.")
-            return "unit_owner", match.id
-        preferred = next((o for o in owners if o.id is not None and o.ownership_type in ("full_ownership", "usufruct")), None)
-        chosen = preferred or next((o for o in owners if o.id is not None), None)
-        if chosen is None:
-            raise ExpenseValidationError("Ownership-silo expense requires an active unit owner on the apartment.")
-        return "unit_owner", chosen.id
-
     def _can_read_silo(
         self, actor: ActorContext, org: IamOrganizationRecord, user: IamUserRecord, role: str,
         silo: DataSilo, target: PolicyTarget, now: datetime, ip_address: str | None,
@@ -220,6 +204,7 @@ class ExpenseService:
         apartment_uuid: str | None = None, allocation_profile_uuid: str | None = None, lease_uuid: str | None = None,
         bill_date: date | None = None, due_date: date | None = None, reminder_start_date: date | None = None,
         provider_paid_date: date | None = None, notes: str | None = None, ip_address: str | None = None,
+        manual_amounts: Mapping[str, Decimal] | None = None,
     ) -> ExpenseView:
         """Create a unified expense bill (draft or issued) in ``BUILDING_SILO`` or ``OWNERSHIP_SILO``."""
         del category  # Removed from unified schema; accepted only for router compatibility until Step 35.
@@ -234,16 +219,21 @@ class ExpenseService:
         prof = self._require_profile(org.id, bld, allocation_profile_uuid) if allocation_profile_uuid is not None else None
         mode, resolved_silo = _f.resolve_bill_collection_mode(
             collection_mode=collection_mode, bill_type=bill_type, include_in_monthly_sheet=include_in_monthly_sheet,
-            profile=prof, apartment=apt, silo=silo,
+            profile=prof, apartment=apt, silo=silo, has_manual_amounts=manual_amounts is not None,
         )
         if mode == "common_charges" and lease_uuid is not None:
             raise ExpenseValidationError("common_charges bills cannot specify a lease_uuid.")
         silo_enum = DataSilo.BUILDING_SILO if resolved_silo == "building" else DataSilo.OWNERSHIP_SILO
         target = PolicyTarget(building_uuid=bld.public_uuid) if silo_enum == DataSilo.BUILDING_SILO else PolicyTarget(building_uuid=bld.public_uuid, apartment_uuid=apt.public_uuid if apt else None)
         _f.authorize_expense_silo(actor=actor, org=org, user=user, role=role, silo=silo_enum, target=target, mode=AccessMode.WRITE, iam_repo=self._iam_repo, policy_engine=self._policy_engine, now=now, ip_address=ip_address)
-        ben_type, ben_owner_id = self._resolve_beneficiary(org_id=org.id, apartment=apt, resolved_silo=resolved_silo, beneficiary_unit_owner_uuid=beneficiary_unit_owner_uuid)
+        ben_type, ben_owner_id = _manual.resolve_expense_beneficiary(self._building_repo, org_id=org.id, apartment=apt, resolved_silo=resolved_silo, beneficiary_unit_owner_uuid=beneficiary_unit_owner_uuid)
         parsed_amount = _f.parse_positive_money(amount_base, field_name="amount_base")
         base_curr = _f.normalize_currency(currency, default=bld.base_currency, field_name="currency")
+        manual_amounts = _manual.validate_manual_amounts(
+            manual_amounts, apartments=self._building_repo.list_apartments_for_building(bld.id, organization_id=org.id)
+            if manual_amounts is not None else (), mode=mode, silo=resolved_silo,
+            has_target=any(value is not None for value in (apt, prof, lease_uuid)), total=parsed_amount, currency=base_curr,
+        )
         lease = _ea.resolve_bill_lease(building_repo=self._building_repo, org_id=org.id, apartment=apt, payer_responsibility=payer_responsibility, bill_date=bill_date, billing_year=billing_year, billing_month=billing_month, lease_uuid=lease_uuid) if (mode == "standalone" and apt is not None) else None
         candidate = ExpenseBillRecord(
             organization_id=org.id, building_id=bld.id, apartment_id=apt.id if apt else None,
@@ -255,7 +245,7 @@ class ExpenseService:
             billing_year=billing_year, billing_month=billing_month, bill_date=bill_date, due_date=due_date,
             reminder_start_date=reminder_start_date, provider_paid_date=provider_paid_date,
             currency_original=base_curr, amount_original=parsed_amount, base_currency=base_curr, amount_base=parsed_amount,
-            notes=_f.clean_optional_str(notes, max_len=2000, field_name="notes"),
+            notes=_f.clean_optional_str(notes, max_len=2000, field_name="notes"), manual_amounts=manual_amounts,
         )
         prepared = self._validate_and_attach_statement(bill=candidate, ref_date=now.date(), org_id=org.id, building_id=bld.id)
         if status == "draft":
@@ -271,6 +261,7 @@ class ExpenseService:
         assert org.id is not None and user.id is not None and bld.id is not None and bill.id is not None
         if bill.status != "draft":
             raise ExpenseConflictError(f"Cannot issue expense bill in status {bill.status!r}.")
+        _ea.guard_advance_link(self._ledger_repo, bill)
         issued_candidate = self._validate_and_attach_statement(bill=replace(bill, status="issued", issued_at=now), ref_date=now.date(), org_id=org.id, building_id=bld.id)
         updated = self._ledger_repo.update_expense_bill(issued_candidate, organization_id=org.id)
         if updated is None: raise SiloAccessDeniedError("Target not found.")
@@ -289,11 +280,14 @@ class ExpenseService:
         bill_date: date | None | object = UNSET, due_date: date | None | object = UNSET,
         reminder_start_date: date | None | object = UNSET, provider_paid_date: date | None | object = UNSET,
         notes: str | None | object = UNSET, manual_override: bool | object = UNSET, ip_address: str | None = None,
+        manual_amounts: Mapping[str, Decimal] | None | object = UNSET,
     ) -> ExpenseView:
         """Update an existing expense bill within its Silo; ``collection_mode`` may only change while ``draft``."""
         del category
         org, user, bill, bld, current_apt, silo, now = self._load_bill_context(actor, expense_uuid, mode=AccessMode.WRITE, ip_address=ip_address)
+        _ea.guard_advance_link(self._ledger_repo, bill)
         assert org.id is not None and user.id is not None and bld.id is not None and bill.id is not None
+        is_oil_linked = _ea.guard_linked_oil_purchase_update(building_repo=self._building_repo, org_id=org.id, bld=bld, bill=bill, collection_mode=collection_mode, amount_base=amount_base, apartment_uuid=apartment_uuid, allocation_profile_uuid=allocation_profile_uuid, require_apartment_fn=self._require_apartment, require_profile_fn=self._require_profile)
         next_mode = bill.collection_mode
         if collection_mode is not UNSET and collection_mode != bill.collection_mode:
             if bill.status != "draft":
@@ -309,21 +303,27 @@ class ExpenseService:
             bill_type=bill_type, include_in_monthly_sheet=include_in_monthly_sheet,
             require_apartment_fn=self._require_apartment, require_profile_fn=self._require_profile,
         )
+        next_manual = bill.manual_amounts if manual_amounts is UNSET else manual_amounts
+        if next_manual is not None and bill.origin_type != "manual":
+            raise ExpenseValidationError("This expense has a dedicated allocation workflow.")
+        next_manual = _manual.validate_manual_amounts(
+            next_manual, apartments=self._building_repo.list_apartments_for_building(bld.id, organization_id=org.id, active_only=False)
+            if next_manual is not None else (), mode=next_mode, silo=bill.silo,
+            has_target=next_apt is not None or next_prof_id is not None, total=next_amount, currency=bill.base_currency,
+        )
         candidate = _ea.build_updated_bill_candidate(
             building_repo=self._building_repo, org_id=org.id, bill=bill, next_apt=next_apt, next_prof_id=next_prof_id,
-            next_amount=next_amount, lease_uuid=lease_uuid, title=title, category=UNSET,
+            next_mode=next_mode, next_amount=next_amount, lease_uuid=lease_uuid, title=title,
             billing_year=billing_year, billing_month=billing_month, payer_responsibility=payer_responsibility,
             bill_date=bill_date, due_date=due_date, reminder_start_date=reminder_start_date,
-            provider_paid_date=provider_paid_date, notes=notes, manual_override=manual_override,
+            provider_paid_date=provider_paid_date, notes=notes, manual_override=manual_override, manual_amounts=next_manual,
         )
-        if next_mode != bill.collection_mode:
-            candidate = replace(candidate, collection_mode=next_mode, include_in_monthly_sheet=(next_mode == "common_charges"), track_settlement=(next_mode == "standalone"), common_charge_statement_id=None if next_mode == "standalone" else candidate.common_charge_statement_id)
         prepared = self._validate_and_attach_statement(bill=candidate, ref_date=now.date(), org_id=org.id, building_id=bld.id)
         if prepared.status == "draft":
             prepared = replace(prepared, common_charge_statement_id=None)
         updated = self._ledger_repo.update_expense_bill(prepared, organization_id=org.id)
         if updated is None: raise SiloAccessDeniedError("Target not found.")
-        if updated.collection_mode == "standalone" and (updated.status == "issued" or updated.origin_type in _ea.OIL_ORIGIN_TYPES):
+        if not is_oil_linked and updated.collection_mode == "standalone" and (updated.status == "issued" or updated.origin_type in _ea.OIL_ORIGIN_TYPES):
             _ea.sync_bill_expense_allocations(ledger_repo=self._ledger_repo, building_repo=self._building_repo, org_id=org.id, bill=updated, explicit_lease_requested=(lease_uuid is not UNSET and lease_uuid is not None))
         new_audit: dict[str, Any] = {"amount_base": f"{updated.amount_base:.2f}", "title": updated.title, "collection_mode": updated.collection_mode, "status": updated.status}
         if updated.manual_override and updated.origin_type in _ea.OIL_ORIGIN_TYPES:
@@ -336,7 +336,8 @@ class ExpenseService:
         """Delete an expense bill when no payment allocations reference it."""
         org, user, bill, bld, _, _, _ = self._load_bill_context(actor, expense_uuid, mode=AccessMode.WRITE, ip_address=ip_address)
         assert org.id is not None and user.id is not None and bld.id is not None and bill.id is not None
-        _ea.check_bill_delete_allowed(ledger_repo=self._ledger_repo, org_id=org.id, bill=bill)
+        _ea.guard_advance_link(self._ledger_repo, bill)
+        _ea.check_bill_delete_allowed(ledger_repo=self._ledger_repo, org_id=org.id, bill=bill, building_repo=self._building_repo)
         if not self._ledger_repo.delete_expense_bill(bill.public_uuid, organization_id=org.id):
             raise SiloAccessDeniedError("Target not found.")
         _f.cleanup_unreferenced_receipt(data_dir=self._data_dir, ledger_repo=self._ledger_repo, organization_id=org.id, building_id=bld.id, receipt_rel_path=bill.receipt_document_path)
@@ -361,6 +362,9 @@ class ExpenseService:
         if len(lines) < 2 or len(lines) > 50:
             raise ExpenseValidationError("Splitting an expense requires between 2 and 50 target lines.")
         org, user, source_bill, bld, source_apt, silo, now = self._load_bill_context(actor, expense_uuid, mode=AccessMode.WRITE, ip_address=ip_address)
+        if source_bill.manual_amounts is not None:
+            raise ExpenseValidationError("Edit the manual allocation on the existing expense.")
+        _ea.guard_advance_link(self._ledger_repo, source_bill)
         assert org.id is not None and user.id is not None and bld.id is not None and source_bill.id is not None
         if self._ledger_repo.list_allocations_for_target(expense_bill_id=source_bill.id, organization_id=org.id):
             raise ExpenseConflictError("Cannot split an expense bill that has payment allocations.")
@@ -410,11 +414,11 @@ class ExpenseService:
             raise SiloAccessDeniedError("Target not found.")
         return self._meter_service.preview_metered_expense(organization_id=org.id, building=bld, profile=prof, bill_type=bill_type, reading_date=reading_date, amount=amount_base, currency=_f.normalize_currency(currency, default=bld.base_currency), readings_by_apartment_uuid=readings_by_apartment_uuid, period_start=period_start, period_end=period_end, replacements_by_apartment_uuid=replacements_by_apartment_uuid, exclude_expense_bill_id=orig.id if orig else None)
 
-    def issue_metered_expense(self, actor: ActorContext, *, building_uuid: str, allocation_profile_uuid: str, title: str, billing_year: int, billing_month: int, amount_base: Decimal | int | str | float, reading_bill_type: str, reading_date: date, readings_by_apartment_uuid: Mapping[str, Decimal | int | str | float], currency: str | None = None, payer_responsibility: str = "tenant", period_start: date | None = None, period_end: date | None = None, due_date: date | None = None, replacements_by_apartment_uuid: Mapping[str, MeterReplacement] | None = None, preview_fingerprint: str | None = None, notes: str | None = None, origin_type: str = "manual", ip_address: str | None = None) -> tuple[ExpenseView, MeteredAllocationPreview, tuple[MeterReadingSnapshotRecord, ...]]:
+    def issue_metered_expense(self, actor: ActorContext, *, building_uuid: str, allocation_profile_uuid: str, title: str, billing_year: int, billing_month: int, amount_base: Decimal | int | str | float, reading_bill_type: str, reading_date: date, readings_by_apartment_uuid: Mapping[str, Decimal | int | str | float], currency: str | None = None, payer_responsibility: str = "tenant", period_start: date | None = None, period_end: date | None = None, due_date: date | None = None, replacements_by_apartment_uuid: Mapping[str, MeterReplacement] | None = None, preview_fingerprint: str | None = None, notes: str | None = None, origin_type: str = "manual", collection_mode: str | None = None, ip_address: str | None = None) -> tuple[ExpenseView, MeteredAllocationPreview, tuple[MeterReadingSnapshotRecord, ...]]:
         now = self._now()
         org, user, bld, prof = authorize_building_meter_op(actor=actor, iam_repo=self._iam_repo, building_repo=self._building_repo, policy_engine=self._policy_engine, now=now, building_uuid=building_uuid, profile_uuid=allocation_profile_uuid, mode=AccessMode.WRITE, ip_address=ip_address)
         assert org.id is not None and user.id is not None
-        return create_and_snapshot_metered_expense(meter_service=self._meter_service, ledger_repo=self._ledger_repo, attach_statement_fn=self._validate_and_attach_statement, audit_fn=self._audit, org_id=org.id, user_id=user.id, bld=bld, prof=prof, now=now, title=title, billing_year=billing_year, billing_month=billing_month, amount_base=amount_base, currency=_f.normalize_currency(currency, default=bld.base_currency), payer_responsibility=payer_responsibility, reading_bill_type=reading_bill_type, reading_date=reading_date, readings_by_apartment_uuid=readings_by_apartment_uuid, period_start=period_start, period_end=period_end, due_date=due_date, replacements_by_apartment_uuid=replacements_by_apartment_uuid, preview_fingerprint=preview_fingerprint, notes=_f.clean_optional_str(notes, max_len=2000, field_name="notes"), origin_type=origin_type, audit_extra={"profile_uuid": prof.public_uuid}, ip_address=ip_address)
+        return create_and_snapshot_metered_expense(meter_service=self._meter_service, ledger_repo=self._ledger_repo, attach_statement_fn=self._validate_and_attach_statement, audit_fn=self._audit, org_id=org.id, user_id=user.id, bld=bld, prof=prof, now=now, title=title, billing_year=billing_year, billing_month=billing_month, amount_base=amount_base, currency=_f.normalize_currency(currency, default=bld.base_currency), payer_responsibility=payer_responsibility, reading_bill_type=reading_bill_type, reading_date=reading_date, readings_by_apartment_uuid=readings_by_apartment_uuid, period_start=period_start, period_end=period_end, due_date=due_date, replacements_by_apartment_uuid=replacements_by_apartment_uuid, preview_fingerprint=preview_fingerprint, notes=_f.clean_optional_str(notes, max_len=2000, field_name="notes"), origin_type=origin_type, collection_mode=collection_mode, audit_extra={"profile_uuid": prof.public_uuid}, ip_address=ip_address)
 
     def correct_metered_expense(self, actor: ActorContext, *, original_expense_uuid: str, reason: str, reading_bill_type: str, reading_date: date, amount_base: Decimal | int | str | float, readings_by_apartment_uuid: Mapping[str, Decimal | int | str | float], period_start: date | None = None, period_end: date | None = None, preview_fingerprint: str | None = None, ip_address: str | None = None) -> tuple[ExpenseView, MeteredAllocationPreview, tuple[MeterReadingSnapshotRecord, ...]]:
         clean_reason = _f.clean_required_str(reason, max_len=500, field_name="reason")
@@ -423,7 +427,7 @@ class ExpenseService:
         prof_uuid = self._profile_uuid(org.id, bld.id, orig.allocation_profile_id) if orig.allocation_profile_id is not None else None
         if prof_uuid is None:
             raise ExpenseValidationError("Original expense bill is not linked to a submeter allocation profile.")
-        return create_and_snapshot_metered_expense(meter_service=self._meter_service, ledger_repo=self._ledger_repo, attach_statement_fn=self._validate_and_attach_statement, audit_fn=self._audit, org_id=org.id, user_id=user.id, bld=bld, prof=self._require_profile(org.id, bld, prof_uuid), now=now, title=orig.title, billing_year=orig.billing_year, billing_month=orig.billing_month, amount_base=amount_base, currency=orig.base_currency, payer_responsibility=orig.payer_responsibility, reading_bill_type=reading_bill_type, reading_date=reading_date, readings_by_apartment_uuid=readings_by_apartment_uuid, period_start=period_start, period_end=period_end, due_date=orig.due_date, preview_fingerprint=preview_fingerprint, notes=f"correction_of={orig.public_uuid}; reason={clean_reason}", origin_type="correction", audit_action="metered_expense_corrected", audit_extra={"original_expense_uuid": orig.public_uuid, "reason": clean_reason}, exclude_bill_id=orig.id, ip_address=ip_address)
+        return create_and_snapshot_metered_expense(meter_service=self._meter_service, ledger_repo=self._ledger_repo, attach_statement_fn=self._validate_and_attach_statement, audit_fn=self._audit, org_id=org.id, user_id=user.id, bld=bld, prof=self._require_profile(org.id, bld, prof_uuid), now=now, title=orig.title, billing_year=orig.billing_year, billing_month=orig.billing_month, amount_base=amount_base, currency=orig.base_currency, payer_responsibility=orig.payer_responsibility, reading_bill_type=reading_bill_type, reading_date=reading_date, readings_by_apartment_uuid=readings_by_apartment_uuid, period_start=period_start, period_end=period_end, due_date=orig.due_date, preview_fingerprint=preview_fingerprint, notes=f"correction_of={orig.public_uuid}; reason={clean_reason}", origin_type="correction", collection_mode=orig.collection_mode, audit_action="metered_expense_corrected", audit_extra={"original_expense_uuid": orig.public_uuid, "reason": clean_reason}, exclude_bill_id=orig.id, ip_address=ip_address)
 
     def list_provider_payments(self, actor: ActorContext, expense_uuid: str, *, ip_address: str | None = None) -> ProviderPaymentSummary:
         """List reconciled provider payments for an authorized expense bill."""

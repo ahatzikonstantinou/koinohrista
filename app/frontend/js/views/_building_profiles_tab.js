@@ -78,7 +78,7 @@ function createProfileModalController({ dialogHost, detail, onSaved }) {
     )
   );
   dialogHost.appendChild(dialogEl);
-  const teardown = setupDialog(dialogEl, { closeOnBackdrop: false });
+  const teardown = setupDialog(dialogEl, { closeOnBackdrop: true });
   dialogEl.addEventListener("close", () => {
     if (hasSavedChanges) {
       hasSavedChanges = false;

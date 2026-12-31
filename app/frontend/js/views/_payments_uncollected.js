@@ -1,15 +1,8 @@
-/**
- * Koinohrista v2 — Uncollected Receivables & Earmarked Advances Tab + 1-Tap Quick Collect Dialog.
- * Renders `Όλα | Κοινόχρηστα | Αυτοτελείς | Προκαταβολές`, apartment, person/role, and open-period
- * filters, responsive Table-to-Card rows (<768px), and direct Quick Payment collection (`_ui_payments.py`).
- * Strictly uses `type="text" inputmode="decimal"` + `parseDecimalInput` and zero `data-guide-id` inside `<dialog>`.
- */
-
-import { ApiError, recordQuickPayment, withButtonLock } from "../core/api.js";
+import { ApiError, generateIdempotencyKey, recordQuickPayment, withButtonLock } from "../core/api.js";
 import { formatLocalizedDate, getLanguage, t } from "../core/i18n.js";
 import { createEl, setChildren, showToast } from "../core/ui_primitives.js";
 import { createTableWithViewToggle } from "../core/view_mode_toggle.js";
-import { formatCurrency, formatDecimalDisplay, parseDecimalInput } from "../utils.js";
+import { formatCurrency, parseDecimalInput } from "../utils.js";
 
 export const UNCOLLECTED_KINDS = [
   { key: "all", labelKey: "finance_v2.uncollected_filter_all" },
@@ -89,6 +82,58 @@ function normalizeUncollectedRows(vm) {
   return rows;
 }
 
+function collectionTarget(row, period) {
+  return {
+    apartment_uuid: row.apartmentUuid,
+    target_type: row.targetType,
+    target_uuid: row.targetUuid,
+    advance_request_uuid: row.advanceRequestUuid,
+    year: row.billingYear || period.year || null,
+    month: row.billingMonth || period.month || null,
+    payer_type: row.payerResponsibility === "owner" ? "owner" : "tenant",
+    lease_payer_uuid: row.leasePayerUuid,
+    unit_owner_uuid: row.unitOwnerUuid,
+  };
+}
+
+async function collectInFull({ button, row, period, pendingCollections, onCommitted, onFilterChange }) {
+  const target = collectionTarget(row, period);
+  const payload = { ...target, amount: row.openAmount, payment_method: "other" };
+  const id = row.targetUuid;
+  const previous = pendingCollections.get(id);
+  if (previous?.inFlight) return;
+  if (!globalThis.confirm(t("payments.settle_full_confirm", {
+    payer: row.payerName, apartment: row.apartmentName,
+    amount: formatCurrency(row.openAmount, row.currency, getLanguage()),
+  }))) return;
+  const attempt = previous?.payload.amount === payload.amount
+    ? previous
+    : { payload, key: generateIdempotencyKey() };
+  await withButtonLock(button, async () => {
+    attempt.inFlight = true;
+    pendingCollections.set(id, attempt);
+    const partialButton = button.nextElementSibling;
+    if (partialButton) partialButton.disabled = true;
+    try {
+      await recordQuickPayment(attempt.payload, { idempotencyKey: attempt.key });
+      pendingCollections.delete(id);
+      showToast(t("payments.created_toast"), { variant: "success" });
+      await onCommitted?.();
+    } catch (err) {
+      showToast(err instanceof ApiError ? err.userMessage : t("errors.unknown_error"), { variant: "danger" });
+      // A stale balance must be refreshed before a different amount is collected.
+      if (err instanceof ApiError && [400, 404, 409, 422].includes(err.status)) {
+        pendingCollections.delete(id);
+        await onCommitted?.();
+      }
+    } finally {
+      attempt.inFlight = false;
+      if (partialButton) partialButton.disabled = false;
+      if (!button.isConnected) onFilterChange({});
+    }
+  });
+}
+
 function buildPartyFilterOptions(vm, allRows) {
   const options = [
     { value: "", label: t("finance_v2.filter_party_all") },
@@ -113,9 +158,12 @@ function buildPartyFilterOptions(vm, allRows) {
   return options;
 }
 
-export function openQuickCollectDialog({ dialogHost, row, statePeriod, onCommitted }) {
+function openQuickCollectDialog({ dialogHost, row, statePeriod, onCommitted }) {
   const lang = getLanguage();
-  const today = new Date().toISOString().slice(0, 10);
+  const now = new Date();
+  const today = [now.getFullYear(), now.getMonth() + 1, now.getDate()]
+    .map((part) => String(part).padStart(2, "0")).join("-");
+  let lastAttempt;
   const dialog = createEl("dialog", {
     className: "modal",
     "aria-label": t("finance_v2.quick_collect_dialog_title"),
@@ -133,9 +181,9 @@ export function openQuickCollectDialog({ dialogHost, row, statePeriod, onCommitt
     inputmode: "decimal",
     className: "input",
     required: true,
+    "data-currency": row.currency,
     autocomplete: "off",
     "data-field": "quick-collect-amount",
-    value: formatDecimalDisplay(row.openAmount, 2, lang),
   });
   const dateInput = createEl("input", {
     type: "date",
@@ -190,22 +238,19 @@ export function openQuickCollectDialog({ dialogHost, row, statePeriod, onCommitt
         }
         await withButtonLock(submitBtn, async () => {
           try {
-            await recordQuickPayment({
-              apartment_uuid: row.apartmentUuid,
+            const payload = {
+              ...collectionTarget(row, statePeriod),
               amount: parsed,
               payment_date: dateInput.value || today,
               payment_method: methodSelect.value || "bank_transfer",
-              target_type: row.targetType,
-              target_uuid: row.targetUuid,
-              advance_request_uuid: row.advanceRequestUuid || null,
-              year: row.billingYear || statePeriod.year || null,
-              month: row.billingMonth || statePeriod.month || null,
-              payer_type: row.payerResponsibility === "owner" ? "owner" : "tenant",
-              lease_payer_uuid: row.leasePayerUuid || null,
-              unit_owner_uuid: row.unitOwnerUuid || null,
               reference_code: refInput.value.trim() || null,
               notes: notesInput.value.trim() || null,
-            });
+            };
+            const fingerprint = JSON.stringify(payload);
+            if (lastAttempt?.fingerprint !== fingerprint) {
+              lastAttempt = { fingerprint, key: generateIdempotencyKey() };
+            }
+            await recordQuickPayment(payload, { idempotencyKey: lastAttempt.key });
             showToast(t("payments.created_toast"), { variant: "success" });
             close();
             await onCommitted?.();
@@ -236,18 +281,13 @@ export function openQuickCollectDialog({ dialogHost, row, statePeriod, onCommitt
           dateInput,
         ]),
       ]),
-      createEl("label", { className: "stack" }, [
-        createEl("span", { className: "text-sm", text: t("payments.field_payment_method") }),
-        methodSelect,
-      ]),
-      createEl("label", { className: "stack" }, [
-        createEl("span", { className: "text-sm", text: t("payments.field_reference") }),
-        refInput,
-      ]),
-      createEl("label", { className: "stack" }, [
-        createEl("span", { className: "text-sm", text: t("payments.field_notes") }),
-        notesInput,
-      ]),
+      ...[
+        ["payments.field_payment_method", methodSelect],
+        ["payments.field_reference", refInput],
+        ["payments.field_notes", notesInput],
+      ].map(([label, input]) => createEl("label", { className: "stack" }, [
+        createEl("span", { className: "text-sm", text: t(label) }), input,
+      ])),
       createEl("div", { className: "cluster" }, [
         submitBtn,
         createEl("button", { type: "button", className: "btn btn-secondary", text: t("actions.cancel"), onClick: close }),
@@ -260,7 +300,7 @@ export function openQuickCollectDialog({ dialogHost, row, statePeriod, onCommitt
   dialog.showModal();
 }
 
-export function renderUncollectedSection({ vm, state, filters, onFilterChange, dialogHost, onCommitted }) {
+export function renderUncollectedSection({ vm, state, filters, onFilterChange, dialogHost, pendingCollections, onCommitted }) {
   const lang = getLanguage();
   const allRows = normalizeUncollectedRows(vm);
   const currentPeriodCode = formatPeriodCode(state.year || vm.billing_year, state.month || vm.billing_month);
@@ -303,59 +343,29 @@ export function renderUncollectedSection({ vm, state, filters, onFilterChange, d
     }),
   );
 
-  const aptSelect = createEl(
-    "select",
-    {
-      className: "input-sm",
-      "aria-label": t("payments.col_apartment"),
-      "data-filter": "uncollected-apartment",
-      onChange: (ev) => onFilterChange({ apartmentUuid: ev.target.value || "" }),
-    },
-    [
-      createEl("option", { value: "", selected: !filters.apartmentUuid, text: t("finance_v2.filter_apartment_all") }),
-      ...(vm.apartments || []).map((a) =>
-        createEl("option", { value: a.public_uuid, selected: filters.apartmentUuid === a.public_uuid, text: a.name }),
-      ),
-    ],
-  );
-
-  const partyOptions = buildPartyFilterOptions(vm, allRows);
-  const partySelect = createEl(
-    "select",
-    {
-      className: "input-sm",
-      "aria-label": t("finance_v2.col_party_role"),
-      "data-filter": "uncollected-party",
-      onChange: (ev) => onFilterChange({ party: ev.target.value || "" }),
-    },
-    partyOptions.map((opt) =>
-      createEl("option", { value: opt.value, selected: filters.party === opt.value, text: opt.label }),
-    ),
-  );
-
-  const periodOptions = [
-    createEl("option", { value: "all_open", selected: filters.period === "all_open", text: t("finance_v2.filter_periods_all_open") }),
-    ...(currentPeriodCode
-      ? [createEl("option", {
-          value: "current",
-          selected: filters.period === "current",
-          text: t("finance_v2.filter_periods_current", { period: currentPeriodCode }),
-        })]
-      : []),
-    ...distinctPeriods.map((p) =>
-      createEl("option", { value: p, selected: filters.period === p, text: p }),
-    ),
+  const apartmentOptions = [
+    { value: "", label: t("finance_v2.filter_apartment_all") },
+    ...(vm.apartments || []).map((a) => ({ value: a.public_uuid, label: a.name })),
   ];
-  const periodSelect = createEl(
-    "select",
-    {
-      className: "input-sm",
-      "aria-label": t("finance_v2.col_open_period"),
-      "data-filter": "uncollected-period",
-      onChange: (ev) => onFilterChange({ period: ev.target.value || "all_open" }),
-    },
-    periodOptions,
-  );
+  const periodOptions = [
+    { value: "all_open", label: t("finance_v2.filter_periods_all_open") },
+    ...(currentPeriodCode
+      ? [{ value: "current", label: t("finance_v2.filter_periods_current", { period: currentPeriodCode }) }]
+      : []),
+    ...distinctPeriods.map((p) => ({ value: p, label: p })),
+  ];
+  const selectors = [
+    ["apartmentUuid", "uncollected-apartment", "payments.col_apartment", apartmentOptions],
+    ["party", "uncollected-party", "finance_v2.col_party_role", buildPartyFilterOptions(vm, allRows)],
+    ["period", "uncollected-period", "finance_v2.col_open_period", periodOptions],
+  ].map(([key, id, label, options]) => createEl("select", {
+    className: "input-sm",
+    "aria-label": t(label),
+    "data-filter": id,
+    onChange: (ev) => onFilterChange({ [key]: ev.target.value }),
+  }, options.map(({ value, label }) => createEl("option", {
+    value, selected: filters[key] === value, text: label,
+  }))));
 
   const kpiBadges = [];
   for (const [cur, sum] of recTotals.entries()) {
@@ -376,7 +386,7 @@ export function renderUncollectedSection({ vm, state, filters, onFilterChange, d
       createEl("div", { className: "filter-pills" }, kindBtns),
       createEl("div", { className: "cluster" }, kpiBadges),
     ]),
-    createEl("div", { className: "cluster" }, [aptSelect, partySelect, periodSelect]),
+    createEl("div", { className: "cluster" }, selectors),
   ]);
 
   if (!filtered.length) {
@@ -389,15 +399,10 @@ export function renderUncollectedSection({ vm, state, filters, onFilterChange, d
   }
 
   const headers = [
-    t("finance_v2.col_kind_title"),
-    t("payments.col_apartment"),
-    t("finance_v2.col_party_role"),
-    t("finance_v2.col_open_period"),
-    t("finance_v2.col_assessed_requested"),
-    t("finance_v2.col_paid_collected"),
-    t("finance_v2.col_open_balance"),
-    t("payments.col_actions"),
-  ];
+    "finance_v2.col_kind_title", "payments.col_apartment", "finance_v2.col_party_role",
+    "finance_v2.col_open_period", "finance_v2.col_assessed_requested",
+    "finance_v2.col_paid_collected", "finance_v2.col_open_balance", "payments.col_actions",
+  ].map((key) => t(key));
 
   const trs = filtered.map((r) => {
     const periodText = formatPeriodCode(r.billingYear, r.billingMonth);
@@ -417,31 +422,39 @@ export function renderUncollectedSection({ vm, state, filters, onFilterChange, d
       periodChildren.push(createEl("span", { className: "text-muted", text: t("reserve_fund.not_available") }));
     }
 
-    const kindBadgeText = r.kind === "advances"
-      ? t("finance_v2.filter_advances")
-      : (r.kind === "standalone" ? t("finance_v2.filter_standalone") : t("finance_v2.filter_common_charges"));
+    const kindLabel = UNCOLLECTED_KINDS.find(({ key }) => key === r.kind).labelKey;
 
     const actions = [];
     if (r.canCollect) {
+      const period = { year: state.year || vm.billing_year, month: state.month || vm.billing_month };
+      const isBusy = Boolean(pendingCollections.get(r.targetUuid)?.inFlight);
       actions.push(createEl("button", {
         type: "button",
-        className: "btn btn-primary btn-sm",
+        className: "btn btn-primary collection-action",
+        "data-action": "collect-in-full",
+        "data-target-uuid": r.targetUuid,
+        disabled: isBusy,
+        text: t("payments.settle_full"),
+        title: t("payments.settle_full_hint"),
+        onClick: (event) => void collectInFull({
+          button: event.currentTarget, row: r, period, pendingCollections, onCommitted, onFilterChange,
+        }),
+      }));
+      actions.push(createEl("button", {
+        type: "button",
+        className: "btn btn-secondary collection-action",
         "data-action": "quick-collect",
         "data-target-uuid": r.targetUuid,
-        text: t("finance_v2.quick_collect_action"),
-        onClick: () => openQuickCollectDialog({
-          dialogHost,
-          row: r,
-          statePeriod: { year: state.year || vm.billing_year, month: state.month || vm.billing_month },
-          onCommitted,
-        }),
+        disabled: isBusy,
+        text: t("payments.collect_partial"),
+        onClick: () => openQuickCollectDialog({ dialogHost, row: r, statePeriod: period, onCommitted }),
       }));
     }
 
     return createEl("tr", { "data-uncollected-uuid": r.targetUuid, "data-uncollected-kind": r.kind }, [
       createEl("td", { "data-label": headers[0] }, [
         createEl("div", { className: "stack-2xs" }, [
-          createEl("span", { className: "badge badge-neutral", text: kindBadgeText }),
+          createEl("span", { className: "badge badge-neutral", text: t(kindLabel) }),
           createEl("span", { text: r.title }),
         ]),
       ]),
@@ -453,9 +466,9 @@ export function renderUncollectedSection({ vm, state, filters, onFilterChange, d
         ]),
       ]),
       createEl("td", { "data-label": headers[3] }, periodChildren),
-      createEl("td", { "data-label": headers[4], className: "numeric", text: formatCurrency(r.totalAmount, r.currency, lang) }),
-      createEl("td", { "data-label": headers[5], className: "numeric", text: formatCurrency(r.paidAmount, r.currency, lang) }),
-      createEl("td", { "data-label": headers[6], className: "numeric", text: formatCurrency(r.openAmount, r.currency, lang) }),
+      ...[r.totalAmount, r.paidAmount, r.openAmount].map((amount, index) =>
+        createEl("td", { "data-label": headers[4 + index], className: "numeric", text: formatCurrency(amount, r.currency, lang) }),
+      ),
       createEl("td", { "data-label": headers[7] }, actions.length ? [createEl("div", { className: "cluster" }, actions)] : []),
     ]);
   });

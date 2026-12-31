@@ -591,6 +591,8 @@ def test_units_list_adaptive_density_sorting_overdue_filter_and_quick_action(
     )
     assert vm_compact.apartment_count == 5
     assert vm_compact.density == "compact_grid"
+    assert next(item for item in vm_compact.items if item.apartment_uuid == apt1.public_uuid).has_linked_owner
+    assert not next(item for item in vm_compact.items if item.apartment_name == "Δ1").has_linked_owner
 
     admin_u = sc["users"]["admin"]
     sc["iam_repo"].update_user(
@@ -620,8 +622,9 @@ def test_unit_card_strict_two_section_separation_and_read_only_breakdown(
         sc["actors"]["owner1"], apartment_uuid=apt1.public_uuid, year=2026, month=6, as_of=AS_OF
     )
     assert isinstance(card, UnitCardViewModel)
-    assert card.occupancy_status == "Α"
+    assert card.occupancy_status == "Κ"
     assert card.property_identifiers == {"kaek": "05001001"}
+    assert not card.can_view_oil_settlements
     assert not hasattr(card, "general_mills")
     assert not hasattr(card, "heating_mills")
     assert not hasattr(card, "elevator_mills")
@@ -637,6 +640,8 @@ def test_unit_card_strict_two_section_separation_and_read_only_breakdown(
     assert may_assess.allows_per_bill_settlement is False
     assert may_assess.is_overdue is True and may_assess.days_overdue == 26
     assert may_assess.is_read_only is True and may_assess.can_record_payment is False  # tenant CC is read-only for owner!
+    assert not card.can_collect_common_charges
+    assert not any(assessment.can_record_payment for assessment in card.unpaid_period_assessments)
     assert jun_assess.is_overdue is False and jun_assess.days_overdue is None
 
     # Read-only breakdown remains in the allocation-profile domain, not on the unit card.
@@ -703,6 +708,9 @@ def test_unit_card_strict_two_section_separation_and_read_only_breakdown(
     )
     assert admin_card.owners == ()
     assert admin_card.rent_summary is None
+    assert not admin_card.can_view_rent and not admin_card.can_collect_rent
+    assert admin_card.can_collect_common_charges
+    assert admin_card.can_view_oil_settlements
     assert admin_card.property_identifiers == {}
     assert [a.assessment_uuid for a in admin_card.unpaid_period_assessments] == [sc["assessments"]["a2a_may"].public_uuid]
     assert [a.assessment_uuid for a in admin_card.settled_period_assessments] == [sc["assessments"]["a2b_may"].public_uuid]
@@ -783,6 +791,8 @@ def test_usufruct_vs_bare_ownership_exclusion_and_read_only_enforcement(
     assert card_usu.actor_is_bare_owner is False
     assert card_usu.bare_ownership_excluded is True
     assert card_usu.is_read_only is False
+    assert card_usu.can_edit_ownership_fields is True
+    assert card_usu.can_view_ownership_fields is True
     assert [o.is_operational for o in card_usu.owners] == [True, True, False]
     assert [o.owner_name for o in card_usu.owners if o.can_manage_payment_profile] == ["Usufruct Holder"]
     assert [a.amount_due for a in card_usu.unpaid_period_assessments] == [Decimal("50.00")]
@@ -794,11 +804,13 @@ def test_usufruct_vs_bare_ownership_exclusion_and_read_only_enforcement(
         ("Full Co-Owner", "full_ownership", Decimal("50.00")),
     ]
     assert card_usu.quick_action is not None
-    assert card_usu.quick_action.smart_prefill_amount == Decimal("150.00")
+    assert card_usu.quick_action.smart_prefill_amount == Decimal("100.00")
 
     card_bare = presenter.present_unit_card(bare_actor, apartment_uuid=apt.public_uuid, year=2026, month=6, as_of=AS_OF)
     assert card_bare.actor_is_bare_owner is True
     assert card_bare.is_read_only is True
+    assert card_bare.can_edit_ownership_fields is False
+    assert card_bare.can_view_ownership_fields is True
     assert all(not owner.can_manage_payment_profile for owner in card_bare.owners)
     assert all(a.is_read_only is True and a.can_record_payment is False for a in card_bare.unpaid_period_assessments)
     assert all(b.is_read_only is True and b.can_record_payment is False for b in card_bare.specific_bills)
@@ -990,16 +1002,23 @@ def test_units_bulk_rent_balances_cover_successive_leases_and_grace(
     ]
     assert set(calls[0][1]) == {former.id, current.id, lease3.id}
     assert listing.total_rent_due == Decimal("930")
+    assert listing.can_collect_rent and not listing.can_collect_common_charges
     units = {unit.apartment_uuid: unit for unit in listing.items}
     assert units[apt1.public_uuid].rent_balance_due == Decimal("860")
+    assert next(part for part in units[apt1.public_uuid].category_breakdown if part.category == "rent").can_record_payment
     assert units[apt1.public_uuid].max_days_overdue == (AS_OF.date() - date(2026, 5, 9)).days
     assert units[apt3.public_uuid].rent_balance_due == Decimal("70")
     assert units[apt3.public_uuid].has_overdue is False
 
     card = presenter.present_unit_card(owner, apartment_uuid=apt1.public_uuid, year=2026, month=6, as_of=AS_OF)
     assert card.rent_summary.monthly_rent == Decimal("600")
-    assert card.rent_summary.amount_paid == Decimal("200")
+    assert card.rent_summary.amount_due == Decimal("600")
+    assert card.rent_summary.amount_paid == Decimal("0")
+    assert card.rent_summary.balance_due == Decimal("600")
+    assert card.rent_balance_due == Decimal("860")
     assert card.rent_summary.pending_review_amount == Decimal("600")
+    earlier = next(cycle for cycle in card.rent_cycles if cycle.lease_uuid == former.public_uuid)
+    assert (earlier.payer_name, earlier.balance_due, earlier.can_record_payment) == ("Former payer", Decimal("260"), True)
     target, = card.quick_rent_targets
     assert target.lease_uuid == current.public_uuid
     assert target.balance_due == Decimal("600")
@@ -1009,7 +1028,7 @@ def test_units_bulk_rent_balances_cover_successive_leases_and_grace(
     )
     assert after_grace.overdue_amount == Decimal("70")
     assert after_grace.has_overdue is True
-    assert after_grace.quick_action.smart_prefill_amount == Decimal("30")
+    assert after_grace.quick_action is None
     assert after_grace.quick_rent_targets[0].charge_uuid == charge3.public_uuid
 
 
@@ -1433,3 +1452,45 @@ def test_tenant_debt_isolation_and_oil_settlements_in_units_and_portal(
         ("move_in", Decimal("80.00")),
     ]
 
+
+def test_units_show_only_their_share_of_building_standalone_oil_bill(db_session, default_org):
+    iam, buildings, ledger, presenter, _ = _setup_repos(db_session)
+    user = iam.create_user(IamUserRecord(email="oil-building@example.test"))
+    iam.grant_user_role(IamUserRoleRecord(
+        organization_id=default_org.id, user_id=user.id,
+        scope_type="organization", role="org_admin",
+    ))
+    actor = ActorContext(user_uuid=user.public_uuid, organization_uuid=default_org.public_uuid,
+                         active_role="org_admin")
+    building = buildings.create_building(BuildingRecord(organization_id=default_org.id, name="Oil"))
+    apartments = [
+        buildings.create_apartment(ApartmentRecord(
+            organization_id=default_org.id, building_id=building.id, name=name,
+        )) for name in ("A", "B", "C")
+    ]
+    bill = ledger.create_expense_bill(ExpenseBillRecord(
+        organization_id=default_org.id, building_id=building.id, title="Oil purchase",
+        origin_type="oil_purchase", payer_responsibility="owner",
+        collection_mode="standalone", status="issued", silo="building",
+        billing_year=2026, billing_month=6, amount_base=Decimal("100"),
+    ))
+    for apartment, amount in zip(apartments, ("30", "70")):
+        owner = buildings.create_unit_owner(UnitOwnerRecord(
+            organization_id=default_org.id, apartment_id=apartment.id,
+            owner_name=apartment.name, ownership_share_pct=Decimal("100"),
+        ))
+        ledger.create_expense_allocation(ExpenseAllocationRecord(
+            organization_id=default_org.id, building_id=building.id,
+            apartment_id=apartment.id, expense_bill_id=bill.id,
+            unit_owner_id=owner.id, payer_responsibility="owner", payer_name=apartment.name,
+            collection_mode="standalone", amount_due=Decimal(amount), currency="EUR",
+        ))
+    vm = presenter.present_units_list(actor, building_uuid=building.public_uuid,
+                                      year=2026, month=6, as_of=AS_OF)
+    assert {item.apartment_name: item.specific_bills_balance_due for item in vm.items} == {
+        "A": Decimal("30"), "B": Decimal("70"), "C": Decimal("0"),
+    }
+    card = presenter.present_unit_card(actor, apartment_uuid=apartments[0].public_uuid,
+                                       year=2026, month=6, as_of=AS_OF)
+    assert len(card.specific_bills) == 1
+    assert card.specific_bills[0].balance_due == Decimal("30")

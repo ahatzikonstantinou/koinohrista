@@ -13,7 +13,6 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
-from app.domain.building import LeasePayerRecord, LeaseRecord, UnitOwnerRecord
 from app.domain.ledger import CommonChargeAssessmentRecord, ExpenseBillRecord, PaymentAllocationRecord, PaymentRecord
 from app.engines._common import EngineValidationError, quantize_money
 from app.iam.interfaces import ActorContext, SiloAccessDeniedError
@@ -21,6 +20,10 @@ from app.iam.policy_engine import AccessMode, DataSilo, PolicyTarget, SiloPolicy
 from app.presenters._helpers import (
     normalize_utc_datetime, resolve_building_effective_config, resolve_building_in_org,
     resolve_org_and_user, resolve_period_bounds, resolve_user_locale_inputs,
+)
+from app.presenters._payment_parties import (
+    PaymentPayerOption, build_payer_options, common_charge_tenant_name, load_visible_parties,
+    reissue_credit_payments, resolve_payer_name,
 )
 from app.presenters._report_ledger import (
     EarmarkedCurrencyTotalViewModel, LedgerProjectionScope, OpenReceivableItemViewModel,
@@ -106,16 +109,6 @@ class PaymentItemViewModel(PaymentCapabilitiesViewModel):
     allocations: tuple[PaymentAllocationItemViewModel, ...] = ()
 
 
-class PaymentPayerOption(BaseModel):
-    model_config = _FrozenModel
-    payer_type: Literal["tenant", "co_tenant", "third_party", "owner"]
-    payer_name: str
-    lease_uuid: str | None = None
-    lease_payer_uuid: str | None = None
-    unit_owner_uuid: str | None = None
-    is_primary: bool = False
-
-
 class PaymentApartmentOption(BaseModel):
     model_config = _FrozenModel
     public_uuid: str
@@ -180,11 +173,15 @@ class PaymentsPresenter:
         except SiloAccessDeniedError:
             return False, None
 
-    def _eval_dual_silo(self, actor: ActorContext, bld_uuid: str, apt_uuid: str, ben_uuid: str | None, write: bool, as_of: datetime) -> bool:
+    def _eval_dual_silo(
+        self, actor: ActorContext, bld_uuid: str, apt_uuid: str, ben_uuid: str | None,
+        write: bool, as_of: datetime, *, session_roles_only: bool = False,
+    ) -> bool:
         try:
             dec = self._policy_engine.evaluate_dual_silo(
                 actor, PolicyTarget(building_uuid=bld_uuid, apartment_uuid=apt_uuid),
                 AccessMode.WRITE if write else AccessMode.READ, beneficiary_uuid=ben_uuid, as_of=as_of,
+                session_roles_only=session_roles_only,
             )
             return not (write and dec.is_read_only)
         except SiloAccessDeniedError:
@@ -220,50 +217,6 @@ class PaymentsPresenter:
         if linked and all(b.silo == "building" for b in linked):
             return "BUILDING_SILO"
         return "OWNERSHIP_SILO" if pmt.unit_owner_id is not None else "BUILDING_SILO"
-
-    @staticmethod
-    def _resolve_payer_name(pmt: PaymentRecord, leases: dict[int, LeaseRecord], payers: dict[int, LeasePayerRecord], owners: dict[int, UnitOwnerRecord]) -> str | None:
-        if pmt.lease_payer_id is not None and pmt.lease_payer_id in payers:
-            return payers[pmt.lease_payer_id].payer_name
-        if pmt.unit_owner_id is not None and pmt.unit_owner_id in owners:
-            return owners[pmt.unit_owner_id].owner_name
-        return leases[pmt.lease_id].tenant_name if pmt.lease_id in leases else None
-
-    @staticmethod
-    def _build_payer_options(apt_owners: list[UnitOwnerRecord], apt_leases: list[LeaseRecord], payers_by_lease: dict[int, list[LeasePayerRecord]]) -> tuple[PaymentPayerOption, ...]:
-        opts: list[PaymentPayerOption] = []
-        for ls in apt_leases:
-            if not ls.is_active or ls.id is None:
-                continue
-            lps = [p for p in payers_by_lease.get(ls.id, []) if p.is_active]
-            if not lps:
-                opts.append(PaymentPayerOption(payer_type="tenant", payer_name=ls.tenant_name, lease_uuid=ls.public_uuid, is_primary=True))
-                continue
-            for lp in lps:
-                rl = lp.payer_role.strip().lower()
-                pt: Literal["tenant", "co_tenant", "third_party", "owner"] = "co_tenant" if rl == "co_tenant" else ("third_party" if "third_party" in rl else "tenant")
-                opts.append(PaymentPayerOption(payer_type=pt, payer_name=lp.payer_name, lease_uuid=ls.public_uuid, lease_payer_uuid=lp.public_uuid, is_primary=rl == "primary_tenant"))
-        opts.extend(PaymentPayerOption(payer_type="owner", payer_name=o.owner_name, unit_owner_uuid=o.public_uuid) for o in apt_owners if o.ownership_type != "bare_ownership")
-        return tuple(opts)
-
-    def _load_visible_parties(self, org_id: int, visible_apts: list, period_start: date) -> tuple[dict, dict, dict, dict, dict, dict]:
-        owners_by_apt, leases_by_apt, payers_by_lease, leases_by_id, payers_by_id, owners_by_id = {}, {}, {}, {}, {}, {}
-        for apt in visible_apts:
-            for own in self._building_repo.list_unit_owners_for_apartment(apt.id, organization_id=org_id, active_only=False):
-                if own.id is not None:
-                    owners_by_id[own.id] = own
-            owners_by_apt[apt.id] = self._building_repo.list_unit_owners_for_apartment(apt.id, organization_id=org_id, on_date=period_start)
-            apt_leases = self._building_repo.list_leases_for_apartment(apt.id, organization_id=org_id)
-            leases_by_apt[apt.id] = apt_leases
-            for ls in apt_leases:
-                if ls.id is not None:
-                    leases_by_id[ls.id] = ls
-                    lps = self._building_repo.list_lease_payers(ls.id, organization_id=org_id, active_only=False)
-                    payers_by_lease[ls.id] = lps
-                    for lp in lps:
-                        if lp.id is not None:
-                            payers_by_id[lp.id] = lp
-        return owners_by_apt, leases_by_apt, payers_by_lease, leases_by_id, payers_by_id, owners_by_id
 
     @staticmethod
     def _validate_filter_choice(value: str | None, valid: frozenset[str], name: str) -> str | None:
@@ -313,9 +266,21 @@ class PaymentsPresenter:
         all_apts = [a for a in self._building_repo.list_apartments_for_building(building.id, organization_id=org.id, active_only=True) if a.id is not None]
         apt_by_id = {a.id: a for a in all_apts if a.id is not None}
         bld_target = PolicyTarget(building_uuid=building.public_uuid)
-        is_owner_focused = normalized_role in _OWNERSHIP_FOCUSED_ROLES
-        has_bld_read, bld_eff_role = (False, None) if is_owner_focused else self._eval_silo(actor, DataSilo.BUILDING_SILO, bld_target, AccessMode.READ, now)
-        has_bld_write, _ = (False, None) if is_owner_focused else self._eval_silo(actor, DataSilo.BUILDING_SILO, bld_target, AccessMode.WRITE, now)
+        building_roles = (
+            tuple(role for role in actor.active_roles if role in {"org_admin", "building_admin"})
+            if normalized_role in _OWNERSHIP_FOCUSED_ROLES
+            else actor.active_roles
+        )
+        has_bld_read = has_bld_write = False
+        bld_eff_role = None
+        if building_roles:
+            building_actor = actor.model_copy(update={"active_roles": building_roles})
+            has_bld_read, bld_eff_role = self._eval_silo(
+                building_actor, DataSilo.BUILDING_SILO, bld_target, AccessMode.READ, now,
+            )
+            has_bld_write, _ = self._eval_silo(
+                building_actor, DataSilo.BUILDING_SILO, bld_target, AccessMode.WRITE, now,
+            )
         ownership_read_ids: set[int] = set()
         ownership_write_ids: set[int] = set()
         own_eff_role: str | None = None
@@ -340,7 +305,7 @@ class PaymentsPresenter:
                 raise SiloAccessDeniedError("Target not found.")
             filter_apt_id = matched.id
         visible_apts = [a for a in all_apts if a.id is not None and (has_bld_read or a.id in ownership_read_ids)]
-        owners_by_apt, leases_by_apt, payers_by_lease, leases_by_id, payers_by_id, owners_by_id = self._load_visible_parties(org.id, visible_apts, period_start)
+        owners_by_apt, leases_by_apt, payers_by_lease, leases_by_id, payers_by_id, owners_by_id = load_visible_parties(self._building_repo, org.id, visible_apts, period_start)
         filter_lp_id = self._resolve_uuid_filter(lease_payer_uuid, payers_by_id)
         filter_owner_id = self._resolve_uuid_filter(unit_owner_uuid, owners_by_id)
         statements = self._ledger_repo.list_statements_for_building(building.id, organization_id=org.id)
@@ -353,24 +318,43 @@ class PaymentsPresenter:
                 assess_uuid_by_id.update({a.id: a.public_uuid for a in a_list if a.id is not None})
         bills_by_id = {b.id: b for b in self._ledger_repo.list_expense_bills(building.id, organization_id=org.id) if b.id is not None}
         all_bld_payments = self._ledger_repo.list_payments(building.id, organization_id=org.id)
-        payment_status_by_id = {p.id: p.verification_status for p in all_bld_payments if p.id is not None}
+        payments_by_id = {p.id: p for p in all_bld_payments if p.id is not None}
+        payment_status_by_id = {p_id: p.verification_status for p_id, p in payments_by_id.items()}
         reversed_pmt_ids = {p.reverses_payment_id for p in all_bld_payments if p.reverses_payment_id is not None}
         if self._finance_repo is not None:
             reversed_pmt_ids |= {r.original_entity_id for r in self._finance_repo.list_reversal_entries(organization_id=org.id, original_entity_type="payment")}
-        dual_check = lambda apt_id, apt_uuid, ben_uuid, write: self._eval_dual_silo(actor, building.public_uuid, apt_uuid, ben_uuid, write, now)
+        def dual_check(apt_id, apt_uuid, ben_uuid, write, *, session_roles_only=False):
+            return self._eval_dual_silo(
+                actor, building.public_uuid, apt_uuid, ben_uuid, write, now, session_roles_only=session_roles_only,
+            )
+
+        def can_see_payment(pmt, pmt_silo):
+            if pmt_silo == "DUAL_SILO":
+                apt = apt_by_id[pmt.apartment_id]
+                ben_own = owners_by_id.get(pmt.beneficiary_unit_owner_id)
+                return dual_check(pmt.apartment_id, apt.public_uuid, ben_own.public_uuid if ben_own else None, False)
+            if pmt_silo == "OWNERSHIP_SILO":
+                return pmt.apartment_id in ownership_read_ids
+            return has_bld_read or pmt.apartment_id in ownership_read_ids
+
+        allocations_by_payment: dict[int, list[PaymentAllocationRecord]] = {}
+
+        def payment_allocations(payment_id: int) -> list[PaymentAllocationRecord]:
+            if payment_id not in allocations_by_payment:
+                allocations_by_payment[payment_id] = self._ledger_repo.list_allocations_for_payment(payment_id, organization_id=org.id)
+            return allocations_by_payment[payment_id]
+
         period_payments: list[tuple[PaymentRecord, list[PaymentAllocationRecord], str]] = []
         for pmt in all_bld_payments:
             if pmt.id is None or pmt.apartment_id not in apt_by_id or (filter_apt_id is not None and pmt.apartment_id != filter_apt_id):
                 continue
             if (filter_lp_id is not None and pmt.lease_payer_id != filter_lp_id) or (filter_owner_id is not None and pmt.unit_owner_id != filter_owner_id) or (domain_filter is not None and pmt.payment_domain != domain_filter):
                 continue
-            allocs = self._ledger_repo.list_allocations_for_payment(pmt.id, organization_id=org.id)
+            allocs = payment_allocations(pmt.id)
             if not self._matches_scope(pmt, allocs, scope=scope, target_year=target_year, target_month=effective_month, date_from=date_from, date_to=date_to, billing_year=billing_year, billing_month=billing_month):
                 continue
             pmt_silo = self._resolve_payment_silo(pmt, allocs, bills_by_id)
-            apt = apt_by_id[pmt.apartment_id]
-            ben_own = owners_by_id.get(pmt.beneficiary_unit_owner_id) if pmt.beneficiary_type == "unit_owner" and pmt.beneficiary_unit_owner_id else None
-            if (pmt_silo == "DUAL_SILO" and not dual_check(pmt.apartment_id, apt.public_uuid, ben_own.public_uuid if ben_own else None, False)) or (pmt_silo == "OWNERSHIP_SILO" and pmt.apartment_id not in ownership_read_ids) or (pmt_silo == "BUILDING_SILO" and not (has_bld_read or pmt.apartment_id in ownership_read_ids)):
+            if not can_see_payment(pmt, pmt_silo):
                 continue
             period_payments.append((pmt, allocs, pmt_silo))
         pending_review_count = sum(1 for pmt, _, _ in period_payments if pmt.verification_status == "pending_review")
@@ -392,7 +376,18 @@ class PaymentsPresenter:
                 elif pmt.verification_status == "pending_review":
                     total_pending += amt_base
             ben_own = owners_by_id.get(pmt.beneficiary_unit_owner_id) if pmt.beneficiary_type == "unit_owner" and pmt.beneficiary_unit_owner_id else None
-            can_ver_silo = (not is_ro_role and dual_check(pmt.apartment_id, apt.public_uuid, ben_own.public_uuid if ben_own else None, True)) if pmt_silo == "DUAL_SILO" else ((not is_ro_role and pmt.apartment_id in ownership_write_ids) if pmt_silo == "OWNERSHIP_SILO" else (can_write_building or (not is_ro_role and pmt.apartment_id in ownership_write_ids)))
+            ownership_write = not is_ro_role and pmt.apartment_id in ownership_write_ids
+            if pmt_silo == "DUAL_SILO":
+                can_ver_silo = not is_ro_role and dual_check(
+                    pmt.apartment_id, apt.public_uuid, ben_own.public_uuid if ben_own else None, True,
+                    session_roles_only=True,
+                )
+            elif pmt.payment_domain == "common_charges":
+                can_ver_silo = can_write_building
+            elif pmt_silo == "OWNERSHIP_SILO":
+                can_ver_silo = ownership_write
+            else:
+                can_ver_silo = can_write_building or ownership_write
             alloc_items = tuple(
                 PaymentAllocationItemViewModel(
                     public_uuid=a.public_uuid, payment_domain=a.payment_domain, target_type=a.target_type,
@@ -413,13 +408,16 @@ class PaymentsPresenter:
                 can_delete=can_edit and not has_linked, can_reverse=can_ver_silo and pmt.verification_status == "verified" and not is_rev and not is_revd,
                 can_print_receipt=pmt.verification_status == "verified",
             )
+            payer_name = resolve_payer_name(pmt, leases_by_id, payers_by_id, owners_by_id)
+            if payer_name is None and pmt.actual_payer is None:
+                payer_name = common_charge_tenant_name(pmt, allocs, leases_by_apt.get(pmt.apartment_id, []))
             items.append(PaymentItemViewModel(
                 public_uuid=pmt.public_uuid, building_uuid=building.public_uuid, payment_domain=pmt.payment_domain,
                 apartment_uuid=apt.public_uuid, apartment_name=apt.name,
                 lease_uuid=leases_by_id[pmt.lease_id].public_uuid if pmt.lease_id in leases_by_id else None,
                 lease_payer_uuid=payers_by_id[pmt.lease_payer_id].public_uuid if pmt.lease_payer_id in payers_by_id else None,
                 unit_owner_uuid=owners_by_id[pmt.unit_owner_id].public_uuid if pmt.unit_owner_id in owners_by_id else None,
-                payer_type=pmt.payer_type, payer_name=self._resolve_payer_name(pmt, leases_by_id, payers_by_id, owners_by_id),
+                payer_type=pmt.payer_type, payer_name=payer_name,
                 actual_payer_kind=pmt.actual_payer.party_kind if pmt.actual_payer else None, actual_payer_name=pmt.actual_payer.display_name if pmt.actual_payer else None,
                 beneficiary_type=pmt.beneficiary_type, beneficiary_uuid=ben_own.public_uuid if ben_own else building.public_uuid,
                 beneficiary_name=ben_own.owner_name if ben_own else building.name,
@@ -440,14 +438,46 @@ class PaymentsPresenter:
             filter_apt_id=filter_apt_id, filter_lp_id=filter_lp_id, filter_owner_id=filter_owner_id, filter_domain=domain_filter,
         )
         keyed_rec, open_rec = project_open_receivables(proj_ctx, statements=statements, assessments_by_stmt=assessments_by_stmt, bills_by_id=bills_by_id, ledger_repo=self._ledger_repo)
-        credits = project_credit_summaries(proj_ctx, payment_status_by_id=payment_status_by_id, keyed_receivables=keyed_rec, finance_repo=self._finance_repo)
+        assessments_by_uuid = {
+            (stmt.public_uuid, assess.public_uuid): assess
+            for stmt in statements for assess in assessments_by_stmt.get(stmt.id, ())
+        }
+
+        def credit_receipt_payer_name(pmt, source):
+            if pmt is None or pmt.id is None or pmt.apartment_id != source.relationship.apartment_id:
+                return None
+            allocs = payment_allocations(pmt.id)
+            if not can_see_payment(pmt, self._resolve_payment_silo(pmt, allocs, bills_by_id)):
+                return None
+            if pmt.actual_payer is not None:
+                return pmt.actual_payer.display_name
+            return resolve_payer_name(pmt, leases_by_id, payers_by_id, owners_by_id) or common_charge_tenant_name(
+                pmt, allocs, leases_by_apt.get(pmt.apartment_id, []), import_reference_only=True,
+            )
+
+        def credit_payment_payer_name(source, credited_assessment_ids):
+            if source.source_type not in {"overpayment", "prepayment"}:
+                return None
+            if source.payment_id is not None:
+                return credit_receipt_payer_name(payments_by_id.get(source.payment_id), source)
+            contributors = reissue_credit_payments(
+                source, assessments=assessments_by_uuid, credited_assessment_ids=credited_assessment_ids,
+                payments=payments_by_id, reversed_payment_ids=reversed_pmt_ids, ledger_repo=self._ledger_repo,
+            )
+            names = {credit_receipt_payer_name(pmt, source) for pmt in contributors}
+            return names.pop() if len(names) == 1 else None
+
+        credits = project_credit_summaries(
+            proj_ctx, payment_status_by_id=payment_status_by_id, keyed_receivables=keyed_rec,
+            finance_repo=self._finance_repo, payment_payer_name=credit_payment_payer_name,
+        )
         advances, adv_totals = project_earmarked_advances(proj_ctx, finance_repo=self._finance_repo)
         inter_silo = project_inter_silo_settlements(proj_ctx, finance_repo=self._finance_repo)
         apt_options = tuple(
             PaymentApartmentOption(
                 public_uuid=a.public_uuid, name=a.name, floor=a.floor,
                 can_write=can_write_building or (not is_ro_role and a.id in ownership_write_ids),
-                payers=self._build_payer_options(owners_by_apt.get(a.id, []), leases_by_apt.get(a.id, []), payers_by_lease),
+                payers=build_payer_options(owners_by_apt.get(a.id, []), leases_by_apt.get(a.id, []), payers_by_lease),
             )
             for a in visible_apts if a.id is not None
         )

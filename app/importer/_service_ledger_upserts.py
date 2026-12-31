@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import replace
 from datetime import date
 from decimal import Decimal
@@ -16,11 +16,11 @@ from app.domain.building import (
     AllocationProfileRecord,
     ApartmentRecord,
     BuildingRecord,
-    LeasePayerRecord,
     LeaseRecord,
     UnitOwnerRecord,
 )
 from app.domain.ledger import (
+    ActualPayerRef,
     CommonChargeAssessmentRecord,
     ExpenseBillRecord,
     PaymentAllocationRecord,
@@ -29,8 +29,17 @@ from app.domain.ledger import (
 from app.engines.billing_cycle_engine import build_monthly_actual_statement
 from app.engines.split_ledger_engine import build_period_assessments, reconcile_assessments
 from app.importer._service_guards import ZERO_ENUMERATION_ERROR_MSG, ImportValidationError
+from app.importer._service_ledger_fifo import (
+    PayerFifoKey,
+    SurplusEntry,
+    allocate_verified_payment_fifo,
+    apply_carry_forward_surplus,
+    flush_remaining_surplus,
+)
 from app.importer.schema import PaymentRow, WorkbookBundle
 from app.repositories.interfaces import BuildingRepositoryPort, LedgerRepositoryPort
+from app.services._expense_files import ExpenseValidationError
+from app.services._expense_manual import validate_manual_amounts
 
 _ZERO = Decimal("0.0000")
 
@@ -140,6 +149,15 @@ def upsert_expense_bills(
              "origin_type": row.origin_type, "manual_override": row.manual_override}
             if existing is None or is_explicit else {}
         )
+        try:
+            ledger_fields["manual_amounts"] = validate_manual_amounts(
+                row.manual_amounts if row.manual_amounts is not None else (existing.manual_amounts if existing else None),
+                apartments=(apt for apt in apt_by_uuid.values() if apt.building_id == bld.id),
+                mode=collection_mode, silo=silo, has_target=any(value is not None for value in (apt_id, prof_id, lease_id)),
+                total=row.amount_base, currency=row.base_currency,
+            )
+        except ExpenseValidationError as exc:
+            raise ImportValidationError(str(exc)) from exc
 
         if existing is not None:
             updated = ledger_repo.update_expense_bill(
@@ -273,7 +291,7 @@ def upsert_payments(
             len(group) != 1 or first.target_type != "common_charge_assessment"
             or first.payer_type != "tenant" or total_amount != _ZERO
             or first.amount_original not in (None, _ZERO)
-            or not first.billing_month or not first.billing_year or not first.payer_name
+            or not first.billing_month or not first.billing_year
             or first.verification_status != "verified"
         ):
             raise ImportValidationError("Ο συμψηφισμός απαιτεί μία περίοδο και υπόχρεο χωρίς είσπραξη.")
@@ -310,29 +328,18 @@ def upsert_payments(
                 if not first.payer_name or own.owner_name == first.payer_name:
                     unit_owner_id = own.id
                     break
-        else:
-            matches = [ls for ls in leases_by_apt.get(apt.id, ())
-                       if not first.payer_name or ls.tenant_name == first.payer_name]
-            period = date(first.billing_year or first.payment_date.year,
-                          first.billing_month or first.payment_date.month, 1)
-            if first.target_type == "common_charge_assessment" and len(matches) > 1:
-                matches = [ls for ls in matches if ls.start_date <= period
-                           and (ls.end_date is None or period <= ls.end_date)]
-                if len(matches) != 1:
-                    raise ImportValidationError("Η πληρωμή απαιτεί μοναδική μίσθωση για την περίοδο.")
-            if matches:
-                lease_id = matches[0].id
-                if lease_id is not None:
-                    payers = building_repo.list_lease_payers(
-                        lease_id, organization_id=org_id, active_only=False
-                    )
-                    if first.target_type == "common_charge_assessment":
-                        payers = [p for p in payers if p.is_valid_on(period)
-                                  and p.charge_category in ("all", "common_charges")]
-                    if payers:
-                        lease_payer_id = payers[0].id
+        elif any(row.target_type != "common_charge_assessment" for row in group):
+            lease = next((lease for lease in leases_by_apt.get(apt.id, ())
+                          if not first.payer_name or lease.tenant_name == first.payer_name), None)
+            if lease is not None and lease.id is not None:
+                lease_id = lease.id
+                payers = building_repo.list_lease_payers(lease_id, organization_id=org_id, active_only=False)
+                if payers:
+                    lease_payer_id = payers[0].id
 
         kwargs: dict[str, Any] = {"public_uuid": first.public_uuid} if first.public_uuid else {}
+        payer_name = (first.payer_name or "").strip()
+        common_charge_only = all(row.target_type == "common_charge_assessment" for row in group)
         created = ledger_repo.create_payment(
             PaymentRecord(
                 organization_id=org_id,
@@ -342,6 +349,7 @@ def upsert_payments(
                 lease_payer_id=lease_payer_id,
                 unit_owner_id=unit_owner_id,
                 payer_type=first.payer_type,
+                actual_payer=ActualPayerRef(payer_name) if payer_name and common_charge_only else None,
                 payment_date=first.payment_date,
                 payment_method=first.payment_method,
                 currency_original=first.currency_original,
@@ -359,8 +367,6 @@ def upsert_payments(
         )
         assert created.id is not None
         if offset:
-            if lease_payer_id is None:
-                raise ImportValidationError("Ο συμψηφισμός απαιτεί υπόχρεο της μίσθωσης.")
             # Keep the period even though there is no cash allocation to insert.
             pending[(first.building_address, first.billing_year, first.billing_month)][created.id] = []
         for alloc_row in group:
@@ -402,6 +408,7 @@ def recalculate_statements(
 ) -> int:
     """Recalculate monthly statements & assessments via pure `app/engines/` and reconcile payments."""
     recalculated = 0
+    surplus_queues: dict[PayerFifoKey, deque[SurplusEntry]] = {}
     for b_key, year, month in sorted(affected_periods | pending_allocations.keys()):
         bld = bld_by_key.get(b_key)
         if bld is None or bld.id is None or bld.billing_model != "monthly_actual":
@@ -413,20 +420,10 @@ def recalculate_statements(
         if not apartments:
             continue
 
-        leases: list[LeaseRecord] = []
+        occupancy_periods = building_repo.list_occupancy_periods_for_building(bld.id, organization_id=org_id)
         unit_owners: list[UnitOwnerRecord] = []
-        lease_payers: list[LeasePayerRecord] = []
         for apt in apartments:
             assert apt.id is not None
-            apt_leases = building_repo.list_leases_for_apartment(apt.id, organization_id=org_id)
-            leases.extend(apt_leases)
-            for ls in apt_leases:
-                if ls.id is not None:
-                    lease_payers.extend(
-                        building_repo.list_lease_payers(
-                            ls.id, organization_id=org_id, active_only=False
-                        )
-                    )
             unit_owners.extend(
                 building_repo.list_unit_owners_for_apartment(
                     apt.id, organization_id=org_id, active_only=False
@@ -451,9 +448,7 @@ def recalculate_statements(
         stmt_result = build_monthly_actual_statement(
             building=bld,
             apartments=apartments,
-            leases=[replace(ls, is_active=True) if ls.end_date is not None
-                    and ls.start_date <= date(year, month, 1) <= ls.end_date else ls
-                    for ls in leases],
+            occupancy_periods=occupancy_periods,
             bills=bills,
             year=year,
             month=month,
@@ -473,7 +468,6 @@ def recalculate_statements(
         period_assessments = build_period_assessments(
             stmt_result,
             unit_owners=unit_owners,
-            lease_payers=lease_payers,
             statement_id=stmt_rec.id,
         )
         # A confirmed oil offset needs the original assessment ID when reversed.
@@ -505,55 +499,114 @@ def recalculate_statements(
                 reused.add(previous.id)
         created_assessments.extend(a for a in retained.values() if a.id not in reused)
 
-        payments = ledger_repo.list_payments(bld.id, organization_id=org_id)
+        payments = sorted(
+            ledger_repo.list_payments(bld.id, organization_id=org_id),
+            key=lambda p: (p.payment_date, p.id or 0),
+        )
         linked_allocs: list[PaymentAllocationRecord] = []
         pending_by_payment = pending_allocations.get((b_key, year, month), {})
         settled_by_credit = set()
+        current_paid_by_id: dict[int, Decimal] = {aid: amt for aid, amt in offsets.items()}
+
+        def _match_candidates(
+            pmt: PaymentRecord,
+            alloc: PaymentAllocationRecord,
+            previous: CommonChargeAssessmentRecord | None,
+        ) -> list[CommonChargeAssessmentRecord]:
+            if previous is not None and previous.id in offsets:
+                return [previous]
+            responsibility = "owner" if pmt.payer_type == "owner" else "tenant"
+            owner_id = previous.unit_owner_id if previous is not None else alloc.unit_owner_id
+            return [
+                a for a in created_assessments
+                if a.apartment_id == pmt.apartment_id
+                and a.payer_responsibility == responsibility
+                and (owner_id is None or a.unit_owner_id == owner_id)
+            ]
+
+        # Pass 1: re-link already-persisted allocations and record credit offsets.
         for pmt in payments:
             if pmt.payment_domain != "common_charges":
                 continue
             assert pmt.id is not None
             if pmt.payment_method == "credit_offset" and pmt.id in pending_by_payment:
                 matches = [a.id for a in created_assessments
-                           if a.apartment_id == pmt.apartment_id and a.lease_id == pmt.lease_id
-                           and a.lease_payer_id == pmt.lease_payer_id and pmt.lease_payer_id is not None]
+                           if a.apartment_id == pmt.apartment_id and a.payer_responsibility == "tenant"]
                 if len(matches) != 1:
                     raise ImportValidationError("Ο συμψηφισμός απαιτεί μοναδική χρέωση κοινοχρήστων.")
                 settled_by_credit.add(matches[0])
+                assessment = next(a for a in created_assessments if a.id == matches[0])
+                current_paid_by_id[assessment.id] = assessment.amount_due
                 continue
-            allocations = ledger_repo.list_allocations_for_payment(pmt.id, organization_id=org_id)
-            for alloc in (*allocations, *pending_by_payment.get(pmt.id, ())):
+            for alloc in ledger_repo.list_allocations_for_payment(pmt.id, organization_id=org_id):
                 previous = old_by_id.get(alloc.common_charge_assessment_id)
-                if (
-                    alloc.target_type != "common_charge_assessment"
-                    or (alloc.id is not None and previous is None)
-                ):
+                if alloc.target_type != "common_charge_assessment" or previous is None:
                     continue
-                responsibility = "owner" if pmt.payer_type == "owner" else "tenant"
-                candidates = [
-                    a for a in created_assessments
-                    if a.apartment_id == pmt.apartment_id
-                    and a.payer_responsibility == responsibility
-                    and (alloc.lease_payer_id is None or a.lease_payer_id == alloc.lease_payer_id)
-                    and (alloc.unit_owner_id is None or a.unit_owner_id == alloc.unit_owner_id)
-                    and (previous is None or (
-                        previous.lease_payer_id == a.lease_payer_id and previous.unit_owner_id == a.unit_owner_id
-                    ))
-                ]
+                candidates = _match_candidates(pmt, alloc, previous)
                 if len(candidates) != 1:
-                    if previous is not None or len(candidates) > 1:
+                    raise ImportValidationError("Η κατανομή απαιτεί μοναδικό στόχο κοινοχρήστων.")
+                linked = replace(
+                    alloc, common_charge_assessment_id=candidates[0].id, lease_payer_id=candidates[0].lease_payer_id,
+                )
+                session.execute(
+                    update(PaymentAllocation)
+                    .where(PaymentAllocation.id == alloc.id)
+                    .values(
+                        common_charge_assessment_id=linked.common_charge_assessment_id,
+                        lease_payer_id=linked.lease_payer_id,
+                    )
+                )
+                linked_allocs.append(linked)
+                if pmt.verification_status == "verified" and candidates[0].id is not None:
+                    current_paid_by_id[candidates[0].id] = (
+                        current_paid_by_id.get(candidates[0].id, _ZERO) + linked.allocated_amount
+                    )
+
+        # Pass 2: apply carry-forward overpayment surplus from earlier verified payments (FIFO).
+        apply_carry_forward_surplus(
+            ledger_repo=ledger_repo,
+            building_id=bld.id,
+            year=year,
+            month=month,
+            org_id=org_id,
+            created_assessments=created_assessments,
+            current_paid_by_id=current_paid_by_id,
+            surplus_queues=surplus_queues,
+            linked_allocs=linked_allocs,
+        )
+
+        # Pass 3: allocate newly imported payments for this period chronologically (FIFO <= period).
+        for pmt in payments:
+            if pmt.payment_domain != "common_charges" or pmt.payment_method == "credit_offset":
+                continue
+            assert pmt.id is not None
+            for alloc in pending_by_payment.get(pmt.id, ()):
+                if alloc.target_type != "common_charge_assessment":
+                    continue
+                candidates = _match_candidates(pmt, alloc, None)
+                if len(candidates) != 1:
+                    if len(candidates) > 1:
                         raise ImportValidationError("Η κατανομή απαιτεί μοναδικό στόχο κοινοχρήστων.")
                     continue
-                linked = replace(alloc, common_charge_assessment_id=candidates[0].id)
-                if alloc.id is None:
-                    linked = ledger_repo.create_payment_allocation(linked)
-                else:
-                    session.execute(
-                        update(PaymentAllocation)
-                        .where(PaymentAllocation.id == alloc.id)
-                        .values(common_charge_assessment_id=linked.common_charge_assessment_id)
+                if pmt.verification_status == "verified":
+                    allocate_verified_payment_fifo(
+                        ledger_repo=ledger_repo,
+                        building_id=bld.id,
+                        year=year,
+                        month=month,
+                        org_id=org_id,
+                        pmt=pmt,
+                        alloc=alloc,
+                        current_assessment=candidates[0],
+                        current_paid_by_id=current_paid_by_id,
+                        surplus_queues=surplus_queues,
+                        linked_allocs=linked_allocs,
                     )
-                linked_allocs.append(linked)
+                else:
+                    linked = ledger_repo.create_payment_allocation(
+                        replace(alloc, common_charge_assessment_id=candidates[0].id)
+                    )
+                    linked_allocs.append(linked)
 
         obsolete = old_by_id.keys() - offsets.keys()
         if obsolete:
@@ -583,17 +636,21 @@ def recalculate_statements(
         )
         recalculated += 1
 
+    flush_remaining_surplus(
+        session=session,
+        ledger_repo=ledger_repo,
+        surplus_queues=surplus_queues,
+    )
     return recalculated
 
 
 def record_carryovers(
-    building_repo: BuildingRepositoryPort,
     ledger_repo: LedgerRepositoryPort,
     bundle: WorkbookBundle,
     org_id: int,
     bld_by_key: dict[str, BuildingRecord],
     apt_by_key: dict[tuple[str, str], ApartmentRecord],
-    leases_by_apt: dict[int, list[LeaseRecord]],
+    owners_by_apt: dict[int, list[UnitOwnerRecord]],
     counts: dict[str, int],
 ) -> None:
     """Record carryover balances for periods not already covered by recalculated assessments."""
@@ -602,6 +659,18 @@ def record_carryovers(
         apt = apt_by_key.get((row.building_address, row.apartment_name))
         if bld is None or bld.id is None or apt is None or apt.id is None:
             raise ImportValidationError(ZERO_ENUMERATION_ERROR_MSG)
+
+        if row.payer_responsibility not in ("tenant", "owner"):
+            raise ImportValidationError("Μη έγκυρη ευθύνη χρέωσης.")
+        unit_owner_id = None
+        if row.unit_owner_uuid is not None:
+            owner = next(
+                (owner for owner in owners_by_apt.get(apt.id, ()) if owner.public_uuid == row.unit_owner_uuid),
+                None,
+            )
+            if row.payer_responsibility != "owner" or owner is None:
+                raise ImportValidationError(ZERO_ENUMERATION_ERROR_MSG)
+            unit_owner_id = owner.id
 
         stmt = ledger_repo.get_or_create_statement(
             bld.id,
@@ -612,21 +681,12 @@ def record_carryovers(
         )
         assert stmt.id is not None
         existing = ledger_repo.list_assessments_for_statement(stmt.id, organization_id=org_id)
-        if any(a.apartment_id == apt.id for a in existing):
+        if any(
+            a.apartment_id == apt.id and a.payer_responsibility == row.payer_responsibility
+            and (unit_owner_id is None or a.unit_owner_id == unit_owner_id)
+            for a in existing
+        ):
             continue
-
-        lease_id: int | None = None
-        lease_payer_id: int | None = None
-        for ls in leases_by_apt.get(apt.id, ()):
-            if not row.tenant_name or ls.tenant_name == row.tenant_name:
-                lease_id = ls.id
-                if ls.id is not None:
-                    payers = building_repo.list_lease_payers(
-                        ls.id, organization_id=org_id, active_only=False
-                    )
-                    if payers:
-                        lease_payer_id = payers[0].id
-                break
 
         if row.carryover_balance >= _ZERO:
             ledger_repo.create_assessment(
@@ -634,9 +694,8 @@ def record_carryovers(
                     organization_id=org_id,
                     statement_id=stmt.id,
                     apartment_id=apt.id,
-                    lease_id=lease_id,
-                    lease_payer_id=lease_payer_id,
-                    payer_responsibility="tenant",
+                    payer_responsibility=row.payer_responsibility,
+                    unit_owner_id=unit_owner_id,
                     currency=bld.base_currency,
                     amount_due=row.carryover_balance,
                     amount_paid=_ZERO,

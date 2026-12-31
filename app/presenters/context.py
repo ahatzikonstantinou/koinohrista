@@ -83,17 +83,6 @@ class UIContextPresenter:
         self._building_repo = building_repo
         self._policy_engine = policy_engine
 
-    def __init__(
-        self,
-        *,
-        iam_repo: IAMRepositoryPort,
-        building_repo: BuildingRepositoryPort,
-        policy_engine: SiloPolicyEngine,
-    ) -> None:
-        self._iam_repo = iam_repo
-        self._building_repo = building_repo
-        self._policy_engine = policy_engine
-
     def present(
         self,
         actor: ActorContext,
@@ -176,11 +165,11 @@ class UIContextPresenter:
         )
 
         enabled_modules = resolve_enabled_modules(
-            role=actor.active_role,
+            roles=actor.active_roles,
             effective_config=effective_config,
         )
         nav_items = build_navigation_items(
-            role=actor.active_role,
+            roles=actor.active_roles,
             enabled_modules=enabled_modules,
         )
 
@@ -212,6 +201,7 @@ class UIContextPresenter:
             organization_uuid=org.public_uuid,
             user_uuid=user.public_uuid if user is not None else actor.user_uuid,
             active_role=actor.active_role,
+            active_roles=actor.active_roles,
             is_magic_link=actor.is_magic_link,
             shell_type=shell_type,
             shell_url=shell_url,
@@ -274,6 +264,9 @@ class UIContextPresenter:
             return WorkspaceSwitcherViewModel(
                 show=False,
                 active_role=actor.active_role,
+                active_roles=actor.active_roles,
+                management_role_options=(),
+                portal_options=(),
                 options=(),
                 return_to_management_url=None,
                 return_to_management_role=None,
@@ -291,41 +284,50 @@ class UIContextPresenter:
         )
         if any(d.status == "active" for d in delegations):
             distinct_roles.add("emergency_delegate")
-        if actor.active_role:
-            distinct_roles.add(actor.active_role)
+        for role in actor.active_roles:
+            if role:
+                distinct_roles.add(role)
 
+        active_roles_set = frozenset(actor.active_roles)
         sorted_roles = sorted(distinct_roles, key=_role_sort_key)
         options = tuple(
-            self._make_workspace_option(role=role, active_role=actor.active_role)
+            self._make_workspace_option(role=role, active_roles=active_roles_set)
             for role in sorted_roles
         )
+        mgmt_options = tuple(opt for opt in options if opt.is_management)
+        portal_options = tuple(opt for opt in options if not opt.is_management)
         show = len(options) >= 2
 
         return_url: str | None = None
         return_role: str | None = None
-        if current_shell_type != "main_workspace":
-            mgmt_options = [opt for opt in options if opt.is_management]
-            if mgmt_options:
-                return_url = "/"
-                return_role = mgmt_options[0].role
+        if current_shell_type != "main_workspace" and mgmt_options:
+            return_url = "/"
+            return_role = mgmt_options[0].role
 
         return WorkspaceSwitcherViewModel(
             show=show,
             active_role=actor.active_role,
+            active_roles=actor.active_roles,
+            management_role_options=mgmt_options,
+            portal_options=portal_options,
             options=options,
             return_to_management_url=return_url,
             return_to_management_role=return_role,
         )
 
     @staticmethod
-    def _make_workspace_option(*, role: str, active_role: str) -> WorkspaceOption:
+    def _make_workspace_option(
+        *,
+        role: str,
+        active_roles: frozenset[str],
+    ) -> WorkspaceOption:
         shell_type, shell_url = resolve_shell_for_role(role)
         return WorkspaceOption(
             role=role,
             shell_type=shell_type,
             shell_url=shell_url,
             label_key=f"roles.{role}",
-            is_active=(role == active_role),
+            is_active=(role in active_roles),
             is_management=(role in MANAGEMENT_ROLES),
         )
 
@@ -343,11 +345,11 @@ class UIContextPresenter:
             organization_id=org_id,
             active_only=True,
         )
-        normalized_role = actor.active_role.strip().lower()
-        if not actor.is_magic_link and normalized_role in BUILDING_WIDE_ROLES:
+        normalized_roles = {r.strip().lower() for r in actor.active_roles}
+        if not actor.is_magic_link and (normalized_roles & BUILDING_WIDE_ROLES):
             return len(apartments)
 
-        if normalized_role in {"tenant", "co_tenant", "magic_link"}:
+        if normalized_roles & {"tenant", "co_tenant", "magic_link"}:
             return self._count_accessible_tenant_apartments(
                 actor=actor,
                 org_id=org_id,
@@ -355,22 +357,33 @@ class UIContextPresenter:
                 as_of=as_of,
             )
 
-        target_silo = (
-            DataSilo.BUILDING_SILO if normalized_role == "field_staff" else DataSilo.OWNERSHIP_SILO
+        silos_to_check = (
+            (DataSilo.BUILDING_SILO,)
+            if normalized_roles == {"field_staff"}
+            else (
+                (DataSilo.OWNERSHIP_SILO,)
+                if normalized_roles == {"agent"}
+                else (DataSilo.BUILDING_SILO, DataSilo.OWNERSHIP_SILO)
+            )
         )
         count = 0
         for apt in apartments:
-            try:
-                self._policy_engine.evaluate(
-                    actor,
-                    target_silo,
-                    PolicyTarget(apartment_uuid=apt.public_uuid),
-                    AccessMode.READ,
-                    as_of=as_of,
-                )
+            allowed = False
+            for target_silo in silos_to_check:
+                try:
+                    self._policy_engine.evaluate(
+                        actor,
+                        target_silo,
+                        PolicyTarget(apartment_uuid=apt.public_uuid),
+                        AccessMode.READ,
+                        as_of=as_of,
+                    )
+                    allowed = True
+                    break
+                except SiloAccessDeniedError:
+                    continue
+            if allowed:
                 count += 1
-            except SiloAccessDeniedError:
-                continue
         return count
 
     def _count_accessible_tenant_apartments(

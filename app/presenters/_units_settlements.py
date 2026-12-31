@@ -46,6 +46,7 @@ class UnitFinancialSnapshot:
     settled_assessments: tuple[UnpaidPeriodAssessmentItem, ...]
     specific_bills: tuple[SpecificBillDueItem, ...]
     rent_summary: UnitRentSummaryViewModel | None
+    period_rent_summary: UnitRentSummaryViewModel | None
     quick_rent_targets: tuple[QuickRentTarget, ...]
     payer_balances: tuple[UnitPayerBalanceSummary, ...]
     common_charges_due: Decimal
@@ -91,7 +92,13 @@ def _evaluate_unit_specific_bills(
         for b in ctx.all_bills
         if b.collection_mode == "standalone"
         and b.status == "issued"
-        and b.apartment_id == apt.id
+        and (
+            b.apartment_id == apt.id
+            or (
+                b.apartment_id is None
+                and any(ea.apartment_id == apt.id for ea in ctx.expense_allocations_by_bill.get(b.id, ()))
+            )
+        )
         and (b.billing_year, b.billing_month) <= (ctx.year, ctx.month)
         and (b.payer_responsibility in ("tenant", "shared") if ctx.scope.effective_role == "tenant" else (has_unit_ownership or b.payer_responsibility != "owner"))
     ]
@@ -104,7 +111,7 @@ def _evaluate_unit_specific_bills(
     for bill in candidates:
         bill_ref = bill.bill_date or date(bill.billing_year, bill.billing_month, 1)
         stored_allocs = (
-            ctx.expense_allocations_by_bill.get(bill.id, ())
+            tuple(ea for ea in ctx.expense_allocations_by_bill.get(bill.id, ()) if ea.apartment_id == apt.id)
             if bill.id is not None
             else ()
         )
@@ -319,6 +326,7 @@ def _build_unit_rent_cycle(row: UnitRentShare, *, can_pay: bool) -> UnitRentCycl
         charge_uuid=row.charge.public_uuid,
         lease_uuid=row.lease.public_uuid,
         lease_payer_uuid=row.payer.public_uuid,
+        payer_name=row.payer.payer_name,
         period_start=row.charge.period_start,
         period_end=row.charge.period_end,
         due_date=row.due_date,
@@ -544,12 +552,18 @@ def evaluate_unit_financials(
     ledger_repo: LedgerRepositoryPort,
     include_breakdown: bool,
     can_pay_rent: bool = False,
+    can_pay_common_charges: bool | None = None,
 ) -> UnitFinancialSnapshot:
     """Compute Silo-isolated financial summary, assessments, specific bills, and quick action."""
     leases_by_id = {ls.id: ls for ls in apt_leases if ls.id is not None}
     unpaid_cc, settled_cc = evaluate_unit_assessments(
         apt=apt, leases_by_id=leases_by_id, ctx=ctx, has_unit_ownership=has_unit_ownership, include_breakdown=include_breakdown
     )
+    if can_pay_common_charges is not None:
+        unpaid_cc = tuple(item.model_copy(update={
+            "can_record_payment": can_pay_common_charges,
+            "is_read_only": not can_pay_common_charges,
+        }) for item in unpaid_cc)
     spec_bills = _evaluate_unit_specific_bills(
         apt=apt, apt_leases=apt_leases, ctx=ctx, has_unit_ownership=has_unit_ownership, ledger_repo=ledger_repo
     )
@@ -558,6 +572,16 @@ def evaluate_unit_financials(
     rent_summary = _build_unit_rent_summary(
         rent_shares, can_pay=can_pay_rent, has_targets=bool(quick_rent_targets),
     )
+    period_rent_summary = None
+    if include_breakdown:
+        period_shares = [
+            row for row in rent_shares
+            if (row.charge.coverage_to or row.charge.period_end) > ctx.period_start
+            and (row.charge.coverage_from or row.charge.period_start) <= ctx.period_end
+        ]
+        period_rent_summary = _build_unit_rent_summary(
+            period_shares, can_pay=can_pay_rent, has_targets=bool(quick_rent_targets),
+        )
     payer_balances = _build_unit_payer_balances(
         apt=apt,
         leases_by_id=leases_by_id,
@@ -610,6 +634,7 @@ def evaluate_unit_financials(
         settled_assessments=settled_cc,
         specific_bills=spec_bills,
         rent_summary=rent_summary,
+        period_rent_summary=period_rent_summary,
         quick_rent_targets=quick_rent_targets,
         payer_balances=payer_balances,
         common_charges_due=cc_due,

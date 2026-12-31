@@ -45,6 +45,114 @@ from app.services import (
 )
 from app.services._expense_files import load_expense_receipt
 
+
+def test_tenant_paid_owner_expense_offsets_only_the_selected_rent_share(
+    client, db_session: Session, default_org: IamOrganization, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.domain.building import LeasePayerRecord, LeaseRecord
+    from app.domain.rent import RentChargeBeneficiaryRecord, RentChargePayerRecord, RentChargeRecord
+    from app.iam.dependencies import get_current_actor
+    from app.iam.policy_engine import SiloPolicyEngine
+    from app.main import app
+    from app.repositories.finance_repo import SQLAlchemyFinanceRepository
+    from app.repositories.rent_repo import SQLAlchemyRentRepository
+    from app.services.credit_service import CreditService, CreditValidationError
+    from app.services.tenant_expense_offset import record_tenant_expense_offset
+
+    _, ledger, buildings, iam, passwords = _make_services(db_session, data_dir=tmp_path)
+    org_id = default_org.id
+    finance = SQLAlchemyFinanceRepository(db_session)
+    rent = SQLAlchemyRentRepository(db_session)
+    policy = SiloPolicyEngine(iam_repo=iam, building_repo=buildings)
+    building = buildings.create_building(BuildingRecord(organization_id=org_id, name="Offset building"))
+    apt = buildings.create_apartment(ApartmentRecord(organization_id=org_id, building_id=building.id, name="A1"))
+    user, owner = _create_actor(
+        iam, passwords, org=default_org, email="offset-owner@example.com",
+        role="unit_owner", scope_type="unit", scope_id=apt.id,
+    )
+    _, manager = _create_actor(
+        iam, passwords, org=default_org, email="offset-manager@example.com",
+        role="building_admin", scope_type="building", scope_id=building.id,
+    )
+    right = buildings.create_unit_owner(UnitOwnerRecord(
+        organization_id=org_id, apartment_id=apt.id, user_id=user.id, owner_name="Owner",
+    ))
+    lease = buildings.create_lease(LeaseRecord(
+        organization_id=org_id, apartment_id=apt.id, tenant_name="Tenant",
+        start_date=date(2026, 12, 1), monthly_rent=Decimal("100"),
+    ))
+    payer = buildings.create_lease_payer(LeasePayerRecord(
+        organization_id=org_id, lease_id=lease.id, payer_name="Tenant",
+    ))
+    charge = rent.create_rent_charge(RentChargeRecord(
+        organization_id=org_id, lease_id=lease.id, period_start=date(2026, 12, 1),
+        period_end=date(2027, 1, 1), contractual_amount=Decimal("100"), amount_due=Decimal("100"),
+        issued_at=FIXED_NOW,
+    ))
+    share = rent.create_charge_payer(RentChargePayerRecord(
+        organization_id=org_id, rent_charge_id=charge.id, payer_id=payer.id,
+        amount_responsible=Decimal("100"),
+    ))
+    rent.create_charge_beneficiary(RentChargeBeneficiaryRecord(
+        organization_id=org_id, rent_charge_id=charge.id, beneficiary_id=right.id,
+        amount_expected=Decimal("100"), ownership_right="full_ownership",
+    ))
+    expense_service = ExpenseService(
+        ledger_repo=ledger, building_repo=buildings, iam_repo=iam, finance_repo=finance,
+        policy_engine=policy, now_fn=lambda: FIXED_NOW,
+    )
+    credit_service = CreditService(
+        ledger_repo=ledger, building_repo=buildings, iam_repo=iam, finance_repo=finance,
+        policy_engine=policy, now_fn=lambda: FIXED_NOW, rent_repo=rent,
+    )
+    params = dict(
+        expense_service=expense_service, credit_service=credit_service, building_repo=buildings,
+        ledger_repo=ledger, finance_repo=finance, rent_repo=rent, iam_repo=iam, policy_engine=policy,
+        apartment_uuid=apt.public_uuid, charge_uuid=charge.public_uuid, lease_payer_uuid=payer.public_uuid,
+        title="Repair", amount=Decimal("35"), payment_date=date(2026, 12, 4),
+        idempotency_key="repair-offset", ip_address=None,
+    )
+
+    with pytest.raises(SiloAccessDeniedError):
+        record_tenant_expense_offset(manager, **params)
+
+    def reject_application(*args, **kwargs):
+        raise CreditValidationError("Application failed.")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(credit_service, "apply_credit", reject_application)
+        with pytest.raises(CreditValidationError):
+            record_tenant_expense_offset(owner, **params)
+    assert finance.list_credit_sources(organization_id=org_id) == []
+    assert expense_service.list_expenses(owner, building_uuid=building.public_uuid) == []
+
+    bill_uuid = record_tenant_expense_offset(owner, **params)
+    assert record_tenant_expense_offset(owner, **params) == bill_uuid
+    with pytest.raises(ExpenseConflictError):
+        record_tenant_expense_offset(owner, **{**params, "amount": Decimal("36")})
+    bill = ledger.get_expense_bill_by_uuid(bill_uuid, organization_id=org_id)
+    assert bill.silo == "ownership" and bill.provider_paid_date == params["payment_date"]
+    source, = finance.list_credit_sources(organization_id=org_id)
+    assert source.source_type == "third_party_expense" and source.expense_bill_id == bill.id
+    entry, = finance.list_credit_entries(organization_id=org_id, credit_source_id=source.id)
+    assert entry.target.target_uuid == share.public_uuid and entry.amount == Decimal("35")
+    assert rent.list_applied_rent_credit((charge.id,), organization_id=org_id) == {share.id: Decimal("35")}
+
+    db_session.commit()
+    monkeypatch.setitem(app.dependency_overrides, get_current_actor, lambda: owner)
+    http_payload = {
+        "apartment_uuid": apt.public_uuid, "charge_uuid": charge.public_uuid, "lease_payer_uuid": payer.public_uuid,
+        "title": "Repair", "amount": "35", "payment_date": "2026-12-04",
+    }
+    response = client.post(
+        "/api/v2/expenses/tenant-rent-offset", json=http_payload, headers={"Idempotency-Key": "repair-offset"},
+    )
+    assert response.status_code == 201
+    assert response.json() == {"expense_uuid": bill_uuid}
+    unit_response = client.get(f"/api/v2/ui/units/{apt.public_uuid}", params={"year": 2026, "month": 12})
+    assert unit_response.status_code == 200
+    assert Decimal(unit_response.json()["rent_summary"]["balance_due"]) == Decimal("65")
+
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SERVICES_DIR = PROJECT_ROOT / "app" / "services"
 FORBIDDEN_PREFIXES = ("sqlalchemy", "fastapi", "starlette")
@@ -1226,3 +1334,98 @@ def test_provider_payments_partial_70_30_personal_third_party_and_reversal(
     # Cross-silo building_admin cannot access ownership-silo provider payments (Zero Enumeration)
     with pytest.raises(SiloAccessDeniedError):
         svc.list_provider_payments(bld_admin, own_bill.bill.public_uuid)
+
+
+def test_oil_purchase_linked_bill_409_guards_and_metadata_edit_preserves_allocations(
+    db_session: Session, default_org: IamOrganization, tmp_path: Path
+) -> None:
+    """ExpenseService enforces 409 on delete/split/structural edits of OilPurchase-linked bills."""
+    from app.domain.building import AllocationProfileShareRecord, LeasePayerRecord, LeaseRecord
+    from app.services import OilService
+
+    svc, ledger_repo, b_repo, iam_repo, pwd_svc = _make_services(db_session, data_dir=tmp_path)
+    oil_svc = OilService(
+        building_repo=b_repo, iam_repo=iam_repo, ledger_repo=ledger_repo, now_fn=lambda: FIXED_NOW
+    )
+    bld = b_repo.create_building(
+        BuildingRecord(
+            organization_id=default_org.id, name="Πετρέλαιο 409", country_code="GR",
+            base_currency="EUR", module_overrides={"has_oil_tank": True},
+        )
+    )
+    assert bld.id is not None
+    apt1 = b_repo.create_apartment(ApartmentRecord(organization_id=default_org.id, building_id=bld.id, name="Α1"))
+    apt2 = b_repo.create_apartment(ApartmentRecord(organization_id=default_org.id, building_id=bld.id, name="Β1"))
+    assert apt1.id is not None and apt2.id is not None
+    prof = b_repo.create_allocation_profile(
+        AllocationProfileRecord(
+            organization_id=default_org.id, building_id=bld.id, name="Θέρμανση", code="heating", is_default=True,
+            shares=(
+                AllocationProfileShareRecord(apartment_id=apt1.id, share_value=Decimal("600")),
+                AllocationProfileShareRecord(apartment_id=apt2.id, share_value=Decimal("400")),
+            ),
+        )
+    )
+    lease = b_repo.create_lease(
+        LeaseRecord(
+            organization_id=default_org.id, apartment_id=apt1.id, tenant_name="Μισθωτής Α1",
+            start_date=date(2026, 1, 1), monthly_rent=Decimal("500.00"), is_active=True,
+        )
+    )
+    assert lease.id is not None
+    b_repo.create_lease_payer(
+        LeasePayerRecord(
+            organization_id=default_org.id, lease_id=lease.id, payer_name="Μισθωτής Α1",
+            payer_role="primary_tenant", charge_category="all", split_type="percentage", split_value=Decimal("100.00"),
+        )
+    )
+    b_repo.create_unit_owner(
+        UnitOwnerRecord(
+            organization_id=default_org.id, apartment_id=apt2.id, owner_name="Ιδιοκτήτης Β1",
+            ownership_type="full_ownership", ownership_share_pct=Decimal("100.00"),
+        )
+    )
+    _, admin = _create_actor(iam_repo, pwd_svc, org=default_org, email="oil409@exp.gr", role="org_admin")
+
+    # Custom-weighted purchase (allocation_profile_id=None) with 1 linked ExpenseBill
+    created = oil_svc.create_oil_purchase(
+        admin, bld.public_uuid, purchase_date=date(2026, 12, 5), liters=Decimal("500"),
+        price_per_liter=Decimal("1.00"),
+        custom_weights={apt1.public_uuid: Decimal("70"), apt2.public_uuid: Decimal("30")},
+    )
+    assert created.purchase.expense_bill_id is not None
+    linked_bill = ledger_repo.get_expense_bill_by_id(created.purchase.expense_bill_id, organization_id=default_org.id)
+    assert linked_bill is not None
+    before_allocs = ledger_repo.list_expense_allocations(organization_id=default_org.id, expense_bill_id=linked_bill.id)
+    assert len(before_allocs) == 2
+
+    # 1. Direct delete rejected (409)
+    with pytest.raises(ExpenseConflictError) as exc_del:
+        svc.delete_expense(admin, linked_bill.public_uuid)
+    assert exc_del.value.http_status == 409
+
+    # 2. Direct split rejected (409)
+    with pytest.raises(ExpenseConflictError) as exc_split:
+        svc.split_expense(
+            admin, expense_uuid=linked_bill.public_uuid,
+            lines=[ExpenseSplitLineSpec(title="A", amount_base=Decimal("250.00")), ExpenseSplitLineSpec(title="B", amount_base=Decimal("250.00"))],
+        )
+    assert exc_split.value.http_status == 409
+
+    # 3. Direct changes to amount_base, allocation_profile_uuid, apartment_uuid, or collection_mode rejected (409) even with manual_override=True
+    for bad_kwargs in (
+        {"amount_base": Decimal("600.00"), "manual_override": True},
+        {"allocation_profile_uuid": prof.public_uuid, "manual_override": True},
+        {"apartment_uuid": apt1.public_uuid, "manual_override": True},
+        {"collection_mode": "common_charges", "manual_override": True},
+    ):
+        with pytest.raises(ExpenseConflictError) as exc_upd:
+            svc.update_expense(admin, linked_bill.public_uuid, **bad_kwargs)
+        assert exc_upd.value.http_status == 409
+
+    # 4. Non-structural metadata edit (notes) succeeds and preserves OilService-managed custom allocations
+    updated = svc.update_expense(admin, linked_bill.public_uuid, notes="Invoice copy received")
+    assert updated.bill.notes == "Invoice copy received"
+    assert updated.bill.amount_base == Decimal("500.00")
+    after_allocs = ledger_repo.list_expense_allocations(organization_id=default_org.id, expense_bill_id=linked_bill.id)
+    assert [(a.apartment_id, a.amount_due) for a in after_allocs] == [(a.apartment_id, a.amount_due) for a in before_allocs]

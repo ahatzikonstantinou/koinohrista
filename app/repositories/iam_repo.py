@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
@@ -393,7 +394,13 @@ class SQLAlchemyIAMRepository(BaseRepository[IamOrganization]):
     # --- Sessions ---
 
     def create_session(self, record: IamSessionRecord) -> IamSessionRecord:
-        return self._create_entity(IamSession, record, SESSION_FIELDS, to_session_record)
+        return self._create_entity(
+            IamSession,
+            record,
+            SESSION_FIELDS,
+            to_session_record,
+            extra_kwargs={"active_roles_json": list(record.active_roles)},
+        )
 
     def get_session_by_uuid(
         self, public_uuid: str, *, organization_id: int | None = None
@@ -443,7 +450,35 @@ class SQLAlchemyIAMRepository(BaseRepository[IamOrganization]):
         if orm is None:
             return None
         orm.active_role = normalized_role
+        orm.active_roles_json = [normalized_role]
         orm.last_seen_at = utcnow() if at is None else at
+        self.session.flush()
+        return to_session_record(orm)
+
+    def update_session_active_roles(
+        self,
+        public_uuid: str,
+        active_roles: Sequence[str],
+        *,
+        organization_id: int | None = None,
+        at: datetime | None = None,
+    ) -> IamSessionRecord | None:
+        normalized_roles: list[str] = []
+        for raw_role in active_roles:
+            role = raw_role.strip()
+            if not role:
+                raise ValueError("active_roles items must not be empty")
+            if role not in normalized_roles:
+                normalized_roles.append(role)
+        if not normalized_roles:
+            raise ValueError("active_roles must not be empty")
+        ref_time = utcnow() if at is None else at
+        orm = self._get_orm(IamSession, public_uuid=public_uuid, organization_id=organization_id)
+        if orm is None or orm.revoked_at is not None or orm.expires_at <= ref_time:
+            return None
+        orm.active_role = normalized_roles[0]
+        orm.active_roles_json = normalized_roles
+        orm.last_seen_at = ref_time
         self.session.flush()
         return to_session_record(orm)
 
@@ -453,18 +488,28 @@ class SQLAlchemyIAMRepository(BaseRepository[IamOrganization]):
         target_organization_id: int,
         active_role: str,
         *,
+        active_roles: Sequence[str] | None = None,
         organization_id: int | None = None,
         at: datetime | None = None,
     ) -> IamSessionRecord | None:
         normalized_role = active_role.strip()
         if not normalized_role:
             raise ValueError("active_role must not be empty")
+        normalized_roles: list[str] = [normalized_role]
+        if active_roles is not None:
+            for raw_role in active_roles:
+                role = raw_role.strip()
+                if not role:
+                    raise ValueError("active_roles items must not be empty")
+                if role not in normalized_roles:
+                    normalized_roles.append(role)
         ref_time = utcnow() if at is None else at
         orm = self._get_orm(IamSession, public_uuid=public_uuid, organization_id=organization_id)
         if orm is None or orm.revoked_at is not None or orm.expires_at <= ref_time:
             return None
         orm.organization_id = target_organization_id
-        orm.active_role = normalized_role
+        orm.active_role = normalized_roles[0]
+        orm.active_roles_json = normalized_roles
         orm.last_seen_at = ref_time
         self.session.flush()
         return to_session_record(orm)
@@ -513,15 +558,18 @@ class SQLAlchemyIAMRepository(BaseRepository[IamOrganization]):
         entity_uuid: str | None = None,
         action: str | None = None,
         actor_user_id: int | None = None,
-        limit: int = 100,
+        entity_uuids: Sequence[str] | None = None,
+        limit: int | None = 100,
     ) -> list[IamAuditLogRecord]:
-        if limit < 0:
+        if limit is not None and limit < 0:
             raise ValueError("limit must be non-negative")
         stmt = self.select(IamAuditLog, organization_id=organization_id)
         if entity_type is not None:
             stmt = stmt.where(IamAuditLog.entity_type == entity_type)
         if entity_uuid is not None:
             stmt = stmt.where(IamAuditLog.entity_uuid == entity_uuid)
+        if entity_uuids is not None:
+            stmt = stmt.where(IamAuditLog.entity_uuid.in_(entity_uuids))
         if action is not None:
             stmt = stmt.where(IamAuditLog.action == action)
         if actor_user_id is not None:

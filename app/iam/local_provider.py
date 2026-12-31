@@ -7,6 +7,7 @@ or FastAPI imports.
 from __future__ import annotations
 
 import hmac
+from collections.abc import Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Any
@@ -35,15 +36,19 @@ from app.iam._auth_helpers import (
     hash_token,
     resolve_optional_org_id,
     select_organization_switch_role,
+    select_smart_default_roles,
     utcnow,
 )
 from app.iam.break_glass import DEFAULT_EMERGENCY_GRACE_DAYS, BreakGlassService
 from app.iam.interfaces import (
+    MANAGEMENT_ROLE_PRIORITY,
+    MANAGEMENT_ROLES,
     ActorContext,
     InvalidCredentialsError,
     InvalidTokenError,
     IssuedMagicLink,
     IssuedSession,
+    validate_active_roles_combination,
 )
 from app.iam.magic_links import DEFAULT_MAGIC_LINK_TTL_SECONDS, MagicLinkService
 from app.repositories.iam_interfaces import IAMRepositoryPort
@@ -136,7 +141,7 @@ class LocalBuiltInAuthProvider:
             raise InvalidCredentialsError("User account is inactive.")
 
         now = ensure_utc(as_of or utcnow())
-        org, selected_role = self._resolve_user_org_and_role(
+        org, selected_roles = self._resolve_user_org_and_roles(
             user=user, organization_uuid=organization_uuid, preferred_role=preferred_role, as_of=now
         )
         if self.needs_rehash(user.password_hash):
@@ -147,7 +152,7 @@ class LocalBuiltInAuthProvider:
         return self._touch_and_issue_session(
             user=user,
             org=org,
-            active_role=selected_role,
+            active_roles=selected_roles,
             ip_address=ip_address,
             user_agent=user_agent,
             ttl_seconds=ttl_seconds,
@@ -160,6 +165,7 @@ class LocalBuiltInAuthProvider:
         user_uuid: str,
         organization_uuid: str,
         active_role: str | None = None,
+        active_roles: Sequence[str] | None = None,
         ip_address: str | None = None,
         user_agent: str | None = None,
         ttl_seconds: int | None = None,
@@ -171,13 +177,17 @@ class LocalBuiltInAuthProvider:
             raise InvalidCredentialsError("User account not found or inactive.")
 
         now = ensure_utc(as_of or utcnow())
-        org, selected_role = self._resolve_user_org_and_role(
-            user=user, organization_uuid=organization_uuid, preferred_role=active_role, as_of=now
+        org, selected_roles = self._resolve_user_org_and_roles(
+            user=user,
+            organization_uuid=organization_uuid,
+            preferred_role=active_role,
+            preferred_roles=active_roles,
+            as_of=now,
         )
         return self._touch_and_issue_session(
             user=user,
             org=org,
-            active_role=selected_role,
+            active_roles=selected_roles,
             ip_address=ip_address,
             user_agent=user_agent,
             ttl_seconds=ttl_seconds,
@@ -214,10 +224,18 @@ class LocalBuiltInAuthProvider:
         if user is None or user.id is None or not user.is_active:
             raise InvalidTokenError("User account is inactive.")
 
-        if not self._user_holds_active_role(
-            user=user, organization_id=org.id, role_name=session.active_role, as_of=now
-        ):
+        granted_roles = self._user_active_role_names(
+            user=user, organization_id=org.id, as_of=now
+        )
+        valid_active_roles = tuple(r for r in session.active_roles if r in granted_roles)
+        if not valid_active_roles:
             raise InvalidTokenError("Session role is no longer active.")
+        try:
+            validated_roles = validate_active_roles_combination(
+                valid_active_roles, is_magic_link=False
+            )
+        except ValueError as exc:
+            raise InvalidTokenError("Session active roles are invalid.") from exc
 
         if touch_last_seen:
             self._repo.touch_session_last_seen(session.public_uuid, organization_id=org.id, at=now)
@@ -226,11 +244,76 @@ class LocalBuiltInAuthProvider:
         return ActorContext(
             user_uuid=user.public_uuid,
             organization_uuid=org.public_uuid,
-            active_role=session.active_role,
+            active_roles=validated_roles,
             user_locale_pack=build_user_locale_pack(user),
             is_magic_link=False,
             magic_link_scope=None,
             session_uuid=session.public_uuid,
+        )
+
+    def update_session_active_roles(
+        self,
+        session_uuid: str,
+        active_roles: Sequence[str],
+        *,
+        organization_uuid: str | None = None,
+        as_of: datetime | None = None,
+    ) -> ActorContext:
+        """Update an active non-magic-link session's ``active_roles`` and append an audit log."""
+        session, org, user, now = self._load_mutable_session(
+            session_uuid,
+            organization_uuid=organization_uuid,
+            as_of=as_of,
+            magic_link_error="Magic-link actors cannot update session active roles.",
+        )
+        assert org.id is not None and user.id is not None
+
+        normalized_roles = validate_active_roles_combination(active_roles, is_magic_link=False)
+        granted_roles = self._user_active_role_names(user=user, organization_id=org.id, as_of=now)
+        if any(role not in granted_roles for role in normalized_roles):
+            raise InvalidCredentialsError("One or more requested roles are not granted to user.")
+
+        previous_role = session.active_role
+        previous_roles = list(session.active_roles)
+        updated_session = self._repo.update_session_active_roles(
+            session.public_uuid,
+            normalized_roles,
+            organization_id=org.id,
+            at=now,
+        )
+        if updated_session is None:
+            raise InvalidTokenError("Session not found.")
+
+        self._repo.touch_user_last_active(user.id, at=now)
+        self._repo.append_audit_log(
+            IamAuditLogRecord(
+                organization_id=org.id,
+                actor_user_id=user.id,
+                actor_magic_link_id=None,
+                ip_address=session.ip_address,
+                action="session_active_roles_updated",
+                entity_type="session",
+                entity_uuid=updated_session.public_uuid,
+                old_value_json={
+                    "active_role": previous_role,
+                    "active_roles": previous_roles,
+                },
+                new_value_json={
+                    "active_role": updated_session.active_role,
+                    "active_roles": list(updated_session.active_roles),
+                },
+                created_at=now,
+            )
+        )
+
+        return ActorContext(
+            user_uuid=user.public_uuid,
+            organization_uuid=org.public_uuid,
+            active_roles=updated_session.active_roles,
+            user_locale_pack=build_user_locale_pack(user),
+            is_magic_link=False,
+            magic_link_scope=None,
+            session_uuid=updated_session.public_uuid,
         )
 
     def switch_session_role(
@@ -242,34 +325,13 @@ class LocalBuiltInAuthProvider:
         as_of: datetime | None = None,
     ) -> ActorContext:
         """Switch an active non-magic-link session's ``active_role`` and append an audit log."""
-        if not isinstance(session_uuid, str) or not session_uuid.strip():
-            raise InvalidTokenError("Missing session identifier.")
-        stripped_session_uuid = session_uuid.strip()
-
-        ok, org_id = resolve_optional_org_id(self._repo, organization_uuid)
-        if not ok:
-            raise InvalidTokenError("Session not found.")
-
-        if self._repo.get_magic_link_by_uuid(stripped_session_uuid, organization_id=org_id) is not None:
-            raise InvalidTokenError("Magic-link actors cannot switch session roles.")
-
-        session = self._repo.get_session_by_uuid(stripped_session_uuid, organization_id=org_id)
-        if session is None:
-            raise InvalidTokenError("Session not found.")
-        if session.revoked_at is not None:
-            raise InvalidTokenError("Session has been revoked.")
-
-        now = ensure_utc(as_of or utcnow())
-        if ensure_utc(session.expires_at) <= now:
-            raise InvalidTokenError("Session has expired.")
-
-        org = self._repo.get_organization_by_id(session.organization_id)
-        if org is None or org.id is None or not org.is_active:
-            raise InvalidTokenError("Organization is inactive.")
-
-        user = self._repo.get_user_by_id(session.user_id)
-        if user is None or user.id is None or not user.is_active:
-            raise InvalidTokenError("User account is inactive.")
+        session, org, user, now = self._load_mutable_session(
+            session_uuid,
+            organization_uuid=organization_uuid,
+            as_of=as_of,
+            magic_link_error="Magic-link actors cannot switch session roles.",
+        )
+        assert org.id is not None and user.id is not None
 
         normalized_target = target_role.strip() if isinstance(target_role, str) else ""
         if not normalized_target:
@@ -312,7 +374,7 @@ class LocalBuiltInAuthProvider:
         return ActorContext(
             user_uuid=user.public_uuid,
             organization_uuid=org.public_uuid,
-            active_role=updated_session.active_role,
+            active_roles=updated_session.active_roles,
             user_locale_pack=build_user_locale_pack(user),
             is_magic_link=False,
             magic_link_scope=None,
@@ -328,36 +390,13 @@ class LocalBuiltInAuthProvider:
         as_of: datetime | None = None,
     ) -> ActorContext:
         """Move an active non-magic-link session to a granted target organization."""
-        if not isinstance(session_uuid, str) or not session_uuid.strip():
-            raise InvalidTokenError("Missing session identifier.")
-        stripped_session_uuid = session_uuid.strip()
-
-        ok, current_org_id = resolve_optional_org_id(self._repo, organization_uuid)
-        if not ok:
-            raise InvalidTokenError("Session not found.")
-
-        if self._repo.get_magic_link_by_uuid(
-            stripped_session_uuid,
-            organization_id=current_org_id,
-        ) is not None:
-            raise InvalidTokenError("Magic-link actors cannot switch organizations.")
-
-        session = self._repo.get_session_by_uuid(
-            stripped_session_uuid,
-            organization_id=current_org_id,
+        session, current_org, user, now = self._load_mutable_session(
+            session_uuid,
+            organization_uuid=organization_uuid,
+            as_of=as_of,
+            magic_link_error="Magic-link actors cannot switch organizations.",
         )
-        if session is None:
-            raise InvalidTokenError("Session not found.")
-        if session.revoked_at is not None:
-            raise InvalidTokenError("Session has been revoked.")
-
-        now = ensure_utc(as_of or utcnow())
-        if ensure_utc(session.expires_at) <= now:
-            raise InvalidTokenError("Session has expired.")
-
-        current_org = self._repo.get_organization_by_id(session.organization_id)
-        if current_org is None or current_org.id is None or not current_org.is_active:
-            raise InvalidTokenError("Organization is inactive.")
+        assert current_org.id is not None and user.id is not None
 
         try:
             target_uuid = target_organization_uuid.strip()
@@ -368,26 +407,38 @@ class LocalBuiltInAuthProvider:
         if target_org is None or target_org.id is None or not target_org.is_active:
             raise InvalidCredentialsError("Target organization is unavailable.")
 
-        user = self._repo.get_user_by_id(session.user_id)
-        if user is None or user.id is None or not user.is_active:
-            raise InvalidTokenError("User account is inactive.")
-
         target_roles = self._repo.list_active_user_roles(
             user.id,
             organization_id=target_org.id,
             as_of=now,
         )
+        target_role_names = [role.role for role in target_roles]
         selected_role = select_organization_switch_role(
-            (role.role for role in target_roles),
+            target_role_names,
             session.active_role,
+            current_roles=session.active_roles,
         )
         if selected_role is None:
             raise InvalidCredentialsError("User has no active role in target organization.")
+
+        if selected_role in MANAGEMENT_ROLES:
+            smart_mgmt = select_smart_default_roles(
+                target_role_names,
+                management_roles=MANAGEMENT_ROLES,
+                management_priority=MANAGEMENT_ROLE_PRIORITY,
+            )
+            target_active_roles: tuple[str, ...] = (
+                selected_role,
+                *(r for r in smart_mgmt if r != selected_role),
+            )
+        else:
+            target_active_roles = (selected_role,)
 
         updated_session = self._repo.update_session_organization_and_role(
             session.public_uuid,
             target_org.id,
             selected_role,
+            active_roles=target_active_roles,
             organization_id=current_org.id,
             at=now,
         )
@@ -419,7 +470,7 @@ class LocalBuiltInAuthProvider:
         return ActorContext(
             user_uuid=user.public_uuid,
             organization_uuid=target_org.public_uuid,
-            active_role=updated_session.active_role,
+            active_roles=updated_session.active_roles,
             user_locale_pack=build_user_locale_pack(user),
             is_magic_link=False,
             magic_link_scope=None,
@@ -576,14 +627,54 @@ class LocalBuiltInAuthProvider:
 
     # --- Internal Helpers ---
 
-    def _resolve_user_org_and_role(
+    def _load_mutable_session(
+        self,
+        session_uuid: str,
+        *,
+        organization_uuid: str | None,
+        as_of: datetime | None,
+        magic_link_error: str,
+    ) -> tuple[IamSessionRecord, IamOrganizationRecord, IamUserRecord, datetime]:
+        if not isinstance(session_uuid, str) or not session_uuid.strip():
+            raise InvalidTokenError("Missing session identifier.")
+        stripped_session_uuid = session_uuid.strip()
+
+        ok, org_id = resolve_optional_org_id(self._repo, organization_uuid)
+        if not ok:
+            raise InvalidTokenError("Session not found.")
+
+        if self._repo.get_magic_link_by_uuid(stripped_session_uuid, organization_id=org_id) is not None:
+            raise InvalidTokenError(magic_link_error)
+
+        session = self._repo.get_session_by_uuid(stripped_session_uuid, organization_id=org_id)
+        if session is None:
+            raise InvalidTokenError("Session not found.")
+        if session.revoked_at is not None:
+            raise InvalidTokenError("Session has been revoked.")
+
+        now = ensure_utc(as_of or utcnow())
+        if ensure_utc(session.expires_at) <= now:
+            raise InvalidTokenError("Session has expired.")
+
+        org = self._repo.get_organization_by_id(session.organization_id)
+        if org is None or org.id is None or not org.is_active:
+            raise InvalidTokenError("Organization is inactive.")
+
+        user = self._repo.get_user_by_id(session.user_id)
+        if user is None or user.id is None or not user.is_active:
+            raise InvalidTokenError("User account is inactive.")
+
+        return session, org, user, now
+
+    def _resolve_user_org_and_roles(
         self,
         *,
         user: IamUserRecord,
         organization_uuid: str | None,
         preferred_role: str | None,
         as_of: datetime,
-    ) -> tuple[IamOrganizationRecord, str]:
+        preferred_roles: Sequence[str] | None = None,
+    ) -> tuple[IamOrganizationRecord, tuple[str, ...]]:
         assert user.id is not None
         org_filter_id: int | None = None
         org_cache: dict[int, IamOrganizationRecord] = {}
@@ -594,7 +685,8 @@ class LocalBuiltInAuthProvider:
             org_filter_id = org.id
             org_cache[org.id] = org
 
-        candidates: list[tuple[IamOrganizationRecord, str]] = []
+        roles_by_org: dict[int, list[str]] = {}
+        org_order: list[IamOrganizationRecord] = []
         for role_rec in self._repo.list_active_user_roles(user.id, organization_id=org_filter_id, as_of=as_of):
             org = org_cache.get(role_rec.organization_id)
             if org is None:
@@ -602,24 +694,52 @@ class LocalBuiltInAuthProvider:
                 if fetched is not None:
                     org_cache[role_rec.organization_id] = fetched
                     org = fetched
-            if org is not None and org.is_active:
-                candidates.append((org, role_rec.role))
+            if org is not None and org.id is not None and org.is_active:
+                if org.id not in roles_by_org:
+                    roles_by_org[org.id] = []
+                    org_order.append(org)
+                roles_by_org[org.id].append(role_rec.role)
+
+        if preferred_roles is not None:
+            normalized_requested = validate_active_roles_combination(
+                preferred_roles, is_magic_link=False
+            )
+            for org in org_order:
+                assert org.id is not None
+                granted = self._user_active_role_names(user=user, organization_id=org.id, as_of=as_of)
+                if all(r in granted for r in normalized_requested):
+                    return org, normalized_requested
+            if normalized_requested == ("emergency_delegate",):
+                deleg_org = self._first_active_delegation_org(user, organization_id=org_filter_id)
+                if deleg_org is not None:
+                    return deleg_org, ("emergency_delegate",)
+            raise InvalidCredentialsError("Requested roles are not granted to user.")
 
         if preferred_role is not None:
-            for org, role_name in candidates:
-                if role_name == preferred_role:
-                    return org, role_name
+            for org in org_order:
+                assert org.id is not None
+                if preferred_role in roles_by_org[org.id]:
+                    return org, (preferred_role,)
             if preferred_role == "emergency_delegate":
                 deleg_org = self._first_active_delegation_org(user, organization_id=org_filter_id)
                 if deleg_org is not None:
-                    return deleg_org, "emergency_delegate"
+                    return deleg_org, ("emergency_delegate",)
             raise InvalidCredentialsError("Requested role is not granted to user.")
 
-        if candidates:
-            return candidates[0]
+        if org_order:
+            target_org = org_order[0]
+            assert target_org.id is not None
+            smart_roles = select_smart_default_roles(
+                roles_by_org[target_org.id],
+                management_roles=MANAGEMENT_ROLES,
+                management_priority=MANAGEMENT_ROLE_PRIORITY,
+            )
+            if smart_roles:
+                return target_org, smart_roles
+
         deleg_org = self._first_active_delegation_org(user, organization_id=org_filter_id)
         if deleg_org is not None:
-            return deleg_org, "emergency_delegate"
+            return deleg_org, ("emergency_delegate",)
         raise InvalidCredentialsError("User has no active role in target organization.")
 
     def _first_active_delegation_org(
@@ -631,27 +751,40 @@ class LocalBuiltInAuthProvider:
                 return org
         return None
 
+    def _user_active_role_names(
+        self, *, user: IamUserRecord, organization_id: int, as_of: datetime
+    ) -> set[str]:
+        assert user.id is not None
+        active_roles = {
+            r.role
+            for r in self._repo.list_active_user_roles(
+                user.id, organization_id=organization_id, as_of=as_of
+            )
+        }
+        if self._break_glass.active_delegations_for_user(user, organization_id=organization_id):
+            active_roles.add("emergency_delegate")
+        return active_roles
+
     def _user_holds_active_role(
         self, *, user: IamUserRecord, organization_id: int, role_name: str, as_of: datetime
     ) -> bool:
-        assert user.id is not None
-        if role_name == "emergency_delegate":
-            return bool(self._break_glass.active_delegations_for_user(user, organization_id=organization_id))
-        active_roles = self._repo.list_active_user_roles(user.id, organization_id=organization_id, as_of=as_of)
-        return any(r.role == role_name for r in active_roles)
+        return role_name in self._user_active_role_names(
+            user=user, organization_id=organization_id, as_of=as_of
+        )
 
     def _touch_and_issue_session(
         self,
         *,
         user: IamUserRecord,
         org: IamOrganizationRecord,
-        active_role: str,
+        active_roles: tuple[str, ...],
         ip_address: str | None,
         user_agent: str | None,
         ttl_seconds: int | None,
         now: datetime,
     ) -> IssuedSession:
         assert user.id is not None and org.id is not None
+        validated_roles = validate_active_roles_combination(active_roles, is_magic_link=False)
         user = self._repo.touch_user_last_active(user.id, at=now) or user
         effective_ttl = self._default_session_ttl_seconds if ttl_seconds is None else ttl_seconds
         if effective_ttl <= 0:
@@ -663,7 +796,8 @@ class LocalBuiltInAuthProvider:
                 token_hash=hash_token(raw_token),
                 organization_id=org.id,
                 user_id=user.id,
-                active_role=active_role,
+                active_role=validated_roles[0],
+                active_roles=validated_roles,
                 ip_address=ip_address,
                 user_agent=user_agent,
                 expires_at=now + timedelta(seconds=effective_ttl),
@@ -677,7 +811,7 @@ class LocalBuiltInAuthProvider:
             actor=ActorContext(
                 user_uuid=user.public_uuid,
                 organization_uuid=org.public_uuid,
-                active_role=created.active_role,
+                active_roles=created.active_roles,
                 user_locale_pack=build_user_locale_pack(user),
                 is_magic_link=False,
                 magic_link_scope=None,

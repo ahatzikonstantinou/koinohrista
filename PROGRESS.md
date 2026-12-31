@@ -1,92 +1,267 @@
-# PROGRESS.md — Συνδεδεμένες Στάθμες Δεξαμενής στις Αγορές Πετρελαίου
+# PROGRESS.md — Επιμερισμός χρεώσεων μεταξύ συγκατοίκων
 
-> **Επιλεγμένη Αρχιτεκτονική:** Single Source of Truth στον πίνακα `oil_tank_balances` (καμία στήλη στάθμης στον `oil_purchases`) μέσω `source_purchase_id` (org-scoped composite FK, `ON DELETE CASCADE`) και νέων `measurement_type` τιμών (`purchase_before`, `purchase_after`). Και τα δύο πεδία στάθμης (πριν / μετά) είναι προαιρετικά στη φόρμα αγοράς (με αμφίδρομο `cm ↔ λίτρα` όταν υπάρχουν διαστάσεις δεξαμενής), οι συνδεδεμένες μετρήσεις επεξεργάζονται και από τις δύο καρτέλες, απαγορεύεται η μεμονωμένη διαγραφή τους (`409 Conflict`), διαγράφονται αυτόματα με τη διαγραφή της αγοράς, συνδέονται αμφίδρομα στο UI (μετάβαση στην καρτέλα + scroll & highlight) και υποστηρίζονται πλήρως σε Excel export/import.
+- [x] Στο Ιστορικό εισπράξεων κοινοχρήστων εμφανίζεται το όνομα του πληρωτή χωρίς την εσωτερική αναφορά εισαγωγής. Οι νέες εισαγωγές κρατούν το όνομα του φύλλου, ενώ για τις παλιές εγγραφές χρησιμοποιείται ο ενοικιαστής της σχετικής περιόδου όταν προσδιορίζεται μονοσήμαντα. Αρχεία `app/presenters/{payments_presenter,_payment_parties}.py`, `app/importer/_service_ledger_upserts.py`, `app/exporter/excel_exporter.py`, `app/frontend/js/views/payments.js`, `tests/{test_presenters_payments_and_reports,test_frontend_foundation,test_roundtrip_import_export}.py` και `ARCHITECTURE.md`. Συνέχεια από το Βήμα 11 του ενεργού πλάνου.
+
+- [x] Στις Ανεξόφλητες οφειλές το προεπιλεγμένο φίλτρο είδους είναι «Όλες». Αρχείο `app/frontend/js/views/payments.js`. Συνέχεια από το Βήμα 11 του ενεργού πλάνου.
+
+- [x] Η πλήρης εξόφληση στις Ανεξόφλητες οφειλές ζητά επιβεβαίωση με ποσό και υπόχρεο πριν την καταχώριση. Αρχεία `app/frontend/js/views/_payments_uncollected.js`, `app/frontend/locales/{el,en}.json` και `tests/test_frontend_foundation.py`. Συνέχεια από το Βήμα 11 του ενεργού πλάνου.
+
+- [x] Προστέθηκε η κοινή βοήθεια πληροφοριών δίπλα στην «Επαναλαμβανόμενη Δαπάνη», με δίγλωσση εξήγηση των προσχεδίων και της έκδοσης. Αρχεία `app/frontend/js/views/_expenses_modals.js`, `app/frontend/locales/{el,en}.json` και `tests/test_frontend_foundation.py`. Συνέχεια από το Βήμα 11 του ενεργού πλάνου.
+
+- [x] Το κουμπί «Διαχείριση μεριδίων» στην έκδοση κοινοχρήστων εμφανίζεται μόνο όταν η προεπισκόπηση παράγει θετικό ατομικό μερίδιο και υπάρχουν δικαιώματα επεξεργασίας. Αρχεία `app/services/common_charge_shares.py`, `app/presenters/common_charges_presenter.py`, `tests/test_common_charge_shares.py`, `ARCHITECTURE.md`. Συνέχεια από το Βήμα 11 του ενεργού πλάνου.
+
+- [x] Το πεδίο κωδικού στην Είσπραξη με ανάθεση έχει ρητό `type="text"` ώστε να εφαρμόζεται το κοινό στυλ πεδίων. Αρχεία `app/frontend/js/views/_common_charge_share_dialogs.js` και `tests/test_frontend_foundation.py`. Συνέχεια από το Βήμα 11 του ενεργού πλάνου.
+
+- [x] Η επιλογή μελλοντικής δαπάνης για προκαταβολή περιλαμβάνει πλέον την αυτοτελή χειροκίνητη κατανομή. Έκδοση και εκκαθάριση εφαρμόζουν τα αρχικά βάρη με στρογγυλοποίηση στο νόμισμα. Αρχεία `app/engines/advance_engine.py`, `app/services/advance_service.py`, `app/frontend/js/views/_expenses_advances.js`, `app/frontend/locales/{el,en}.json`, `tests/test_{frontend_foundation,expenses_and_charges_api}.py` και `ARCHITECTURE.md`. Συνέχεια από το Βήμα 11 του ενεργού πλάνου.
+
+- [x] Η αυτοτελής δαπάνη κτηρίου υποστηρίζει χειροκίνητα ποσά ανά διαμέρισμα, με ένα παραστατικό και μερίδια ανά υπόχρεο. Η μεταβολή καλύπτει προσχέδιο, έκδοση, επανάληψη και Excel. Αρχεία `alembic/versions/0027_manual_expense_amounts.py`, μοντέλο και repository δαπανών, `app/services/_expense_manual.py`, API και presenter δαπανών, `app/frontend/js/views/_expenses_{modals,manual_fields,renderers}.js`, λεξικά, importer/exporter και στοχευμένες δοκιμές. Συνέχεια από το Βήμα 11 του ενεργού πλάνου.
+
+- [x] Η φόρμα Επιμερισμού ανοίγει στο φυσικό ύψος της, με το ποσοστό δίπλα στο διαμέρισμα. Πέρασε η δοκιμή στα 390 px. Αρχεία `app/frontend/js/views/_expenses_renderers.js`, `app/frontend/css/workspace.css` και `tests/test_frontend_foundation.py`. Συνέχεια από το Βήμα 11 του ενεργού πλάνου.
+
+- [x] Το ιστορικό διακανονισμών πετρελαίου εμφανίζεται στο Κτήριο και στην Καρτέλα Διαμερίσματος για τον ενεργό διαχειριστή. Αφαιρέθηκε από τις Μισθώσεις. Αρχεία `app/frontend/js/views/{_building_oil_tab,_building_oil_tables,_unit_drawer,leases,_lease_settlement_dialog}.js`, `app/frontend/locales/{el,en}.json`, `app/presenters/{_units_models,units_presenter}.py`, `tests/test_{frontend_foundation,frontend_shells_contract,presenters_units}.py` και `ARCHITECTURE.md`. Συνέχεια από το Βήμα 11 του ενεργού πλάνου.
+
+- [x] Η μετατροπή του προσωπικού ODS παράγει μέτρηση δεξαμενής κτηρίου και ξεχωριστό συνδεδεμένο διακανονισμό εισόδου με μερίδιο, μίσθωση και υπόχρεο. Αρχεία `scripts/_personal_expenses.py`, `scripts/convert_personal_ods.py`, `scripts/_personal_import.py`, `tests/test_personal_ods_converter.py`, `ARCHITECTURE.md`. Συνέχεια από το Βήμα 11 του ενεργού πλάνου.
+
+- [x] Ο «Επιμερισμός» στις Δαπάνες εμφανίζει συμπαγή λίστα με τα στοιχεία του υπόχρεου αριστερά και τα ποσά δεξιά. Ελέγχθηκαν σε browser στα 390 px η κύλιση μεγάλης λίστας και η αναδίπλωση ονομάτων. Αρχεία `app/frontend/js/views/_expenses_renderers.js`, `app/frontend/css/workspace.css`, `app/frontend/locales/{el,en}.json` και `tests/test_frontend_foundation.py`. Συνέχεια από το ανοιχτό Βήμα 11, «Συγκεντρωτική αποδοχή της ροής».
+
+- [x] Στην καρτέλα «Ενοίκια» τα σύνολα ανά νόμισμα εμφανίζονται σε πλακίδια και ο τίτλος «Αναθεωρήσεις» βρίσκεται μέσα στην κάρτα της ενότητας. Αρχεία `_lease_rent_tab.js`, `_lease_reviews.js` και `workspace.css`. Συνέχεια από το ανοιχτό Βήμα 11, «Συγκεντρωτική αποδοχή της ροής».
+
+## Μελλοντικές επεκτάσεις έκδοσης κοινοχρήστων
+
+- [x] Προστέθηκαν στη §10.3 του `docs/FINAL_SYSTEM_ARCHITECTURE.md` τα σενάρια χρήσης και οι δικαιοδοσίες που εξυπηρετεί κάθε προτεραιότητα. Συνέχεια από το ανοιχτό Βήμα 11 του ενεργού πλάνου.
+
+- [x] Καταγράφηκαν στη §10.3 του `docs/FINAL_SYSTEM_ARCHITECTURE.md` η έκδοση πραγματικών δαπανών με περιοδικότητα ανά κτήριο ως πρώτη προτεραιότητα και, στη συνέχεια, οι προκαταβολές βάσει προϋπολογισμού με ετήσια εκκαθάριση. Συνέχεια από το ανοιχτό Βήμα 11 του ενεργού πλάνου.
+
+## Τεκμηρίωση της γαλλικής περίπτωσης
+
+- [x] Προστέθηκε στη §11.1 του `docs/FINAL_SYSTEM_ARCHITECTURE.md` σύντομη σημείωση για τη χρέωση ιδιοκτησίας και τη μελλοντική εκκαθάριση ανακτήσιμων χρεώσεων στις μισθώσεις. Η υλοποίηση παραμένει εκτός του τρέχοντος πλάνου. Συνέχεια από το ανοιχτό Βήμα 11.
+
+## Προσθήκη συνμισθωτή μετά από έκδοση ενοικίων
+
+- [x] Τεκμηριώθηκαν η συμπτυγμένη φόρμα, το «Ιστορικό μισθωτών» και οι κανόνες ημερομηνίας αλλαγής στα `ARCHITECTURE.md` και `docs/FINAL_SYSTEM_ARCHITECTURE.md`. Συνέχεια από το ανοιχτό Βήμα 11.
+
+- [x] Το «Ιστορικό μισθωτών» στην Επεξεργασία Μίσθωσης αποκτά το ίδιο πλαίσιο με τις υπόλοιπες πτυσσόμενες ενότητες. Αρχείο: `app/frontend/js/views/_lease_tenant_fields.js`. Πέρασε η δοκιμή φόρμας στον browser. Συνέχεια από το ανοιχτό Βήμα 11.
+
+- [x] Η φόρμα επεξεργασίας εμφανίζει συνοπτικές, πτυσσόμενες ενότητες για βασικά στοιχεία, όρους, σημειώσεις και μισθωτές. Η μεταβολή χρησιμοποιεί τη νεότερη σύνθεση, εμφανίζει το σωστό όριο ημερομηνίας και επιτρέπει διόρθωση από την ίδια ημερομηνία όταν οι μεταβαλλόμενες εγγραφές είναι ασύνδετες. Αρχεία: `app/services/_lease_{rules,tenants}.py`, `app/routers/leases.py`, `app/frontend/js/views/_lease_{modals,tenant_fields}.js`, `app/frontend/locales/{el,en}.json`, `tests/test_{frontend_foundation,manager_workflow_v2}.py` και `ARCHITECTURE.md`. Πέρασαν ο έλεγχος API σύνθεσης, η δοκιμή συμπτυγμένων μισθωτών στον browser και η αντιστοίχιση μεταφράσεων. Συνέχεια από το ανοιχτό Βήμα 11.
+
+- [x] Η εστίαση μεταφέρεται στο ορατό πεδίο ημερομηνίας. Ο αριθμός δήλωσης myAADE είναι προαιρετικός στη φόρμα και στο API και καταγράφεται στο ιστορικό ελέγχου όταν συμπληρώνεται. Αρχεία: `app/frontend/js/views/_lease_tenant_fields.js`, `app/services/lease_service.py`, `app/frontend/locales/{el,en}.json`, `tests/test_{frontend_foundation,manager_workflow_v2}.py`, `ARCHITECTURE.md` και `docs/FINAL_SYSTEM_ARCHITECTURE.md`. Πέρασαν ο έλεγχος API χωρίς αριθμό δήλωσης, η δοκιμή εστίασης στον browser και η αντιστοίχιση των μεταφράσεων. Συνέχεια από το ανοιχτό Βήμα 11.
+
+- [x] Η φόρμα εμφανίζει συγκεκριμένο λόγο όταν ο τοπικός έλεγχος σταματά την αποθήκευση και εστιάζει στο πεδίο που χρειάζεται διόρθωση. Αρχεία: `app/frontend/js/views/{_lease_tenant_fields,_lease_modals}.js`, `app/frontend/locales/{el,en}.json` και `tests/test_frontend_foundation.py`. Πέρασαν ο έλεγχος της φόρμας στον browser και η αντιστοίχιση των μεταφράσεων. Συνέχεια από το ανοιχτό Βήμα 11.
+
+- [x] Η λίστα μισθώσεων επιστρέφει το τέλος της εκδομένης κάλυψης από ένα συγκεντρωτικό ερώτημα. Η προσθήκη συνμισθωτή ανοίγει την ημερομηνία ισχύος πριν από την πρώτη υποβολή. Αρχεία: `app/repositories/{rent_repo,rent_interfaces}.py`, `app/presenters/leases_presenter.py`, `app/frontend/js/views/{_lease_tenant_fields,_lease_modals}.js`, `app/frontend/locales/{el,en}.json`, `tests/test_{manager_workflow_v2,frontend_foundation}.py` και `ARCHITECTURE.md`. Πέρασαν 3 στοχευμένοι έλεγχοι. Συνέχεια από το ανοιχτό Βήμα 11.
+
+- [x] Το API επιστρέφει την πρώτη ημερομηνία μετά την εκδομένη κάλυψη. Η φόρμα διατηρεί τα στοιχεία και τα ποσοστά του προσχεδίου και ανοίγει την αλλαγή σύνθεσης με προτεινόμενη ημερομηνία προς επιβεβαίωση.
+- Αρχεία: `app/services/_lease_rules.py`, `app/services/_lease_tenants.py`, `app/routers/leases.py`, `app/frontend/js/views/_lease_modals.js`, `app/frontend/js/views/_lease_tenant_fields.js`, `app/frontend/locales/{el,en}.json`, `tests/test_manager_workflow_v2.py`, `tests/test_frontend_foundation.py`, `ARCHITECTURE.md`.
+- Έλεγχος: 3 επιτυχείς στοχευμένες δοκιμές. Συνέχεια από το ανοιχτό Βήμα 11 του αρχικού πλάνου.
+
+## Μισθωτές εντός του μισθωτηρίου
+
+Πλάνο αλλαγής και κριτήρια αποδοχής. [Αρχείο πλάνου](docs/plans/PROGRESS_20261229_lease_tenants.md)
+
+- [x] Ενότητα «Μισθωτές» στη δημιουργία και επεξεργασία, ποσοστά 100%, ισοκατανομή, επαφές, προστατευμένη διαγραφή και ιστορικό σύνθεσης. Η αλλαγή στην Ελλάδα καταγράφει τον αριθμό της νέας δήλωσης myAADE.
+- [x] Προαιρετικό όνομα καταβάλλοντος σε εισπράξεις ενοικίου και λοιπές εισπράξεις. Ανάγνωση και επανεξαγωγή στοιχείων επικοινωνίας μισθωτή σε workbook ιδιοκτησίας.
+- Κύρια αρχεία: `app/services/_lease_tenants.py`, `app/services/lease_service.py`, `app/schemas/leases.py`, `app/routers/leases.py`, `app/presenters/leases_presenter.py`, `app/repositories/building_repo.py`, `app/db/models/building.py`, `app/domain/building.py`, `alembic/versions/0026_lease_tenant_contacts.py`, `app/frontend/js/views/_lease_tenant_fields.js`, `app/frontend/js/views/_lease_modals.js`, `app/frontend/js/views/leases.js`, `app/frontend/locales/{el,en}.json`.
+- Εισπράξεις και εξαγωγές: `app/schemas/ledger.py`, `app/routers/payments.py`, `app/services/payment_service.py`, `app/services/_payment_recording.py`, `app/services/_payment_replay.py`, `app/frontend/js/views/{_payments_modals,_rent_payment_dialog,payments}.js`, `app/importer/schema.py`, `app/exporter/{_rent_rows,excel_exporter}.py`.
+- Επαλήθευση: πέρασαν οι στοχευμένοι έλεγχοι σύνθεσης, ιστορικού, browser κινητού, αντιστοίχισης μεταφράσεων, επανεισαγωγής workbook και ονόματος καταβάλλοντος. Ενημερώθηκαν `tests/test_manager_workflow_v2.py`, `tests/test_buildings_and_leases_api.py`, `tests/test_presenters_building_and_leases.py`, `tests/test_frontend_foundation.py`, `tests/test_roundtrip_import_export.py`, `tests/test_payments_and_reports_api.py`, `ARCHITECTURE.md` και `docs/FINAL_SYSTEM_ARCHITECTURE.md`.
+- Συνέχεια μετά την αποδοχή της αλλαγής από το ανοιχτό Βήμα 11 του αρχικού πλάνου.
+
+## Εμφάνιση κύκλου χρέωσης στη μίσθωση
+
+- [x] Ο κλειδωμένος κύκλος χρέωσης χρησιμοποιεί την κοινή γκρι εμφάνιση των πεδίων μόνο για ανάγνωση. Αρχεία: `app/frontend/css/base.css`, `app/frontend/js/views/_lease_terms_fields.js`.
+- Έλεγχος: 3 επιτυχείς στοχευμένες δοκιμές frontend. Συνέχεια από το ανοιχτό Βήμα 11 του πλάνου επιμερισμού.
+
+## Πρόσβαση στα Μισθωτήρια, Ενοίκια και Ιστορικό
+
+- [x] Η λίστα μισθωτηρίων, το φίλτρο διαμερισμάτων και η συγκεντρωτική προβολή ενοικίων χρησιμοποιούν κοινό έλεγχο ιδιοκτησίας ανά διαμέρισμα, με κάλυψη για ταυτόχρονο ρόλο διαχειριστή σε επίπεδο κτιρίου ή οργανισμού.
+- Αρχεία: `app/presenters/_helpers.py`, `app/presenters/leases_presenter.py`, `app/routers/rent.py`, `tests/test_manager_workflow_v2.py`, `tests/test_presenters_building_and_leases.py`, `ARCHITECTURE.md`.
+- Έλεγχος: 49 επιτυχείς στοχευμένες δοκιμές. Συνέχεια από το ανοιχτό Βήμα 11 του πλάνου επιμερισμού.
+
+## Διόρθωση πρόσβασης σε στοιχεία ιδιοκτησίας διαμερίσματος
+
+- [x] Το PATCH διαμερίσματος ελέγχει χωριστά τα δικαιώματα διαχείρισης και ιδιοκτησίας και αποκρύπτει τα πεδία ιδιοκτησίας από μη εξουσιοδοτημένες αποκρίσεις. Η ανάθεση διαχειριστή κτιρίου σε επίπεδο οργανισμού περιορίζεται στο `BUILDING_SILO`.
+- Αρχεία: `app/services/_property_auth.py`, `app/services/property_service.py`, `app/routers/buildings.py`, `app/schemas/property.py`, `tests/test_manager_workflow_v2.py`, `tests/test_property_service.py`, `tests/test_buildings_and_leases_api.py`, `ARCHITECTURE.md`.
+- Έλεγχος: 37 επιτυχείς δοκιμές στα `test_manager_workflow_v2.py`, `test_property_service.py` και `test_buildings_and_leases_api.py`.
+- Συνέχεια: επανέναρξη από το ανοιχτό Βήμα 11 του πλάνου επιμερισμού παρακάτω.
+
+> **Επιλεγμένη Αρχιτεκτονική:** Μία κατάσταση και μία υποκείμενη οφειλή κοινοχρήστων ανά διαμέρισμα. Προαιρετικός επιμερισμός ανά κατηγορία στην πλευρά του ιδιοκτήτη, με περιορισμένη ανάθεση αν ο διαχειριστής εισπράττει ατομικά. Η βασική έκδοση και είσπραξη λειτουργούν και χωρίς μίσθωση.
 >
 > **Κανόνες Εκτέλεσης (`/step`):**
 > - Εκτέλεση ενός βήματος τη φορά.
-> - Στο τέλος κάθε βήματος: έλεγχος syntax / στοχευμένων tests (`python3.10.exe -m pytest ...`), ενημέρωση `[x]` στο παρόν αρχείο, καταγραφή τροποποιημένων αρχείων, ενημέρωση «Τρέχουσα Κατάσταση» και ενημέρωση `ARCHITECTURE.md` όταν αλλάζουν πίνακες/endpoints/αρχεία.
+> - Στο τέλος κάθε βήματος εκτέλεσε έλεγχο σύνταξης ή τα στοχευμένα tests με `python3.10.exe -m pytest ...`. Σημείωσε το `[x]`, τα τροποποιημένα αρχεία και το επόμενο σημείο εκκίνησης. Ενημέρωσε το `ARCHITECTURE.md` όταν αλλάζουν πίνακες, endpoints ή αρχεία.
 
 ---
 
-## Πλάνο Υλοποίησης (5 Ατομικά Βήματα)
+## Πλάνο Υλοποίησης (11 Ατομικά Βήματα)
 
-### - [x] Βήμα 1: Migration `0020_oil_purchase_levels` & ORM constraints `[Δυσκολία: High | Model: Gemini 4 Neon (Medium)] | Αιτιολόγηση επιλογής: DB-agnostic Alembic migration με composite FK, partial unique index και check constraints`
-- **Αρχεία:** `app/db/models/building.py`, `alembic/versions/0020_oil_purchase_levels.py`, `tests/test_db_agnostic_and_alembic.py`
-- **Context (Στοχευμένο):** `ARCHITECTURE.md` (§3)
+### - [x] Βήμα 1: Πηγή κατηγορίας στις εκδομένες γραμμές `[Δυσκολία: High | Model: GPT-6.2 Astra (Medium)] | Αιτιολόγηση δυσκολίας: Σταθερή ταυτότητα κατηγορίας σε υπάρχουσες και νέες γραμμές | Αιτιολόγηση μοντέλου: Migration και διατήρηση ιστορικών γραμμών`
+- **Αρχεία:** `app/db/models/ledger.py`, `app/services/_common_charges_adjustments.py`, νέα αναθεώρηση Alembic
+- **Context (Στοχευμένο):** `docs/FINAL_SYSTEM_ARCHITECTURE.md` (§11), `ARCHITECTURE.md` (§3–6).
 - **Τι θα γίνει:**
-  - Στο `OilTankBalance` (`app/db/models/building.py`):
-    - Επέκταση του `CheckConstraint` για `measurement_type` ώστε να περιλαμβάνει `'purchase_before'` και `'purchase_after'` (μαζί με `'periodic'`, `'move_out'`, `'move_in'`, `'handover'`, `'initial'`).
-    - Προσθήκη στήλης `source_purchase_id: Mapped[int | None]` (nullable, indexed), με org-scoped `ForeignKeyConstraint(["source_purchase_id", "organization_id"], ["oil_purchases.id", "oil_purchases.organization_id"], name="fk_oil_tank_balances_source_purchase_scope", ondelete="CASCADE")` και relationship `source_purchase`.
-    - Προσθήκη `CheckConstraint` ώστε `measurement_type IN ('purchase_before', 'purchase_after')` να ισχύει **αν και μόνο αν** `source_purchase_id IS NOT NULL`.
-    - Προσθήκη unique index `ux_oil_tank_balances_source_purchase_type` στα `(source_purchase_id, measurement_type)` με `sqlite_where=text("source_purchase_id IS NOT NULL")` / `postgresql_where=text("source_purchase_id IS NOT NULL")` (το πολύ 1 `purchase_before` και 1 `purchase_after` ανά αγορά).
-  - Δημιουργία `alembic/versions/0020_oil_purchase_levels.py` (`down_revision = "0019_advances"`, `render_as_batch=True`) με downgrade guard αν υπάρχουν εγγραφές με `source_purchase_id IS NOT NULL` ή `measurement_type IN ('purchase_before', 'purchase_after')`.
-  - Προσθήκη tests στο `tests/test_db_agnostic_and_alembic.py` για upgrade/downgrade `0020`, unique `(source_purchase_id, measurement_type)`, check constraint και cascade delete.
-- **Επαλήθευση:** `[Pytest: python3.10.exe -m pytest tests/test_db_agnostic_and_alembic.py -v]`
+  - Επίλεξε σταθερό αναγνωριστικό από τις υφιστάμενες ομάδες δαπανών ή πρόσθεσε ρητή αντιστοίχιση. Αν χρειαστεί νέο πεδίο επιλογής στην καταχώριση δαπάνης, πρόσθεσε πριν από το βήμα έκδοσης στοχευμένο βήμα για schema, API και UI. Αποθήκευσε `category_key` στις εκδομένες γραμμές ανάλυσης μαζί με την έκδοση κατάστασης. Διατήρησε αναγνώσιμες τις παλιές γραμμές χωρίς αυθαίρετη ταξινόμηση. Χρησιμοποίησε batch migration.
+- **Επαλήθευση:** `python3.10.exe -m pytest tests/test_db_agnostic_and_alembic.py -v`.
 
-### - [x] Βήμα 2: Domain, ORM Mappers & Repository για `source_purchase_id` `[Δυσκολία: Medium | Model: Gemini 4 Hydrogen (Medium)] | Αιτιολόγηση επιλογής: Ενημέρωση immutable domain record, mappers και repository queries`
-- **Αρχεία:** `app/domain/building.py`, `app/repositories/_building_mappers.py`, `app/repositories/interfaces.py`, `app/repositories/building_repo.py`, `tests/test_building_repo.py`
-- **Context (Στοχευμένο):** `ARCHITECTURE.md` (§3, §4)
+### - [x] Βήμα 2: Σχήμα κανόνων μίσθωσης και μεριδίων `[Δυσκολία: High | Model: GPT-6.2 Astra (Medium)] | Αιτιολόγηση δυσκολίας: Ιστορική ισχύς και αναφορική ακεραιότητα | Αιτιολόγηση μοντέλου: Περιορισμοί σχήματος και μετάβαση υφιστάμενων κανόνων`
+- **Αρχεία:** `app/db/models/building.py`, `app/db/models/ledger.py`, νέα αναθεώρηση Alembic
+- **Context (Στοχευμένο):** `docs/FINAL_SYSTEM_ARCHITECTURE.md` (§11), `ARCHITECTURE.md` (§3–6).
 - **Τι θα γίνει:**
-  - Προσθήκη `source_purchase_id: int | None = None` στο `OilTankBalanceRecord` (`app/domain/building.py`) και ενημέρωση `to_oil_tank_balance_record` / ORM writes στο `app/repositories/_building_mappers.py`.
-  - Ενημέρωση `BuildingRepositoryPort` (`app/repositories/interfaces.py`) και `SQLAlchemyBuildingRepository` (`app/repositories/building_repo.py`):
-    - Αποθήκευση/ενημέρωση `source_purchase_id` στα `record_oil_tank_balance` / `update_oil_tank_balance`.
-    - Προσθήκη μεθόδου `list_oil_tank_balances_for_purchase(purchase_id, *, organization_id)` (και batch `list_oil_tank_balances_for_purchases(purchase_ids, *, organization_id)` αν χρειάζεται).
-  - Unit tests στο `tests/test_building_repo.py` για create/read/list-by-purchase, org-scope isolation και cascade delete κατά τη διαγραφή της αγοράς.
-- **Επαλήθευση:** `[Pytest: python3.10.exe -m pytest tests/test_building_repo.py -v]`
+  - Χρησιμοποίησε τους ήδη εγγεγραμμένους ORM modules. Σχεδίασε σύνολο κανόνα με `organization_id`, `lease_id`, `category_key`, `split_type`, `valid_from`, `valid_to` και συμμετοχές `lease_payer_id`, `split_value`. Όρισε scopes ενοικίου, ειδικής κατηγορίας και προαιρετικού γενικού κανόνα κοινοχρήστων. Πρόβλεψε snapshot ανά εκδομένη γραμμή, έκδοση και πληρωτή. Τα παλιά `rent/all` διατηρούν τον επιμερισμό ενοικίου και κανένα παλιό scope δεν ενεργοποιεί μηνιαίο επιμερισμό. Διατήρησε με καθαρή αντιστοίχιση την υφιστάμενη συμπεριφορά των αυτοτελών δαπανών.
+- **Επαλήθευση:** `python3.10.exe -m pytest tests/test_db_agnostic_and_alembic.py -v`.
 
-### - [x] Βήμα 3: `OilService`, Schemas, Routers & `BuildingPresenter` `[Δυσκολία: Medium-High | Model: Gemini 4 Hydrogen (High)] | Αιτιολόγηση επιλογής: Ατομικός συγχρονισμός αγορών/μετρήσεων, FIFO αποτίμηση, 409 guards και API/Presenter συμβόλαιο`
-- **Αρχεία:** `app/services/oil_service.py`, `app/services/_oil_tank_balances.py`, `app/services/_oil_helpers.py`, `app/schemas/property.py`, `app/routers/_building_oil_routes.py`, `app/presenters/building_presenter.py`, `tests/test_oil_and_lease_services.py`, `tests/test_presenters_building_and_leases.py`
-- **Context (Στοχευμένο):** `ARCHITECTURE.md` (§2, §6)
+### - [x] Βήμα 3: Επικύρωση και συναλλαγή κανόνων `[Δυσκολία: High | Model: GPT-6.2 Sol (Extra High)] | Αιτιολόγηση δυσκολίας: Έλεγχος του πλήρους συνόλου υπό κλείδωμα μίσθωσης | Αιτιολόγηση μοντέλου: Συνδυασμός επικύρωσης, χρονικών διαστημάτων και κλειδώματος`
+- **Αρχεία:** `app/repositories/building_repo.py`, `app/services/_lease_helpers.py`, νέο `tests/test_lease_charge_splits.py`
+- **Context (Στοχευμένο):** `docs/FINAL_SYSTEM_ARCHITECTURE.md` (§11), `ARCHITECTURE.md` (§3–6).
 - **Τι θα γίνει:**
-  - **Schemas (`app/schemas/property.py`) & Routes (`app/routers/_building_oil_routes.py`):**
-    - Προσθήκη προαιρετικών πεδίων `level_before_cm`, `liters_before`, `level_after_cm`, `liters_after` στα `OilPurchaseCreateRequest` και `OilPurchaseUpdateRequest` (με `UNSET` semantics στο PATCH ώστε ρητό `null` να καθαρίζει τη συνδεδεμένη μέτρηση ενώ η παράλειψη να τη διατηρεί).
-  - **Service (`app/services/oil_service.py`, `_oil_tank_balances.py`, `_oil_helpers.py`):**
-    - Στο `create_oil_purchase`: αν δοθεί στάθμη πριν και/ή μετά (cm ή λίτρα, με μετατροπή `cm ↔ liters` αν υπάρχουν διαστάσεις δεξαμενής), δημιουργία αντίστοιχης `OilTankBalanceRecord` στο ίδιο transaction με `source_purchase_id = purchase.id`:
-      - `purchase_before`: `measured_at = purchase_date 00:00:00 UTC` (FIFO αποτίμηση πριν τη νέα αγορά).
-      - `purchase_after`: `measured_at = purchase_date 00:01:00 UTC` (FIFO αποτίμηση μετά τη νέα αγορά).
-      - Validation: αν δοθούν και τα δύο, έλεγχος `after_liters >= before_liters` (αλλιώς `OilValidationError`).
-    - Στο `update_oil_purchase`: συγχρονισμός συνδεδεμένων μετρήσεων (update in-place αν υπάρχει, create αν συμπληρώθηκε νέο, delete αν καθαρίστηκε ρητά με `None`), ενημέρωση `measured_at` αν άλλαξε η `purchase_date` και επανυπολογισμός FIFO.
-    - Στο `delete_oil_purchase`: audit log και ατομική διαγραφή των συνδεδεμένων μετρήσεων μαζί με την αγορά.
-    - Στο `delete_oil_tank_balance` (`_oil_tank_balances.py`): απόρριψη με `OilConflictError` (HTTP 409) όταν `existing.source_purchase_id is not None`.
-    - Στο `update_oil_tank_balance` (`_oil_tank_balances.py`): επιτρέπεται κανονικά η επεξεργασία στάθμης (`height_cm` / `liters`) και `notes` για συνδεδεμένες μετρήσεις, διατηρώντας κλειδωμένα τα `measurement_type` και `source_purchase_id`.
-  - **Presenter (`app/presenters/building_presenter.py`):**
-    - Προσθήκη `source_purchase_uuid: str | None = None` στο `BuildingOilBalanceItem`.
-    - Προσθήκη `before_balance` / `after_balance` (ή `before_balance_uuid`, `before_level_cm`, `before_liters`, `after_balance_uuid`, `after_level_cm`, `after_liters`) στο `BuildingOilPurchaseItem` από τις συνδεδεμένες μετρήσεις.
-  - Προσθήκη στοχευμένων tests στα `tests/test_oil_and_lease_services.py` και `tests/test_presenters_building_and_leases.py`.
-- **Επαλήθευση:** `[Pytest: python3.10.exe -m pytest tests/test_oil_and_lease_services.py tests/test_presenters_building_and_leases.py -v]`
+  - Ανάγνωσε και αποθήκευσε ατομικά σύνολα κανόνων στο ownership scope με κλείδωμα μίσθωσης. Χρησιμοποίησε διαστήματα [valid_from, valid_to), έλεγχο ενεργών πληρωτών, επικαλύψεων, κοινό τύπο και άθροισμα ακριβώς 100% για ποσοστά. Ρητός τρόπος υπολοίπου για σταθερά ποσά. Σφάλματα προσδιορίζουν κατηγορία και αιτία.
+- **Επαλήθευση:** JSON validation και αναδρομικός έλεγχος ακριβούς ισοτιμίας όλων των κλειδιών πέρασαν.
 
-### - [x] Βήμα 4: Excel Import/Export υποστήριξη `source_purchase_uuid` & νέων τύπων μέτρησης `[Δυσκολία: Medium | Model: Gemini 4 Hydrogen (Medium)] | Αιτιολόγηση επιλογής: Canonical workbook schema, exporter και clean-restore import για συνδεδεμένες μετρήσεις`
-- **Αρχεία:** `app/importer/schema.py`, `app/importer/_oil_references.py`, `app/importer/_service_oil_upserts.py`, `app/exporter/_oil_rows.py`, `app/repositories/_oil_workbook_rows.py`, `tests/test_roundtrip_import_export.py`
-- **Context (Στοχευμένο):** `ARCHITECTURE.md` (§7)
+### - [x] Βήμα 4: Κείμενα και καταστάσεις διεπαφής `[Δυσκολία: Low | Model: GPT-6 Luna (Light)] | Αιτιολόγηση δυσκολίας: Κοινές μεταφράσεις για φόρμα, πίνακα και ειδοποιητήρια | Αιτιολόγηση μοντέλου: Δηλωτικές αλλαγές στα δύο λεξικά`
+- **Αρχεία:** `app/frontend/locales/el.json`, `app/frontend/locales/en.json`
+- **Context (Στοχευμένο):** `docs/FINAL_SYSTEM_ARCHITECTURE.md` (§11), `ARCHITECTURE.md` (§8–9).
 - **Τι θα γίνει:**
-  - Προσθήκη στήλης `source_purchase_uuid` (EL/EN headers) στο φύλλο `oil_tank_balances` (`app/importer/schema.py`, `app/exporter/_oil_rows.py`, `app/repositories/_oil_workbook_rows.py`) και αποδοχή των `purchase_before` / `purchase_after` στο `measurement_type`.
-  - Επίλυση `source_purchase_uuid -> source_purchase_id` στο `app/importer/_oil_references.py` και αποθήκευση στο `app/importer/_service_oil_upserts.py` (μετά το upsert των `oil_purchases`, με αυστηρό έλεγχο building/org scope).
-  - Προσθήκη roundtrip test στο `tests/test_roundtrip_import_export.py` (export + clean restore για αγορά με `purchase_before` και `purchase_after` μετρήσεις).
-- **Επαλήθευση:** `[Pytest: python3.10.exe -m pytest tests/test_roundtrip_import_export.py -v]`
+  - Πρόσθεσε ίδια κλειδιά για προσθήκη κατηγορίας, ενιαία χρέωση, μερίδιο, ίσα μερίδια, έλεγχο ποσοστών, ανάθεση είσπραξης, επιμέρους ανάλυση και πληρωτέο από τον παραλήπτη. Σύνδεσε τα κλειδιά στα αντίστοιχα επόμενα βήματα.
+- **Επαλήθευση:** Επιτυχής ανάλυση JSON και ακριβής ισοτιμία κλειδιών στα `el.json` / `en.json`.
 
-### - [x] Βήμα 5: Frontend UI (Φόρμα Αγοράς, Cross-Navigation, i18n, CSS), Contract Tests & `ARCHITECTURE.md` `[Δυσκολία: Medium | Model: Gemini 4 Hydrogen (Medium)] | Αιτιολόγηση επιλογής: Vanilla ES6+ modals/tables με αμφίδρομο cm↔λίτρα, αμφίδρομη πλοήγηση με highlight και πλήρη i18n/contract επαλήθευση`
-- **Αρχεία:** `app/frontend/js/views/_building_oil_modals.js`, `app/frontend/js/views/_building_oil_tables.js`, `app/frontend/js/views/_building_oil_tab.js`, `app/frontend/css/base.css`, `app/frontend/locales/el.json`, `app/frontend/locales/en.json`, `tests/test_frontend_shells_contract.py`, `ARCHITECTURE.md`
-- **Context (Στοχευμένο):** `ARCHITECTURE.md` (§10, §11)
+### - [x] Βήμα 5: Συμβόλαιο API και φόρμα συγκατοίκων `[Δυσκολία: High | Model: GPT-6.2 Sol (Extra High)] | Αιτιολόγηση δυσκολίας: Συγχρονισμός ολόκληρων ομάδων με έλεγχο εγκυρότητας | Αιτιολόγηση μοντέλου: Συντονισμένη αλλαγή API και σύνθετης φόρμας`
+- **Αρχεία:** `app/schemas/leases.py`, `app/routers/leases.py`, `app/frontend/js/views/_lease_payers_modal.js`
+- **Context (Στοχευμένο):** `docs/FINAL_SYSTEM_ARCHITECTURE.md` (§11), `ARCHITECTURE.md` (§8–9).
 - **Τι θα γίνει:**
-  - **Φόρμα Αγοράς (`_building_oil_modals.js`):**
-    - Πέρασμα `tankDimensions` στο `createPurchaseModalController`.
-    - Προσθήκη δύο προαιρετικών ενοτήτων/ζευγών πεδίων: **Στάθμη Πριν** (`oil-p-before-cm`, `oil-p-before-liters`) και **Στάθμη Μετά** (`oil-p-after-cm`, `oil-p-after-liters`). Όταν υπάρχουν διαστάσεις δεξαμενής, η αλλαγή `cm` επανυπολογίζει τα `λίτρα` και η αλλαγή `λίτρων` επανυπολογίζει τα `cm` (αμφίδρομα, όπως στο modal μέτρησης).
-    - Προ-συμπλήρωση από `purchase.before_balance` / `purchase.after_balance` στην επεξεργασία· αποστολή `null` όταν ο χρήστης καθαρίζει πεδίο που είχε τιμή.
-  - **Πίνακες & Αμφίδρομη Πλοήγηση (`_building_oil_tables.js`, `_building_oil_tab.js`, `base.css`):**
-    - Στον πίνακα **Μετρήσεων**:
-      - Badge τύπου μέτρησης για `purchase_before` / `purchase_after`.
-      - Κουμπί μετάβασης στη συνδεδεμένη αγορά (`onNavigateToPurchase`), ενεργό **μόνο** όταν υπάρχει `source_purchase_uuid` (disabled αλλιώς).
-      - Κουμπί διαγραφής **disabled** με επεξηγηματικό tooltip όταν υπάρχει `source_purchase_uuid`.
-      - Η επεξεργασία παραμένει ενεργή κανονικά (κλειδωμένος τύπος μέτρησης στο modal μέτρησης όταν είναι συνδεδεμένη).
-    - Στον πίνακα **Αγορών**:
-      - Εμφάνιση στάθμης πριν / μετά (όταν υπάρχουν) ως clickable links (`onNavigateToBalance`) που αλλάζουν στην υπο-καρτέλα «Μετρήσεις», κάνουν `scrollIntoView` και εφαρμόζουν προσωρινό highlight (`.is-highlighted`) στη γραμμή της μέτρησης (και αντίστοιχα στη γραμμή της αγοράς όταν ερχόμαστε από μέτρηση).
-      - Έλεγχος mobile layout (table-to-card `data-label`).
-  - **i18n (`el.json`, `en.json`):** Ταυτόχρονη προσθήκη όλων των νέων κλειδιών (ετικέτες στάθμης πριν/μετά, badges `purchase_before`/`purchase_after`, tooltips/κουμπιά πλοήγησης και απαγόρευσης διαγραφής).
-  - **Ενημέρωση `tests/test_frontend_shells_contract.py` & `ARCHITECTURE.md`:** Προσθήκη contract checks και τεκμηρίωση της migration `0020` και των νέων χαρακτηριστικών στο `ARCHITECTURE.md`.
-- **Επαλήθευση:** `[Pytest: python3.10.exe -m pytest tests/test_frontend_shells_contract.py tests/test_frontend_foundation.py tests/test_oil_and_lease_services.py tests/test_presenters_building_and_leases.py tests/test_roundtrip_import_export.py -v]`
+  - Πρότεινε `GET/PUT /api/v2/leases/{lease_uuid}/charge-splits` για πλήρη ατομική ανάγνωση και αντικατάσταση κανόνων. Διατήρησε τα endpoints /payers για τα πρόσωπα. Συγχρόνισε fetch και selectors στο modal. Εμφάνισε «Ενοίκιο» πρώτα και «Προσθήκη κατηγορίας» με ξεχωριστές γραμμές. Πρόσθεσε κοινό τύπο, σύνολο και «Ίσα μερίδια» με κατανομή 10000 μονάδων βάσης, υπόλοιπο σε σταθερή σειρά. Αλλαγή πληρωτών δεν ξαναγράφει ποσοστά. Χρησιμοποίησε τα κλειδιά που εισάγει το προηγούμενο βήμα λεξικών.
+- **Επαλήθευση:** Στοχευμένα tests του API και της υπηρεσίας κανόνων, έλεγχοι σύνταξης Python/JS, JSON validation και αναδρομική ισοτιμία κλειδιών. Η προσομοίωση DOM κάλυψε πολλαπλές κατηγορίες, ίσα μερίδια τριών πληρωτών, διατήρηση του πρόχειρου και το σώμα του PUT. Οι headless εκτελέσεις Chrome και Edge έληξαν λόγω χρόνου.
+
+### - [x] Βήμα 6: Μετάβαση του επιμερισμού ενοικίου `[Δυσκολία: High | Model: GPT-6.2 Sol (Extra High)] | Αιτιολόγηση δυσκολίας: Συνέπεια νέων, παλιών και αναδρομικών χρεώσεων | Αιτιολόγηση μοντέλου: Προσαρμογή του υπάρχοντος engine με έλεγχο ιστορικών κύκλων`
+- **Αρχεία:** `app/engines/rent_billing_engine.py`, `app/services/rent_billing_service.py`, `tests/test_rent_billing_engine.py`
+- **Context (Στοχευμένο):** `docs/FINAL_SYSTEM_ARCHITECTURE.md` (§11), `ARCHITECTURE.md` (§6–10).
+- **Τι θα γίνει:**
+  - Επίλυσε ισχύοντες κανόνες ενοικίου στην ημερομηνία που χρησιμοποιεί σήμερα ο engine. Κράτησε ακριβώς τα εκδομένα μερίδια και την κάλυψη ιστορικών κύκλων. Εξέτασε και τη ροή preview/backfill μέσω του ίδιου entry point. Κάλυψε ενοίκιο 600 € με 60/40 και μεταβολή στη διάρκεια μίσθωσης.
+- **Επαλήθευση:** 74 δοκιμές πέρασαν με `python3.10.exe -m pytest tests/test_rent_billing_engine.py -v`. Καλύφθηκαν επιμερισμός 600 € σε 360/240 €, αλλαγή εντός κύκλου, σταθερά ποσά, έκδοση, διόρθωση και αναδρομική χρέωση.
+
+### - [x] Βήμα 7: Υπολογισμός ατομικών μεριδίων κοινοχρήστων `[Δυσκολία: High | Model: GPT-6.2 Astra (Medium)] | Αιτιολόγηση δυσκολίας: Συμφωνία ανά εκδομένη γραμμή και νόμισμα | Αιτιολόγηση μοντέλου: Νέος engine με προτεραιότητες, χρονική ισχύ και ακριβή στρογγυλοποίηση`
+- **Αρχεία:** νέο `app/engines/common_charge_shares.py`, νέα υπηρεσία `app/services/common_charge_shares.py`, νέο `tests/test_common_charge_shares.py`
+- **Context (Στοχευμένο):** `docs/FINAL_SYSTEM_ARCHITECTURE.md` (§11), `ARCHITECTURE.md` (§6–10).
+- **Τι θα γίνει:**
+  - Σε δεύτερο στάδιο, σε ownership scope, χρησιμοποίησε `ειδικός κανόνας → γενικός → ενιαία χρέωση`. Για κάθε γραμμή ποσού Α σε ελάχιστες μονάδες υπολόγισε Α×ποσοστό/100, κατανέμοντας υπολειπόμενες μονάδες κατά μεγαλύτερο κλασματικό υπόλοιπο και σταθερό κριτήριο ισοβαθμίας. Έλεγξε σταθερά ποσά, υπέρβαση και ρητό υπόλοιπο. Αν υπάρχει αμφισημία στην περίοδο ή στη μίσθωση, ανέστειλε μόνο τον ατομικό επιμερισμό. Η βασική έκδοση μένει ανεξάρτητη.
+- **Επαλήθευση:** `python3.10.exe -m pytest tests/test_common_charge_shares.py -v`.
+
+### - [x] Βήμα 8: Οριστικοποίηση, επανέκδοση και ανάθεση είσπραξης `[Δυσκολία: Very High | Model: GPT-6.2 Astra (High)] | Αιτιολόγηση δυσκολίας: Μία οφειλή με ασφαλή, επαναλήψιμη ενημέρωση | Αιτιολόγηση μοντέλου: Συναλλακτική συνέπεια οφειλής, πληρωμών, πιστώσεων και δικαιωμάτων`
+- **Αρχεία:** `app/services/common_charge_shares.py`, `app/services/common_charges_service.py`, `app/services/_payment_recording.py`
+- **Context (Στοχευμένο):** `docs/FINAL_SYSTEM_ARCHITECTURE.md` (§11), `ARCHITECTURE.md` (§6–10).
+- **Τι θα γίνει:**
+  - Αποθήκευσε τα μερίδια κατά την επιβεβαίωση με μοναδικότητα ανά αναθεώρηση, γραμμή και συμμετοχή. Έλεγξε επανάληψη, παράλληλη επιβεβαίωση, επανέκδοση, ήδη πληρωμένα ποσά και credits. Διατήρησε μία υποκείμενη απαίτηση. Για άμεση είσπραξη δέξου περιορισμένη ανάθεση από εξουσιοδοτημένο ιδιοκτήτη, με ασφαλή σύνδεση προς την έκδοση και τη χρέωση. Οι καταβολές ενημερώνουν το ίδιο υπόλοιπο και κάθε κοινή ευθύνη αναφέρεται στην ίδια απαίτηση.
+- **Επαλήθευση:** 15 δοκιμές πέρασαν στο `tests/test_common_charge_shares.py`, μαζί με ταυτόχρονη επιβεβαίωση από δύο συνδέσεις SQLite, εφαρμογή πίστωσης, επανάληψη καταβολής και επανέκδοση.
+
+### - [x] Βήμα 9: Προβολές, εξουσιοδότηση και ειδοποιητήριο `[Δυσκολία: High | Model: GPT-6.2 Sol (Extra High)] | Αιτιολόγηση δυσκολίας: Ελαχιστοποίηση στοιχείων και σωστό πληρωτέο | Αιτιολόγηση μοντέλου: Έλεγχοι πρόσβασης από τα δεδομένα έως το PDF`
+- **Αρχεία:** `app/presenters/common_charges_presenter.py`, `app/routers/data_io.py`, `app/routers/_data_io_pdf.py`
+- **Context (Στοχευμένο):** `docs/FINAL_SYSTEM_ARCHITECTURE.md` (§11), `ARCHITECTURE.md` (§6–10).
+- **Τι θα γίνει:**
+  - Δώσε μία εγγραφή ανά διαμέρισμα. Ανάλυση ανά πληρωτή μόνο σε εξουσιοδοτημένο ownership scope ή στο ελάχιστο scope ρητής ανάθεσης. Για ατομικό ειδοποιητήριο πρόσθεσε ownership-scoped έκδοση ανά εκδομένη κατάσταση και πληρωτή, με τις ενότητες `Χρέωση διαμερίσματος`, `Χρέωση ενοίκου`, `Πληρωτέο από εσάς`. Η ενιαία χρέωση περιλαμβάνεται στο πληρωτέο μόνο όταν ζητείται ρητά από τον παραλήπτη. Κράτησε την υφιστάμενη διαδρομή ειδοποιητηρίου διαμερίσματος.
+- **Επαλήθευση:** 37 στοχευμένες δοκιμές πέρασαν για Data I/O, μερίδια και presenters. Η δοκιμή του ειδοποιητηρίου ελέγχει HTML, το περιεχόμενο που λαμβάνει ο renderer PDF, ρητό ενιαίο υπόλοιπο, εξοφλημένη οφειλή και πρόσβαση ανά διαμέρισμα.
+
+### - [x] Βήμα 10: Αναπτυσσόμενη ανάλυση πίνακα κοινοχρήστων `[Δυσκολία: Medium | Model: GPT-6.2 Sol (Medium)] | Αιτιολόγηση δυσκολίας: Προαιρετική ανάλυση στην υπάρχουσα προβολή | Αιτιολόγηση μοντέλου: Επέκταση του υπάρχοντος πίνακα με διατήρηση των συνόλων`
+- **Αρχεία:** `app/frontend/js/views/_common_charges_renderers.js`, `app/frontend/js/views/common_charges.js`
+- **Context (Στοχευμένο):** `docs/FINAL_SYSTEM_ARCHITECTURE.md` (§11), `ARCHITECTURE.md` (§6–10).
+- **Τι θα γίνει:**
+  - Εμφάνισε τις εξουσιοδοτημένες υπογραμμές στη γραμμή του διαμερίσματος. Στο παράδειγμα 80 € δείξε 30 € ενιαία, 35 € και 15 € ατομικά. Τα σύνολα χρησιμοποιούν τη γονική γραμμή μία φορά. Με κενή ανάλυση η υπάρχουσα οθόνη και τα βήματα έκδοσης και είσπραξης παραμένουν ίδια. Χρησιμοποίησε τα προετοιμασμένα el/en κλειδιά και έλεγξε κινητό και πληκτρολόγιο.
+- **Επαλήθευση:** Chrome με δοκιμαστικά δεδομένα στα 1200 px και 375 px. Tab, Enter, εστίαση συνδέσμου PDF, ελληνικά και αγγλικά, μία γραμμή ανά διαμέρισμα, σύνολο 80 € με ανάλυση 30 € / 35 € / 15 € και απουσία ανάπτυξης για κενά μερίδια.
+
+### - [ ] Βήμα 11: Συγκεντρωτική αποδοχή της ροής `[Δυσκολία: High | Model: GPT-6.2 Sol (Extra High)] | Αιτιολόγηση δυσκολίας: Συνδυασμός ρόλων, έκδοσης, πληρωμών και PDF | Αιτιολόγηση μοντέλου: Δοκιμές ολοκλήρωσης σε πολλαπλές διαδρομές και ρόλους`
+- **Αρχεία:** `tests/test_common_charge_shares.py`, `tests/test_data_io_api.py`, `tests/test_frontend_foundation.py`
+- **Context (Στοχευμένο):** `docs/FINAL_SYSTEM_ARCHITECTURE.md` (§11), `ARCHITECTURE.md` (§6–10).
+- **Τι θα γίνει:**
+  - Κάλυψε βασική έκδοση χωρίς μίσθωση και με πολλούς συγκάτοικους, ενοίκιο μόνο, επιλεκτικό και γενικό επιμερισμό, τρεις συμμετέχοντες, σταθερά ποσά, μη εξουσιοδοτημένη πρόσβαση, ανάθεση, μερικές εισπράξεις, επανέκδοση και συμφωνία PDF και υπολοίπων. Έλεγξε ότι τυχόν διαχειριστής-ιδιοκτήτης έχει πρόσβαση στη μίσθωση μόνο για τον εξουσιοδοτημένο πόρο. Ολοκλήρωσε τον χάρτη των νέων συμβάσεων στο ARCHITECTURE.md.
+- **Επαλήθευση:** Η πλήρης εκτέλεση `python3.10.exe -m pytest -v` είχε 1.609 επιτυχίες, 6 αποτυχίες και 1 παράλειψη. Από τις αποτυχίες, ο έλεγχος του `BuildingRepositoryPort` και ο έλεγχος Firefox πέρασαν μετά από διόρθωση και στοχευμένη επανεκτέλεση. Πέρασαν επίσης οι 19 εστιασμένοι έλεγχοι υπηρεσίας και HTTP. Η πραγματική απόδοση του ατομικού PDF με προσωρινό WeasyPrint επιβεβαίωσε 80,00 €, 35,00 € και 26,25 € μέσα στο αρχείο.
+- **Σύνδεση UI:** Από τη γραμμή διαμερίσματος στην Έκδοση, ο εξουσιοδοτημένος ιδιοκτήτης βλέπει και επιβεβαιώνει την προεπισκόπηση της τρέχουσας αναθεώρησης, επιλέγει εκδομένη γραμμή, πληρωτή και διαχειριστή, και λαμβάνει σύνδεσμο προς τις Εισπράξεις. Ο συγκεκριμένος διαχειριστής καταχωρίζει μερική ή πλήρη είσπραξη και βλέπει το ανανεωμένο υπόλοιπο της ίδιας οφειλής.
+- **Επαλήθευση σύνδεσης:** Πέρασαν 24 στοχευμένοι έλεγχοι στην εκτέλεση υπηρεσιών/API. Σε επανεκτέλεση πέρασαν ο έλεγχος HTTP από προεπισκόπηση έως καταχώριση και ο έλεγχος της ίδιας αλληλουχίας σε Firefox με δοκιμαστικές απαντήσεις API. Ελέγχθηκαν 404 για μη εξουσιοδοτημένο χρήστη, 409 για παλιά προεπισκόπηση και αποτροπή διπλής εγγραφής.
+- **Διόρθωση ODS/XLSX:** Το `scripts/convert_personal_ods.py` παράγει περιόδους κατοίκησης από τις μισθώσεις για την άμεση εισαγωγή και το canonical XLSX. Οι τρεις έλεγχοι ισοτιμίας πέρασαν στη στοχευμένη επανεκτέλεση του `tests/test_personal_ods_converter.py`. Ο έλεγχος CLI επιβεβαιώνει την ευθύνη του ενοικιαστή για τα 44,12 €, τη σύνδεση των 45,00 € με τα κοινόχρηστα Δεκεμβρίου και την κατάσταση `partially_paid` αμέσως μετά την άμεση εισαγωγή.
+- [x] Διάσπαση `app/services/_lease_helpers.py` σε λειτουργίες υπηρεσίας (476 γραμμές) και `app/services/_lease_rules.py` με επικύρωση, σφάλματα και προβολές (180 γραμμές). Ενημερώθηκαν οι άμεσες εισαγωγές στα services `lease_service`, `rent_review_service`, `rent_backfill_service`, `rent_settlement_service`, στους routers `leases`, `rent` και στα αντίστοιχα tests. Ενημερώθηκε το `ARCHITECTURE.md`. Πέρασαν 97 στοχευμένοι έλεγχοι στα `test_supply_account_service.py`, `test_lease_charge_splits.py`, `test_oil_and_lease_services.py`, `test_rent_backfill.py`, `test_rent_settlement.py` και `test_rent_review_service.py`, περιλαμβανομένου του ελέγχου μεγέθους.
+- **Επόμενο σημείο εκκίνησης:** Τελική πλήρης εκτέλεση για την αποδοχή του Βήματος 11. Η τελευταία πλήρης εκτέλεση είχε 1.609 επιτυχίες, 6 αποτυχίες και 1 παράλειψη. Και οι έξι προηγούμενες αποτυχίες έχουν πλέον περάσει σε στοχευμένες επανεκτελέσεις.
 
 ---
 
 ## Τρέχουσα Κατάσταση
-- **Τελευταίο ολοκληρωμένο βήμα:** Βήμα 5 — Frontend UI (Φόρμα Αγοράς, Cross-Navigation, i18n, CSS), Contract Tests & `ARCHITECTURE.md`. Τροποποιήθηκαν: `app/frontend/js/views/_building_oil_modals.js`, `app/frontend/js/views/_building_oil_tables.js`, `app/frontend/js/views/_building_oil_tab.js`, `app/frontend/css/base.css`, `app/frontend/locales/el.json`, `app/frontend/locales/en.json`, `tests/test_frontend_shells_contract.py`, `ARCHITECTURE.md`. Όλα τα tests που αφορούν το πλάνο πέρασαν (93/94 στο στοχευμένο σετ· η μοναδική αστοχία είναι προϋπάρχουσα εκτός scope στο `js/_shell_enhancements.js`, 568 > 500 γραμμές).
-- **Επόμενο βήμα:** Ολοκληρώθηκαν όλα τα βήματα του πλάνου (5/5). Έτοιμο για `/clean-progress`.
+- **AI Provider:** `chatgpt`
+- **Τελευταίο ολοκληρωμένο βήμα:** Βήμα 10. Η γραμμή διαμερίσματος αναπτύσσει τα εξουσιοδοτημένα `apartments[].shares` με ενιαίο ποσό, ατομικά μερίδια και συνδέσμους ειδοποιητηρίου όπου παρέχονται.
+- **Επαλήθευση:** Η πλήρης εκτέλεση `python3.10.exe -m pytest -v` είχε 1.609 επιτυχίες, 6 αποτυχίες και 1 παράλειψη. Από τις αποτυχίες, ο έλεγχος του `BuildingRepositoryPort` και ο έλεγχος Firefox πέρασαν μετά από διόρθωση και στοχευμένη επανεκτέλεση. Πέρασαν επίσης οι 19 εστιασμένοι έλεγχοι υπηρεσίας και HTTP. Η πραγματική απόδοση του ατομικού PDF με προσωρινό WeasyPrint επιβεβαίωσε 80,00 €, 35,00 € και 26,25 € μέσα στο αρχείο.
+- **Επαλήθευση σύνδεσης:** Πέρασαν 24 στοχευμένοι έλεγχοι στην εκτέλεση υπηρεσιών/API. Σε επανεκτέλεση πέρασαν ο έλεγχος HTTP από προεπισκόπηση έως καταχώριση και ο έλεγχος της ίδιας αλληλουχίας σε Firefox με δοκιμαστικές απαντήσεις API. Ελέγχθηκαν 404 για μη εξουσιοδοτημένο χρήστη, 409 για παλιά προεπισκόπηση και αποτροπή διπλής εγγραφής.
+- **Αρχεία σύνδεσης UI:** `app/routers/_common_charge_share_routes.py`, `app/routers/common_charges.py`, `app/routers/payments.py`, `app/services/common_charge_shares.py`, `app/presenters/common_charges_presenter.py`, `app/frontend/js/views/_common_charge_share_dialogs.js`, `app/frontend/js/views/_common_charges_issue.js`, `app/frontend/js/views/_common_charges_renderers.js`, `app/frontend/js/views/payments.js`, `app/frontend/locales/el.json`, `app/frontend/locales/en.json`, `tests/test_data_io_api.py`, `tests/test_frontend_foundation.py`, `ARCHITECTURE.md`, `PROGRESS.md`.
+- **Επόμενο σημείο εκκίνησης:** Η σύνδεση του UI ολοκληρώθηκε. Το βήμα 11 μένει ανοιχτό μέχρι να διορθωθούν οι αποκλίσεις `verify_parity` στο `tests/test_personal_ods_converter.py` και το όριο μεγέθους του `app/services/_lease_helpers.py` και να περάσει η πλήρης σουίτα.
+
+## Διόρθωση εμφάνισης στη φόρμα μίσθωσης
+
+- [x] Ο κύκλος χρέωσης χρησιμοποιεί την κοινή εμφάνιση των πεδίων και παραμένει `readonly`.
+- Αρχεία: `app/frontend/css/base.css`, `app/frontend/js/views/_lease_terms_fields.js`, `PROGRESS.md`.
+- Η συνέχεια του ενεργού πλάνου καταγράφεται στην «Τρέχουσα Κατάσταση».
+
+## Διόρθωση εμφάνισης στη φόρμα «Προφίλ πληρωμής»
+
+- [x] Τα πεδία «Νόμισμα (κωδικός ISO)» και «Όνομα δικαιούχου» δηλώνουν ρητά `type="text"`, ώστε να λαμβάνουν το κοινό style των textboxes.
+- Αρχεία: `app/frontend/js/views/_payment_profiles.js`, `PROGRESS.md`.
+- Επόμενο σημείο εκκίνησης: συνέχιση από το ανοικτό Βήμα 11 του ενεργού πλάνου.
+
+## Ενιαία έγκριση προφίλ πληρωμής
+
+- [x] Στις λίστες μισθώσεων, η επιλογή «Κάρτες / Λίστα» τοποθετήθηκε στη γραμμή τίτλου και πλήθους και μειώθηκε το κενό πριν από τον πίνακα. Αρχεία: `app/frontend/js/views/leases.js`, `app/frontend/css/workspace.css`. Συνέχεια από το ανοικτό Βήμα 11.
+
+- [x] Στα Μισθωτήρια, η «Νέα Μίσθωση» εμφανίζεται δίπλα στο φίλτρο διαμερισμάτων και οι καρτέλες βρίσκονται πιο κοντά στην κεφαλίδα. Αρχεία: `app/frontend/js/views/leases.js`, `app/frontend/css/workspace.css`. Συνέχεια από το ανοικτό Βήμα 11.
+
+- [x] Στην κατάσταση κατοίκησης, οι σύνδεσμοι μίσθωσης και ενοικίου μεταφέρθηκαν δίπλα στους τίτλους και μειώθηκαν τα κενά πάνω από τα στοιχεία. Αρχεία: `app/frontend/js/views/_unit_drawer.js`, `app/frontend/js/views/_unit_drawer_sections.js`. Συνέχεια από το ανοικτό Βήμα 11.
+
+- [x] Στην κατάσταση κατοίκησης, οι σύνδεσμοι της ενεργής μίσθωσης εμφανίζονται ως «Μισθωτήριο →» και «Ενοίκιο →». Αρχεία: `app/frontend/js/views/_unit_drawer.js`, `app/frontend/locales/el.json`, `app/frontend/locales/en.json`. Συνέχεια από το ανοικτό Βήμα 11.
+
+- [x] Αποκαταστάθηκαν οι αλλοιωμένες ελληνικές μεταφράσεις του προφίλ και διευκρινίστηκε η σάρωση QR για μεταφορά SEPA στα `app/frontend/locales/el.json` και `app/frontend/locales/en.json`. Ελέγχθηκαν οι τιμές μετά την εγγραφή σε UTF-8.
+
+- [x] Αφαιρέθηκε η επιλογή κατηγοριών. Η έγκριση και η ανάκληση καλύπτουν όλες τις υποστηριζόμενες οφειλές του δικαιούχου στο αντίστοιχο νόμισμα, σε μία συναλλαγή με καταγραφή ελέγχου.
+- [x] Η φόρμα εμφανίζει μία εγγραφή ανά εγκεκριμένη μέθοδο και επισημαίνει την προηγούμενη μερική κάλυψη. Η νέα έγκριση επεκτείνει την κάλυψη και διατηρεί το εγκεκριμένο IRIS QR όταν οι αποθηκευμένες εγκρίσεις συμφωνούν. Η διαχείριση είναι διαθέσιμη και από την κάρτα IBAN του κτιρίου.
+- Επαλήθευση: 71 στοχευμένοι έλεγχοι πέρασαν με `python3.10.exe -m pytest -v`, συμπεριλαμβανομένων του API, του Firefox, της πύλης ενοίκου και των QR.
+- Αρχεία: `app/services/payment_profiles.py`, `app/routers/_payment_profile_routes.py`, `app/frontend/js/views/_payment_profiles.js`, `app/frontend/js/views/_building_iban_modal.js`, `app/frontend/js/views/building.js`, `app/frontend/css/workspace.css`, `app/frontend/locales/el.json`, `app/frontend/locales/en.json`, `tests/test_rent_api.py`, `tests/test_frontend_foundation.py`, `ARCHITECTURE.md`, `PROGRESS.md`.
+- Επόμενο σημείο εκκίνησης: η τελική επαλήθευση στο ανοικτό Βήμα 11 του ενεργού πλάνου παραμένει χωριστή από αυτή τη διόρθωση.
+
+- [x] Στον «Έλεγχο ιστορικού ενοικίων», η προεπισκόπηση και η επιβεβαίωση χρησιμοποιούν τον έλεγχο εγγραφής του OWNERSHIP_SILO για τη συγκεκριμένη μίσθωση. Προστέθηκε δοκιμή API για εξουσιοδοτημένο διαχειριστή, πρόσβαση μόνο για ανάγνωση, έλλειψη ανάθεσης και πρόσβαση από άλλη οργάνωση. Αρχεία: `app/routers/rent.py`, `tests/test_rent_api.py`, `ARCHITECTURE.md`, `PROGRESS.md`. Επόμενο σημείο εκκίνησης: η συγκεντρωτική αποδοχή της ροής στο ανοικτό Βήμα 11.
+
+- [x] Συμπτύχθηκε ο «Έλεγχος ιστορικού ενοικίων». Οι ημερομηνίες παραμένουν λειτουργικές στο ξανάνοιγμα, η προεπισκόπηση δείχνει το νέο διάστημα, και οι όροι, τα σύνολα και η νέα κάλυψη έχουν σαφή αντιστοίχιση ετικετών και τιμών. Πέρασαν 4 στοχευμένοι έλεγχοι, συμπεριλαμβανομένης της επανεκτέλεσης προεπισκόπησης για εκδομένους κύκλους σε browser με πλάτος κινητού. Αρχεία: `app/frontend/js/views/_lease_backfill_dialog.js`, `app/frontend/css/workspace.css`, `app/frontend/locales/el.json`, `app/frontend/locales/en.json`, `tests/test_frontend_foundation.py`, `PROGRESS.md`. Επόμενο σημείο εκκίνησης: συγκεντρωτική αποδοχή της ροής στο ανοικτό Βήμα 11.
+
+- [x] Ευθυγραμμίστηκε κάθετα η «Προεπισκόπηση» με τα πεδία του ιστορικού ενοικίων. Οι επεξηγήσεις διαστήματος, τακτοποίησης, επιμερισμού, αυτόματης έκδοσης και επιβεβαίωσης ανοίγουν από το κοινό εικονίδιο πληροφοριών. Πέρασαν 6 στοχευμένοι έλεγχοι, με επαλήθευση σε πλάτη 540 και 1100 px. Αρχεία: `app/frontend/css/workspace.css`, `app/frontend/js/views/_lease_backfill_dialog.js`, `app/frontend/js/views/_lease_terms_fields.js`, `app/frontend/locales/el.json`, `app/frontend/locales/en.json`, `tests/test_frontend_foundation.py`, `PROGRESS.md`. Επόμενο σημείο εκκίνησης: συγκεντρωτική αποδοχή της ροής στο ανοικτό Βήμα 11.
+
+- [x] Αποσαφηνίστηκαν στις ελληνικές και αγγλικές επεξηγήσεις του ιστορικού ενοικίων η διαφορά ισχύος όρου από κάλυψη αυτόματης έκδοσης και η ακριβής διαδρομή μεμονωμένης τακτοποίησης ανά πληρωτή. Αρχεία: `app/frontend/locales/el.json`, `app/frontend/locales/en.json`, `PROGRESS.md`. Επόμενο σημείο εκκίνησης: συγκεντρωτική αποδοχή της ροής στο ανοικτό Βήμα 11.
+
+- [x] Προστέθηκαν επεξηγήσεις ⓘ δίπλα στην προεπισκόπηση, στην αυτόματη έκδοση, στις τακτοποιήσεις ανά κύκλο και στα αντίστοιχα βασικά και αναλυτικά σύνολα του ιστορικού ενοικίων. Αρχεία: `app/frontend/js/views/_lease_backfill_dialog.js`, `app/frontend/css/workspace.css`, `app/frontend/locales/el.json`, `app/frontend/locales/en.json`, `tests/test_frontend_foundation.py`, `PROGRESS.md`. Επόμενο σημείο εκκίνησης: συγκεντρωτική αποδοχή της ροής στο ανοικτό Βήμα 11.
+
+- [x] Τεκμηριώθηκε στο §12 του `docs/FINAL_SYSTEM_ARCHITECTURE.md` ο σκοπός και η χρήση του ελέγχου ιστορικού ενοικίων, από την προεπισκόπηση και την ερμηνεία των ποσών έως την καταχώριση τακτοποιήσεων και την αυτόματη έκδοση. Αρχεία: `docs/FINAL_SYSTEM_ARCHITECTURE.md`, `ARCHITECTURE.md`, `PROGRESS.md`. Επόμενο σημείο εκκίνησης: συγκεντρωτική αποδοχή της ροής στο ανοικτό Βήμα 11.
+
+- [x] Προστέθηκε στο §12.3 το παράδειγμα έκδοσης Δεκεμβρίου πριν και μετά την επιβεβαίωση, με τη διαδρομή εντοπισμού της χρέωσης και σύνδεσης της είσπραξης. Αρχεία: `docs/FINAL_SYSTEM_ARCHITECTURE.md`, `PROGRESS.md`. Επόμενο σημείο εκκίνησης: συγκεντρωτική αποδοχή της ροής στο ανοικτό Βήμα 11.
+
+- [x] Διευκρινίστηκε στο §12.3 ότι η προεπισκόπηση υπολογίζει τη χρέωση, η επιβεβαίωση την εκδίδει και η οφειλή εξοφλείται με πληρωμή, κλείνει με ιστορική τακτοποίηση ή παραμένει ανοιχτή. Αρχεία: `docs/FINAL_SYSTEM_ARCHITECTURE.md`, `PROGRESS.md`. Επόμενο σημείο εκκίνησης: συγκεντρωτική αποδοχή της ροής στο ανοικτό Βήμα 11.
+
+- [x] Ενοποιήθηκαν τα στοιχεία των φορμών μίσθωσης, αφαιρέθηκε ο κωδικός ρήτρας από την καταχώριση και την προβολή όρων του ιστορικού και η ανανέωση περιορίστηκε σε παράταση λήξης. Η επεξεργασία διορθώνει τον ισχύοντα όρο και η φόρμα παραπέμπει σε νέα μίσθωση για νέα συμφωνία ποσού ή μισθωτών. Πέρασαν 9 στοχευμένοι έλεγχοι frontend. Αρχεία: `app/frontend/js/views/_lease_modals.js`, `app/frontend/js/views/_lease_terms_fields.js`, `app/frontend/js/views/_lease_tenant_fields.js`, `app/frontend/js/views/_lease_backfill_dialog.js`, `app/frontend/locales/el.json`, `app/frontend/locales/en.json`, `docs/FINAL_SYSTEM_ARCHITECTURE.md`, `tests/test_frontend_foundation.py`, `PROGRESS.md`. Επόμενο σημείο εκκίνησης: συγκεντρωτική αποδοχή της ροής στο ανοικτό Βήμα 11.
+
+
+## Ροή αλλαγών μίσθωσης και υπενθυμίσεις δηλώσεων
+
+Η αποθήκευση αξιολογεί τις αλλαγές μαζί και ζητά επιλογή μόνο για συμβατικές μεταβολές ή για εκδομένες χρεώσεις. Το Country Pack παρέχει την ενέργεια δήλωσης και την τεκμηρίωσή της. Η εφαρμογή καταγράφει δηλώσεις που επιβεβαιώνει ο χρήστης.
+
+### - [x] Α. Κανόνες και σύγκριση πριν από την εγγραφή [Δυσκολία: Medium]
+- Δηλωτικό προφίλ Ελλάδας στο `app/countries/gr.json`, φόρτωση με έλεγχο πεδίων, πρόταση βάσει πρόθεσης και των πεδίων που πράγματι αλλάζουν. Σύνδεση με το υπάρχον dry run για χρεώσεις.
+- Επαλήθευση με στοχευμένες δοκιμές Country Pack και μισθώσεων.
+
+### - [x] Β. Ιστορικό και υπενθύμιση [Δυσκολία: High]
+- Καταχώριση της πρόθεσης, των διαφορών, του κανόνα και της επιλογής υπενθύμισης στην ίδια συναλλαγή με τη μίσθωση. Ολοκλήρωση με πραγματική ημερομηνία. Διόρθωση χαρακτηρισμού με διατήρηση αρχικής εγγραφής και προηγούμενης ολοκλήρωσης.
+- Έλεγχοι εξουσιοδότησης ανά μίσθωση και ατομικότητας.
+
+### - [x] Γ. Φόρμα και Επισκόπηση [Δυσκολία: High]
+- Άμεση αποθήκευση απλών αλλαγών. Μία σύνοψη με σχετικές επιλογές για συμβατικές μεταβολές, επιπτώσεις χρεώσεων και υπενθύμιση. Εμφάνιση εκκρεμοτήτων στην Επισκόπηση ιδιοκτήτη με σύνδεσμο στην ανοικτή φόρμα και στη γραμμή ιστορικού.
+- Έλεγχοι browser, ελληνικών και αγγλικών κλειδιών και συνοχής τεκμηρίωσης.
+
+Επαλήθευση με `python3.10.exe -m pytest -v` στα στοχευμένα αρχεία. Πέρασαν 13 έλεγχοι για Country Packs, API, Επισκόπηση, δικαιώματα, κρατημένες εγγραφές, κλείσιμο υπενθύμισης και φόρμες στον browser.
+
+Αρχεία Α: `app/countries/gr.json`, `app/countries/registry.py`, `app/domain/rent.py`, `app/schemas/leases.py`.
+
+Αρχεία Β: `app/services/_lease_filing.py`, `app/services/lease_service.py`, `app/services/_lease_tenants.py`, `app/services/rent_settlement_service.py`, `app/repositories/iam_interfaces.py`, `app/repositories/iam_repo.py`, `app/routers/leases.py`.
+
+Αρχεία Γ: `app/presenters/_dashboard_models.py`, `app/presenters/dashboard_presenter.py`, `app/presenters/leases_presenter.py`, `app/frontend/js/views/_lease_filing.js`, `app/frontend/js/views/_lease_modals.js`, `app/frontend/js/views/_lease_terms_fields.js`, `app/frontend/js/views/_lease_tenant_fields.js`, `app/frontend/js/views/_lease_settlement_dialog.js`, `app/frontend/js/views/dashboard.js`, `app/frontend/js/views/leases.js`, `app/frontend/locales/el.json`, `app/frontend/locales/en.json`, `tests/test_buildings_and_leases_api.py`, `tests/test_frontend_foundation.py`, `docs/FINAL_SYSTEM_ARCHITECTURE.md`, `ARCHITECTURE.md`, `PROGRESS.md`.
+
+Επόμενο σημείο εκκίνησης: ανοικτό Βήμα 11 του προηγούμενου πλάνου. [Αρχικό πλάνο ροής αλλαγών](docs/plans/PROGRESS_20261229_lease_filing_workflow.md).
+
+- [x] Ενημερώθηκαν οι §11 και §13 του `docs/FINAL_SYSTEM_ARCHITECTURE.md` με τις επιλογές αποθήκευσης ανά μεταβολή, το ελληνικό παράδειγμα τροποποιητικής δήλωσης και τη ροή ολοκλήρωσης ή αλλαγής χαρακτηρισμού από την Επισκόπηση. Αρχεία: `docs/FINAL_SYSTEM_ARCHITECTURE.md`, `PROGRESS.md`. Επόμενο σημείο εκκίνησης: ανοικτό Βήμα 11 του προηγούμενου πλάνου.
+
+- [x] Διορθώθηκε το 409 στην προεπισκόπηση διόρθωσης για εισαγμένες χρεώσεις πλήρους ημερολογιακού μήνα χωρίς στοιχεία υπολογισμού και με έναν αποθηκευμένο πληρωτή 100%. Ο έλεγχος μόνο για ανάγνωση υπολόγισε και τις επτά διαφορές Ιουνίου–Δεκεμβρίου από 300 σε 350 EUR. Πέρασαν 4 στοχευμένοι έλεγχοι API για παραγόμενες και εισαγμένες χρεώσεις, υπενθυμίσεις και εκκαθάριση. Αρχεία: `app/services/_lease_helpers.py`, `tests/test_buildings_and_leases_api.py`, `PROGRESS.md`. Επόμενο σημείο εκκίνησης: ανοικτό Βήμα 11 του προηγούμενου πλάνου.
+
+- [x] Καταργήθηκε η χωριστή «Ανανέωση Μίσθωσης» από τη διεπαφή και το API. Η παράταση περνά από το PATCH της ενιαίας επεξεργασίας και καταγράφεται στο ιστορικό αλλαγών. Επαληθεύτηκαν 59 στοχευμένοι έλεγχοι API, υπηρεσιών, presenters και browser σε δύο εκτελέσεις. Αρχεία: `app/frontend/js/views/leases.js`, `app/frontend/js/views/_lease_modals.js`, `app/frontend/js/views/_lease_terms_fields.js`, `app/frontend/js/core/_api_buildings_leases.js`, `app/frontend/locales/el.json`, `app/frontend/locales/en.json`, `app/routers/leases.py`, `app/services/lease_service.py`, `app/schemas/leases.py`, `app/schemas/__init__.py`, `app/presenters/leases_presenter.py`, `tests/test_buildings_and_leases_api.py`, `tests/test_oil_and_lease_services.py`, `tests/test_presenters_building_and_leases.py`, `tests/test_frontend_foundation.py`, `ARCHITECTURE.md`, `docs/FINAL_SYSTEM_ARCHITECTURE.md`, `docs/RENT_MANAGEMENT.md`, `PROGRESS.md`. Επόμενο σημείο εκκίνησης: ανοικτό Βήμα 11 του προηγούμενου πλάνου.

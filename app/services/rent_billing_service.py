@@ -10,7 +10,9 @@ from decimal import Decimal
 from typing import Any, Protocol
 
 from app.countries.registry import EffectiveConfig
-from app.domain.building import BuildingRecord, LeasePayerRecord, LeaseRecord, UnitOwnerRecord
+from app.domain.building import (
+    BuildingRecord, IssuedRentSplit, IssuedRentSplitMember, LeasePayerRecord, LeaseRecord, UnitOwnerRecord,
+)
 from app.domain.iam import IamAuditLogRecord
 from app.domain.ledger import CreditEntryRecord, CreditSourceRecord, ReceivableTargetRef
 from app.domain.rent import LeaseRentTermRecord, RentChargeBeneficiaryRecord, RentChargePayerRecord, RentChargeRecord
@@ -18,7 +20,7 @@ from app.engines._billing_rules import property_local_date, resolve_property_tim
 from app.engines._common import EngineValidationError, quantize_money
 from app.engines.rent_billing_engine import (
     RentChargeAllocations, RentChargeCalculation, RentPeriod,
-    allocate_rent_charge, calculate_rent_charges, rent_issue_date, rent_periods,
+    allocate_rent_charge, calculate_rent_charges, contractual_rent_payer, rent_issue_date, rent_periods,
 )
 from app.repositories.interfaces import BuildingRepositoryPort, FinanceLedgerRepositoryPort, LedgerRepositoryPort
 from app.repositories.rent_interfaces import RentRepositoryPort
@@ -78,21 +80,23 @@ def _confirmed_coverage(terms: Sequence[LeaseRentTermRecord]) -> list[tuple[date
     return intervals
 
 
-def _contractual_payer(
-    lease: LeaseRecord, charge: RentChargeCalculation, payers: Sequence[LeasePayerRecord],
-) -> LeasePayerRecord:
-    tenant = " ".join(lease.tenant_name.split()).casefold()
-    matches = [
-        payer for payer in payers
-        if payer.id is not None and payer.organization_id == lease.organization_id
-        and payer.lease_id == lease.id and payer.payer_role == "primary_tenant"
-        and " ".join(payer.payer_name.split()).casefold() == tenant
-        and (payer.is_active or payer.valid_to is not None)
-        and payer.is_valid_on(charge.coverage_from) and payer.is_valid_on(charge.coverage_to - _DAY)
-    ]
-    if len(matches) != 1:
-        raise EngineValidationError("The contractual tenant must match exactly one persisted lease payer")
-    return matches[0]
+def issued_rent_rules(
+    charge: RentChargeRecord, payers: Sequence[LeasePayerRecord],
+) -> tuple[IssuedRentSplit, ...]:
+    """Recover the rule inputs frozen on an issued charge for a linked correction."""
+    payer_ids = {payer.public_uuid: payer.id for payer in payers if payer.id is not None}
+    rules = []
+    for row in charge.calculation_snapshot.get("rent_split_rules", ()):
+        remainder_uuid = row["remainder_payer_uuid"]
+        rules.append(IssuedRentSplit(
+            split_type=row["split_type"],
+            valid_from=date.fromisoformat(row["valid_from"]),
+            valid_to=date.fromisoformat(row["valid_to"]) if row["valid_to"] else None,
+            members=tuple(IssuedRentSplitMember(payer_ids[m["payer_uuid"]], Decimal(m["split_value"]))
+                          for m in row["members"]),
+            remainder_payer_id=payer_ids[remainder_uuid] if remainder_uuid else None,
+        ))
+    return tuple(rules)
 
 
 def _coverage_snapshot(coverage: Sequence[tuple[date, date]]) -> list[list[str]]:
@@ -163,7 +167,9 @@ def draft_rent_charge(
         lease, charge, payers, owners, rental_settings=config.rental_settings,
         approved_collector_uuid=approved_collector_uuid,
     )
-    fallback = _contractual_payer(lease, charge, payers) if any(row.payer is None for row in allocations.payers) else None
+    fallback = None
+    if any(row.payer is None for row in allocations.payers):
+        fallback = contractual_rent_payer(lease, payers, charge.coverage_from, charge.coverage_to)
     return RentChargeDraft(charge, allocations, fallback)
 
 
@@ -356,8 +362,8 @@ class RentBillingService:
                 amount_responsible=allocation.amount_responsible, due_date=allocation.due_date,
                 grace_days=allocation.grace_days, valid_from=allocation.coverage[0][0],
                 valid_to=allocation.coverage[-1][1],
-                allocation_type=payer.split_type if allocation.payer is not None else "percentage",
-                allocation_value=payer.split_value if allocation.payer is not None else Decimal("100"),
+                allocation_type=allocation.allocation_type,
+                allocation_value=allocation.allocation_value,
                 allocation_snapshot={
                     "payer_uuid": payer.public_uuid, "coverage": _coverage_snapshot(allocation.coverage),
                     "contractual_tenant": allocation.payer is None,

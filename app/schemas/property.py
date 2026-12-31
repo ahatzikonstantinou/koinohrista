@@ -67,6 +67,7 @@ class BuildingCreateRequest(BuildingJurisdictionInput):
     address: str | None = Field(default=None, max_length=300)
     expected_jurisdiction: BuildingJurisdictionOut | None = None
     has_oil_tank: bool = False
+    post_issue_correction_mode: Literal["reissue", "carryover_adjustment"] = "reissue"
     reserve_fund_target: Decimal | None = Field(default=None, ge=Decimal("0"))
     oil_tank_length_cm: Decimal | None = Field(default=None, gt=Decimal("0"))
     oil_tank_width_cm: Decimal | None = Field(default=None, gt=Decimal("0"))
@@ -88,6 +89,7 @@ class BuildingUpdateRequest(BaseModel):
     postal_code: str | None = Field(default=None, max_length=32)
     country_code: str | None = Field(default=None, min_length=2, max_length=8)
     has_oil_tank: bool | None = None
+    post_issue_correction_mode: Literal["reissue", "carryover_adjustment"] | None = None
     reserve_fund_target: Decimal | None = Field(default=None, ge=Decimal("0"))
     oil_tank_length_cm: Decimal | None = Field(default=None, gt=Decimal("0"))
     oil_tank_width_cm: Decimal | None = Field(default=None, gt=Decimal("0"))
@@ -110,6 +112,7 @@ class BuildingOut(BuildingJurisdictionOut):
     city: str | None = None
     postal_code: str | None = None
     has_oil_tank: bool
+    post_issue_correction_mode: Literal["reissue", "carryover_adjustment"] = "reissue"
     reserve_fund_target: Decimal | None = None
     oil_tank_length_cm: Decimal | None = None
     oil_tank_width_cm: Decimal | None = None
@@ -268,7 +271,7 @@ class ApartmentOut(BaseModel):
     name: str
     floor: str | None = None
     sqm: Decimal | None = None
-    occupant_count: int
+    occupant_count: int | None
     is_closed: bool
     property_identifiers: dict[str, Any] = Field(default_factory=dict)
 
@@ -290,6 +293,10 @@ class UnitOwnerCreateRequest(BaseModel):
     ownership_pct: Decimal = Field(..., gt=Decimal("0"), le=Decimal("100"))
     valid_from: date | None = None
     valid_to: date | None = None
+    contact_email: str | None = Field(default=None, max_length=254)
+    contact_phone: str | None = Field(default=None, max_length=64)
+    postal_address: str | None = Field(default=None, max_length=500)
+    preferred_delivery: Literal["email", "print", "messaging"] = "print"
     payout_iban: str | None = Field(default=None, max_length=64)
     totp_code: str | None = Field(default=None, max_length=16)
     current_password: str | None = Field(default=None, max_length=256)
@@ -307,6 +314,10 @@ class UnitOwnerUpdateRequest(BaseModel):
     ownership_pct: Decimal | None = Field(default=None, gt=Decimal("0"), le=Decimal("100"))
     valid_from: date | None = None
     valid_to: date | None = None
+    contact_email: str | None = Field(default=None, max_length=254)
+    contact_phone: str | None = Field(default=None, max_length=64)
+    postal_address: str | None = Field(default=None, max_length=500)
+    preferred_delivery: Literal["email", "print", "messaging"] | None = None
     payout_iban: str | None = Field(default=None, max_length=64)
     clear_payout_iban: bool = False
     totp_code: str | None = Field(default=None, max_length=16)
@@ -328,6 +339,10 @@ class UnitOwnerOut(BaseModel):
     valid_from: date | None = None
     valid_to: date | None = None
     is_current: bool = True
+    contact_email: str | None = None
+    contact_phone: str | None = None
+    postal_address: str | None = None
+    preferred_delivery: Literal["email", "print", "messaging"] = "print"
     payout_iban_masked: str | None = None
     has_payout_iban: bool = False
 
@@ -495,12 +510,7 @@ class OilMoveOutPreviewRequest(BaseModel):
     settlement_date: date
     level_cm: Decimal | None = Field(default=None, ge=Decimal("0"))
     remaining_liters: Decimal | None = Field(default=None, ge=Decimal("0"))
-    share_pct: Decimal | None = Field(default=None, ge=Decimal("0"), le=Decimal("100"))
-    move_in_date: date | None = None
-    default_share_pct: Decimal | None = Field(default=None, ge=Decimal("0"), le=Decimal("100"))
-    allocation_profile_uuid: str | None = Field(default=None, min_length=1, max_length=64)
-    valuation_method: OilSettlementValuationMethodLiteral = "fifo_layers"
-    unit_price: Decimal | None = Field(default=None, gt=Decimal("0"))
+    valuation_method: Literal["fifo_layers"] = "fifo_layers"
     fallback_unit_price: Decimal | None = Field(default=None, gt=Decimal("0"))
     override_gross_amount: Decimal | None = Field(default=None, ge=Decimal("0"))
     charge_category: str = Field(default="oil", min_length=1, max_length=64)
@@ -839,6 +849,178 @@ class BuildingTaskOut(BaseModel):
     completed_at: datetime | None = None
     assignee_name: str | None = None
     estimated_cost: Decimal | None = None
+    notes: str | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+# ---------------------------------------------------------------------------
+# Apartment Occupancy Periods (BUILDING_SILO)
+# ---------------------------------------------------------------------------
+
+OccupancyStatusLiteral = Literal["occupied", "vacant", "owner_occupied"]
+PreferredDeliveryLiteral = Literal["email", "print", "messaging"]
+
+
+class OccupancyPeriodCreateRequest(BaseModel):
+    """Request payload for creating an apartment occupancy period."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    status: OccupancyStatusLiteral = "occupied"
+    valid_from: date
+    valid_to: date | None = None
+    occupant_display_name: str | None = Field(default=None, max_length=200)
+    contact_email: str | None = Field(default=None, max_length=254)
+    contact_phone: str | None = Field(default=None, max_length=64)
+    postal_address: str | None = Field(default=None, max_length=500)
+    preferred_delivery: PreferredDeliveryLiteral = "print"
+    notes: str | None = Field(default=None, max_length=1000)
+
+
+class OccupancyPeriodUpdateRequest(BaseModel):
+    """Request payload for updating an apartment occupancy period."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    status: OccupancyStatusLiteral | None = None
+    valid_from: date | None = None
+    valid_to: date | None = None
+    occupant_display_name: str | None = Field(default=None, max_length=200)
+    contact_email: str | None = Field(default=None, max_length=254)
+    contact_phone: str | None = Field(default=None, max_length=64)
+    postal_address: str | None = Field(default=None, max_length=500)
+    preferred_delivery: PreferredDeliveryLiteral | None = None
+    notes: str | None = Field(default=None, max_length=1000)
+
+
+class OccupancyPeriodOut(BaseModel):
+    """Public apartment occupancy period representation."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    public_uuid: str
+    building_uuid: str
+    apartment_uuid: str
+    status: OccupancyStatusLiteral
+    valid_from: date
+    valid_to: date | None = None
+    occupant_display_name: str | None = None
+    contact_email: str | None = None
+    contact_phone: str | None = None
+    postal_address: str | None = None
+    preferred_delivery: PreferredDeliveryLiteral = "print"
+    notes: str | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+# ---------------------------------------------------------------------------
+# Unit Join Codes & Opt-in Address Discovery / Link Requests
+# ---------------------------------------------------------------------------
+
+
+class UnitJoinCodeCreateRequest(BaseModel):
+    """Request payload for issuing a single-use owner join code."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    expires_in_days: int = Field(default=7, ge=1, le=90)
+
+
+class UnitJoinCodeIssuedOut(BaseModel):
+    """Returned once when a join code is created (includes plaintext code)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    public_uuid: str
+    building_uuid: str
+    apartment_uuid: str
+    code: str
+    target_role: str = "unit_owner"
+    expires_at: datetime
+
+
+class UnitJoinCodeRedeemRequest(BaseModel):
+    """Request payload for redeeming a unit join code."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    code: str = Field(..., min_length=1, max_length=128)
+
+
+class UnitJoinCodeRedeemOut(BaseModel):
+    """Result of redeeming a unit join code."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    organization_uuid: str
+    building_uuid: str
+    apartment_uuid: str
+    granted_role: str = "unit_owner"
+    role_created: bool = True
+
+
+class AddressDiscoveryRequest(BaseModel):
+    """Zero-enumeration opt-in address discovery check."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    address: str = Field(..., min_length=1, max_length=300)
+    city: str | None = Field(default=None, max_length=120)
+    postal_code: str | None = Field(default=None, max_length=32)
+    country_code: str | None = Field(default=None, min_length=2, max_length=8)
+
+
+class AddressDiscoveryOut(BaseModel):
+    """Strict zero-enumeration response: NO names, orgs, or IDs exposed."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    match_found: bool
+    request_token: str | None = None
+
+
+class BuildingLinkRequestCreate(BaseModel):
+    """Submit a link request using an opaque discovery token."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    request_token: str = Field(..., min_length=1, max_length=2048)
+    apartment_label: str = Field(..., min_length=1, max_length=120)
+    notes: str | None = Field(default=None, max_length=1000)
+
+
+class BuildingLinkRequestDecisionRequest(BaseModel):
+    """Approve or reject a pending building link request."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    decision: Literal["approved", "rejected"]
+    apartment_uuid: str | None = Field(default=None, min_length=1, max_length=64)
+    notes: str | None = Field(default=None, max_length=1000)
+
+
+class BuildingLinkRequestReceipt(BaseModel):
+    """Requester confirmation without matched building or organization metadata."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    public_uuid: str
+    status: Literal["pending"] = "pending"
+
+
+class BuildingLinkRequestOut(BaseModel):
+    """Public view of a building link request."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    public_uuid: str
+    building_uuid: str
+    apartment_label: str
+    requester_email: str | None = None
+    status: Literal["pending", "approved", "rejected", "cancelled"]
+    decided_at: datetime | None = None
     notes: str | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None

@@ -109,6 +109,7 @@ def _payment_view_to_out(view: PaymentView) -> PaymentOut:
         payment_method=pmt.payment_method,
         verification_status=pmt.verification_status,
         reference_code=pmt.reference_code,
+        actual_payer_name=pmt.actual_payer.display_name if pmt.actual_payer else None,
         notes=pmt.notes,
         allocations=[
             PaymentAllocationOut(
@@ -209,6 +210,7 @@ def record_payment(
             year=payload.year,
             month=payload.month,
             reference_code=payload.reference_code,
+            actual_payer_name=payload.actual_payer_name,
             notes=payload.notes,
             idempotency_key=idempotency_key,
             ip_address=_client_ip(request),

@@ -34,8 +34,19 @@
       </div>
 
       <div id="workspace-switcher-wrap" class="cluster" data-guide-id="workspace-switcher" hidden>
-        <label for="workspace-role-select" class="sr-only" data-i18n="workspace_switcher.label"></label>
-        <select id="workspace-role-select" data-i18n-aria="workspace_switcher.label"></select>
+        <button
+          type="button"
+          id="workspace-roles-btn"
+          class="btn btn-secondary workspace-roles-btn"
+          popovertarget="workspace-roles-popover"
+          aria-haspopup="dialog"
+          aria-controls="workspace-roles-popover"
+          data-i18n-aria="workspace_switcher.label"
+          data-i18n-title="workspace_switcher.label"
+        >
+          <span id="workspace-roles-summary" class="workspace-roles-summary"></span>
+          <span class="workspace-roles-caret" aria-hidden="true">&#9662;</span>
+        </button>
       </div>
 
       <button
@@ -67,6 +78,19 @@
       ></button>
     </div>
   </header>
+
+  <div
+    id="workspace-roles-popover"
+    class="workspace-roles-popover"
+    popover="auto"
+    role="dialog"
+    aria-labelledby="workspace-roles-popover-title"
+  >
+    <div class="stack">
+      <h2 id="workspace-roles-popover-title" class="workspace-roles-title" data-i18n="workspace_switcher.label"></h2>
+      <div id="workspace-roles-popover-body" class="stack"></div>
+    </div>
+  </div>
 
   <div
     id="accessibility-popover"

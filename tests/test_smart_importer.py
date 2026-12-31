@@ -577,3 +577,157 @@ def test_deep_offset_header_oil_payments_and_headerless_fallback() -> None:
     assert bills[0].building_address == "Ευδόξου 26"
     assert bills[0].title == "Καθαρισμός"
     assert bills[0].amount_base == Decimal("60.00")
+
+
+def test_smart_import_derives_occupancy_from_latest_active_lease_only() -> None:
+    """Latest active lease yields occupancy period; expired or inactive latest lease stays vacant."""
+    xlsx_bytes = _build_xlsx_bytes(
+        {
+            "Μισθωτήρια": [
+                ["Οδός Κτηρίου", "Διαμέρισμα", "Ένοικος", "Ημ/νία Έναρξης", "Ημ/νία Λήξης", "Ιδιοκατοίκηση", "Ενεργό"],
+                # Apt 1: older expired, newer open-ended active -> occupied by Bob
+                ["Ευδόξου 26", "1ος", "Alice Old", date(2022, 1, 1), date(2025, 12, 31), "Όχι", "Ναι"],
+                ["Ευδόξου 26", "1ος", "Bob Current", date(2026, 1, 1), None, "Όχι", "Ναι"],
+                # Apt 2: latest lease expired before as_of (2026-12-28) -> vacant
+                ["Ευδόξου 26", "2ος", "Carol First", date(2020, 1, 1), date(2025, 12, 31), "Όχι", "Ναι"],
+                ["Ευδόξου 26", "2ος", "Carol Expired", date(2026, 1, 1), date(2026, 7, 31), "Όχι", "Ναι"],
+                # Apt 3: owner-occupied open-ended -> owner_occupied
+                ["Ευδόξου 26", "4ος", "Owner Self", date(2017, 1, 1), None, "Ναι", "Ναι"],
+                # Apt 4: future-dated end_date >= as_of -> occupied with valid_to
+                ["Ευδόξου 26", "3ος", "Dave Future", date(2026, 6, 1), date(2027, 5, 31), "Όχι", "Ναι"],
+                # Apt 5: latest lease explicitly inactive -> vacant
+                ["Ευδόξου 26", "Ισόγειο", "Eve Inactive", date(2026, 2, 1), None, "Όχι", "Όχι"],
+            ],
+        }
+    )
+
+    res = SmartHeuristicAdapter().parse_file(
+        xlsx_bytes,
+        filename="leases_occ.xlsx",
+        as_of=date(2026, 12, 28),
+    )
+    assert res.can_commit is True
+    assert len(res.bundle.leases) == 7
+
+    occ_by_apt: dict[str, list] = {}
+    for p in res.bundle.occupancy_periods:
+        occ_by_apt.setdefault(p.apartment_name, []).append(p)
+    # Inactive open-ended lease (Ισόγειο) produces no occupancy periods
+    assert set(occ_by_apt.keys()) == {"1ος", "2ος", "3ος", "4ος"}
+
+    # Active on 2026-12-28
+    def active_on(apt_name: str, day: date):
+        return [
+            p for p in occ_by_apt.get(apt_name, [])
+            if p.valid_from <= day and (p.valid_to is None or p.valid_to >= day)
+        ]
+
+    apt1_now = active_on("1ος", date(2026, 12, 28))
+    assert len(apt1_now) == 1
+    assert apt1_now[0].status == "occupied"
+    assert apt1_now[0].occupant_display_name == "Bob Current"
+    assert apt1_now[0].valid_from == date(2026, 1, 1)
+    assert apt1_now[0].valid_to is None
+
+    # Expired latest lease: occupied historically, vacant on 2026-12-28
+    assert len(active_on("2ος", date(2026, 5, 1))) == 1
+    assert active_on("2ος", date(2026, 12, 28)) == []
+
+    apt3_now = active_on("3ος", date(2026, 12, 28))
+    assert len(apt3_now) == 1
+    assert apt3_now[0].status == "occupied"
+    assert apt3_now[0].occupant_display_name == "Dave Future"
+    assert apt3_now[0].valid_to == date(2027, 5, 31)
+
+    apt4_now = active_on("4ος", date(2026, 12, 28))
+    assert len(apt4_now) == 1
+    assert apt4_now[0].status == "owner_occupied"
+    assert apt4_now[0].occupant_display_name == "Owner Self"
+    assert apt4_now[0].valid_from == date(2017, 1, 1)
+
+
+def test_smart_import_persists_derived_occupancy_periods_e2e(
+    db_session: Session,
+    default_org,
+) -> None:
+    """Commit via WorkbookImportService persists occupancy for active leases and leaves expired units empty."""
+    iam_repo = SQLAlchemyIAMRepository(db_session)
+    user = iam_repo.create_user(
+        IamUserRecord(email="smart-occ-admin@example.com", password_hash="unused", is_active=True)
+    )
+    assert user.id is not None
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(
+            user_id=user.id,
+            organization_id=default_org.id,
+            role="building_admin",
+            scope_type="organization",
+        )
+    )
+    db_session.commit()
+    actor = ActorContext(
+        organization_uuid=default_org.public_uuid,
+        user_uuid=user.public_uuid,
+        active_role="building_admin",
+    )
+
+    xlsx_bytes = _build_xlsx_bytes(
+        {
+            "Κτήρια": [
+                ["Όνομα", "Οδός", "Πόλη"],
+                ["Ευδόξου 26", "Ευδόξου 26", "Αθήνα"],
+            ],
+            "Διαμερίσματα": [
+                ["Οδός", "Διαμέρισμα", "Ιδιοκτήτης"],
+                ["Ευδόξου 26", "1ος εξωτερικό", "Αχιλλέας Χατζηκωνσταντίνου"],
+                ["Ευδόξου 26", "2ος εξωτερικό", "Αχιλλέας Χατζηκωνσταντίνου"],
+            ],
+            "Μισθωτήρια": [
+                ["Οδός Κτηρίου", "Διαμέρισμα", "Ένοικος", "Ημ/νία Έναρξης", "Ημ/νία Λήξης"],
+                ["Ευδόξου 26", "1ος εξωτερικό", "Ενεργός Ένοικος", date(2026, 1, 1), None],
+                ["Ευδόξου 26", "2ος εξωτερικό", "Ληγμένος Ένοικος", date(2026, 1, 1), date(2026, 7, 31)],
+            ],
+        }
+    )
+
+    smart_res = SmartHeuristicAdapter().parse_file(
+        xlsx_bytes,
+        filename="smart_occ_e2e.xlsx",
+        as_of=date(2026, 12, 28),
+    )
+    assert smart_res.can_commit is True
+
+    service = WorkbookImportService(db_session)
+    scope = ImportScope(import_strategy="append_upsert")
+    preview = service.preview(
+        smart_res.bundle,
+        actor,
+        scope=scope,
+        mode="smart",
+        source_filename="smart_occ_e2e.xlsx",
+        existing_warnings=smart_res.warnings,
+        sheet_previews=smart_res.sheet_previews,
+    )
+    assert preview.can_commit is True
+
+    commit_res = service.commit(
+        smart_res.bundle,
+        actor,
+        scope=scope,
+        preview_token=preview.preview_token,
+        mode="smart",
+    )
+    assert commit_res.leases_created == 2
+
+    bld_repo = SQLAlchemyBuildingRepository(db_session)
+    bld = bld_repo.list_buildings(organization_id=default_org.id)[0]
+    assert bld.id is not None
+    apts = {a.name: a for a in bld_repo.list_apartments_for_building(bld.id, organization_id=default_org.id)}
+    p_active = bld_repo.list_occupancy_periods_for_apartment(apts["1ος εξωτερικό"].id, organization_id=default_org.id)
+    p_expired = bld_repo.list_occupancy_periods_for_apartment(apts["2ος εξωτερικό"].id, organization_id=default_org.id)
+    assert len(p_active) == 1
+    assert p_active[0].status == "occupied"
+    assert p_active[0].occupant_display_name == "Ενεργός Ένοικος"
+    assert len(p_expired) == 1
+    assert p_expired[0].valid_to == date(2026, 7, 31)
+    assert not p_expired[0].is_active_on(date(2026, 12, 28))

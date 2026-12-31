@@ -150,17 +150,21 @@ class FinancialRelationshipKey:
         if len(currency) != 3 or not currency.isalpha():
             raise ValueError("currency must be a 3-letter ISO 4217 code")
         object.__setattr__(self, "currency", currency)
+        building_receivable = self.silo == "building" and self.beneficiary_type == "building"
         if self.payer_responsibility == "tenant":
-            if self.lease_id is None or self.lease_payer_id is None:
-                raise ValueError("tenant relationship requires lease_id and lease_payer_id")
-            _require_positive_int(self.lease_id, "lease_id")
-            _require_positive_int(self.lease_payer_id, "lease_payer_id")
+            apartment_obligor = building_receivable and self.lease_id is None and self.lease_payer_id is None
+            if not apartment_obligor:
+                if self.lease_id is None or self.lease_payer_id is None:
+                    raise ValueError("tenant relationship requires lease_id and lease_payer_id")
+                _require_positive_int(self.lease_id, "lease_id")
+                _require_positive_int(self.lease_payer_id, "lease_payer_id")
             if self.unit_owner_id is not None:
                 raise ValueError("tenant relationship must not set unit_owner_id")
         else:
-            if self.unit_owner_id is None:
+            if self.unit_owner_id is not None:
+                _require_positive_int(self.unit_owner_id, "unit_owner_id")
+            elif not building_receivable:
                 raise ValueError("owner relationship requires unit_owner_id")
-            _require_positive_int(self.unit_owner_id, "unit_owner_id")
             if self.lease_id is not None or self.lease_payer_id is not None:
                 raise ValueError("owner relationship must not set lease_id or lease_payer_id")
 
@@ -210,8 +214,12 @@ class CommonChargeStatementRecord:
     issued_at: datetime | None = None
     due_date: date | None = None
     notes: str | None = None
+    revision_number: int = 1
     created_at: datetime | None = None
     updated_at: datetime | None = None
+
+    def __post_init__(self) -> None:
+        _require_positive_int(self.revision_number, "revision_number")
 
 
 @dataclass(frozen=True, slots=True)
@@ -281,6 +289,7 @@ class ExpenseBillRecord:
     entry_direction: str = "charge"
     origin_type: str = "manual"
     manual_override: bool = False
+    manual_amounts: dict[str, str] | None = None
     collection_mode: str = "common_charges"
     status: str = "draft"
     issued_at: datetime | None = None
@@ -379,6 +388,8 @@ class ExpenseAllocationRecord:
     beneficiary_type: str = "building"
     beneficiary_unit_owner_id: int | None = None
     common_charge_assessment_id: int | None = None
+    category_key: str | None = None
+    statement_revision: int | None = None
     meter_reading_snapshot_id: int | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None

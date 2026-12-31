@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from datetime import date
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from sqlalchemy.orm import Session
@@ -35,16 +36,18 @@ from app.schemas.leases import (
     LeaseCreateRequest,
     LeaseDepositReceiptOut,
     LeaseDepositReceiptRequest,
+    LeaseFilingHistoryOut,
+    LeaseFilingHistoryUpdate,
     LeaseOut,
     LeasePayerCreateRequest,
     LeasePayerOut,
     LeasePayerUpdateRequest,
-    LeaseRenewRequest,
     LeaseSettlementRequest,
     LeaseTerminateRequest,
     LeaseUpdateRequest,
 )
 from app.services import LeaseError, LeasePayerView, LeaseService, LeaseView
+from app.services._lease_rules import TenantCompositionDateConflict
 from app.services.rent_settlement_service import RentSettlementPreview, RentSettlementService, SettlementDeduction
 
 router = APIRouter(prefix="/api/v2/leases", tags=["leases-v2"])
@@ -63,6 +66,12 @@ def _not_found_404() -> HTTPException:
 def _handle_lease_error(exc: Exception) -> HTTPException:
     if isinstance(exc, SiloAccessDeniedError):
         return _not_found_404()
+    if isinstance(exc, TenantCompositionDateConflict):
+        return HTTPException(status_code=exc.http_status, detail={
+            "code": exc.error_key,
+            "message": str(exc),
+            "earliest_effective_from": exc.earliest_effective_from.isoformat(),
+        })
     if isinstance(exc, (LeaseError, EngineError)):
         http_status = getattr(exc, "http_status", status.HTTP_400_BAD_REQUEST)
         if isinstance(exc, LeaseError) and exc.error_key in {"leases.payer_overlapping", "leases.payer_issued_conflict"}:
@@ -103,8 +112,8 @@ def _payer_to_out(view: LeasePayerView) -> LeasePayerOut:
         public_uuid=p.public_uuid,
         lease_uuid=view.lease_uuid,
         full_name=p.payer_name,
-        email=None,
-        phone=None,
+        email=p.contact_email,
+        phone=p.contact_phone,
         payer_role=p.payer_role,
         charge_category=p.charge_category,
         split_type=p.split_type,
@@ -181,7 +190,7 @@ def create_lease(
     db: Annotated[Session, Depends(get_db)],
     service: Annotated[LeaseService, Depends(_get_lease_service)],
 ) -> LeaseOut:
-    """Create a new lease (and optional initial payers) for an apartment."""
+    """Create a new lease and its initial contractual tenants."""
     try:
         view = service.create_lease(
             actor,
@@ -221,28 +230,38 @@ def update_lease(
     return _finish_lease_change(db, view)
 
 
-@router.post("/{lease_uuid}/renew", response_model=LeaseOut | LeaseChangePreview)
-def renew_lease(
+@router.get("/{lease_uuid}/filing-history", response_model=list[LeaseFilingHistoryOut])
+def list_lease_filing_history(
     request: Request,
     lease_uuid: str,
-    payload: LeaseRenewRequest,
+    actor: Annotated[ActorContext, Depends(get_current_actor)],
+    service: Annotated[LeaseService, Depends(_get_lease_service)],
+):
+    try:
+        return service.list_filing_history(actor, lease_uuid, ip_address=_client_ip(request))
+    except (SiloAccessDeniedError, LeaseError) as exc:
+        raise _handle_lease_error(exc) from exc
+
+
+@router.patch("/{lease_uuid}/filing-history/{change_uuid}", response_model=LeaseFilingHistoryOut)
+def update_lease_filing_history(
+    request: Request,
+    lease_uuid: str,
+    change_uuid: UUID,
+    payload: LeaseFilingHistoryUpdate,
     actor: Annotated[ActorContext, Depends(get_current_actor)],
     db: Annotated[Session, Depends(get_db)],
     service: Annotated[LeaseService, Depends(_get_lease_service)],
-) -> LeaseOut | LeaseChangePreview:
-    """Renew an active lease with a new end date and optional new monthly rent."""
+):
     try:
-        view = service.renew_lease(
-            actor,
-            lease_uuid,
-            **payload.model_dump(exclude_unset=True, exclude={"confirmed_preview"}),
-            confirmed_preview=payload.confirmed_preview,
-            ip_address=_client_ip(request),
+        result = service.update_filing_history(
+            actor, lease_uuid, str(change_uuid), **payload.model_dump(), ip_address=_client_ip(request),
         )
-    except (SiloAccessDeniedError, LeaseError, EngineError) as exc:
+    except (SiloAccessDeniedError, LeaseError) as exc:
         db.rollback()
         raise _handle_lease_error(exc) from exc
-    return _finish_lease_change(db, view)
+    db.commit()
+    return result
 
 
 @router.post("/{lease_uuid}/settlement/preview", response_model=RentSettlementPreview)
@@ -304,6 +323,7 @@ def terminate_lease(
             actor, lease_uuid, termination_date=payload.termination_date, notes=payload.notes,
             preview_fingerprint=payload.preview_fingerprint, deductions=_deductions(payload),
             allow_rent_offset=payload.allow_rent_offset, ip_address=_client_ip(request),
+            filing_reminder=payload.filing_reminder,
         )
     except (SiloAccessDeniedError, LeaseError, EngineError) as exc:
         db.rollback()

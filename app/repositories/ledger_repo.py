@@ -14,7 +14,10 @@ from sqlalchemy.orm import Session
 
 from app.db.models import IamAuditLog, IamOrganization, RentCharge, RentChargePayer
 from app.db.models.ledger import (
+    AdvanceRequest,
+    AdvanceSettlement,
     CommonChargeAssessment,
+    CommonChargeLineShare,
     CommonChargeStatement,
     ExpenseAllocation,
     ExpenseBill,
@@ -83,6 +86,24 @@ class SQLAlchemyLedgerRepository(BaseRepository[ExpenseBill]):
         return self.session.execute(stmt).rowcount == 1
 
     # --- Common Charge Statements & Assessments ---
+
+    @staticmethod
+    def _has_confirmed_shares():
+        return select(CommonChargeLineShare.id).where(
+            CommonChargeLineShare.expense_allocation_id == ExpenseAllocation.id
+        ).exists()
+
+    def archive_confirmed_lines(self, statement_id: int, *, organization_id: int) -> None:
+        """Protect historical share records when refreshing their assessment."""
+        assessment_ids = select(CommonChargeAssessment.id).where(
+            CommonChargeAssessment.statement_id == statement_id,
+            CommonChargeAssessment.organization_id == organization_id,
+        )
+        self.session.execute(update(ExpenseAllocation).where(
+            ExpenseAllocation.organization_id == organization_id,
+            ExpenseAllocation.common_charge_assessment_id.in_(assessment_ids),
+            self._has_confirmed_shares(),
+        ).values(common_charge_assessment_id=None).execution_options(synchronize_session=False))
 
     def _query_statement_by_period(
         self,
@@ -191,6 +212,7 @@ class SQLAlchemyLedgerRepository(BaseRepository[ExpenseBill]):
         *,
         total_amount: Decimal | None = None,
         issued_at: datetime | None = None,
+        revision_number: int | None = None,
         organization_id: int | None = None,
     ) -> CommonChargeStatementRecord | None:
         orm = self._get_orm(
@@ -205,6 +227,8 @@ class SQLAlchemyLedgerRepository(BaseRepository[ExpenseBill]):
             orm.total_amount = total_amount
         if issued_at is not None:
             orm.issued_at = issued_at
+        if revision_number is not None:
+            orm.revision_number = revision_number
         self.session.flush()
         return to_statement_record(orm)
 
@@ -309,7 +333,7 @@ class SQLAlchemyLedgerRepository(BaseRepository[ExpenseBill]):
             refreshed.append(existing)
 
         for existing in current.values():
-            if existing.id in allocated_ids:
+            if existing.id in allocated_ids or existing.amount_paid > _ZERO:
                 existing.amount_due = _ZERO
                 existing.status = "paid"
                 refreshed.append(existing)
@@ -393,6 +417,24 @@ class SQLAlchemyLedgerRepository(BaseRepository[ExpenseBill]):
             to_expense_bill_record,
             entity_id=bill_id,
             organization_id=organization_id,
+        )
+
+    def lock_expense_bill(self, bill_id: int, *, organization_id: int) -> ExpenseBillRecord | None:
+        if not self._lock_scoped_row(ExpenseBill, organization_id=organization_id, entity_id=bill_id):
+            return None
+        bill = self.session.scalar(
+            select(ExpenseBill).where(
+                ExpenseBill.id == bill_id, ExpenseBill.organization_id == organization_id
+            ).execution_options(populate_existing=True)
+        )
+        return to_expense_bill_record(bill) if bill else None
+
+    def expense_has_advance(self, bill_id: int, *, organization_id: int) -> bool:
+        return any(
+            self.session.scalar(select(model.id).where(
+                model.organization_id == organization_id, model.expense_bill_id == bill_id,
+            ).limit(1)) is not None
+            for model in (AdvanceRequest, AdvanceSettlement)
         )
 
     def get_expense_bill_by_uuid(
@@ -571,7 +613,8 @@ class SQLAlchemyLedgerRepository(BaseRepository[ExpenseBill]):
         status: str | None = None,
         unpaid_only: bool = False,
     ) -> list[ExpenseAllocationRecord]:
-        criteria: list[Any] = []
+        criteria: list[Any] = [or_(ExpenseAllocation.common_charge_assessment_id.is_not(None),
+                                   ~self._has_confirmed_shares())]
         if expense_bill_id is not None:
             criteria.append(ExpenseAllocation.expense_bill_id == expense_bill_id)
         if expense_bill_ids is not None:
@@ -707,7 +750,8 @@ class SQLAlchemyLedgerRepository(BaseRepository[ExpenseBill]):
         bill_rows_stmt = self.select(
             ExpenseAllocation,
             organization_id=organization_id,
-        ).where(ExpenseAllocation.expense_bill_id == expense_bill_id)
+        ).where(ExpenseAllocation.expense_bill_id == expense_bill_id,
+                or_(ExpenseAllocation.common_charge_assessment_id.is_not(None), ~self._has_confirmed_shares()))
         existing_rows = list(self.session.scalars(bill_rows_stmt).all())
         current = {alloc_key(row): row for row in existing_rows}
         allocated_ids = set(

@@ -1,22 +1,21 @@
 /**
  * Koinohrista v2 — Native `<dialog>` Modals for Leases & Lease Payers.
- * Supports Create/Edit Lease, Renew Lease, and LeasePayer CRUD.
+ * Supports creating and editing leases.
  * Keeps `data-guide-id` strictly outside `<dialog>` and uses `inputmode="decimal"`.
  */
 
 import {
   ApiError,
   createLease,
-  renewLease,
   updateLease,
   withButtonLock,
 } from "../core/api.js";
 import { getLanguage, t } from "../core/i18n.js";
 import { closeDialog, createEl, openDialog, setChildren, setupDialog, showToast } from "../core/ui_primitives.js";
-import { currencyNumberFormat, formatDecimalDisplay, parseDecimalInput } from "../utils.js";
+import { currencyNumberFormat, formatCurrency, formatDecimalDisplay, parseDecimalInput } from "../utils.js";
 import { createHistoryFields, createLeaseChangeReview, createTermFields, makeField } from "./_lease_terms_fields.js";
-
-export { createLeasePayersDialog } from "./_lease_payers_modal.js";
+import { createLeaseTenantFields } from "./_lease_tenant_fields.js";
+import { createLeaseFilingReview, leaseEditChoices, leaseFilingHistory } from "./_lease_filing.js";
 
 function makeDecimalInput(id, initialVal, { decimals = 2, placeholder = "" } = {}) {
   const lang = getLanguage();
@@ -73,10 +72,17 @@ export function createBaseDialog({ hostContainer, id, titleId, initialTitle, clo
   return { dialogEl, titleEl, closeBtn, errorEl, bodyHost, footerHost, formEl, teardown };
 }
 
+export function makeLeaseFormSection(label, content, open = false) {
+  return createEl("details", { className: "card lease-form-section", open }, [
+    createEl("summary", { text: label }),
+    createEl("div", { className: "stack" }, content),
+  ]);
+}
+
 /**
  * Create/Edit Lease `<dialog>` controller.
  */
-export function createLeaseFormDialog({ hostContainer, onSaved, onBackdatedCreated }) {
+export function createLeaseFormDialog({ hostContainer, onSaved, onBackdatedCreated, onAlternate }) {
   const dlg = createBaseDialog({
     hostContainer,
     id: "lease-form-modal",
@@ -85,6 +91,11 @@ export function createLeaseFormDialog({ hostContainer, onSaved, onBackdatedCreat
   });
   const saveBtn = createEl("button", { type: "submit", className: "btn btn-primary", text: t("actions.save") });
   const review = createLeaseChangeReview(dlg, saveBtn);
+  const filingReview = createLeaseFilingReview(hostContainer);
+  let filingController;
+  dlg.dialogEl.addEventListener("close", () => {
+    if (!dlg.dialogEl.open) filingController?.abort();
+  });
   setChildren(dlg.footerHost, [
     createEl("button", { type: "button", className: "btn btn-secondary", "data-dialog-close": true, text: t("actions.cancel") }),
     saveBtn,
@@ -94,8 +105,9 @@ export function createLeaseFormDialog({ hostContainer, onSaved, onBackdatedCreat
   let refs = null;
 
   function render() {
-    const { lease, apartments, defaultCurrency, propertyToday, allowedStrategies } = ctx;
+    const { lease, apartments, defaultCurrency, propertyToday, allowedStrategies, filingChange, prefill, filingAction } = ctx;
     const isEdit = Boolean(lease);
+    saveBtn.hidden = Boolean(lease && lease.write_capabilities?.can_update === false);
     dlg.titleEl.textContent = isEdit ? t("leases.edit_title") : t("leases.add_title");
     dlg.errorEl.hidden = true;
 
@@ -116,9 +128,10 @@ export function createLeaseFormDialog({ hostContainer, onSaved, onBackdatedCreat
 
     const startInput = createEl("input", { type: "date", id: "lease-start-date", required: true, readonly: isEdit, value: lease?.start_date || "" });
     const endInput = createEl("input", { type: "date", id: "lease-end-date", value: lease?.end_date || "" });
-    const currency = lease?.currency || defaultCurrency || "EUR";
+    if (!isEdit && prefill?.apartmentUuid) aptSelect.value = prefill.apartmentUuid;
+    const currency = lease?.currency || prefill?.currency || defaultCurrency || "EUR";
     const decimals = currencyNumberFormat(currency).resolvedOptions().maximumFractionDigits;
-    const rentInput = makeDecimalInput("lease-monthly-rent", lease?.monthly_rent ?? "0", { decimals });
+    const rentInput = makeDecimalInput("lease-monthly-rent", lease?.monthly_rent ?? prefill?.monthlyRent ?? "0", { decimals });
     const depositInput = makeDecimalInput("lease-deposit-amount", lease?.deposit_amount ?? "0", { decimals });
     const currencyInput = createEl("input", {
       type: "text",
@@ -126,23 +139,20 @@ export function createLeaseFormDialog({ hostContainer, onSaved, onBackdatedCreat
       maxlength: "8",
       value: currency,
     });
-    const tenantInput = !isEdit
-      ? createEl("input", {
-          type: "text",
-          id: "lease-primary-tenant",
-          maxlength: "200",
-          placeholder: t("leases.primary_tenant_placeholder"),
-        })
-      : null;
+    const tenants = createLeaseTenantFields({
+      lease, propertyToday, onChange: review.reset,
+    });
     const notesInput = createEl("textarea", {
       id: "lease-notes",
       rows: "2",
       maxlength: "500",
     }, lease?.notes || "");
 
-    const terms = createTermFields({ lease, strategies: lease?.allowed_strategies ?? allowedStrategies, end: endInput });
+    const terms = createTermFields({ lease, strategies: lease?.allowed_strategies ?? allowedStrategies });
     const history = !isEdit && createHistoryFields(startInput, endInput, propertyToday);
-    refs = { aptSelect, startInput, endInput, rentInput, depositInput, currencyInput, tenantInput, notesInput, terms, history };
+    const filingReminder = !isEdit && filingAction && filingAction !== "none"
+      ? createEl("input", { type: "checkbox", id: "lease-create-filing-reminder" }) : null;
+    refs = { aptSelect, startInput, endInput, rentInput, depositInput, currencyInput, tenants, notesInput, terms, history, filingReminder };
     const fields = [
       makeField(isEdit ? "lease-apt-ro" : "lease-apt-select", t("leases.apartment_label"), aptSelect),
       createEl("div", { className: "form-grid-2" }, [
@@ -154,17 +164,28 @@ export function createLeaseFormDialog({ hostContainer, onSaved, onBackdatedCreat
         makeField("lease-deposit-amount", t("leases.deposit_label"), depositInput),
       ]),
       makeField("lease-currency", t("leases.currency_label"), currencyInput),
+      terms.element,
+      isEdit && createEl("p", { className: "field-hint", text: t("leases.edit_correction_hint") }),
     ];
-    if (tenantInput) {
-      fields.push(makeField("lease-primary-tenant", t("leases.primary_tenant_label"), tenantInput));
-    }
-    fields.push(makeField("lease-notes", t("leases.notes_label"), notesInput));
-    setChildren(dlg.bodyHost, [dlg.errorEl, ...fields, terms.element, history?.element, review.element]);
+    setChildren(dlg.bodyHost, [
+      dlg.errorEl,
+      isEdit ? makeLeaseFormSection(`${lease.apartment_name} · ${formatCurrency(lease.monthly_rent, currency, getLanguage())}`, fields) : null,
+      ...(!isEdit ? fields : []),
+      tenants.element,
+      makeLeaseFormSection(t("leases.notes_label"), [makeField("lease-notes", t("leases.notes_label"), notesInput)]),
+      history?.element, review.element,
+      filingReminder && createEl("label", { className: "cluster", for: filingReminder.id }, [
+        filingReminder, t("lease_filing.remind_action", { action: t(`lease_filing.${filingAction}`) }),
+      ]),
+      isEdit && leaseFilingHistory({
+        lease, today: propertyToday, selected: filingChange, signal: filingController.signal,
+      }),
+    ]);
   }
 
   dlg.formEl.addEventListener("submit", async (e) => {
     e.preventDefault();
-    if (!ctx || !refs) return;
+    if (!ctx || !refs || saveBtn.hidden) return;
     dlg.errorEl.hidden = true;
 
     const startDate = refs.startInput.value.trim();
@@ -177,9 +198,19 @@ export function createLeaseFormDialog({ hostContainer, onSaved, onBackdatedCreat
       dlg.errorEl.hidden = false;
       return;
     }
-    if (!startDate || rent.error || deposit.error || (endDate && endDate < startDate) || !refs.terms.isValid()) {
+    const tenantIssue = refs.tenants.validationIssue();
+    if (tenantIssue) {
+      dlg.errorEl.textContent = tenantIssue.message;
+      dlg.errorEl.hidden = false;
+      const details = tenantIssue.field?.closest("details");
+      if (details) details.open = true;
+      tenantIssue.field?.focus();
+      return;
+    }
+    if (!startDate || rent.error || deposit.error || (endDate && endDate < startDate)) {
       dlg.errorEl.textContent = t("leases.validation_error");
       dlg.errorEl.hidden = false;
+      refs.startInput.closest("details")?.setAttribute("open", "");
       return;
     }
 
@@ -189,30 +220,35 @@ export function createLeaseFormDialog({ hostContainer, onSaved, onBackdatedCreat
       try {
         const lease = ctx.lease;
         if (lease) {
-          const saved = await review.submit((payload) => updateLease(lease.public_uuid, payload), {
+          const payload = {
             end_date: endDate,
             ...(refs.rentInput.value !== refs.rentInput.defaultValue ? { monthly_rent: rent.value } : {}),
             ...(refs.depositInput.value !== refs.depositInput.defaultValue ? { deposit_amount: deposit.value ?? "0" } : {}),
             ...(currency !== lease.currency ? { currency } : {}),
             notes: refs.notesInput.value.trim() || null,
+            ...refs.tenants.payload(),
             ...refs.terms.payload(),
-          });
+          };
+          const choices = leaseEditChoices(lease, payload, Boolean(payload.tenants) && refs.tenants.hasCompositionChanges());
+          if (choices.length) {
+            filingReview.open({
+              lease, payload, today: ctx.propertyToday,
+              alternate(intent, changes) {
+                closeDialog(dlg.dialogEl);
+                onAlternate?.(intent, lease, changes);
+              },
+              async saved() {
+                closeDialog(dlg.dialogEl);
+                showToast(t("leases.updated_toast"), { variant: "success" });
+                await onSaved?.();
+              },
+            }, choices);
+            return;
+          }
+          const saved = await review.submit((request) => updateLease(lease.public_uuid, request), payload);
           if (!saved) return;
           showToast(t("leases.updated_toast"), { variant: "success" });
         } else {
-          const tenantName = refs.tenantInput?.value.trim() || "";
-          const payers = tenantName
-            ? [
-                {
-                  full_name: tenantName,
-                  payer_role: "primary_tenant",
-                  charge_category: "all",
-                  split_type: "percentage",
-                  split_value: "100",
-                  grace_days: 0,
-                },
-              ]
-            : [];
           const created = await createLease({
             apartment_uuid: refs.aptSelect.value,
             start_date: startDate,
@@ -221,10 +257,11 @@ export function createLeaseFormDialog({ hostContainer, onSaved, onBackdatedCreat
             deposit_amount: deposit.value ?? "0",
             currency,
             notes: refs.notesInput.value.trim() || null,
-            payers,
+            ...refs.tenants.payload(),
             effective_from: startDate,
             ...refs.terms.payload(),
             ...refs.history.payload(),
+            ...(refs.filingReminder ? { filing_reminder: refs.filingReminder.checked } : {}),
           });
           showToast(t("leases.created_toast"), { variant: "success" });
           if (startDate < submittedContext.propertyToday) backdatedLease = created;
@@ -237,6 +274,7 @@ export function createLeaseFormDialog({ hostContainer, onSaved, onBackdatedCreat
         }
         await onSaved?.();
       } catch (err) {
+        if (ctx !== submittedContext || !dlg.dialogEl.open) return;
         dlg.errorEl.textContent = err instanceof ApiError ? err.userMessage : t("errors.unknown_error");
         dlg.errorEl.hidden = false;
       }
@@ -246,11 +284,15 @@ export function createLeaseFormDialog({ hostContainer, onSaved, onBackdatedCreat
   return {
     open(options) {
       ctx = options;
+      filingController?.abort();
+      filingController = new AbortController();
       review.reset();
       render();
       openDialog(dlg.dialogEl);
     },
     destroy() {
+      filingController?.abort();
+      filingReview.destroy();
       dlg.teardown();
       dlg.dialogEl.remove();
     },
@@ -259,78 +301,3 @@ export function createLeaseFormDialog({ hostContainer, onSaved, onBackdatedCreat
 /**
  * Renew Lease `<dialog>` controller.
  */
-export function createLeaseRenewDialog({ hostContainer, onSaved }) {
-  const dlg = createBaseDialog({
-    hostContainer,
-    id: "lease-renew-modal",
-    titleId: "lease-renew-modal-title",
-    initialTitle: t("leases.renew_title"),
-  });
-  const saveBtn = createEl("button", { type: "submit", className: "btn btn-primary", text: t("leases.renew_btn") });
-  const review = createLeaseChangeReview(dlg, saveBtn);
-  setChildren(dlg.footerHost, [
-    createEl("button", { type: "button", className: "btn btn-secondary", "data-dialog-close": true, text: t("actions.cancel") }),
-    saveBtn,
-  ]);
-
-  let currentLease = null;
-  let refs = null;
-
-  dlg.formEl.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    if (!currentLease || !refs) return;
-    dlg.errorEl.hidden = true;
-    const newEnd = refs.endInput.value.trim();
-    const newRent = parseNonNegDecimal(refs.rentInput.value, { required: false });
-    if (!newEnd || newRent.error || !refs.terms.isValid()) {
-      dlg.errorEl.textContent = t("leases.validation_error");
-      dlg.errorEl.hidden = false;
-      return;
-    }
-    await withButtonLock(saveBtn, async () => {
-      try {
-        const leaseUuid = currentLease.public_uuid;
-        const saved = await review.submit((payload) => renewLease(leaseUuid, payload), {
-          new_end_date: newEnd,
-          new_monthly_rent: newRent.value,
-          notes: refs.notesInput.value.trim() || null,
-          ...refs.terms.payload(),
-        });
-        if (!saved) return;
-        closeDialog(dlg.dialogEl);
-        showToast(t("leases.renewed_toast"), { variant: "success" });
-        await onSaved?.();
-      } catch (err) {
-        dlg.errorEl.textContent = err instanceof ApiError ? err.userMessage : t("errors.unknown_error");
-        dlg.errorEl.hidden = false;
-      }
-    });
-  });
-
-  return {
-    open(lease) {
-      currentLease = lease;
-      review.reset();
-      dlg.errorEl.hidden = true;
-      const endInput = createEl("input", { type: "date", id: "lease-renew-end", required: true, value: lease.end_date || "" });
-      const rentInput = makeDecimalInput("lease-renew-rent", "", { placeholder: t("leases.keep_term_value") });
-      const notesInput = createEl("textarea", { id: "lease-renew-notes", rows: "2", maxlength: "500" }, lease.notes || "");
-      const terms = createTermFields({ lease, strategies: lease.allowed_strategies, renew: true, end: endInput });
-      refs = { endInput, rentInput, notesInput, terms };
-      setChildren(dlg.bodyHost, [
-        dlg.errorEl,
-        createEl("p", { className: "text-sm text-secondary", text: `${lease.apartment_name} — ${lease.tenant_name}` }),
-        makeField("lease-renew-end", t("leases.new_end_date_label"), endInput),
-        makeField("lease-renew-rent", t("leases.new_monthly_rent_label"), rentInput),
-        makeField("lease-renew-notes", t("leases.notes_label"), notesInput),
-        terms.element,
-        review.element,
-      ]);
-      openDialog(dlg.dialogEl);
-    },
-    destroy() {
-      dlg.teardown();
-      dlg.dialogEl.remove();
-    },
-  };
-}

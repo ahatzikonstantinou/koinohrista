@@ -10,7 +10,9 @@ from app.db.models.building import (
     AllocationProfile,
     AllocationProfileShare,
     Apartment,
+    ApartmentOccupancyPeriod,
     Building,
+    BuildingLinkRequest,
     BuildingTask,
     Lease,
     LeasePayer,
@@ -23,12 +25,15 @@ from app.db.models.building import (
     ReserveFundEntry,
     Submeter,
     SubmeterParticipant,
+    UnitJoinCode,
     UnitOwner,
 )
 from app.domain.building import (
     AllocationProfileRecord,
     AllocationProfileShareRecord,
+    ApartmentOccupancyPeriodRecord,
     ApartmentRecord,
+    BuildingLinkRequestRecord,
     BuildingRecord,
     BuildingTaskRecord,
     LeasePayerRecord,
@@ -42,6 +47,7 @@ from app.domain.building import (
     ReserveFundEntryRecord,
     SubmeterParticipantRecord,
     SubmeterRecord,
+    UnitJoinCodeRecord,
     UnitOwnerRecord,
 )
 
@@ -71,6 +77,8 @@ BUILDING_FIELDS = (
     "iban_encrypted",
     "iban_hmac",
     "is_active",
+    "post_issue_correction_mode",
+    "normalized_address_key",
 )
 
 APARTMENT_FIELDS = (
@@ -99,6 +107,10 @@ UNIT_OWNER_FIELDS = (
     "preferred_currency",
     "payout_iban_encrypted",
     "payout_iban_hmac",
+    "contact_email",
+    "contact_phone",
+    "postal_address",
+    "preferred_delivery",
     "is_active",
 )
 
@@ -167,6 +179,8 @@ LEASE_FIELDS = (
 )
 
 LEASE_PAYER_FIELDS = (
+    "contact_email",
+    "contact_phone",
     "lease_id",
     "user_id",
     "payer_name",
@@ -198,6 +212,7 @@ OIL_TANK_BALANCE_FIELDS = (
 
 OIL_PURCHASE_FIELDS = (
     "building_id",
+    "expense_bill_id",
     "purchase_date",
     "liters",
     "price_per_liter",
@@ -511,4 +526,73 @@ def to_building_task_record(orm: BuildingTask) -> BuildingTaskRecord:
         created_at=orm.created_at,
         updated_at=orm.updated_at,
         **extract_fields(orm, BUILDING_TASK_FIELDS),
+    )
+
+
+APARTMENT_OCCUPANCY_PERIOD_FIELDS = (
+    "building_id",
+    "apartment_id",
+    "status",
+    "valid_from",
+    "valid_to",
+    "occupant_display_name",
+    "contact_email",
+    "contact_phone",
+    "postal_address",
+    "preferred_delivery",
+    "notes",
+)
+
+UNIT_JOIN_CODE_FIELDS = (
+    "building_id",
+    "apartment_id",
+    "code_hash",
+    "target_role",
+    "expires_at",
+    "used_at",
+    "used_by_user_id",
+    "revoked_at",
+    "created_by_user_id",
+)
+
+BUILDING_LINK_REQUEST_FIELDS = (
+    "building_id",
+    "apartment_label",
+    "requester_user_id",
+    "status",
+    "decided_by_user_id",
+    "decided_at",
+    "notes",
+)
+
+
+def to_occupancy_period_record(orm: ApartmentOccupancyPeriod) -> ApartmentOccupancyPeriodRecord:
+    return ApartmentOccupancyPeriodRecord(
+        id=orm.id,
+        public_uuid=orm.public_uuid,
+        organization_id=orm.organization_id,
+        created_at=orm.created_at,
+        updated_at=orm.updated_at,
+        **extract_fields(orm, APARTMENT_OCCUPANCY_PERIOD_FIELDS),
+    )
+
+
+def to_unit_join_code_record(orm: UnitJoinCode) -> UnitJoinCodeRecord:
+    return UnitJoinCodeRecord(
+        id=orm.id,
+        public_uuid=orm.public_uuid,
+        organization_id=orm.organization_id,
+        created_at=orm.created_at,
+        **extract_fields(orm, UNIT_JOIN_CODE_FIELDS),
+    )
+
+
+def to_building_link_request_record(orm: BuildingLinkRequest) -> BuildingLinkRequestRecord:
+    return BuildingLinkRequestRecord(
+        id=orm.id,
+        public_uuid=orm.public_uuid,
+        organization_id=orm.organization_id,
+        created_at=orm.created_at,
+        updated_at=orm.updated_at,
+        **extract_fields(orm, BUILDING_LINK_REQUEST_FIELDS),
     )

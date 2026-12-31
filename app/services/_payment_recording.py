@@ -10,6 +10,7 @@ from typing import Any
 
 from app.domain.building import ApartmentRecord, BuildingRecord, LeasePayerRecord, LeaseRecord
 from app.domain.ledger import (
+    ActualPayerRef,
     CommonChargeAssessmentRecord,
     FinancialRelationshipKey,
     PaymentAllocationRecord,
@@ -178,7 +179,7 @@ def _resolve_mixed_scope_and_collector(
     try:
         service._policy_engine.evaluate_dual_silo(
             actor, PolicyTarget(building.public_uuid, apartment.public_uuid),
-            AccessMode.WRITE, as_of=now,
+            AccessMode.WRITE, as_of=now, session_roles_only=True,
         )
     except SiloAccessDeniedError:
         if scope.is_building_admin and not scope.is_owner:
@@ -283,6 +284,7 @@ def record_payment(
     year: int | None = None, month: int | None = None, payer_type: str | None = None,
     lease_uuid: str | None = None, lease_payer_uuid: str | None = None,
     unit_owner_uuid: str | None = None, reference_code: str | None = None,
+    actual_payer_name: str | None = None,
     notes: str | None = None, idempotency_key: str | None = None,
     audit_action: str = "payment_recorded", ip_address: str | None = None,
 ) -> PaymentView:
@@ -300,6 +302,7 @@ def record_payment(
     cleaned_own_uuid = _auth.clean_optional_str(unit_owner_uuid, max_len=64, field_name="unit_owner_uuid")
     cleaned_ref = _auth.clean_optional_str(reference_code, max_len=128, field_name="reference_code")
     cleaned_notes = _auth.clean_optional_str(notes, max_len=2000, field_name="notes")
+    payer_name = _auth.clean_optional_str(actual_payer_name, max_len=200, field_name="actual_payer_name")
     if cleaned_lp_uuid and cleaned_own_uuid:
         raise PaymentValidationError("Cannot specify both lease_payer_uuid and unit_owner_uuid.")
 
@@ -334,8 +337,11 @@ def record_payment(
         if selected_lease is None:
             raise SiloAccessDeniedError("Target not found.")
 
+    scope_target: PaymentTargetType = (
+        "common_charge_assessment" if target_type == "mixed" and selection is None else target_type
+    )
     scope = _auth.resolve_payment_actor_scope(
-        actor=actor, building=bld, apartment=apt, target_type=target_type,
+        actor=actor, building=bld, apartment=apt, target_type=scope_target,
         apt_leases=apt_leases, policy_engine=service._policy_engine, building_repo=service._building_repo, user_id=user.id,
         now=now, ip_address=ip_address,
     )
@@ -361,6 +367,7 @@ def record_payment(
         payer_type=payer_type, lease_payer_uuid=cleaned_lp_uuid,
         unit_owner_uuid=cleaned_own_uuid, reference_code=cleaned_ref, notes=cleaned_notes,
         lease_uuid=selected_lease.public_uuid if selected_lease else None,
+        actual_payer_name=payer_name,
     )
     if norm_idem_key is not None:
         replay = _check_idempotent_replay(service,
@@ -465,6 +472,7 @@ def record_payment(
         exchange_rate_to_base=_ONE_FX, base_currency=bld.base_currency, amount_base=parsed_amount,
         verification_status=verification_status, reference_code=cleaned_ref, notes=cleaned_notes,
         recorded_by_user_id=user.id,
+        actual_payer=ActualPayerRef(payer_name, party_kind="other") if payer_name else None,
         beneficiary_type=ben_type, beneficiary_unit_owner_id=ben_owner_id,
     )
     service._authorize_targets(
@@ -564,6 +572,12 @@ def _resolve_payer_fks(
             if len(owners) == 1:
                 unit_owner_id = owners[0].id
         return None, None, unit_owner_id
+
+    if not scope.is_tenant and selected_payer is None and selected_lease is None and plan.lines and all(
+        line.record.target_type == "common_charge_assessment" and line.record.lease_payer_id is None
+        for line in plan.lines
+    ) and plan.inferred_lease_id is None:
+        return None, None, None
 
     lease_id = plan.inferred_lease_id
     requested_lease_id = selected_lease.id if selected_lease else selected_payer.lease_id if selected_payer else None

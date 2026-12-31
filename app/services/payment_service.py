@@ -129,6 +129,7 @@ class PaymentService:
         year: int | None = None, month: int | None = None, payer_type: str | None = None,
         lease_uuid: str | None = None, lease_payer_uuid: str | None = None,
         unit_owner_uuid: str | None = None, reference_code: str | None = None,
+        actual_payer_name: str | None = None,
         notes: str | None = None, idempotency_key: str | None = None,
         audit_action: str = "payment_recorded", ip_address: str | None = None,
     ) -> PaymentView:
@@ -140,6 +141,7 @@ class PaymentService:
             selected_amounts=selected_amounts, credit_amount=credit_amount, year=year, month=month,
             payer_type=payer_type, lease_uuid=lease_uuid, lease_payer_uuid=lease_payer_uuid,
             unit_owner_uuid=unit_owner_uuid, reference_code=reference_code, notes=notes,
+            actual_payer_name=actual_payer_name,
             idempotency_key=idempotency_key, audit_action=audit_action, ip_address=ip_address,
         )
 
@@ -480,6 +482,9 @@ class PaymentService:
 
     @staticmethod
     def _require_editable(payment: PaymentRecord) -> None:
+        # Preserve the audit trail for receipts from the retired collection workflow.
+        if payment.idempotency_operation == "share_collection":
+            raise PaymentConflictError("Reverse the delegated receipt to correct it.")
         if payment.verification_status == "rejected" or payment.receipt_document_path or payment.receipt_file_metadata_flag:
             raise PaymentConflictError("This payment cannot be edited or deleted.")
 

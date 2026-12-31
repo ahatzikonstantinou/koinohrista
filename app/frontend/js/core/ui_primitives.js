@@ -5,7 +5,7 @@
  * Copy-Helper (`2s ✓`), and Web Share primitives from `./_ui_dom.js`.
  */
 
-import { createEl } from "./_ui_dom.js";
+import { createEl, createInfoIconSvg } from "./_ui_dom.js";
 import { apiRequest, generateIdempotencyKey } from "./api.js";
 import { t } from "./i18n.js";
 
@@ -16,6 +16,7 @@ export {
   closeDialog,
   copyText,
   createEl,
+  createInfoIconSvg,
   openDialog,
   renderSkeleton,
   setChildren,
@@ -23,6 +24,30 @@ export {
   shareContent,
   showCopiedFeedback,
 } from "./_ui_dom.js";
+
+export function makeFieldHelp(helpId, title, description) {
+  const paragraphs = Array.isArray(description) ? description : [description];
+  const helpLabel = t("actions.field_help_label", { field: title });
+  return [
+    createEl("button", {
+      type: "button", className: "field-help-btn", popovertarget: helpId,
+      "aria-label": helpLabel, title: helpLabel,
+    }, [createInfoIconSvg()]),
+    createEl("div", {
+      id: helpId, className: "field-help-popover", popover: "auto",
+      role: "dialog", "aria-labelledby": `${helpId}-title`,
+    }, [
+      createEl("div", { className: "field-help-header" }, [
+        createEl("h3", { id: `${helpId}-title`, text: title }),
+        createEl("button", {
+          type: "button", className: "btn btn-ghost btn-icon", popovertarget: helpId,
+          popovertargetaction: "hide", "aria-label": t("actions.close"), text: "×",
+        }),
+      ]),
+      ...paragraphs.map((text) => createEl("p", { text })),
+    ]),
+  ];
+}
 
 export const UNDO_DELAY_MS = 8000;
 

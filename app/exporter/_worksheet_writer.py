@@ -25,6 +25,7 @@ from app.importer.schema import (
     SHEET_HEADERS_EL,
     SHEET_HEADERS_EN,
     SHEET_LEASES,
+    SHEET_OCCUPANCY_PERIODS,
     SHEET_OIL_MEASUREMENTS,
     SHEET_OIL_PURCHASES,
     SHEET_OIL_SETTLEMENTS,
@@ -106,6 +107,7 @@ SHEET_COLUMNS: dict[str, tuple[ColSpec, ...]] = {
         ColSpec("Συντελεστής (L/cm)", fmt="decimal4"),
         ColSpec("Τύπος Περιόδου Ενοικίου", dropdown="calendar_month,mid_month_15"),
         ColSpec("Περιλαμβάνει Κοινόχρηστα", fmt="bool", dropdown=_BOOL_DROPDOWN),
+        ColSpec("Πολιτική Διόρθωσης μετά την Έκδοση", dropdown="reissue,carryover_adjustment"),
     ),
     SHEET_APARTMENTS_OWNERS: (
         ColSpec("Οδός Κτηρίου"),
@@ -130,6 +132,24 @@ SHEET_COLUMNS: dict[str, tuple[ColSpec, ...]] = {
         ColSpec("IBAN Πληρωμής (Masked)"),
         ColSpec("Ενεργός Ιδιοκτήτης", fmt="bool", dropdown=_BOOL_DROPDOWN),
         ColSpec("UUID Ιδιοκτήτη"),
+        ColSpec("Email Ιδιοκτήτη", fmt="literal_text"),
+        ColSpec("Τηλέφωνο Ιδιοκτήτη", fmt="literal_text"),
+        ColSpec("Ταχυδρομική Διεύθυνση Ιδιοκτήτη", fmt="literal_text"),
+        ColSpec("Προτιμώμενη Αποστολή Ιδιοκτήτη", dropdown="email,print,messaging"),
+    ),
+    SHEET_OCCUPANCY_PERIODS: (
+        ColSpec("Οδός Κτηρίου"),
+        ColSpec("Διαμέρισμα"),
+        ColSpec("Ισχύς Από", fmt="date"),
+        ColSpec("Κατάσταση Κατοίκησης", dropdown="occupied,vacant,owner_occupied"),
+        ColSpec("Ισχύς Έως", fmt="date"),
+        ColSpec("Όνομα Ενοίκου", fmt="literal_text"),
+        ColSpec("Email Ενοίκου", fmt="literal_text"),
+        ColSpec("Τηλέφωνο Ενοίκου", fmt="literal_text"),
+        ColSpec("Ταχυδρομική Διεύθυνση Ενοίκου", fmt="literal_text"),
+        ColSpec("Προτιμώμενη Αποστολή", dropdown="email,print,messaging"),
+        ColSpec("Σημειώσεις", fmt="literal_text"),
+        ColSpec("UUID Περιόδου Κατοίκησης"),
     ),
     SHEET_ALLOCATION_PROFILES: (
         ColSpec("Οδός Κτηρίου"),
@@ -197,6 +217,7 @@ SHEET_COLUMNS: dict[str, tuple[ColSpec, ...]] = {
         ColSpec("UUID Δικαιούχου Ιδιοκτήτη"),
         ColSpec("UUID Προφίλ"),
         ColSpec("UUID Διαμερίσματος"),
+        ColSpec("Ποσά Χειροκίνητης Κατανομής", fmt="json"),
     ),
     SHEET_PAYMENTS: (
         ColSpec("Οδός Κτηρίου"),
@@ -237,6 +258,8 @@ SHEET_COLUMNS: dict[str, tuple[ColSpec, ...]] = {
         ColSpec("Ημ/νία Έκδοσης", fmt="date"),
         ColSpec("Σημειώσεις"),
         ColSpec("UUID Μεταφοράς"),
+        ColSpec("Ευθύνη Χρέωσης", dropdown="tenant,owner"),
+        ColSpec("UUID Ιδιοκτήτη"),
     ),
     SHEET_OIL_PURCHASES: (
         ColSpec("Οδός Κτηρίου"),
@@ -349,6 +372,8 @@ def format_cell_value(value: Any, fmt: str, *, lang: str = "el") -> Any:
             return "Yes" if bool(value) else "No"
         return "Ναι" if bool(value) else "Όχι"
 
+    if fmt == "literal_text":
+        return str(value) or None
     if fmt == "json":
         if not value:
             return None
@@ -395,7 +420,7 @@ def build_sheet_rows(bundle: WorkbookBundle, *, lang: str = "el") -> dict[str, l
         ]
         apt_owners = owners_by_apt.get((apt.building_address, apt.name), [])
         if not apt_owners:
-            apt_owner_rows.append(apt_prefix + [None] * 10)
+            apt_owner_rows.append(apt_prefix + [None] * (len(SHEET_COLUMNS[SHEET_APARTMENTS_OWNERS]) - len(apt_prefix)))
         else:
             for owner in apt_owners:
                 apt_owner_rows.append(
@@ -405,6 +430,7 @@ def build_sheet_rows(bundle: WorkbookBundle, *, lang: str = "el") -> dict[str, l
                         owner.valid_from, owner.valid_to,
                         owner.deed_reference, owner.preferred_currency,
                         owner.payout_iban_masked, owner.is_active, owner.public_uuid,
+                        owner.contact_email, owner.contact_phone, owner.postal_address, owner.preferred_delivery,
                     ]
                 )
 
@@ -429,10 +455,19 @@ def build_sheet_rows(bundle: WorkbookBundle, *, lang: str = "el") -> dict[str, l
                 b.billing_model, b.has_oil_tank, b.initial_reserve_fund,
                 b.oil_tank_length_cm, b.oil_tank_width_cm, b.oil_tank_height_cm,
                 b.is_active, b.public_uuid, b.oil_cm_to_liters, b.rent_period_type, b.includes_utilities,
+                b.post_issue_correction_mode,
             ]
             for b in bundle.buildings
         ],
         SHEET_APARTMENTS_OWNERS: apt_owner_rows,
+        SHEET_OCCUPANCY_PERIODS: [
+            [
+                p.building_address, p.apartment_name, p.valid_from, p.status, p.valid_to,
+                p.occupant_display_name, p.contact_email, p.contact_phone, p.postal_address,
+                p.preferred_delivery, p.notes, p.public_uuid,
+            ]
+            for p in bundle.occupancy_periods
+        ],
         SHEET_ALLOCATION_PROFILES: [
             [
                 s.building_address, s.profile_name, s.profile_code,
@@ -465,7 +500,7 @@ def build_sheet_rows(bundle: WorkbookBundle, *, lang: str = "el") -> dict[str, l
                 eb.lease_uuid, eb.entry_direction, eb.origin_type, eb.manual_override,
                 eb.collection_mode, eb.status, eb.silo,
                 eb.beneficiary_type, eb.beneficiary_unit_owner_uuid,
-                eb.allocation_profile_uuid, eb.apartment_uuid,
+                eb.allocation_profile_uuid, eb.apartment_uuid, eb.manual_amounts,
             ]
             for eb in bundle.expense_bills
         ],
@@ -487,7 +522,7 @@ def build_sheet_rows(bundle: WorkbookBundle, *, lang: str = "el") -> dict[str, l
             [
                 c.building_address, c.apartment_name, c.billing_year,
                 c.billing_month, c.tenant_name, c.carryover_balance,
-                c.issued_date, c.notes, c.public_uuid,
+                c.issued_date, c.notes, c.public_uuid, c.payer_responsibility, c.unit_owner_uuid,
             ]
             for c in bundle.carryovers
         ],
@@ -565,6 +600,9 @@ def populate_worksheet(
             formatted_val = format_cell_value(raw_val, col.fmt, lang=lang)
             scale = _numeric_scale(col, row_vals)
             cell = ws.cell(row=r_idx, column=c_idx, value=formatted_val)
+            if col.fmt == "literal_text" and formatted_val is not None:
+                # Keep contact values such as +30 phone numbers byte-for-byte as Excel text.
+                cell.data_type = "s"
             cell.font = styles.body_font
             cell.fill = row_fill
             cell.border = styles.cell_border

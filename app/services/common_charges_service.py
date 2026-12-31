@@ -18,16 +18,20 @@ from typing import Any, Literal
 
 from app.domain.building import ApartmentRecord, BuildingRecord
 from app.domain.iam import IamAuditLogRecord
-from app.domain.ledger import CommonChargeAssessmentRecord, CreditEntryRecord, CreditSourceRecord, ReceivableTargetRef
-from app.engines._common import EngineValidationError, currency_minor_units, quantize_money
-from app.engines.billing_cycle_engine import build_monthly_actual_statement
+from app.domain.ledger import CommonChargeAssessmentRecord, CommonChargeStatementRecord
+from app.engines._common import EngineValidationError
+from app.engines.billing_cycle_engine import MonthlyActualStatementResult, build_monthly_actual_statement
 from app.engines.split_ledger_engine import build_period_assessments
 from app.iam._auth_helpers import utcnow
 from app.iam.interfaces import ActorContext, SiloAccessDeniedError
 from app.iam.policy_engine import SiloPolicyEngine
 from app.repositories.iam_interfaces import IAMRepositoryPort
 from app.repositories.interfaces import BuildingRepositoryPort, FinanceLedgerRepositoryPort, LedgerRepositoryPort
-from app.services import _common_charges_adjustments as _adj, _common_charges_helpers as _h, _payment_reconcile as _reconcile
+from app.services import (
+    _common_charges_adjustments as _adj,
+    _common_charges_credits as _cc_credits,
+    _common_charges_helpers as _h,
+)
 from app.services._common_charges_helpers import (
     CommonChargesConflictError, CommonChargesNotFoundError, CommonChargesValidationError,
     ManualAdjustmentResult, RecalculateAdjustmentResult, StatementCalculationView,
@@ -78,11 +82,48 @@ class CommonChargesService:
             raise SiloAccessDeniedError("Target not found.")
         return apt
 
+    def _recompute_statement_assessments(
+        self, *, org_id: int, building: BuildingRecord, stmt: CommonChargeStatementRecord,
+        inputs: _h.BuildingCalculationInputs, statement_status: str, statement_revision: int | None = None,
+        due_date: date | None, notes: str | None, issued_at: datetime | None = None,
+    ) -> tuple[MonthlyActualStatementResult, list[CommonChargeAssessmentRecord]]:
+        assert building.id is not None and stmt.id is not None
+        try:
+            stmt_res = build_monthly_actual_statement(
+                building, inputs.apartments, inputs.occupancy_periods, inputs.bills, stmt.year, stmt.month,
+                profiles=inputs.profiles, country_config=inputs.effective_config,
+                due_date=due_date, notes=notes, statement_status=statement_status,
+                issued_at=issued_at, reference_date=None,
+            )
+        except EngineValidationError as exc:
+            raise CommonChargesValidationError(str(exc)) from exc
+        for bill in inputs.bills:
+            if bill.common_charge_statement_id != stmt.id:
+                self._ledger_repo.update_expense_bill(
+                    replace(bill, common_charge_statement_id=stmt.id), organization_id=org_id
+                )
+        try:
+            assess_res = build_period_assessments(
+                stmt_res, inputs.unit_owners,
+                statement_id=stmt.id, on_date=date(stmt.year, stmt.month, 1),
+            )
+        except EngineValidationError as exc:
+            raise CommonChargesValidationError(str(exc)) from exc
+        reconciled = self._ledger_repo.refresh_draft_assessments(
+            stmt.id, assess_res.assessments, organization_id=org_id,
+        )
+        _adj.persist_cost_breakdown_lines(
+            org_id=org_id, building_id=building.id, cost_breakdown_lines=assess_res.cost_breakdown_lines,
+            categories_by_bill={line.bill.id: line.category_key for line in stmt_res.bill_lines if line.bill.id is not None},
+            statement_revision=statement_revision, reconciled_assessments=reconciled, ledger_repo=self._ledger_repo,
+        )
+        return stmt_res, reconciled
+
     def calculate_statement(
         self, actor: ActorContext, *, building_uuid: str, year: int, month: int,
         due_date: date | None = None, notes: str | None = None, ip_address: str | None = None,
     ) -> StatementCalculationView:
-        """Calculate or refresh a ``draft`` common-charge statement and its per-payer assessments."""
+        """Calculate or refresh a ``draft`` common-charge statement and its per-apartment assessments."""
         _h.validate_period(year, month, label="billing")
         cleaned_notes = clean_optional_text(notes, field_name="notes", max_length=2000)
         org, user, role = resolve_org_and_user(actor=actor, iam_repo=self._iam_repo)
@@ -104,38 +145,12 @@ class CommonChargesService:
             org_id=org.id, building=bld, user=user, year=year, month=month,
             building_repo=self._building_repo, ledger_repo=self._ledger_repo,
         )
-        try:
-            stmt_res = build_monthly_actual_statement(
-                bld, inputs.apartments, inputs.leases, inputs.bills, year, month,
-                profiles=inputs.profiles, country_config=inputs.effective_config,
-                due_date=due_date, notes=cleaned_notes, statement_status="draft", reference_date=None,
-            )
-        except EngineValidationError as exc:
-            raise CommonChargesValidationError(str(exc)) from exc
-
         stmt_rec = existing or self._ledger_repo.get_or_create_statement(
-            bld.id, year, month, organization_id=org.id, currency=stmt_res.statement.currency, due_date=due_date
+            bld.id, year, month, organization_id=org.id, currency=bld.base_currency, due_date=due_date
         )
-        assert stmt_rec.id is not None
-        for bill in inputs.bills:
-            if bill.common_charge_statement_id != stmt_rec.id:
-                self._ledger_repo.update_expense_bill(
-                    replace(bill, common_charge_statement_id=stmt_rec.id), organization_id=org.id
-                )
-        try:
-            assess_res = build_period_assessments(
-                stmt_res, inputs.unit_owners, inputs.lease_payers,
-                statement_id=stmt_rec.id, on_date=date(year, month, 1),
-            )
-        except EngineValidationError as exc:
-            raise CommonChargesValidationError(str(exc)) from exc
-
-        reconciled_assessments = self._ledger_repo.refresh_draft_assessments(
-            stmt_rec.id, assess_res.assessments, organization_id=org.id,
-        )
-        _adj.persist_cost_breakdown_lines(
-            org_id=org.id, building_id=bld.id, cost_breakdown_lines=assess_res.cost_breakdown_lines,
-            reconciled_assessments=reconciled_assessments, ledger_repo=self._ledger_repo,
+        stmt_res, reconciled_assessments = self._recompute_statement_assessments(
+            org_id=org.id, building=bld, stmt=stmt_rec, inputs=inputs,
+            statement_status="draft", due_date=due_date, notes=cleaned_notes,
         )
         updated_stmt = self._ledger_repo.update_statement_status(
             stmt_rec.public_uuid, "draft", total_amount=stmt_res.total_amount, organization_id=org.id
@@ -149,22 +164,17 @@ class CommonChargesService:
                 "total_amount": str(stmt_res.total_amount), "assessments_count": len(reconciled_assessments),
             },
         )
-        return StatementCalculationView(
-            statement=final_stmt, building_uuid=bld.public_uuid,
-            assessments=_h.build_assessment_views(
-                assessments=reconciled_assessments, apt_uuid_by_id=inputs.apt_uuid_by_id,
-                lease_uuid_by_id=inputs.lease_uuid_by_id, payer_uuid_by_id=inputs.payer_uuid_by_id,
-                owner_uuid_by_id=inputs.owner_uuid_by_id,
-            ),
+        return _h.build_statement_view(
+            statement=final_stmt, building=bld, assessments=reconciled_assessments, inputs=inputs,
             total_amount=stmt_res.total_amount, total_tenant_charge=stmt_res.total_tenant_charge,
-            total_owner_charge=stmt_res.total_owner_charge, bill_count=len(inputs.bills),
+            total_owner_charge=stmt_res.total_owner_charge,
         )
 
     def issue_statement(
         self, actor: ActorContext, *, statement_uuid: str,
         notes: str | None = None, ip_address: str | None = None,
     ) -> StatementCalculationView:
-        """Transition a ``draft`` common-charge statement to ``issued`` and apply FIFO common-charge credits."""
+        """Transition a ``draft`` common-charge statement to ``issued`` (v1) and apply FIFO credits."""
         cleaned_notes = clean_optional_text(notes, field_name="notes", max_length=2000)
         org, user, role = resolve_org_and_user(actor=actor, iam_repo=self._iam_repo)
         assert org.id is not None
@@ -185,159 +195,120 @@ class CommonChargesService:
                 raise SiloAccessDeniedError("Target not found.")
             if fresh_stmt.status != "draft":
                 raise CommonChargesConflictError(f"Only draft statements can be issued (current status: {fresh_stmt.status}).")
-            updated = self._ledger_repo.update_statement_status(
-                fresh_stmt.public_uuid, "issued", total_amount=fresh_stmt.total_amount, issued_at=now, organization_id=org.id
+            inputs = _adj.load_monthly_calculation_inputs(
+                org_id=org.id, building=bld, user=user, year=fresh_stmt.year, month=fresh_stmt.month,
+                building_repo=self._building_repo, ledger_repo=self._ledger_repo,
             )
-            final_stmt = updated or replace(fresh_stmt, status="issued", issued_at=now)
+            statement_result, _ = self._recompute_statement_assessments(
+                org_id=org.id, building=bld, stmt=fresh_stmt, inputs=inputs, statement_status="issued",
+                statement_revision=1, due_date=fresh_stmt.due_date, notes=cleaned_notes or fresh_stmt.notes, issued_at=now,
+            )
+            updated = self._ledger_repo.update_statement_status(
+                fresh_stmt.public_uuid, "issued", total_amount=statement_result.total_amount,
+                issued_at=now, revision_number=1, organization_id=org.id,
+            )
+            final_stmt = updated or replace(
+                fresh_stmt, status="issued", total_amount=statement_result.total_amount, issued_at=now, revision_number=1,
+            )
             if self._finance_repo is not None:
                 self._apply_fifo_common_charge_credits(
                     org_id=org.id, building_id=bld.id, user_id=user.id, effective_date=now.date(), ip_address=ip_address
                 )
                 final_stmt = self._ledger_repo.get_statement_by_uuid(fresh_stmt.public_uuid, organization_id=org.id) or final_stmt
             assessments = self._ledger_repo.list_assessments_for_statement(fresh_stmt.id, organization_id=org.id)
+            self._audit(
+                org_id=org.id, user_id=user.id, action="common_charges_statement_issued",
+                entity_uuid=final_stmt.public_uuid, ip=ip_address, old_val={"status": "draft", "revision_number": fresh_stmt.revision_number},
+                new_val={"status": final_stmt.status, "revision_number": final_stmt.revision_number, "issued_at": now.isoformat(), **({"notes": cleaned_notes} if cleaned_notes else {})},
+            )
+        return _h.build_statement_view(statement=final_stmt, building=bld, assessments=assessments, inputs=inputs)
+
+    def reissue_statement(
+        self, actor: ActorContext, *, statement_uuid: str,
+        notes: str | None = None, ip_address: str | None = None,
+    ) -> StatementCalculationView:
+        """Reissue an issued statement (``revision_number += 1``) when ``post_issue_correction_mode == 'reissue'``."""
+        cleaned_notes = clean_optional_text(notes, field_name="notes", max_length=2000)
+        org, user, role = resolve_org_and_user(actor=actor, iam_repo=self._iam_repo)
+        assert org.id is not None
+        now = self._now()
+        stmt = self._ledger_repo.get_statement_by_uuid(_h.parse_uuid_or_404(statement_uuid), organization_id=org.id)
+        if stmt is None or stmt.id is None:
+            raise SiloAccessDeniedError("Target not found.")
+        bld = self._require_building_by_id(org.id, stmt.building_id)
+        assert bld.id is not None
+        _h.authorize_building_charges_write(
+            actor=actor, org=org, user=user, role=role, building=bld,
+            iam_repo=self._iam_repo, policy_engine=self._policy_engine, now=now, ip_address=ip_address,
+        )
+        with self._ledger_repo.payment_transaction(org.public_uuid):
+            fresh_stmt = self._ledger_repo.get_statement_by_uuid(stmt.public_uuid, organization_id=org.id)
+            if fresh_stmt is None or fresh_stmt.id is None:
+                raise SiloAccessDeniedError("Target not found.")
+            if fresh_stmt.status not in ("issued", "partially_paid", "paid"):
+                raise CommonChargesConflictError(
+                    f"Only issued statements can be reissued (current status: {fresh_stmt.status})."
+                )
+            if bld.post_issue_correction_mode != "reissue":
+                raise CommonChargesConflictError(
+                    "Building post_issue_correction_mode is 'carryover_adjustment'; "
+                    "use recalculate-adjustment to transfer deltas to an open period instead of reissuing."
+                )
             inputs = _adj.load_monthly_calculation_inputs(
                 org_id=org.id, building=bld, user=user, year=fresh_stmt.year, month=fresh_stmt.month,
                 building_repo=self._building_repo, ledger_repo=self._ledger_repo,
             )
-            self._audit(
-                org_id=org.id, user_id=user.id, action="common_charges_statement_issued",
-                entity_uuid=final_stmt.public_uuid, ip=ip_address, old_val={"status": "draft"},
-                new_val={"status": "issued", "issued_at": now.isoformat(), **({"notes": cleaned_notes} if cleaned_notes else {})},
+            next_revision = fresh_stmt.revision_number + 1
+            self._ledger_repo.archive_confirmed_lines(fresh_stmt.id, organization_id=org.id)
+            stmt_res, refreshed = self._recompute_statement_assessments(
+                org_id=org.id, building=bld, stmt=fresh_stmt, inputs=inputs, statement_status="issued",
+                due_date=fresh_stmt.due_date, notes=cleaned_notes if cleaned_notes is not None else fresh_stmt.notes,
+                issued_at=now, statement_revision=next_revision,
             )
-        decimals = currency_minor_units(final_stmt.currency)
-        zero = quantize_money(_ZERO_MONEY, decimals=decimals)
-        total_tenant = quantize_money(sum((a.amount_due for a in assessments if a.payer_responsibility == "tenant"), zero), decimals=decimals)
-        total_owner = quantize_money(sum((a.amount_due for a in assessments if a.payer_responsibility == "owner"), zero), decimals=decimals)
-        return StatementCalculationView(
-            statement=final_stmt, building_uuid=bld.public_uuid,
-            assessments=_h.build_assessment_views(
-                assessments=assessments, apt_uuid_by_id=inputs.apt_uuid_by_id,
-                lease_uuid_by_id=inputs.lease_uuid_by_id, payer_uuid_by_id=inputs.payer_uuid_by_id,
-                owner_uuid_by_id=inputs.owner_uuid_by_id,
-            ),
-            total_amount=quantize_money(final_stmt.total_amount, decimals=decimals),
-            total_tenant_charge=total_tenant, total_owner_charge=total_owner, bill_count=len(inputs.bills),
-        )
-
-    def _is_eligible_common_charge_credit(self, *, org_id: int, building_id: int, src: CreditSourceRecord) -> bool:
-        rel = src.relationship
-        if (
-            src.id is None or src.is_restricted or src.reverses_source_id is not None
-            or rel.organization_id != org_id or rel.building_id != building_id
-            or rel.silo != "building" or rel.beneficiary_type != "building" or rel.beneficiary_id != building_id
-            or src.source_type in {"third_party_expense", "advance_settlement"} or src.advance_settlement_id is not None
-        ):
-            return False
-        if src.expense_bill_id is not None:
-            bill = self._ledger_repo.get_expense_bill_by_id(src.expense_bill_id, organization_id=org_id)
-            if bill is None or bill.collection_mode != "common_charges" or bill.silo != "building":
-                return False
-        if src.payment_id is not None:
-            pmt = self._ledger_repo.get_payment_by_id(src.payment_id, organization_id=org_id)
-            if pmt is None or pmt.id is None or pmt.verification_status != "verified":
-                return False
-            if pmt.payment_domain == "combined":
-                allocs = self._ledger_repo.list_allocations_for_payment(pmt.id, organization_id=org_id)
-                return any(a.payment_domain == "common_charges" for a in allocs) and not any(
-                    a.payment_domain == "private_bill" for a in allocs
+            reconciled, overpayment_credits, next_stmt_status = _cc_credits.reconcile_reissued_assessments(
+                org_id=org.id, building=bld, user_id=user.id, statement=fresh_stmt,
+                next_revision=next_revision, effective_date=now.date(), assessments=refreshed,
+                ledger_repo=self._ledger_repo, finance_repo=self._finance_repo,
+            )
+            updated_stmt = self._ledger_repo.update_statement_status(
+                fresh_stmt.public_uuid, next_stmt_status, total_amount=stmt_res.total_amount,
+                issued_at=now, revision_number=next_revision, organization_id=org.id,
+            )
+            final_stmt = updated_stmt or replace(
+                fresh_stmt, status=next_stmt_status, total_amount=stmt_res.total_amount,
+                issued_at=now, revision_number=next_revision,
+            )
+            if self._finance_repo is not None:
+                self._apply_fifo_common_charge_credits(
+                    org_id=org.id, building_id=bld.id, user_id=user.id, effective_date=now.date(), ip_address=ip_address
                 )
-            return pmt.payment_domain == "common_charges"
-        return True
+                final_stmt = self._ledger_repo.get_statement_by_uuid(fresh_stmt.public_uuid, organization_id=org.id) or final_stmt
+                reconciled = self._ledger_repo.list_assessments_for_statement(fresh_stmt.id, organization_id=org.id)
+            self._audit(
+                org_id=org.id, user_id=user.id, action="common_charges_statement_reissued",
+                entity_uuid=final_stmt.public_uuid, ip=ip_address,
+                old_val={
+                    "status": fresh_stmt.status, "revision_number": fresh_stmt.revision_number,
+                    "total_amount": str(fresh_stmt.total_amount),
+                },
+                new_val={
+                    "status": final_stmt.status, "revision_number": final_stmt.revision_number,
+                    "total_amount": str(final_stmt.total_amount), "issued_at": now.isoformat(),
+                    "overpayment_credits": overpayment_credits,
+                    **({"notes": cleaned_notes} if cleaned_notes else {}),
+                },
+            )
+        return _h.build_statement_view(statement=final_stmt, building=bld, assessments=reconciled, inputs=inputs)
 
     def _apply_fifo_common_charge_credits(
         self, *, org_id: int, building_id: int, user_id: int | None, effective_date: date, ip_address: str | None
     ) -> None:
         assert self._finance_repo is not None
-        eligible = [
-            s for s in self._finance_repo.list_credit_sources(organization_id=org_id, include_restricted=False)
-            if self._is_eligible_common_charge_credit(org_id=org_id, building_id=building_id, src=s)
-        ]
-        if not eligible:
-            return
-        by_party: dict[tuple[int, str, int | None, int | None, int | None, str], list[CreditSourceRecord]] = {}
-        for s in sorted(eligible, key=lambda r: (r.effective_date, r.id or 0)):
-            rel = s.relationship
-            party = (rel.apartment_id, rel.payer_responsibility, rel.lease_id, rel.lease_payer_id, rel.unit_owner_id, s.currency)
-            by_party.setdefault(party, []).append(s)
-
-        issued_stmts = sorted(
-            (st for st in self._ledger_repo.list_statements_for_building(building_id, organization_id=org_id)
-             if st.id is not None and st.status not in {"draft", "void"}),
-            key=lambda st: (st.year, st.month, st.due_date or date.max, st.id or 0),
+        _cc_credits.apply_fifo_common_charge_credits(
+            ledger_repo=self._ledger_repo, finance_repo=self._finance_repo, audit_fn=self._audit,
+            org_id=org_id, building_id=building_id, user_id=user_id,
+            effective_date=effective_date, ip_address=ip_address,
         )
-        for st in issued_stmts:
-            assert st.id is not None
-            for assess in sorted(
-                self._ledger_repo.list_assessments_for_statement(st.id, organization_id=org_id),
-                key=lambda a: (a.due_date or st.due_date or date.max, a.id or 0),
-            ):
-                if assess.id is None:
-                    continue
-                sources = by_party.get((
-                    assess.apartment_id, assess.payer_responsibility,
-                    assess.lease_id, assess.lease_payer_id, assess.unit_owner_id, assess.currency,
-                ))
-                if not sources:
-                    continue
-                currency = assess.currency
-                zero = quantize_money(_ZERO_MONEY, currency=currency)
-                due = quantize_money(assess.amount_due, currency=currency)
-                cash = _reconcile._compute_assessment_verified_allocs(
-                    ledger_repo=self._ledger_repo, assessment_id=assess.id, org_id=org_id, currency=currency,
-                )
-                cred = _reconcile.compute_target_credit_applied(
-                    finance_repo=self._finance_repo, org_id=org_id, target_type="common_charge_assessment",
-                    target_id=assess.id, currency=currency, ledger_repo=self._ledger_repo,
-                )
-                open_bal = min(max(zero, due - quantize_money(assess.amount_paid, currency=currency)), max(zero, due - cash - cred))
-                cur_assess: CommonChargeAssessmentRecord = assess
-                for src in sources:
-                    if open_bal <= zero or src.id is None:
-                        break
-                    locked = self._finance_repo.lock_credit_source(src.id, organization_id=org_id)
-                    if locked is None or locked.id is None or not self._is_eligible_common_charge_credit(
-                        org_id=org_id, building_id=building_id, src=locked
-                    ):
-                        continue
-                    avail = quantize_money(
-                        self._finance_repo.get_credit_source_available_balance(locked.id, organization_id=org_id), currency=currency
-                    )
-                    apply_amt = quantize_money(min(avail, open_bal), currency=currency)
-                    if apply_amt <= zero:
-                        continue
-                    prior = self._finance_repo.list_credit_entries(organization_id=org_id, credit_source_id=locked.id)
-                    seq = sum(
-                        1 for e in prior if e.entry_type == "application" and e.target is not None
-                        and e.target.target_type == "common_charge_assessment" and e.target.target_id == cur_assess.id
-                    ) + 1
-                    entry = self._finance_repo.create_credit_entry(
-                        CreditEntryRecord(
-                            organization_id=org_id, credit_source_id=locked.id, entry_type="application",
-                            amount=apply_amt, currency=currency, effective_date=effective_date,
-                            target=ReceivableTargetRef(
-                                target_type="common_charge_assessment", target_id=cur_assess.id,  # type: ignore[arg-type]
-                                target_uuid=cur_assess.public_uuid, currency=currency, due_date=cur_assess.due_date or st.due_date,
-                            ),
-                            recorded_by_user_id=user_id,
-                            idempotency_key=f"auto_cc:{locked.public_uuid}:{cur_assess.public_uuid}:{seq}",
-                            notes=f"Automatic FIFO common-charge offset ({st.year:04d}-{st.month:02d})",
-                        ),
-                        allow_inter_silo=False, allow_restricted=False,
-                    )
-                    cur_assess = _reconcile.reconcile_assessment_credits(
-                        ledger_repo=self._ledger_repo, finance_repo=self._finance_repo,
-                        org_id=org_id, building_id=building_id, assessment=cur_assess, credit_delta=apply_amt,
-                    )
-                    self._audit(
-                        org_id=org_id, user_id=user_id, action="credit_auto_applied",
-                        entity_type="credit_entry", entity_uuid=entry.public_uuid, ip=ip_address,
-                        new_val={
-                            "credit_source_uuid": locked.public_uuid, "target_type": "common_charge_assessment",
-                            "target_uuid": cur_assess.public_uuid, "statement_uuid": st.public_uuid,
-                            "amount": str(apply_amt), "currency": currency,
-                        },
-                    )
-                    open_bal = quantize_money(open_bal - apply_amt, currency=currency)
 
     def recalculate_adjustment(
         self, actor: ActorContext, *, building_uuid: str, source_year: int, source_month: int,

@@ -2,7 +2,7 @@ import { ApiError, generateIdempotencyKey, previewLeaseSettlement, recordLeaseDe
 import { formatLocalizedDate, getLanguage, t } from "../core/i18n.js";
 import { closeDialog, createEl, openDialog, setChildren, showToast } from "../core/ui_primitives.js";
 import { formatCurrency, parseDecimalInput } from "../utils.js";
-import { createBaseDialog } from "./_lease_modals.js";
+import { createBaseDialog, makeLeaseFormSection } from "./_lease_modals.js";
 import { makeField } from "./_lease_terms_fields.js";
 
 const nonRentCategories = ["damages", "unpaid_utilities", "cleaning", "other"];
@@ -29,116 +29,100 @@ function targetName(target, lease) {
   });
 }
 
-function renderBalances(balances, lease) {
-  const headers = ["target", "outstanding", "offset", "remaining"].map((key) => label(key));
+function renderTable(title, headers, rows) {
   return createEl("div", { className: "data-table-wrap" }, [
     createEl("table", { className: "data-table" }, [
-      createEl("caption", { className: "sr-only", text: label("balances") }),
+      createEl("caption", { className: "sr-only", text: title }),
       createEl("thead", {}, createEl("tr", {}, headers.map((text) => createEl("th", { scope: "col", text })))),
-      createEl("tbody", {}, balances.map((row) => {
-        const values = [targetName(row, lease), ...[row.outstanding_amount, row.applied_offset, row.remaining_due]
-          .map((amount) => money(amount, row.currency))];
-        return createEl("tr", {}, values.map((text, index) => createEl("td", { "data-label": headers[index], text })));
-      })),
+      createEl("tbody", {}, rows.map((row) => createEl("tr", {}, row.map((text, index) => createEl("td", {
+        "data-label": headers[index], className: index ? "num" : "", text,
+      }))))),
     ]),
   ]);
 }
 
+function renderBalances(balances, lease) {
+  const headers = ["target", "outstanding", "offset", "remaining"].map((key) => label(key));
+  const rows = balances.map((row) => [
+    targetName(row, lease),
+    ...[row.outstanding_amount, row.applied_offset, row.remaining_due].map((amount) => money(amount, row.currency)),
+  ]);
+  return makeLeaseFormSection(label("balances"), renderTable(label("balances"), headers, rows));
+}
+
 function renderPayerSummaries(summaries) {
   if (!Array.isArray(summaries) || !summaries.length) return null;
-  return createEl("section", { className: "stack" }, [
-    createEl("h4", { text: label("payer_summaries_title") }),
-    ...summaries.map((summary) => createEl("div", { className: "card stack" }, [
-      createEl("strong", { text: [summary.payer_name, summary.payer_role].filter(Boolean).join(" · ") }),
-      createEl("dl", { className: "form-grid-2" }, [
-        ["open_rent_label", summary.open_rent_balance],
-        ["open_oil_label", summary.open_oil_balance],
-        ["free_credit_label", summary.total_free_credit],
-        ["earmarked_advances_label", summary.total_earmarked_collected],
-      ].map(([key, amount]) => createEl("div", {}, [
-        createEl("dt", { text: label(key) }),
-        createEl("dd", { className: "num", text: money(amount ?? 0, summary.currency) }),
-      ]))),
-    ])),
+  const title = label("payer_summaries_title");
+  const headers = ["payer", "open_rent_label", "open_oil_label", "free_credit_label", "earmarked_advances_label"].map((key) => label(key));
+  const rows = summaries.map((summary) => [
+    [summary.payer_name, summary.payer_role && t(`leases.payer_role_${summary.payer_role}`)].filter(Boolean).join(" · "),
+    ...[summary.open_rent_balance, summary.open_oil_balance, summary.total_free_credit, summary.total_earmarked_collected]
+      .map((amount) => money(amount ?? 0, summary.currency)),
   ]);
+  return makeLeaseFormSection(title, renderTable(title, headers, rows));
 }
 
 function renderOpenOilPreview(expenses) {
   if (!Array.isArray(expenses) || !expenses.length) return null;
-  return createEl("section", { className: "stack" }, [
-    createEl("h4", { text: label("open_oil_preview_title") }),
+  return makeLeaseFormSection(label("open_oil_preview_title"),
     createEl("ul", { className: "stack" }, expenses.map((exp) => createEl("li", { className: "cluster-between" }, [
       createEl("span", { text: [exp.title, exp.payer_name].filter(Boolean).join(" · ") }),
       createEl("span", { className: "num", text: money(exp.outstanding_amount, exp.currency) }),
     ]))),
-  ]);
+  );
 }
 
 function renderPreview(preview, lease) {
   const { currency, rent_balances: balances, applied_items: applied, lease_change: change } = preview;
-  const totals = [
-    ["principal", preview.principal_amount], ["interest", preview.accrued_interest],
-    ["available", preview.available_deposit], ["refund", preview.refund_to_tenant], ["additional_due", preview.additional_owed_by_tenant],
-  ];
-  return [
-    createEl("h3", { text: label("preview") }),
-    createEl("p", { className: "text-sm text-secondary", text: label("deposit_only_via_settlement") }),
-    createEl("dl", { className: "form-grid-2" }, totals.map(([key, amount]) => createEl("div", {}, [
+  const metrics = (className, entries) => createEl("dl", { className }, entries.map(([key, amount]) =>
+    createEl("div", {}, [
       createEl("dt", { text: label(key) }), createEl("dd", { className: "num", text: money(amount, currency) }),
-    ]))),
-    Number(preview.refund_to_tenant) > 0 ? createEl("p", { className: "text-sm", text: label("refund_note") }) : null,
+    ]),
+  ));
+  return [
+    makeLeaseFormSection(label("preview"), [
+      metrics("settlement-metrics settlement-result", [
+        ["refund", preview.refund_to_tenant], ["additional_due", preview.additional_owed_by_tenant],
+      ]),
+      metrics("settlement-metrics text-sm", [
+        ["principal", preview.principal_amount], ["interest", preview.accrued_interest],
+        ["available", preview.available_deposit],
+      ]),
+      Number(preview.refund_to_tenant) > 0 ? createEl("p", { className: "text-sm text-secondary", text: label("refund_note") }) : null,
+    ].filter(Boolean), true),
     renderPayerSummaries(preview.payer_summaries),
     renderOpenOilPreview(preview.open_oil_expenses),
-    change.corrections.length ? createEl("details", {}, [
-      createEl("summary", { text: t("leases.review_summary", {
+    change.corrections.length ? makeLeaseFormSection(
+      t("leases.review_summary", {
         count: change.charge_uuids.length, date: formatLocalizedDate(change.effective_from),
-      }) }),
+      }),
       createEl("ul", {}, change.corrections.map((row) => createEl("li", {
         text: t("leases.review_difference", {
           previous: money(row.previous, row.currency), proposed: money(row.proposed, row.currency),
         }),
       }))),
-    ]) : null,
-    balances.length ? createEl("h4", { text: label("balances") }) : null,
+    ) : null,
     balances.length ? renderBalances(balances, lease) : null,
-    applied.length ? createEl("h4", { text: label("applied") }) : null,
-    applied.length ? createEl("ul", {}, applied.map((item) => {
+    applied.length ? makeLeaseFormSection(label("applied"), createEl("ul", {}, applied.map((item) => {
       const target = balances.find((row) => row.charge_payer_uuid === item.charge_payer_uuid);
       return createEl("li", { text: [
         label(item.category), target && targetName(target, lease), item.description, money(item.amount, currency),
       ].filter(Boolean).join(" · ") });
-    })) : null,
+    }))) : null,
   ];
 }
 
-function renderOilLedger(lease, onOilSettlement) {
-  const settlements = Array.isArray(lease.oil_settlements) ? lease.oil_settlements : [];
-  const expenses = Array.isArray(lease.open_oil_expenses) ? lease.open_oil_expenses : [];
-  const item = (text, amount, options) => createEl("li", { className: "cluster" }, [
-    createEl("span", { text }),
-    createEl("span", { className: "num", text: money(amount, options.currency || lease.currency) }),
-    options.manual_override ? createEl("span", { className: "badge badge-warning", text: t("oil_settlement.badge_manual_override") }) : null,
-    lease.can_write ? button(t("actions.edit"), () => onOilSettlement?.(options)) : null,
-  ]);
-  const entries = [
-    ...settlements.map((settlement) => item(
-      t(settlement.settlement_type === "move_out" ? "oil_settlement.badge_move_out" : "oil_settlement.badge_move_in"),
-      settlement.net_amount,
-      { settlement, currency: settlement.currency, manual_override: settlement.manual_override },
-    )),
-    ...expenses.map((expense) => item(
-      expense.title,
-      expense.balance_due,
-      { expenseBillUuid: expense.public_uuid, originType: expense.origin_type, currency: expense.currency },
-    )),
-  ];
-  return entries.length ? createEl("section", { id: "lease-oil-ledger", className: "stack" }, [
-    createEl("h3", { text: t("oil_settlement.prioritize_oil_debts_label") }),
-    createEl("ul", { className: "stack" }, entries),
-  ]) : null;
+function renderOilLedger(lease) {
+  const entries = (lease.open_oil_expenses ?? []).map((expense) => createEl("li", { className: "cluster" }, [
+      createEl("span", { text: expense.title }),
+      createEl("span", { className: "num", text: money(expense.balance_due, expense.currency || lease.currency) }),
+  ]));
+  return entries.length ? makeLeaseFormSection(label("oil_ledger_title"),
+    createEl("ul", { id: "lease-oil-ledger", className: "stack" }, entries),
+  ) : null;
 }
 
-export function createLeaseSettlementDialog({ hostContainer, onSaved, onOilSettlement }) {
+export function createLeaseSettlementDialog({ hostContainer, onSaved }) {
   const dlg = createBaseDialog({
     hostContainer, id: "lease-terminate-modal", titleId: "lease-terminate-modal-title", initialTitle: label("title"),
   });
@@ -220,7 +204,11 @@ export function createLeaseSettlementDialog({ hostContainer, onSaved, onOilSettl
   }
 
   function requestPayload(context) {
-    if (!context.end.reportValidity()) return null;
+    if (!context.end.validity.valid) {
+      context.end.closest("details").open = true;
+      context.end.reportValidity();
+      return null;
+    }
     const deductions = [];
     for (const row of context.deductions) {
       const category = row.category.value;
@@ -228,6 +216,7 @@ export function createLeaseSettlementDialog({ hostContainer, onSaved, onOilSettl
       const amount = positiveAmount(row.amount);
       const description = row.description.value.trim();
       if (!amount || !description || chargePayer === "") {
+        context.deductionFields.open = true;
         error(label("invalid_deduction"));
         return null;
       }
@@ -266,7 +255,10 @@ export function createLeaseSettlementDialog({ hostContainer, onSaved, onOilSettl
     const uuid = context.lease.public_uuid;
     return run(context, async () => {
       if (matchesReview) {
-        await terminateLease(uuid, { ...reviewed.payload, preview_fingerprint: reviewed.fingerprint });
+        await terminateLease(uuid, {
+          ...reviewed.payload, preview_fingerprint: reviewed.fingerprint,
+          ...(context.filingReminder ? { filing_reminder: context.filingReminder.checked } : {}),
+        });
         if (isCurrent(context)) closeDialog(dlg.dialogEl);
         showToast(t("leases.terminated_toast"), { variant: "success" });
         await onSaved?.();
@@ -279,6 +271,7 @@ export function createLeaseSettlementDialog({ hostContainer, onSaved, onOilSettl
       context.reviewed = { payload, fingerprint: preview.fingerprint };
       setChildren(context.summary, renderPreview(preview, context.lease));
       context.summary.hidden = false;
+      context.deductionFields.open = false;
       action.className = "btn btn-danger";
       action.textContent = label("confirm");
       context.summary.focus();
@@ -295,8 +288,7 @@ export function createLeaseSettlementDialog({ hostContainer, onSaved, onOilSettl
     const amount = amountInput("settlement-receipt-amount", context.lease.currency);
     const date = createEl("input", { id: "settlement-receipt-date", type: "date", value: today, max: today, required: true });
     const reason = createEl("input", { id: "settlement-receipt-reason", type: "text", maxlength: 500, required: true });
-    const details = createEl("details", {}, [
-      createEl("summary", { text: label("record_receipt") }),
+    const details = makeLeaseFormSection(label("record_receipt"),
       createEl("div", { className: "stack" }, [
         createEl("p", { className: "text-sm", text: label("receipt_help") }),
         createEl("div", { className: "form-grid-2" }, [field("amount", amount), field("received_on", date)]),
@@ -325,47 +317,60 @@ export function createLeaseSettlementDialog({ hostContainer, onSaved, onOilSettl
           });
         })),
       ]),
-    ]);
+    );
     return details;
   }
 
   return {
-    open(lease, today) {
+    open(lease, today, preferredEnd, filingAction) {
       if (!lease || lease.can_write === false) {
         showToast(t("finance_v2.error_unauthorized_silo"), { variant: "danger" });
         return;
       }
       const end = createEl("input", {
         id: "lease-term-date", type: "date", required: true, min: lease.start_date, max: lease.end_date,
-        value: lease.end_date && lease.end_date < today ? lease.end_date : (today < lease.start_date ? lease.start_date : today),
+        value: preferredEnd || (lease.end_date && lease.end_date < today ? lease.end_date : (today < lease.start_date ? lease.start_date : today)),
       });
       const notes = createEl("textarea", { id: "lease-term-notes", rows: 2, maxlength: 500 });
       const summary = createEl("section", { className: "stack", tabindex: -1, hidden: true });
       const rows = createEl("div", { className: "stack" });
-      const inputs = createEl("fieldset", { className: "stack" });
-      const context = { lease, end, notes, summary, rows, inputs, targets: [], deductions: [], nextRow: 0 };
+      const inputs = createEl("fieldset", { className: "stack settlement-inputs" });
+      const filingReminder = filingAction && filingAction !== "none"
+        ? createEl("input", { id: "lease-end-filing-reminder", type: "checkbox" }) : null;
+      const context = { lease, end, notes, summary, rows, inputs, filingReminder, targets: [], deductions: [], nextRow: 0 };
       context.addButton = button(label("add_deduction"), () => addDeduction(context));
-      state = context;
-      action.disabled = false;
-      invalidate(context);
-      setChildren(inputs, [
-        createEl("legend", { className: "sr-only", text: label("title") }),
-        makeField(end.id, t("leases.termination_date_label"), end),
-        makeField(notes.id, t("leases.notes_label"), notes),
-        receiptFields(context, today),
-        createEl("h3", { text: label("deductions") }),
+      const receipt = receiptFields(context, today);
+      context.deductionFields = makeLeaseFormSection(label("deductions"), [
         createEl("p", { className: "text-sm", text: label("deductions_help") }),
         rows,
         createEl("div", { className: "cluster" }, context.addButton),
       ]);
+      state = context;
+      action.disabled = false;
+      invalidate(context);
+      const periodTitle = () => [lease.apartment_name, lease.tenant_name, end.value && formatLocalizedDate(end.value)]
+        .filter(Boolean).join(" · ") || label("title");
+      const period = makeLeaseFormSection(periodTitle(), [
+        makeField(end.id, t("leases.termination_date_label"), end),
+        filingReminder && createEl("label", { className: "cluster", for: filingReminder.id }, [
+          filingReminder, t("lease_filing.remind_action", { action: t(`lease_filing.${filingAction}`) }),
+        ]),
+      ].filter(Boolean));
+      end.addEventListener("input", () => { period.querySelector("summary").textContent = periodTitle(); });
+      setChildren(inputs, [
+        createEl("legend", { className: "sr-only", text: label("title") }),
+        period,
+        makeLeaseFormSection(t("leases.notes_label"), [makeField(notes.id, t("leases.notes_label"), notes)]),
+        receipt,
+        context.deductionFields,
+      ]);
       inputs.addEventListener("input", (event) => {
-        if (!event.target.closest("details")) invalidate(context);
+        if (!receipt.contains(event.target)) invalidate(context);
       });
       setChildren(dlg.bodyHost, [
         dlg.errorEl,
-        createEl("p", { className: "text-sm text-secondary", text: [lease.apartment_name, lease.tenant_name].filter(Boolean).join(" · ") }),
         inputs, summary,
-        renderOilLedger(lease, (options) => onOilSettlement?.(lease, options)),
+        renderOilLedger(lease),
       ]);
       dlg.titleEl.textContent = label("title");
       openDialog(dlg.dialogEl);

@@ -14,6 +14,7 @@ import json
 import secrets
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from typing import Any
 
 from app.domain.iam import IamOrganizationRecord, IamUserRecord
@@ -29,6 +30,7 @@ from app.importer.schema import (
     SHEET_CARRYOVERS,
     SHEET_EXPENSE_BILLS,
     SHEET_LEASES,
+    SHEET_OCCUPANCY_PERIODS,
     SHEET_OIL_MEASUREMENTS,
     SHEET_OIL_PURCHASES,
     SHEET_OIL_SETTLEMENTS,
@@ -259,6 +261,11 @@ def merge_masked_identifiers(
     return merged
 
 
+def _fmt_dec(value: Decimal | None) -> str:
+    """Normalize optional Decimal values to 4 decimal places regardless of ORM identity-map caching."""
+    return "None" if value is None else f"{value:.4f}"
+
+
 def compute_scope_state_hash(
     building_repo: BuildingRepositoryPort,
     ledger_repo: LedgerRepositoryPort,
@@ -290,12 +297,13 @@ def compute_scope_state_hash(
                     "u": apt.public_uuid,
                     "n": apt.name,
                     "owners": sorted(
-                        (o.public_uuid, o.owner_name, str(o.ownership_share_pct), o.payout_iban_hmac,
-                         o.user_id, o.is_active, str(o.valid_from), str(o.valid_to))
+                        (o.public_uuid, o.owner_name, _fmt_dec(o.ownership_share_pct), o.payout_iban_hmac,
+                         o.user_id, o.is_active, str(o.valid_from), str(o.valid_to),
+                         o.contact_email, o.contact_phone, o.postal_address, o.preferred_delivery)
                         for o in owners
                     ),
                     "leases": sorted(
-                        (l.public_uuid, l.tenant_name, str(l.start_date), str(l.monthly_rent), l.is_active)
+                        (l.public_uuid, l.tenant_name, str(l.start_date), _fmt_dec(l.monthly_rent), l.is_active)
                         for l in leases
                     ),
                 }
@@ -329,6 +337,13 @@ def compute_scope_state_hash(
                 "n": bld.name,
                 "a": bld.address,
                 "ih": bld.iban_hmac,
+                "post_issue_correction_mode": bld.post_issue_correction_mode,
+                "occupancy_periods": sorted(
+                    (p.public_uuid, p.apartment_id, str(p.valid_from), str(p.valid_to), p.status,
+                     p.occupant_display_name, p.contact_email, p.contact_phone, p.postal_address,
+                     p.preferred_delivery, p.notes)
+                    for p in building_repo.list_occupancy_periods_for_building(bld.id, organization_id=organization_id)
+                ),
                 "apts": apt_snaps,
                 "profiles": sorted(
                     (
@@ -336,12 +351,12 @@ def compute_scope_state_hash(
                         profile.name,
                         profile.code,
                         profile.allocation_method,
-                        str(profile.closed_unit_owner_pct),
+                        _fmt_dec(profile.closed_unit_owner_pct),
                         profile.is_default,
                         sorted(
                             (
                                 apartment_uuid_by_id.get(share.apartment_id, str(share.apartment_id)),
-                                f"{share.share_value:.4f}",
+                                _fmt_dec(share.share_value),
                             )
                             for share in profile.shares
                         ),
@@ -349,18 +364,18 @@ def compute_scope_state_hash(
                     for profile in profiles
                 ),
                 "bills": sorted(
-                    (b.public_uuid, b.title, b.billing_year, b.billing_month, str(b.amount_base),
+                    (b.public_uuid, b.title, b.billing_year, b.billing_month, _fmt_dec(b.amount_base),
                      b.collection_mode, b.status, b.silo, b.beneficiary_type)
                     for b in bills
                 ),
                 "payments": sorted(
-                    (p.public_uuid, str(p.payment_date), str(p.amount_base), p.verification_status)
+                    (p.public_uuid, str(p.payment_date), _fmt_dec(p.amount_base), p.verification_status)
                     for p in payments
                 ),
-                "oil_p": sorted((op.public_uuid, str(op.purchase_date), str(op.total_cost)) for op in purchases),
-                "oil_b": sorted((ot.public_uuid, str(ot.measured_at), str(ot.liters)) for ot in balances),
+                "oil_p": sorted((op.public_uuid, str(op.purchase_date), _fmt_dec(op.total_cost)) for op in purchases),
+                "oil_b": sorted((ot.public_uuid, str(ot.measured_at), _fmt_dec(ot.liters)) for ot in balances),
                 "submeters": sorted(
-                    (m.public_uuid, m.meter_code, f"{m.initial_reading:.4f}", m.is_active)
+                    (m.public_uuid, m.meter_code, _fmt_dec(m.initial_reading), m.is_active)
                     for m in submeters
                 ),
                 "submeter_participants": sorted(
@@ -369,14 +384,14 @@ def compute_scope_state_hash(
                     for pt in p.participants
                 ),
                 "meter_readings": sorted(
-                    (r.public_uuid, str(r.reading_date), r.reading_type, f"{r.current_reading:.4f}", r.is_frozen)
+                    (r.public_uuid, str(r.reading_date), r.reading_type, _fmt_dec(r.current_reading), r.is_frozen)
                     for r in meter_readings
                 ),
                 "oil_ledger": [
                     sorted((row.public_uuid, str(row.updated_at)) for row in rows)
                     for rows in (purchase_shares, expense_shares, settlements, reserve)
                 ],
-                "stmts": sorted((s.public_uuid, s.year, s.month, str(s.total_amount), s.status) for s in stmts),
+                "stmts": sorted((s.public_uuid, s.year, s.month, _fmt_dec(s.total_amount), s.status) for s in stmts),
             }
         )
 
@@ -394,23 +409,23 @@ def compute_scope_state_hash(
         adv_settles = finance_repo.list_advance_settlements(organization_id=organization_id)
         finance_snap = {
             "credit_sources": sorted(
-                (s.public_uuid, s.source_type, s.currency, str(s.original_amount), s.is_restricted)
+                (s.public_uuid, s.source_type, s.currency, _fmt_dec(s.original_amount), s.is_restricted)
                 for s in sources
             ),
             "credit_entries": sorted(
-                (e.public_uuid, e.entry_type, e.currency, str(e.amount))
+                (e.public_uuid, e.entry_type, e.currency, _fmt_dec(e.amount))
                 for e in entries
             ),
             "inter_silo": sorted(
-                (i.public_uuid, i.from_silo, i.to_silo, i.currency, str(i.amount), i.cash_status)
+                (i.public_uuid, i.from_silo, i.to_silo, i.currency, _fmt_dec(i.amount), i.cash_status)
                 for i in inter_silo
             ),
             "advances": sorted(
-                (a.public_uuid, a.status, a.currency, str(a.total_requested), str(a.updated_at))
+                (a.public_uuid, a.status, a.currency, _fmt_dec(a.total_requested), str(a.updated_at))
                 for a in advances
             ),
             "advance_settlements": sorted(
-                (s.public_uuid, s.currency, str(s.actual_total_amount), str(s.collected_total_amount))
+                (s.public_uuid, s.currency, _fmt_dec(s.actual_total_amount), _fmt_dec(s.collected_total_amount))
                 for s in adv_settles
             ),
         }
@@ -434,7 +449,7 @@ def authorize_import_actor(
     if actor.is_magic_link:
         raise ImportAuthorizationError("Δεν επιτρέπεται εισαγωγή δεδομένων μέσω Magic Link.")
 
-    role = actor.active_role.strip().lower()
+    role = "org_admin" if actor.has_role("org_admin") else actor.active_role.strip().lower()
     if scope.create_owner_users and role != "org_admin":
         raise ImportAuthorizationError(ZERO_ENUMERATION_ERROR_MSG)
     if role in FORBIDDEN_IMPORT_ROLES:
@@ -472,7 +487,7 @@ def authorize_import_actor(
                 return AuthorizedImportContext(
                     org=org,
                     user=user,
-                    role="org_admin",
+                    role=role,
                     allowed_building_uuids=frozenset({bld.public_uuid}),
                     allowed_apartment_uuids=None,
                     ownership_silo_only=False,
@@ -480,7 +495,7 @@ def authorize_import_actor(
             return AuthorizedImportContext(
                 org=org,
                 user=user,
-                role="org_admin",
+                role=role,
                 allowed_building_uuids=None,
                 allowed_apartment_uuids=None,
                 ownership_silo_only=False,
@@ -690,6 +705,10 @@ def validate_bundle_silo_and_iban(
                         message=str(exc),
                     )
                 )
+
+    for idx, period in enumerate(bundle.occupancy_periods, start=2):
+        if auth_ctx.ownership_silo_only or not _is_apartment_allowed(period.building_address, period.apartment_name):
+            _add_building_scope_error(SHEET_OCCUPANCY_PERIODS, idx)
 
     for idx, lease_row in enumerate(bundle.leases, start=2):
         if not _is_apartment_allowed(lease_row.building_address, lease_row.apartment_name):

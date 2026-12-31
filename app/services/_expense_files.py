@@ -217,6 +217,7 @@ def authorize_expense_silo(
 def resolve_bill_collection_mode(
     *, collection_mode: str | None = None, bill_type: str | None = None, include_in_monthly_sheet: bool | None = None,
     profile: AllocationProfileRecord | None = None, apartment: ApartmentRecord | None = None, silo: str | None = None,
+    has_manual_amounts: bool = False,
 ) -> tuple[str, str]:
     """Resolve ``(collection_mode, silo)`` from profile default or explicit override."""
     if apartment is not None and profile is not None:
@@ -243,7 +244,7 @@ def resolve_bill_collection_mode(
         raise ExpenseValidationError(f"Unsupported silo {resolved_silo!r}.")
     if resolved_silo == "ownership" and mode != "standalone":
         raise ExpenseValidationError("Ownership-silo expenses must use collection_mode='standalone'.")
-    if mode == "standalone" and apartment is None and profile is None:
+    if mode == "standalone" and apartment is None and profile is None and not has_manual_amounts:
         raise ExpenseValidationError("Standalone expenses require either apartment_uuid or allocation_profile_uuid.")
     return mode, resolved_silo
 
@@ -284,6 +285,7 @@ def build_recurring_occurrences(
             b, collection_mode=source_bill.collection_mode, status="draft", issued_at=None,
             silo=source_bill.silo, beneficiary_type=source_bill.beneficiary_type,
             beneficiary_unit_owner_id=source_bill.beneficiary_unit_owner_id,
+            manual_amounts=source_bill.manual_amounts,
         ) for b in generated
     )
 
@@ -364,12 +366,8 @@ def prepare_split_records(
 
 
 def is_building_silo_bill(bill: ExpenseBillRecord) -> bool:
-    """Return True for building-silo bills (monthly, profile-wide, or tenant oil bills)."""
-    if bill.silo == "ownership":
-        return False
-    if bill.collection_mode == "common_charges" or bill.apartment_id is None:
-        return True
-    return bill.origin_type in {"oil_purchase", "oil_move_in", "oil_move_out"} and bill.payer_responsibility == "tenant"
+    """A direct charge can belong to either the building or the owner."""
+    return bill.silo == "building"
 
 
 def filter_and_project_expenses(

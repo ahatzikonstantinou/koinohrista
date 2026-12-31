@@ -14,6 +14,7 @@ from typing import Any
 from app.countries import CountryPack, CountryPackError, CountryRegistry, validate_property_identifiers
 from app.domain.building import (
     COLLECTION_MODES,
+    POST_ISSUE_CORRECTION_MODES,
     AllocationProfileShareRecord,
     ApartmentRecord,
     BuildingRecord,
@@ -387,6 +388,7 @@ def build_updated_building_record(
     oil_tank_width_cm: Any = UNSET,
     oil_tank_capacity_liters: Any,
     oil_tank_height_cm: Any,
+    post_issue_correction_mode: Any = UNSET,
     iban: str | None,
     clear_iban: bool,
     totp_code: str | None,
@@ -426,10 +428,23 @@ def build_updated_building_record(
         existing_hmac=existing.iban_hmac, totp_code=totp_code, current_password=current_password,
         get_crypto_fn=get_crypto_fn, password_service=password_service, now=now,
     )
+    new_mode = existing.post_issue_correction_mode
+    if post_issue_correction_mode is not UNSET and post_issue_correction_mode is not None:
+        cleaned_mode = str(post_issue_correction_mode).strip().lower()
+        if cleaned_mode not in POST_ISSUE_CORRECTION_MODES:
+            raise PropertyValidationError(
+                f"Unsupported post_issue_correction_mode {post_issue_correction_mode!r}; expected one of {sorted(POST_ISSUE_CORRECTION_MODES)}."
+            )
+        new_mode = cleaned_mode
+
+    from app.services._property_linking import normalize_address_key
+
+    new_addr_key = normalize_address_key(new_addr, overrides.get("postal_code"), new_city)
     return replace(
         existing, name=new_name, address=new_addr, city=new_city, module_overrides=overrides,
         initial_reserve_fund=new_reserve, oil_tank_length_cm=new_len, oil_tank_width_cm=new_wid,
         oil_tank_height_cm=new_h, oil_cm_to_liters=new_c2l, iban_encrypted=iban_enc, iban_hmac=iban_hmac,
+        post_issue_correction_mode=new_mode, normalized_address_key=new_addr_key,
     ), iban_changed
 
 

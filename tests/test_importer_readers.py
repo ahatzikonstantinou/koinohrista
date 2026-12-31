@@ -141,7 +141,8 @@ def test_importer_package_has_zero_framework_dependencies() -> None:
 def test_canonical_schema_constants_and_frozen_dataclasses() -> None:
     assert SCHEMA_VERSION == "2.0"
     assert META_SHEET_NAME == "_koinohrista_meta"
-    assert len(CANONICAL_SHEETS) == len(set(CANONICAL_SHEETS)) == 10
+    assert len(CANONICAL_SHEETS) == len(set(CANONICAL_SHEETS)) == 11
+    assert schema.SHEET_OCCUPANCY_PERIODS in CANONICAL_SHEETS
     assert len(schema.RENT_LEDGER_SHEETS) == 9
 
     today = date(2026, 12, 12)

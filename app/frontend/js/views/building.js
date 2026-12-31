@@ -8,15 +8,16 @@
 
 import {
   ApiError,
-  createBuilding,
   fetchBuildingDetail,
   updateBuilding,
   withButtonLock,
 } from "../core/api.js";
 import { onLanguageChange, t } from "../core/i18n.js";
-import { createEl, renderSkeleton, setChildren, showToast } from "../core/ui_primitives.js";
+import { closeDialog, createEl, renderSkeleton, setChildren, showToast } from "../core/ui_primitives.js";
 import {
   buildBuildingFormFields,
+  buildJoinByCodeButton,
+  createBuildingWithDiscovery,
   createIbanStepUpDialog,
   createNewBuildingDialog,
   dispatchBuildingContextRefresh,
@@ -24,6 +25,7 @@ import {
 import { renderOilTab } from "./_building_oil_tab.js";
 import { renderProfilesTab } from "./_building_profiles_tab.js";
 import { renderReserveFundSection } from "./_building_reserve_tab.js";
+import { buildPaymentProfileAction, createPaymentProfilesDialog } from "./_payment_profiles.js";
 
 export async function mount({ root, store }) {
   let destroyed = false;
@@ -33,7 +35,8 @@ export async function mount({ root, store }) {
   let tabCleanup = null;
   let dialogCleanups = [];
 
-  const dialogHost = globalThis.document?.body || root;
+  const dialogHost = createEl("div");
+  globalThis.document.body.append(dialogHost);
 
   function clearDialogs() {
     for (const fn of dialogCleanups) {
@@ -50,11 +53,13 @@ export async function mount({ root, store }) {
   }
 
   function renderEmptyState(detail) {
+    const joinButton = buildJoinByCodeButton(dialogHost, detail.organization_uuid);
     if (!detail.can_create_building) {
       setChildren(root, [
         createEl("section", { className: "card stack empty-state-card", "data-guide-id": "building-empty" }, [
           createEl("h1", { text: t("nav.building") }),
           createEl("p", { className: "text-secondary", text: t("topbar.select_building_hint") }),
+          joinButton,
         ]),
       ]);
       return;
@@ -85,7 +90,8 @@ export async function mount({ root, store }) {
           return;
         }
         try {
-          const created = await createBuilding(payload);
+          const { created } = await createBuildingWithDiscovery(payload, dialogHost, submitBtn);
+          if (!created) return;
           showToast(t("building.created_toast"), { variant: "success" });
           dispatchBuildingContextRefresh(created.public_uuid);
         } catch (err) {
@@ -104,7 +110,7 @@ export async function mount({ root, store }) {
             createEl("p", { className: "text-sm text-secondary", text: t("building.create_first_subtitle") }),
           ]),
         ]),
-        createEl("section", { className: "card stack", "data-guide-id": "building-create-first" }, [formEl]),
+        createEl("section", { className: "card stack", "data-guide-id": "building-create-first" }, [joinButton, formEl]),
       ]),
     ]);
   }
@@ -127,6 +133,10 @@ export async function mount({ root, store }) {
     if (ibanModal) {
       dialogCleanups.push(() => ibanModal.destroy());
     }
+    const paymentProfiles = detail.can_edit_building && detail.has_iban
+      ? createPaymentProfilesDialog({ hostContainer: dialogHost })
+      : null;
+    if (paymentProfiles) dialogCleanups.push(() => paymentProfiles.destroy());
 
     const tabs = [
       { id: "info", label: t("building.tab_info"), guideId: "building-tab-info" },
@@ -223,6 +233,12 @@ export async function mount({ root, store }) {
                 type: "button", className: "btn btn-secondary", text: t("building.iban_manage_btn"),
                 onClick: () => ibanModal?.open(),
               }),
+              paymentProfiles ? buildPaymentProfileAction({
+                targetUuid: detail.building_uuid,
+                onOpen: (targetUuid, trigger) => paymentProfiles.open(targetUuid, trigger, {
+                  prefillIban: detail.iban_full,
+                }),
+              }) : null,
             ]) : null,
           ]),
         ]);
@@ -292,17 +308,16 @@ export async function mount({ root, store }) {
             : null,
         ]),
       ]),
-      detail.can_create_building
-        ? createEl("div", { className: "page-header-actions" }, [
-          createEl("button", {
+      createEl("div", { className: "page-header-actions" }, [
+          buildJoinByCodeButton(dialogHost, detail.organization_uuid),
+          newBuildingModal && createEl("button", {
             type: "button",
             className: "btn btn-primary",
             "data-guide-id": "building-add-new",
             text: t("building.create_new_btn"),
             onClick: () => newBuildingModal?.open(),
           }),
-        ])
-        : null,
+      ]),
     ]);
 
     setChildren(root, [createEl("div", { className: "stack" }, [toolbarEl, tabListEl, tabHost])]);
@@ -363,5 +378,7 @@ export async function mount({ root, store }) {
     unsubLang?.();
     clearTab();
     clearDialogs();
+    for (const dialog of dialogHost.querySelectorAll("dialog[open]")) closeDialog(dialog, "unmount");
+    dialogHost.remove();
   };
 }

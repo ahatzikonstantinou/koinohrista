@@ -1,6 +1,6 @@
 import { ApiError, commitRentBackfill, generateIdempotencyKey, previewRentBackfill } from "../core/api.js";
 import { formatLocalizedDate, getLanguage, t } from "../core/i18n.js";
-import { closeDialog, createEl, openDialog, setChildren, showToast } from "../core/ui_primitives.js";
+import { closeDialog, createEl, openDialog, setChildren, showToast, makeFieldHelp } from "../core/ui_primitives.js";
 import { formatCurrency } from "../utils.js";
 import { createBaseDialog } from "./_lease_modals.js";
 import { formatRentCoverage } from "./_lease_rent_tab.js";
@@ -17,6 +17,11 @@ const totalsFields = [
   "charges", "verified_paid", "pending_payment", "existing_settled", "proposed_settlement",
   "outstanding", "credit", "unassigned", "new_cash_received",
 ];
+const summaryFields = ["charges", "verified_paid", "proposed_settlement", "outstanding"];
+
+function backfillHelp(id, title, description) {
+  return makeFieldHelp(`rent-backfill-${id}-help`, title, label(description));
+}
 const payerFields = [
   "amount_due", "verified_paid", "pending_payment", "existing_settled",
   "balance_before", "proposed_settlement", "balance_after",
@@ -29,29 +34,43 @@ function nextDay(isoDate) {
 }
 
 function facts(entries) {
-  return createEl("dl", { className: "cluster" }, entries.map(([name, value]) =>
-    createEl("div", { className: "stack" }, [
-      createEl("dt", { className: "text-sm text-secondary", text: t(name) }),
-      createEl("dd", { className: "text-sm", text: value }),
-    ]),
-  ));
+  return createEl("dl", { className: "backfill-facts" }, entries.map(([name, value, help = []]) => {
+    const [button, popover] = help;
+    return createEl("div", {}, [
+      createEl("dt", { className: "field-label-row text-sm text-secondary" }, [t(name), button]),
+      createEl("dd", { className: "text-sm" }, [value, popover]),
+    ]);
+  }));
 }
 
-function termDetails(term, lang, coverageOnly = false) {
-  const range = (from, to) => to ? formatRentCoverage(from, to, lang)
+function totalFacts(fields, currency, total, lang) {
+  return facts(fields.map((field) => [
+    key(field),
+    formatCurrency(total[field], currency, lang),
+    ["charges", "verified_paid"].includes(field)
+      ? undefined : backfillHelp(`${currency}-${field}`, label(field), `${field}_help`),
+  ]));
+}
+
+function termRange(from, to, lang) {
+  return to ? formatRentCoverage(from, to, lang)
     : `${formatLocalizedDate(from, lang)} – ${t("leases.open_ended")}`;
+}
+
+function termDetails(term, lang) {
   const coverage = term.coverage_from
-    ? range(term.coverage_from, term.coverage_to) : label("coverage_deferred");
+    ? termRange(term.coverage_from, term.coverage_to, lang) : label("coverage_deferred");
   return facts([
-    ["leases.effective_from", range(term.valid_from, term.valid_to)],
-    [key("automatic_coverage"), coverage],
-    ...(coverageOnly ? [] : [
-      ["leases.monthly_rent_label", formatCurrency(term.monthly_amount, term.currency, lang)],
-      ["leases.billing_cycle", t(`leases.cycle_${term.billing_cycle === "weekly" ? "week" : "month"}`)],
-      ["leases.due_day", term.due_day],
-      ["leases.proration", t(`leases.proration_${term.proration_strategy}`)],
-      ...(term.clause_code ? [["leases.clause_code", term.clause_code]] : []),
-    ]),
+    [key("term_period"), termRange(term.valid_from, term.valid_to, lang)],
+    [key("automatic_coverage"), coverage, makeFieldHelp(
+      `rent-backfill-term-${term.valid_from}-help`,
+      label("automatic_coverage"),
+      `${label("automatic_coverage_help")} ${label("automatic_schedule_help")}`,
+    )],
+    ["leases.monthly_rent_label", formatCurrency(term.monthly_amount, term.currency, lang)],
+    ["leases.billing_cycle", t(`leases.cycle_${term.billing_cycle === "weekly" ? "week" : "month"}`)],
+    ["leases.due_day", term.due_day],
+    ["leases.proration", t(`leases.proration_${term.proration_strategy}`)],
   ]);
 }
 
@@ -91,7 +110,7 @@ function cycleDetails(cycle, view) {
   const range = formatRentCoverage(period.coverage_from, period.coverage_to, view.lang);
   const issueText = issue && label(issues.has(issue.code) ? `issue_${issue.code}` : "issue_unknown");
   return createEl("details", {
-    className: "card stack",
+    className: "backfill-cycle",
     "data-cycle-start": period.period_start,
     open: view.openCycles.has(period.period_start),
   }, [
@@ -100,31 +119,54 @@ function cycleDetails(cycle, view) {
       currency ? ` · ${formatCurrency(cycle.amount_due, currency, view.lang)}` : "",
       ` · ${issueText || label(cycle.issued_charge_uuid ? "already_issued" : "to_issue")}`,
     ]),
+    cycle.payers.length > 1 ? createEl("div", { className: "field-label-row text-sm" }, [
+      label("payer_split"),
+      ...backfillHelp(`payers-${period.period_start}`, label("payer_split"), "payer_split_help"),
+    ]) : null,
+    !issue && cycle.payers.some((payer) => Number(payer.balance_before) > 0)
+      ? createEl("div", { className: "field-label-row text-sm" }, [
+        label("select_payer"),
+        ...backfillHelp(`select-${period.period_start}`, label("select_payer"), "select_payer_help"),
+      ]) : null,
     cycle.payers.length ? payerTable(cycle, view) : null,
   ]);
 }
 
 function previewDetails(preview, view) {
   const years = new Map();
+  const coverageRanges = preview.coverage_updates.map((term) =>
+    termRange(term.coverage_from, term.coverage_to, view.lang));
   for (const cycle of preview.cycles) {
     const year = cycle.period.period_start.slice(0, 4);
     if (!years.has(year)) years.set(year, []);
     years.get(year).push(cycle);
   }
   return [
-    createEl("details", { className: "card stack" }, [
+    ...preview.totals.map(({ currency, ...total }) => createEl("section", { className: "backfill-section" }, [
+      createEl("h3", { text: label("currency_totals", { currency }) }),
+      totalFacts(summaryFields, currency, total, view.lang),
+      createEl("details", {}, [
+        createEl("summary", { text: label("more_totals") }),
+        totalFacts(totalsFields.filter((field) => !summaryFields.includes(field)), currency, total, view.lang),
+      ]),
+    ])),
+    coverageRanges.length ? createEl("section", { className: "backfill-section" }, [
+      createEl("div", { className: "field-label-row" }, [
+        createEl("h3", { text: label("coverage_updates") }),
+        ...makeFieldHelp(
+          "rent-backfill-coverage-help",
+          label("coverage_updates"),
+          `${label("coverage_help")} ${label("automatic_schedule_help")}`,
+        ),
+        coverageRanges.length === 1 ? createEl("span", { className: "text-sm", text: coverageRanges[0] }) : null,
+      ]),
+      coverageRanges.length > 1 ? facts(coverageRanges.map((range) => [key("coverage_after"), range])) : null,
+    ]) : null,
+    preview.terms.length ? createEl("details", { className: "backfill-section" }, [
       createEl("summary", { text: t("leases.rent_terms") }),
       ...preview.terms.map((term) => termDetails(term, view.lang)),
-    ]),
-    ...preview.totals.map(({ currency, ...total }) => createEl("section", { className: "card stack" }, [
-      createEl("h3", { text: currency }),
-      facts(totalsFields.map((field) => [key(field), formatCurrency(total[field], currency, view.lang)])),
-    ])),
-    preview.coverage_updates.length ? createEl("section", { className: "card stack" }, [
-      createEl("h3", { text: label("coverage_updates") }),
-      ...preview.coverage_updates.map((term) => termDetails(term, view.lang, true)),
     ]) : null,
-    ...Array.from(years, ([year, cycles]) => createEl("details", { className: "card stack", open: true }, [
+    ...Array.from(years, ([year, cycles]) => createEl("details", { className: "backfill-section", open: true }, [
       createEl("summary", { text: year }),
       ...cycles.map((cycle) => cycleDetails(cycle, view)),
     ])),
@@ -136,15 +178,27 @@ export function createLeaseBackfillDialog({ hostContainer, onCommitted }) {
     hostContainer, id: "rent-backfill", titleId: "rent-backfill-title",
     initialTitle: label("title"), closeOnBackdrop: false,
   });
-  const start = createEl("input", { id: "rent-backfill-from", type: "date", required: true });
-  const end = createEl("input", { id: "rent-backfill-through", type: "date", required: true });
+  const start = createEl("input", {
+    id: "rent-backfill-from", type: "date", required: true, "aria-label": label("from"),
+  });
+  const end = createEl("input", {
+    id: "rent-backfill-through", type: "date", required: true, "aria-label": label("through"),
+  });
   const through = createEl("select", { id: "rent-backfill-settlement" });
   const status = createEl("p", { className: "text-sm text-secondary", role: "status", tabindex: "-1" });
   const results = createEl("div", { className: "stack" });
   const previewBtn = createEl("button", { type: "submit", className: "btn btn-secondary" });
   const commitBtn = createEl("button", { type: "button", className: "btn btn-primary", onClick: confirm });
   const cancelBtn = createEl("button", { type: "button", className: "btn btn-secondary", "data-dialog-close": true });
-  setChildren(dlg.footerHost, [cancelBtn, previewBtn, commitBtn]);
+  const leaseLabel = createEl("p", { className: "backfill-lease" });
+  const startField = makeField(start.id, label("from"), start);
+  const endField = makeField(end.id, label("through"), end);
+  const settlementField = makeField(through.id, label("settlement_limit"), through);
+  const previewActions = createEl("div", { className: "backfill-preview-actions field-label-row" });
+  const filters = createEl("div", { className: "backfill-filters" }, [startField, endField, settlementField, previewActions]);
+  setChildren(dlg.bodyHost, [
+    dlg.errorEl, leaseLabel, filters, status, results,
+  ]);
 
   let session;
   let request;
@@ -154,9 +208,11 @@ export function createLeaseBackfillDialog({ hostContainer, onCommitted }) {
   const isCurrent = (current) => dlg.dialogEl.open && request === current;
 
   function syncControls() {
-    start.disabled = end.disabled = through.disabled = previewBtn.disabled = Boolean(request);
+    start.disabled = end.disabled = previewBtn.disabled = Boolean(request);
+    through.disabled = Boolean(request) || through.options.length < 2;
     commitBtn.disabled = Boolean(request) || !plan;
     dlg.closeBtn.disabled = cancelBtn.disabled = committing;
+    filters.inert = Boolean(request);
     results.inert = Boolean(request);
     dlg.formEl.setAttribute("aria-busy", String(Boolean(request)));
   }
@@ -166,9 +222,8 @@ export function createLeaseBackfillDialog({ hostContainer, onCommitted }) {
     dlg.errorEl.hidden = true;
     status.textContent = label("preview_required");
     if (clearResults) {
-      through.value = "";
+      setChildren(through, [createEl("option", { value: "", text: label("no_settlement_limit") })]);
       selected.clear();
-      through.closest(".field").hidden = true;
       setChildren(results);
     }
     syncControls();
@@ -200,7 +255,6 @@ export function createLeaseBackfillDialog({ hostContainer, onCommitted }) {
       })),
     ]);
     through.value = cycles.some(({ period }) => period.period_start === limit) ? limit : "";
-    through.closest(".field").hidden = !cycles.length;
     const openCycles = new Set(Array.from(results.querySelectorAll("details[open][data-cycle-start]"),
       (cycle) => cycle.dataset.cycleStart));
     setChildren(results, previewDetails(preview, {
@@ -219,7 +273,12 @@ export function createLeaseBackfillDialog({ hostContainer, onCommitted }) {
   }
 
   async function loadPreview({ stale = false, focus = true } = {}) {
-    if (request || !dlg.dialogEl.open || !dlg.formEl.reportValidity()) return;
+    if (request || !dlg.dialogEl.open) return;
+    if (!start.validity.valid || !end.validity.valid) {
+      dlg.errorEl.textContent = label("invalid_dates");
+      dlg.errorEl.hidden = false;
+      return;
+    }
     const windowStart = start.value;
     if (end.value < windowStart) {
       dlg.errorEl.textContent = label("invalid_range");
@@ -254,6 +313,11 @@ export function createLeaseBackfillDialog({ hostContainer, onCommitted }) {
       }
       status.textContent = [
         stale ? label("stale_refreshed") : "",
+        preview.cycles.length ? label("preview_range", {
+          from: formatLocalizedDate(windowStart, session.lang),
+          through: formatLocalizedDate(end.value, session.lang),
+          count: preview.cycles.length,
+        }) : "",
         label(!preview.cycles.length ? "no_cycles" : complete ? "ready" : "incomplete"),
       ].filter(Boolean).join(" ");
     } catch (error) {
@@ -347,18 +411,26 @@ export function createLeaseBackfillDialog({ hostContainer, onCommitted }) {
       dlg.closeBtn.setAttribute("aria-label", t("actions.close"));
       cancelBtn.textContent = t("actions.cancel");
       previewBtn.textContent = label("preview");
+      setChildren(previewActions, [previewBtn, ...backfillHelp("preview", label("preview"), "preview_help")]);
       commitBtn.textContent = label("confirm");
-      setChildren(dlg.bodyHost, [
-        dlg.errorEl,
-        createEl("p", { text: [lease.apartment_name, lease.tenant_name].filter(Boolean).join(" · ") }),
-        createEl("p", { className: "text-sm text-secondary", text: label("help") }),
-        createEl("div", { className: "form-grid-2" }, [
-          makeField(start.id, label("from"), start),
-          makeField(end.id, label("through"), end),
+      leaseLabel.textContent = [lease.apartment_name, lease.tenant_name].filter(Boolean).join(" · ");
+      startField.querySelector("label").textContent = label("from");
+      for (const [field, input, title, description] of [
+        [endField, end, "through", "date_range_help"],
+        [settlementField, through, "settlement_limit", "settlement_help"],
+      ]) {
+        const titleText = label(title);
+        const row = createEl("div", { className: "field-label-row" }, [
+          createEl("label", { for: input.id, text: titleText }),
+          ...backfillHelp(title, titleText, description),
+        ]);
+        field.firstElementChild.replaceWith(row);
+      }
+      setChildren(dlg.footerHost, [
+        cancelBtn,
+        createEl("div", { className: "field-label-row" }, [
+          commitBtn, ...backfillHelp("confirm", label("confirm"), "help"),
         ]),
-        makeField(through.id, label("settlement_limit"), through),
-        status,
-        results,
       ]);
       invalidate(true);
       openDialog(dlg.dialogEl, { returnFocusTo: trigger });

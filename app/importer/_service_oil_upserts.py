@@ -109,6 +109,13 @@ class OilWorkbookImport:
                     if public_uuid is not None:
                         _require(self._find(model, public_uuid) is not None or public_uuid in staged_ids[name])
 
+        oil_purchase_bills: dict[str, str] = {}
+        for row in bundle.oil_purchase_allocations:
+            if row.expense_bill_uuid is not None:
+                prev_bill = oil_purchase_bills.get(row.oil_purchase_uuid)
+                _require(prev_bill is None or prev_bill == row.expense_bill_uuid, _CONFLICT)
+                oil_purchase_bills[row.oil_purchase_uuid] = row.expense_bill_uuid
+
     def _values(self, row):
         values, linked = {}, {}
         for field in fields(row):
@@ -255,7 +262,21 @@ class OilWorkbookImport:
     def _write_row(self, collection, row):
         model = OIL_MODELS[collection]
         values, links = self._values(row)
-        if collection == "expense_allocations":
+        if collection == "oil_purchase_allocations":
+            bill = links["expense_bill"]
+            purchase = links["oil_purchase"]
+            if bill is not None:
+                _require(bill.building_id == purchase.building_id)
+                _require(purchase.expense_bill_id is None or purchase.expense_bill_id == bill.id, _CONFLICT)
+                if purchase.expense_bill_id is None:
+                    owner = self.session.scalar(select(OIL_REFERENCES["oil_purchase"]).where(
+                        OIL_REFERENCES["oil_purchase"].organization_id == self.org_id,
+                        OIL_REFERENCES["oil_purchase"].expense_bill_id == bill.id,
+                    ))
+                    _require(owner is None or owner.id == purchase.id, _CONFLICT)
+                    purchase.expense_bill_id = bill.id
+                    self.session.flush()
+        elif collection == "expense_allocations":
             bill = links["expense_bill"]
             values.update(
                 building_id=bill.building_id,
@@ -273,8 +294,12 @@ class OilWorkbookImport:
         elif collection == "private_bill_payment_allocations":
             payment, bill = links["payment"], links["expense_bill"]
             allocation = links["expense_allocation"]
-            _require(payment.payment_domain == "private_bill" and bill.apartment_id == payment.apartment_id)
+            _require(payment.payment_domain == "private_bill")
             _require(bill.collection_mode == "standalone", "Δεν επιτρέπεται εξόφληση μηνιαίας δαπάνης ως ειδικής.")
+            _require(
+                bill.apartment_id == payment.apartment_id
+                or (bill.apartment_id is None and allocation is not None and allocation.apartment_id == payment.apartment_id)
+            )
             _require(values["lease_payer_id"] == payment.lease_payer_id and values["unit_owner_id"] == payment.unit_owner_id)
             _require(allocation is None or (
                 allocation.expense_bill_id == bill.id and allocation.lease_payer_id == payment.lease_payer_id

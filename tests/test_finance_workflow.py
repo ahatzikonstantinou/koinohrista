@@ -18,6 +18,7 @@ from app.countries.registry import CountryRegistry
 from app.db.models import IamOrganization
 from app.db.models.building import MeterReadingSnapshot, OilPurchase
 from app.domain.building import (
+    ApartmentOccupancyPeriodRecord,
     AllocationProfileRecord,
     AllocationProfileShareRecord,
     ApartmentRecord,
@@ -145,6 +146,11 @@ def _seed_eudoxou(db: Session, org: IamOrganization) -> dict[str, object]:
         ApartmentRecord(organization_id=org.id, building_id=bld.id, name="Ισόγειο", floor="0", sqm=Decimal("60"))
     )
     assert apt_4.id is not None and apt_g.id is not None and apt_gf.id is not None
+    for apartment in (apt_4, apt_g, apt_gf):
+        b_repo.create_occupancy_period(ApartmentOccupancyPeriodRecord(
+            organization_id=org.id, building_id=bld.id, apartment_id=apartment.id,
+            valid_from=date(2026, 1, 1),
+        ))
 
     general_prof = b_repo.create_allocation_profile(
         AllocationProfileRecord(
@@ -854,13 +860,23 @@ def test_finance_workflow_advance_oil_settlement_and_cancellation(
     )
     hdr = _auth(tok)
 
+    def future_bill(title):
+        result = client.post("/api/v2/expenses", headers=hdr, json={
+            "building_uuid": bld.public_uuid, "title": title,
+            "billing_month": 10, "billing_year": 2026, "amount_base": "1000.00",
+            "payer_responsibility": "owner", "allocation_profile_uuid": prof.public_uuid,
+            "collection_mode": "standalone", "status": "draft",
+        })
+        assert result.status_code == 201, result.text
+        return result.json()["public_uuid"]
+
     # Draft -> Issue 1000.00 (A=300, B=400, C=300)
+    target_uuid = future_bill("Πετρέλαιο")
     adv = client.post(
         "/api/v2/expenses/advances", headers=hdr,
         json={
             "building_uuid": bld.public_uuid, "title": "Προκαταβολή Πετρελαίου",
-            "total_requested": "1000.00", "purpose_type": "oil_purchase",
-            "payer_responsibility": "owner", "allocation_profile_uuid": prof.public_uuid,
+            "total_requested": "1000.00", "expense_bill_uuid": target_uuid,
         },
     )
     assert adv.status_code == 201, adv.text
@@ -903,6 +919,7 @@ def test_finance_workflow_advance_oil_settlement_and_cancellation(
     assert pur.status_code == 201, pur.text
     oil_uuid = pur.json()["oil_purchase_uuid"]
     assert pur.json()["advance"]["status"] == "settled"
+    assert pur.json()["advance"]["settled_expense_bill_uuid"] == target_uuid
     preview_lines = {ln["apartment_uuid"]: ln for ln in pur.json()["preview"]["lines"]}
     assert Decimal(preview_lines[apts[0].public_uuid]["credit_amount"]) == Decimal("15.00")
     assert Decimal(preview_lines[apts[1].public_uuid]["receivable_amount"]) == Decimal("180.00")
@@ -922,8 +939,7 @@ def test_finance_workflow_advance_oil_settlement_and_cancellation(
         "/api/v2/expenses/advances", headers=hdr,
         json={
             "building_uuid": bld.public_uuid, "title": "Προκαταβολή Επισκευής",
-            "total_requested": "100.00", "purpose_type": "repair",
-            "payer_responsibility": "owner", "allocation_profile_uuid": prof.public_uuid,
+            "total_requested": "100.00", "expense_bill_uuid": future_bill("Επισκευή"),
         },
     ).json()
     iss2 = client.post(f"/api/v2/expenses/advances/{adv2['public_uuid']}/issue", headers=hdr, json={"issue_date": "2026-11-01"}).json()
@@ -1016,28 +1032,27 @@ def test_finance_workflow_credits_auto_fifo_concurrency_inter_silo_and_roommates
     )
     # Create two standalone bills of 15.00 each for concurrent double-spend check
     l_repo = SQLAlchemyLedgerRepository(db_session)
-    ea_targets = []
-    for i in (1, 2):
+    def create_standalone_share(title: str, month: int, amount: Decimal) -> ExpenseAllocationRecord:
         eb = l_repo.create_expense_bill(
             ExpenseBillRecord(
                 organization_id=default_org.id, building_id=bld.id, apartment_id=apt_g.id,
-                lease_id=w["lease_g"].id, title=f"Conc {i}", billing_year=2026, billing_month=4,
-                amount_base=Decimal("15.00"), base_currency="EUR", currency_original="EUR",
+                lease_id=w["lease_g"].id, title=title, billing_year=2026, billing_month=month,
+                amount_base=amount, base_currency="EUR", currency_original="EUR",
                 payer_responsibility="tenant", collection_mode="standalone", status="issued",
                 issued_at=_NOW, silo="building", beneficiary_type="building",
             )
         )
-        ea_targets.append(
-            l_repo.create_expense_allocation(
-                ExpenseAllocationRecord(
-                    organization_id=default_org.id, building_id=bld.id, expense_bill_id=eb.id,
-                    apartment_id=apt_g.id, lease_id=w["lease_g"].id, lease_payer_id=w["payer_g"].id,
-                    payer_responsibility="tenant", payer_name="Ελένη Γκαρσονιέρα",
-                    share_pct=Decimal("100"), currency="EUR", amount_due=Decimal("15.00"),
-                    collection_mode="standalone", beneficiary_type="building",
-                )
+        return l_repo.create_expense_allocation(
+            ExpenseAllocationRecord(
+                organization_id=default_org.id, building_id=bld.id, expense_bill_id=eb.id,
+                apartment_id=apt_g.id, lease_id=w["lease_g"].id, lease_payer_id=w["payer_g"].id,
+                payer_responsibility="tenant", payer_name="Ελένη Γκαρσονιέρα",
+                share_pct=Decimal("100"), currency="EUR", amount_due=amount,
+                collection_mode="standalone", beneficiary_type="building",
             )
         )
+
+    ea_targets = [create_standalone_share(f"Conc {i}", 4, Decimal("15.00")) for i in (1, 2)]
     db_session.commit()
 
     # Concurrent double-spend: 2 threads try to consume 15.00 each from the 18.00 credit
@@ -1100,28 +1115,22 @@ def test_finance_workflow_credits_auto_fifo_concurrency_inter_silo_and_roommates
     )
     db_session.commit()
     settlement_uuids = []
-    for idx, (m_num, exp_tot, off_amt) in enumerate(((6, "125.00", "25.00"), (7, "150.00", "30.00"), (8, "100.00", "20.00"), (9, "175.00", "25.00")), start=1):
-        assert client.post(
-            "/api/v2/expenses", headers=hdr,
-            json={
-                "building_uuid": bld.public_uuid, "allocation_profile_uuid": prof.public_uuid,
-                "title": f"Κοιν ΙΣ {m_num}", "billing_year": 2026, "billing_month": m_num, "bill_date": f"2026-{m_num:02d}-01",
-                "amount_base": exp_tot, "collection_mode": "common_charges", "status": "issued",
-            },
-        ).status_code == 201
-        st = client.post("/api/v2/common-charges/calculate", headers=hdr, json={"building_uuid": bld.public_uuid, "year": 2026, "month": m_num}).json()
-        client.post(f"/api/v2/common-charges/{st['public_uuid']}/issue", headers=hdr)
-        assess = next(a for a in st["assessments"] if a["apartment_uuid"] == apt_g.public_uuid)
+    for idx, (month, bill_amount, offset) in enumerate(
+        ((6, "25.00", "25.00"), (7, "30.00", "30.00"), (8, "20.00", "20.00"), (9, "35.00", "25.00")),
+        start=1,
+    ):
+        share = create_standalone_share(f"Ειδική δαπάνη {month}", month, Decimal(bill_amount))
+        db_session.commit()
         s_res = client.post(
             "/api/v2/payments/inter-silo-settlements", headers={**hdr, "Idempotency-Key": f"is-{idx}"},
             json={
                 "credit_source_uuid": repair_src.public_uuid,
-                "target_type": "common_charge_assessment", "target_uuid": assess["public_uuid"],
-                "amount_base": off_amt, "settlement_date": f"2026-{m_num:02d}-10",
+                "target_type": "expense_allocation", "target_uuid": share.public_uuid,
+                "amount_base": offset, "settlement_date": f"2026-{month:02d}-10",
             },
         )
         assert s_res.status_code == 201, s_res.text
-        settlement_uuids.append((s_res.json()["public_uuid"], assess["public_uuid"]))
+        settlement_uuids.append((s_res.json()["public_uuid"], share.public_uuid))
 
     # building_admin active role cannot read OWNERSHIP_SILO credit source (Zero Enumeration 404); unit_owner can
     assert client.get(f"/api/v2/payments/credits/sources/{repair_src.public_uuid}", headers=hdr).status_code == 404
@@ -1130,8 +1139,9 @@ def test_finance_workflow_credits_auto_fifo_concurrency_inter_silo_and_roommates
         headers=_auth(str(w["dual_owner_tok"])),
     ).json()
     assert Decimal(src_after["available_amount"]) == Decimal("0.00")
-    sep_assess = l_repo.get_assessment_by_uuid(settlement_uuids[-1][1], organization_id=default_org.id)
-    assert sep_assess is not None and sep_assess.amount_due - sep_assess.amount_paid == Decimal("10.00")
+    db_session.expire_all()
+    remaining_share = l_repo.get_expense_allocation_by_uuid(settlement_uuids[-1][1], organization_id=default_org.id)
+    assert remaining_share is not None and remaining_share.amount_due - remaining_share.amount_paid == Decimal("10.00")
 
     # Separate cash settlement on first inter-silo settlement
     cash = client.post(
@@ -1148,7 +1158,7 @@ def test_finance_workflow_credits_auto_fifo_concurrency_inter_silo_and_roommates
     db_session.expire_all()
     assert f_repo.get_credit_source_available_balance(repair_src.id, organization_id=default_org.id) == Decimal("25.00")
 
-    # 5. Roommate isolation: Maria & Nikos each owe 30.00 (total 150.00 on 400‰ = 60.00 -> 30/30)
+    # 5. The apartment owes 60.00 once, with two tenants contributing to the same assessment.
     assert client.post(
         "/api/v2/expenses", headers=hdr,
         json={
@@ -1159,16 +1169,15 @@ def test_finance_workflow_credits_auto_fifo_concurrency_inter_silo_and_roommates
     ).status_code == 201
     st10 = client.post("/api/v2/common-charges/calculate", headers=hdr, json={"building_uuid": bld.public_uuid, "year": 2026, "month": 10}).json()
     client.post(f"/api/v2/common-charges/{st10['public_uuid']}/issue", headers=hdr)
-    a_maria = next(a for a in st10["assessments"] if a["lease_payer_uuid"] == w["payer_maria"].public_uuid)
-    a_nikos = next(a for a in st10["assessments"] if a["lease_payer_uuid"] == w["payer_nikos"].public_uuid)
-    assert Decimal(a_maria["amount_due"]) == Decimal("30.00") and Decimal(a_nikos["amount_due"]) == Decimal("30.00")
+    (apartment_assessment,) = [a for a in st10["assessments"] if a["apartment_uuid"] == apt_gf.public_uuid]
+    assert apartment_assessment["lease_payer_uuid"] is None
+    assert Decimal(apartment_assessment["amount_due"]) == Decimal("60.00")
     p_maria = client.post(
         "/api/v2/payments", headers={**hdr, "Idempotency-Key": "maria-50"},
         json={
             "building_uuid": bld.public_uuid,
             "apartment_uuid": apt_gf.public_uuid, "amount_base": "50.00", "payment_date": "2026-10-05",
-            "target_type": "common_charge_assessment", "target_uuid": a_maria["public_uuid"],
-            "lease_payer_uuid": w["payer_maria"].public_uuid, "credit_amount": "20.00",
+            "target_type": "common_charge_assessment", "target_uuid": apartment_assessment["public_uuid"],
         },
     )
     assert p_maria.status_code == 201, p_maria.text
@@ -1177,23 +1186,17 @@ def test_finance_workflow_credits_auto_fifo_concurrency_inter_silo_and_roommates
         json={
             "building_uuid": bld.public_uuid,
             "apartment_uuid": apt_gf.public_uuid, "amount_base": "10.00", "payment_date": "2026-10-05",
-            "target_type": "common_charge_assessment", "target_uuid": a_nikos["public_uuid"],
-            "lease_payer_uuid": w["payer_nikos"].public_uuid,
+            "target_type": "common_charge_assessment", "target_uuid": apartment_assessment["public_uuid"],
         },
     )
     assert p_nikos.status_code == 201, p_nikos.text
-    maria_src = next(
-        s for s in f_repo.list_credit_sources(organization_id=default_org.id, currency="EUR")
-        if s.payment_id is not None and s.original_amount == Decimal("20.00")
-    )
-    # Applying Maria's 20.00 credit to Nikos's assessment is strictly forbidden
-    assert client.post(
-        "/api/v2/payments/credits/apply", headers=hdr,
-        json={
-            "credit_source_uuid": maria_src.public_uuid, "target_type": "common_charge_assessment",
-            "target_uuid": a_nikos["public_uuid"], "amount_base": "20.00", "entry_date": "2026-10-06",
-        },
-    ).status_code in (400, 404, 422)
+    october = client.get("/api/v2/common-charges", headers=hdr, params={
+        "building_uuid": bld.public_uuid, "year": 2026, "month": 10,
+    })
+    assert october.status_code == 200
+    collected = next(row for row in october.json()["assessments"]
+                     if row["assessment_uuid"] == apartment_assessment["public_uuid"])
+    assert Decimal(collected["amount_paid"]) == Decimal("60.00")
 
 
 def test_finance_workflow_api_ui_pdf_xlsx_denials_and_cross_org_isolation(
@@ -1233,7 +1236,8 @@ def test_finance_workflow_api_ui_pdf_xlsx_denials_and_cross_org_isolation(
     ).status_code == 201
     st11 = client.post("/api/v2/common-charges/calculate", headers=dual_hdr, json={"building_uuid": bld.public_uuid, "year": 2026, "month": 11}).json()
     client.post(f"/api/v2/common-charges/{st11['public_uuid']}/issue", headers=dual_hdr)
-    a_maria_11 = next(a for a in st11["assessments"] if a["lease_payer_uuid"] == w["payer_maria"].public_uuid)
+    (apartment_assessment,) = [a for a in st11["assessments"] if a["apartment_uuid"] == apt_gf.public_uuid]
+    assert apartment_assessment["lease_payer_uuid"] is None
     # Issue rent for Ground Floor & verify org_admin alone CANNOT perform cross-domain combined receipt or inter-silo
     gf_ch, _ = _issue_rent_charge(
         db_session, org_id=default_org.id, lease=w["lease_gf"], payer=w["payer_maria"], owner=w["owner_gf"],
@@ -1245,7 +1249,7 @@ def test_finance_workflow_api_ui_pdf_xlsx_denials_and_cross_org_isolation(
             "building_uuid": bld.public_uuid,
             "apartment_uuid": apt_gf.public_uuid, "amount_base": "230.00",
             "payment_date": "2026-11-05", "target_type": "mixed",
-            "selected_amounts": {gf_ch.public_uuid: "200.00", a_maria_11["public_uuid"]: "30.00"},
+            "selected_amounts": {gf_ch.public_uuid: "200.00", apartment_assessment["public_uuid"]: "30.00"},
         },
     ).status_code == 404
     assert client.get("/api/v2/payments/inter-silo-settlements", headers=orgonly_hdr).status_code == 200
@@ -1257,7 +1261,7 @@ def test_finance_workflow_api_ui_pdf_xlsx_denials_and_cross_org_isolation(
             "building_uuid": bld.public_uuid,
             "apartment_uuid": apt_gf.public_uuid, "amount_base": "30.00",
             "payment_date": "2026-11-06", "target_type": "common_charge_assessment",
-            "target_uuid": a_maria_11["public_uuid"], "lease_payer_uuid": w["payer_maria"].public_uuid,
+            "target_uuid": apartment_assessment["public_uuid"], "lease_payer_uuid": w["payer_maria"].public_uuid,
         },
     )
     assert p_maria.status_code == 201, p_maria.text

@@ -7,6 +7,8 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
 import pytest
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 from app.db.models import IamOrganization
@@ -23,16 +25,21 @@ from app.domain.iam import (
     IamUserRoleRecord,
 )
 from app.iam import (
+    MANAGEMENT_ROLES,
+    PORTAL_ROLES,
     AccessMode,
     ActorContext,
     BreakGlassService,
     DataSilo,
     InsuranceScopeTarget,
+    InvalidCredentialsError,
+    InvalidTokenError,
     LocalBuiltInAuthProvider,
     PolicyTarget,
     SiloAccessDeniedError,
     SiloPolicyEngine,
     resolve_insurance_silo,
+    validate_active_roles_combination,
 )
 from app.repositories import SQLAlchemyBuildingRepository, SQLAlchemyIAMRepository
 
@@ -1454,5 +1461,474 @@ def test_dual_silo_authorization_roles_scopes_beneficiaries_and_lifecycle(
     db_session.commit()
     with pytest.raises(SiloAccessDeniedError):
         engine.evaluate_dual_silo(_actor(org1, dual_user, "org_admin"), apt1_target, AccessMode.READ, as_of=t_active)
+
+
+def test_actor_context_multi_role_and_portal_isolation_invariants() -> None:
+    """ActorContext enforces multi-role management unions and strict portal isolation."""
+    assert {"org_admin", "building_admin", "unit_owner", "co_owner", "property_manager", "accountant"} <= MANAGEMENT_ROLES
+    assert {"tenant", "co_tenant", "field_staff", "agent", "emergency_delegate"} <= PORTAL_ROLES
+
+    # Multi-role management actor: deduplicated, stripped, active_role is read-only primary
+    multi = ActorContext(
+        user_uuid="user-1",
+        organization_uuid="org-1",
+        active_roles=(" building_admin ", "unit_owner", "building_admin"),
+    )
+    assert multi.active_roles == ("building_admin", "unit_owner")
+    assert multi.active_role == "building_admin"
+    assert multi.has_role("building_admin") is True
+    assert multi.has_role("unit_owner") is True
+    assert multi.has_role("org_admin") is False
+    assert multi.has_any_role({"org_admin", "unit_owner"}) is True
+
+    with pytest.raises(ValidationError):
+        multi.active_role = "unit_owner"  # type: ignore[misc]
+    with pytest.raises(ValidationError):
+        multi.active_roles = ("unit_owner",)  # type: ignore[misc]
+
+    # Single portal roles are valid
+    for portal_role in ("tenant", "co_tenant", "field_staff", "agent", "emergency_delegate"):
+        portal_actor = ActorContext(
+            user_uuid="user-1",
+            organization_uuid="org-1",
+            active_roles=(portal_role,),
+        )
+        assert portal_actor.active_roles == (portal_role,)
+        assert portal_actor.active_role == portal_role
+
+    # Mixing portal roles with management roles or with another portal role is strictly forbidden
+    for invalid_roles in (
+        ("building_admin", "tenant"),
+        ("unit_owner", "co_tenant"),
+        ("building_admin", "field_staff"),
+        ("org_admin", "agent"),
+        ("unit_owner", "emergency_delegate"),
+        ("tenant", "field_staff"),
+        ("agent", "emergency_delegate"),
+        ("tenant", "co_tenant"),
+        (),
+        ("   ",),
+        ("building_admin", "   "),
+    ):
+        with pytest.raises(ValidationError):
+            ActorContext(
+                user_uuid="user-1",
+                organization_uuid="org-1",
+                active_roles=invalid_roles,
+            )
+
+    # Bare string must not be unpacked into characters
+    with pytest.raises(ValidationError):
+        ActorContext(
+            user_uuid="user-1",
+            organization_uuid="org-1",
+            active_roles="building_admin",  # type: ignore[arg-type]
+        )
+
+    # Magic-link actors can only hold a single role
+    with pytest.raises(ValidationError):
+        ActorContext(
+            user_uuid="user-1",
+            organization_uuid="org-1",
+            active_roles=("building_admin", "unit_owner"),
+            is_magic_link=True,
+        )
+
+    # Mismatched active_role + active_roles rejected
+    with pytest.raises(ValidationError):
+        ActorContext(
+            user_uuid="user-1",
+            organization_uuid="org-1",
+            active_role="org_admin",
+            active_roles=("building_admin", "unit_owner"),
+        )
+
+    assert validate_active_roles_combination(["unit_owner", "building_admin"]) == (
+        "unit_owner",
+        "building_admin",
+    )
+
+
+def test_multi_role_policy_engine_union_and_resource_isolation(
+    db_session: Session,
+    default_org: IamOrganization,
+    second_org: IamOrganization,
+) -> None:
+    """Dual building_admin + unit_owner evaluates union per target with Zero Enumeration on foreign units."""
+    w = _build_fixture_world(db_session, default_org, second_org)
+    iam_repo: SQLAlchemyIAMRepository = w["iam_repo"]
+    bld_repo: SQLAlchemyBuildingRepository = w["bld_repo"]
+    engine: SiloPolicyEngine = w["engine"]
+    org1 = w["org1"]
+    bld1, bld2 = w["bld1"], w["bld2"]
+    apt1, apt2, apt_bld2 = w["apt1"], w["apt2"], w["apt_bld2"]
+    lease1, lease2 = w["lease1"], w["lease2"]
+
+    dual_user = iam_repo.create_user(IamUserRecord(email="multirole.policy@example.com"))
+    assert dual_user.id is not None
+
+    # User administers bld1 (BUILDING_SILO) and owns apt1 in bld1 + apt_bld2 in bld2 (OWNERSHIP_SILO)
+    dual_owner_apt1 = bld_repo.create_unit_owner(
+        UnitOwnerRecord(
+            organization_id=org1.id,
+            apartment_id=apt1.id,
+            user_id=dual_user.id,
+            owner_name="Dual Admin Owner",
+            ownership_share_pct=Decimal("50.00"),
+            ownership_type="full_ownership",
+            valid_from=date(2025, 1, 1),
+        )
+    )
+    bld_repo.create_unit_owner(
+        UnitOwnerRecord(
+            organization_id=org1.id,
+            apartment_id=apt_bld2.id,
+            user_id=dual_user.id,
+            owner_name="Dual Admin Owner Bld2",
+            ownership_share_pct=Decimal("50.00"),
+            ownership_type="full_ownership",
+            valid_from=date(2025, 1, 1),
+        )
+    )
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(
+            organization_id=org1.id,
+            user_id=dual_user.id,
+            scope_type="building",
+            scope_id=bld1.id,
+            role="building_admin",
+        )
+    )
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(
+            organization_id=org1.id,
+            user_id=dual_user.id,
+            scope_type="organization",
+            role="unit_owner",
+        )
+    )
+    db_session.commit()
+
+    multi_actor = ActorContext(
+        user_uuid=dual_user.public_uuid,
+        organization_uuid=org1.public_uuid,
+        active_roles=("building_admin", "unit_owner"),
+    )
+    reversed_actor = ActorContext(
+        user_uuid=dual_user.public_uuid,
+        organization_uuid=org1.public_uuid,
+        active_roles=("unit_owner", "building_admin"),
+    )
+
+    # 1. Own apartment apt1: R/W in BOTH BUILDING_SILO and OWNERSHIP_SILO; R/O in TENANCY_SILO
+    dec_bld_w = engine.evaluate(multi_actor, DataSilo.BUILDING_SILO, PolicyTarget(apartment_uuid=apt1.public_uuid), AccessMode.WRITE)
+    assert dec_bld_w.effective_role == "building_admin"
+    assert dec_bld_w.is_read_only is False
+
+    dec_own_w = engine.evaluate(multi_actor, DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=apt1.public_uuid), AccessMode.WRITE)
+    assert dec_own_w.effective_role == "unit_owner"
+    assert dec_own_w.is_read_only is False
+
+    dec_ten_r = engine.evaluate(multi_actor, DataSilo.TENANCY_SILO, PolicyTarget(lease_uuid=lease1.public_uuid), AccessMode.READ)
+    assert dec_ten_r.effective_role == "unit_owner"
+    assert dec_ten_r.is_read_only is True
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(multi_actor, DataSilo.TENANCY_SILO, PolicyTarget(lease_uuid=lease1.public_uuid), AccessMode.WRITE)
+
+    # 2. Reversed active_roles order still resolves writable decision on BUILDING_SILO (not read-only unit_owner)
+    dec_rev_r = engine.evaluate(reversed_actor, DataSilo.BUILDING_SILO, PolicyTarget(building_uuid=bld1.public_uuid), AccessMode.READ)
+    assert dec_rev_r.effective_role == "building_admin"
+    assert dec_rev_r.is_read_only is False
+
+    # 3. Neighbor's apartment apt2 in bld1: BUILDING_SILO allowed, OWNERSHIP_SILO & TENANCY_SILO strictly denied!
+    assert engine.evaluate(multi_actor, DataSilo.BUILDING_SILO, PolicyTarget(apartment_uuid=apt2.public_uuid), AccessMode.WRITE).effective_role == "building_admin"
+    for denied_silo, denied_target in (
+        (DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=apt2.public_uuid)),
+        (DataSilo.TENANCY_SILO, PolicyTarget(apartment_uuid=apt2.public_uuid)),
+        (DataSilo.TENANCY_SILO, PolicyTarget(lease_uuid=lease2.public_uuid)),
+        (DataSilo.OWNERSHIP_SILO, PolicyTarget(building_uuid=bld1.public_uuid)),
+    ):
+        for mode in (AccessMode.READ, AccessMode.WRITE):
+            with pytest.raises(SiloAccessDeniedError):
+                engine.evaluate(multi_actor, denied_silo, denied_target, mode)
+
+    # 4. bld2 (user owns apt_bld2 but is NOT building_admin): BUILDING_SILO READ-ONLY, OWNERSHIP_SILO R/W on apt_bld2
+    dec_bld2_r = engine.evaluate(multi_actor, DataSilo.BUILDING_SILO, PolicyTarget(building_uuid=bld2.public_uuid), AccessMode.READ)
+    assert dec_bld2_r.effective_role == "unit_owner"
+    assert dec_bld2_r.is_read_only is True
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(multi_actor, DataSilo.BUILDING_SILO, PolicyTarget(building_uuid=bld2.public_uuid), AccessMode.WRITE)
+    assert engine.evaluate(multi_actor, DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=apt_bld2.public_uuid), AccessMode.WRITE).effective_role == "unit_owner"
+
+    # 5. evaluate_payment_write & evaluate_dual_silo honor multi-role actor per apartment
+    apt1_target = PolicyTarget(building_uuid=bld1.public_uuid, apartment_uuid=apt1.public_uuid)
+    apt2_target = PolicyTarget(building_uuid=bld1.public_uuid, apartment_uuid=apt2.public_uuid)
+    assert engine.evaluate_payment_write(multi_actor, DataSilo.BUILDING_SILO, apt2_target).effective_role == "building_admin"
+    assert engine.evaluate_payment_write(multi_actor, DataSilo.OWNERSHIP_SILO, apt1_target).effective_role == "unit_owner"
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate_payment_write(multi_actor, DataSilo.OWNERSHIP_SILO, apt2_target)
+
+    dual_dec = engine.evaluate_dual_silo(
+        multi_actor, apt1_target, AccessMode.WRITE, beneficiary_uuid=dual_owner_apt1.public_uuid
+    )
+    assert dual_dec.is_read_only is False
+    assert dual_dec.building_decision.effective_role == "building_admin"
+    assert dual_dec.ownership_decision.effective_role == "unit_owner"
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate_dual_silo(multi_actor, apt2_target, AccessMode.READ)
+
+    # 6. Unchecking unit_owner removes OWNERSHIP_SILO even on own apartment
+    admin_only_actor = ActorContext(
+        user_uuid=dual_user.public_uuid,
+        organization_uuid=org1.public_uuid,
+        active_roles=("building_admin",),
+    )
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(admin_only_actor, DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=apt1.public_uuid), AccessMode.READ)
+
+    # 7. Spoofed org_admin in active_roles cannot bypass apartment requirement via unit_owner
+    spoofed_actor = ActorContext(
+        user_uuid=dual_user.public_uuid,
+        organization_uuid=org1.public_uuid,
+        active_roles=("org_admin", "unit_owner"),
+    )
+    with pytest.raises(SiloAccessDeniedError):
+        engine.evaluate(spoofed_actor, DataSilo.OWNERSHIP_SILO, PolicyTarget(building_uuid=bld1.public_uuid), AccessMode.READ)
+
+
+def test_smart_default_multi_role_login_and_update_session_active_roles(
+    db_session: Session,
+    default_org: IamOrganization,
+    second_org: IamOrganization,
+) -> None:
+    """Login smart-defaults to all management roles (excluding portal roles) and supports active-role updates."""
+    w = _build_fixture_world(db_session, default_org, second_org)
+    iam_repo: SQLAlchemyIAMRepository = w["iam_repo"]
+    provider: LocalBuiltInAuthProvider = w["provider"]
+    org1 = w["org1"]
+    t0 = datetime(2026, 11, 5, 10, 0, tzinfo=timezone.utc)
+
+    pw_hash = provider.hash_password("SmartDefault#2026")
+    multi_user = iam_repo.create_user(IamUserRecord(email="smart.multi@example.com", password_hash=pw_hash))
+    portal_user = iam_repo.create_user(IamUserRecord(email="smart.portal@example.com", password_hash=pw_hash))
+    assert multi_user.id is not None and portal_user.id is not None
+
+    # Grant tenant first, then unit_owner, then building_admin — smart default must pick management roles in priority order
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(organization_id=org1.id, user_id=multi_user.id, scope_type="lease", scope_id=w["lease1"].id, role="tenant")
+    )
+    owner_role = iam_repo.grant_user_role(
+        IamUserRoleRecord(organization_id=org1.id, user_id=multi_user.id, scope_type="unit", scope_id=w["apt1"].id, role="unit_owner")
+    )
+    badmin_role = iam_repo.grant_user_role(
+        IamUserRoleRecord(organization_id=org1.id, user_id=multi_user.id, scope_type="building", scope_id=w["bld1"].id, role="building_admin")
+    )
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(organization_id=org1.id, user_id=portal_user.id, scope_type="lease", scope_id=w["lease2"].id, role="tenant")
+    )
+    db_session.commit()
+
+    # 1. Smart default login activates all management roles and excludes portal role 'tenant'
+    issued = provider.authenticate_with_password(
+        email="smart.multi@example.com",
+        password="SmartDefault#2026",
+        ip_address="10.0.0.12",
+        as_of=t0,
+    )
+    db_session.commit()
+    assert issued.actor.active_roles == ("building_admin", "unit_owner")
+    assert issued.actor.active_role == "building_admin"
+
+    resolved = provider.resolve_session(issued.raw_token, as_of=t0 + timedelta(minutes=1))
+    assert resolved.active_roles == ("building_admin", "unit_owner")
+
+    # 2. Portal-only user smart-defaults to its portal role
+    portal_issued = provider.authenticate_with_password(
+        email="smart.portal@example.com",
+        password="SmartDefault#2026",
+        as_of=t0,
+    )
+    assert portal_issued.actor.active_roles == ("tenant",)
+    assert portal_issued.actor.active_role == "tenant"
+
+    # 3. update_session_active_roles narrows to single management role & audits change
+    t1 = t0 + timedelta(minutes=5)
+    updated_owner = provider.update_session_active_roles(
+        issued.session_uuid,
+        ["unit_owner"],
+        organization_uuid=org1.public_uuid,
+        as_of=t1,
+    )
+    db_session.commit()
+    assert updated_owner.active_roles == ("unit_owner",)
+    assert updated_owner.active_role == "unit_owner"
+    logs = iam_repo.list_audit_logs(
+        org1.id, entity_type="session", entity_uuid=issued.session_uuid, action="session_active_roles_updated"
+    )
+    assert len(logs) == 1
+    assert logs[0].old_value_json == {"active_role": "building_admin", "active_roles": ["building_admin", "unit_owner"]}
+    assert logs[0].new_value_json == {"active_role": "unit_owner", "active_roles": ["unit_owner"]}
+
+    # 4. Exclusive switch to portal role 'tenant' succeeds; mixing management + portal raises ValueError
+    updated_portal = provider.update_session_active_roles(
+        issued.session_uuid,
+        ["tenant"],
+        organization_uuid=org1.public_uuid,
+        as_of=t1 + timedelta(minutes=1),
+    )
+    assert updated_portal.active_roles == ("tenant",)
+
+    with pytest.raises(ValueError):
+        provider.update_session_active_roles(
+            issued.session_uuid,
+            ["building_admin", "tenant"],
+            organization_uuid=org1.public_uuid,
+            as_of=t1 + timedelta(minutes=2),
+        )
+    with pytest.raises(InvalidCredentialsError):
+        provider.update_session_active_roles(
+            issued.session_uuid,
+            ["building_admin", "org_admin"],
+            organization_uuid=org1.public_uuid,
+            as_of=t1 + timedelta(minutes=2),
+        )
+
+    # 5. Restoring both management roles then revoking one drops the revoked role on resolve_session
+    provider.update_session_active_roles(
+        issued.session_uuid,
+        ["building_admin", "unit_owner"],
+        organization_uuid=org1.public_uuid,
+        as_of=t1 + timedelta(minutes=3),
+    )
+    assert owner_role.id is not None and badmin_role.id is not None
+    iam_repo.revoke_user_role(owner_role.id, organization_id=org1.id, revocation_reason="sold")
+    db_session.commit()
+
+    after_partial_revoke = provider.resolve_session(issued.raw_token, as_of=t1 + timedelta(minutes=4))
+    assert after_partial_revoke.active_roles == ("building_admin",)
+
+    iam_repo.revoke_user_role(badmin_role.id, organization_id=org1.id, revocation_reason="ended")
+    db_session.commit()
+    with pytest.raises(InvalidTokenError):
+        provider.resolve_session(issued.raw_token, as_of=t1 + timedelta(minutes=5))
+
+
+def test_put_active_roles_api_and_zero_enumeration(
+    client: TestClient,
+    db_session: Session,
+    default_org: IamOrganization,
+    second_org: IamOrganization,
+) -> None:
+    """PUT /api/v2/auth/active-roles updates multi-role checkboxes, blocks portal mixing, and preserves 404 isolation."""
+    w = _build_fixture_world(db_session, default_org, second_org)
+    iam_repo: SQLAlchemyIAMRepository = w["iam_repo"]
+    bld_repo: SQLAlchemyBuildingRepository = w["bld_repo"]
+    provider: LocalBuiltInAuthProvider = w["provider"]
+    org1 = w["org1"]
+    bld1, apt1, apt2 = w["bld1"], w["apt1"], w["apt2"]
+    lease1, lease2 = w["lease1"], w["lease2"]
+
+    dual_user = iam_repo.create_user(
+        IamUserRecord(
+            email="api.multirole@example.com",
+            password_hash=provider.hash_password("ApiMulti#2026"),
+        )
+    )
+    assert dual_user.id is not None
+    bld_repo.create_unit_owner(
+        UnitOwnerRecord(
+            organization_id=org1.id,
+            apartment_id=apt1.id,
+            user_id=dual_user.id,
+            owner_name="API Dual Owner",
+            ownership_share_pct=Decimal("50.00"),
+            ownership_type="full_ownership",
+            valid_from=date(2025, 1, 1),
+        )
+    )
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(organization_id=org1.id, user_id=dual_user.id, scope_type="building", scope_id=bld1.id, role="building_admin")
+    )
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(organization_id=org1.id, user_id=dual_user.id, scope_type="unit", scope_id=apt1.id, role="unit_owner")
+    )
+    iam_repo.grant_user_role(
+        IamUserRoleRecord(organization_id=org1.id, user_id=dual_user.id, scope_type="lease", scope_id=lease1.id, role="tenant")
+    )
+    db_session.commit()
+
+    # Unauthenticated -> 401
+    assert client.put("/api/v2/auth/active-roles", json={"active_roles": ["building_admin"]}).status_code == 401
+
+    # Login smart-defaults to both management roles (excluding tenant)
+    login_resp = client.post(
+        "/api/v2/auth/login",
+        json={"email": "api.multirole@example.com", "password": "ApiMulti#2026"},
+    )
+    assert login_resp.status_code == 200
+    assert login_resp.json()["active_role"] == "building_admin"
+    assert login_resp.json()["active_roles"] == ["building_admin", "unit_owner"]
+
+    # While both building_admin + unit_owner are active:
+    # - BUILDING_SILO building detail -> 200
+    assert client.get(f"/api/v2/buildings/{bld1.public_uuid}").status_code == 200
+    # - OWNERSHIP_SILO own apartment owners -> 200
+    own_owners = client.get(f"/api/v2/buildings/{bld1.public_uuid}/apartments/{apt1.public_uuid}/owners")
+    assert own_owners.status_code == 200
+    # - OWNERSHIP_SILO neighbor's apartment owners -> HTTP 404 Zero Enumeration!
+    foreign_owners = client.get(f"/api/v2/buildings/{bld1.public_uuid}/apartments/{apt2.public_uuid}/owners")
+    assert foreign_owners.status_code == 404
+
+    # Mixing management + portal role -> 422; empty list -> 422; ungranted role -> 403
+    assert client.put("/api/v2/auth/active-roles", json={"active_roles": ["building_admin", "tenant"]}).status_code == 422
+    assert client.put("/api/v2/auth/active-roles", json={"active_roles": []}).status_code == 422
+    assert client.put("/api/v2/auth/active-roles", json={"active_roles": ["org_admin"]}).status_code == 403
+
+    # Narrow to building_admin only -> own apartment OWNERSHIP_SILO now returns 404!
+    narrow_resp = client.put("/api/v2/auth/active-roles", json={"active_roles": ["building_admin"]})
+    assert narrow_resp.status_code == 200
+    assert "no-store" in narrow_resp.headers.get("cache-control", "")
+    assert narrow_resp.json() == {
+        "organization_uuid": org1.public_uuid,
+        "active_role": "building_admin",
+        "active_roles": ["building_admin"],
+        "shell_type": "main_workspace",
+        "shell_url": "/",
+    }
+    assert client.get(f"/api/v2/buildings/{bld1.public_uuid}/apartments/{apt1.public_uuid}/owners").status_code == 404
+
+    # Exclusive switch to tenant portal -> 200 with tenant_portal shell metadata
+    portal_resp = client.put("/api/v2/auth/active-roles", json={"active_roles": ["tenant"]})
+    assert portal_resp.status_code == 200
+    assert portal_resp.json() == {
+        "organization_uuid": org1.public_uuid,
+        "active_role": "tenant",
+        "active_roles": ["tenant"],
+        "shell_type": "tenant_portal",
+        "shell_url": "/portal/tenant",
+    }
+
+    # Re-enable both management checkboxes -> own apartment OWNERSHIP_SILO returns 200 again, neighbor still 404
+    restore_resp = client.put("/api/v2/auth/active-roles", json={"active_roles": ["building_admin", "unit_owner"]})
+    assert restore_resp.status_code == 200
+    assert restore_resp.json()["active_roles"] == ["building_admin", "unit_owner"]
+    assert client.get(f"/api/v2/buildings/{bld1.public_uuid}/apartments/{apt1.public_uuid}/owners").status_code == 200
+    assert client.get(f"/api/v2/buildings/{bld1.public_uuid}/apartments/{apt2.public_uuid}/owners").status_code == 404
+
+    # Magic link cannot call PUT /api/v2/auth/active-roles -> 403
+    ml = provider.issue_magic_link(
+        organization_uuid=org1.public_uuid,
+        scope_type="lease",
+        scope_id=lease1.id,
+        permissions={"role": "tenant", "actions": ["view_balance"]},
+    )
+    db_session.commit()
+    ml_resp = client.put(
+        "/api/v2/auth/active-roles",
+        json={"active_roles": ["tenant"]},
+        headers={"X-Magic-Link-Token": ml.raw_token},
+    )
+    assert ml_resp.status_code == 403
+
 
 

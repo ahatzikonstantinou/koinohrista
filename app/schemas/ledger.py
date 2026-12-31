@@ -55,6 +55,8 @@ class ExpenseBillCreate(BaseModel):
     currency: str = Field(default="EUR", min_length=3, max_length=3)
     payer_responsibility: Literal["tenant", "owner", "shared"] = "tenant"
     collection_mode: Literal["common_charges", "standalone"] | None = None
+    manual_amounts: dict[str, Decimal] | None = Field(default=None, min_length=2, max_length=50)
+    silo: Literal["building", "ownership"] | None = None
     status: Literal["draft", "issued"] = "issued"
     bill_type: Literal["common_charge", "specific_bill"] = "common_charge"
     include_in_monthly_sheet: bool = True
@@ -80,6 +82,7 @@ class ExpenseBillUpdate(BaseModel):
     amount_base: Decimal | None = Field(default=None, gt=Decimal("0"))
     payer_responsibility: Literal["tenant", "owner", "shared"] | None = None
     collection_mode: Literal["common_charges", "standalone"] | None = None
+    manual_amounts: dict[str, Decimal] | None = Field(default=None, min_length=2, max_length=50)
     bill_type: Literal["common_charge", "specific_bill"] | None = None
     include_in_monthly_sheet: bool | None = None
     bill_date: date | None = None
@@ -88,6 +91,19 @@ class ExpenseBillUpdate(BaseModel):
     provider_paid_date: date | None = None
     notes: str | None = Field(default=None, max_length=2000)
     manual_override: bool | None = None
+
+
+class TenantExpenseOffsetRequest(BaseModel):
+    """Create an owner expense and offset one issued rent payer share."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    apartment_uuid: str = Field(min_length=1, max_length=64)
+    charge_uuid: str = Field(min_length=1, max_length=64)
+    lease_payer_uuid: str = Field(min_length=1, max_length=64)
+    title: str = Field(min_length=1, max_length=200)
+    amount: Decimal = Field(gt=0)
+    payment_date: date
 
 
 class ExpenseBillOut(BaseModel):
@@ -210,6 +226,8 @@ class CommonChargeStatementOut(BaseModel):
     year: int
     month: int
     status: str
+    revision_number: int = 1
+    post_issue_correction_mode: Literal["reissue", "carryover_adjustment"] = "reissue"
     currency: str
     total_amount: Decimal
     total_tenant_charge: Decimal
@@ -223,6 +241,14 @@ class CommonChargeStatementOut(BaseModel):
 
 class CommonChargeIssueRequest(BaseModel):
     """Request payload for issuing a draft common-charge statement."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    notes: str | None = Field(default=None, max_length=2000)
+
+
+class CommonChargeReissueRequest(BaseModel):
+    """Request payload for reissuing an issued common-charge statement."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -327,6 +353,7 @@ class PaymentCreate(BaseModel):
     year: int | None = Field(default=None, ge=2000, le=2100)
     month: int | None = Field(default=None, ge=1, le=12)
     reference_code: str | None = Field(default=None, max_length=128)
+    actual_payer_name: str | None = Field(default=None, max_length=200)
     notes: str | None = Field(default=None, max_length=2000)
 
 
@@ -394,6 +421,7 @@ class PaymentOut(BaseModel):
     payment_method: str
     verification_status: str
     reference_code: str | None = None
+    actual_payer_name: str | None = None
     notes: str | None = None
     allocations: list[PaymentAllocationOut] = Field(default_factory=list)
     created_at: datetime | None = None

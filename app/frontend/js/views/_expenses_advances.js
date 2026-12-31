@@ -8,18 +8,19 @@
 import {
   ApiError,
   createAdvanceRequest,
+  deleteAdvanceRequest,
+  fetchExpenses,
   issueAdvanceRequest,
   recordAdvanceCollection,
   updateAdvanceRequest,
   withButtonLock,
 } from "../core/api.js";
 import { formatLocalizedDate, getLanguage, t } from "../core/i18n.js";
-import { createEl, setChildren, showToast } from "../core/ui_primitives.js";
+import { createEl, openDialog, setChildren, showToast } from "../core/ui_primitives.js";
 import { createTableWithViewToggle } from "../core/view_mode_toggle.js";
 import { formatCurrency, formatDecimalDisplay, parseDecimalInput } from "../utils.js";
-import { openAdvanceCancelDialog, openAdvancePurchaseSettleDialog } from "./_expenses_advances_settle.js";
+import { openAdvanceCancelDialog, openAdvancePurchaseSettleDialog, withOwnerConfirmation } from "./_expenses_advances_settle.js";
 
-const PURPOSES = ["oil_purchase", "repair", "equipment", "other"];
 const STATUS_FILTERS = [
   { key: "", labelKey: "finance_v2.filter_all" },
   { key: "draft", labelKey: "finance_v2.advance_status_draft" },
@@ -27,11 +28,6 @@ const STATUS_FILTERS = [
   { key: "settled", labelKey: "finance_v2.advance_status_settled" },
   { key: "cancelled", labelKey: "finance_v2.advance_status_cancelled" },
 ];
-
-function purposeLabel(code) {
-  const key = `finance_v2.advance_purpose_${code}`;
-  return t(key) === key ? code : t(key);
-}
 
 function advanceStatusLabel(req) {
   if (req.status === "issued" && Number(req.total_collected || 0) > 0 && Number(req.total_remaining_requested || 0) > 0) {
@@ -51,32 +47,57 @@ function mountDialog(dialogHost, ariaLabel, buildContent) {
   dialog.addEventListener("cancel", () => dialog.remove());
   setChildren(dialog, [buildContent(close)]);
   setChildren(dialogHost, [dialog]);
-  dialog.showModal();
+  openDialog(dialog);
 }
 
-export function openAdvanceDraftDialog({ dialogHost, buildingUuid, allocationProfiles, item = null, onSaved }) {
+export async function openAdvanceDraftDialog({ dialogHost, buildingUuid, allAdvances, item = null, onSaved }) {
   const lang = getLanguage();
-  const eligibleProfiles = (allocationProfiles || []).filter((p) => p.allocation_method !== "submeter");
+  let expenses;
+  try {
+    const vm = await fetchExpenses({ buildingUuid, scope: "all", collectionMode: "standalone", status: "draft" });
+    const reserved = new Set(allAdvances.filter((req) => req.public_uuid !== item?.public_uuid)
+      .map((req) => req.expense_bill_uuid));
+    expenses = vm.items.filter((bill) =>
+      bill.bill_date == null && bill.silo === "building" && bill.entry_direction === "charge" &&
+      bill.currency_original === vm.base_currency && bill.base_currency === vm.base_currency &&
+      (bill.apartment_uuid || bill.allocation_profile_uuid || bill.manual_amounts) && bill.allocation_method !== "submeter" &&
+      !bill.allocations?.length && !reserved.has(bill.public_uuid));
+  } catch (err) {
+    showToast(err instanceof ApiError ? err.userMessage : t("errors.unknown_error"), { variant: "danger" });
+    return;
+  }
+  if (!dialogHost.isConnected) return;
   mountDialog(dialogHost, t("finance_v2.aria_advance_dialog"), (close) => {
     const errorBox = createEl("div", { className: "alert alert-danger", role: "alert", hidden: true });
     const titleInput = createEl("input", { type: "text", className: "input", required: true, maxlength: "200", value: item?.title || "", "data-field": "title" });
-    const purposeSelect = createEl("select", { className: "input", "data-field": "purpose_type" }, PURPOSES.map((p) =>
-      createEl("option", { value: p, selected: (item?.purpose_type || "oil_purchase") === p, text: purposeLabel(p) }),
-    ));
-    const respSelect = createEl("select", { className: "input", "data-field": "payer_responsibility" }, [
-      createEl("option", { value: "tenant", selected: (item?.payer_responsibility || "tenant") === "tenant", text: t("payments.payer_type_tenant") }),
-      createEl("option", { value: "owner", selected: item?.payer_responsibility === "owner", text: t("payments.payer_type_owner") }),
+    const expenseSelect = createEl("select", { className: "input", required: true, "data-field": "expense_bill_uuid" }, [
+      createEl("option", { value: "", text: t("finance_v2.advance_select_expense") }),
+      ...expenses.map((bill) => createEl("option", {
+        value: bill.public_uuid, selected: bill.public_uuid === item?.expense_bill_uuid,
+        text: `${bill.title} · ${bill.billing_month}/${bill.billing_year} · ${formatCurrency(bill.amount_base, bill.base_currency, lang)}`,
+      })),
     ]);
-    const profileSelect = createEl("select", { className: "input", required: true, "data-field": "allocation_profile_uuid" }, eligibleProfiles.map((p) =>
-      createEl("option", { value: p.public_uuid, selected: item?.allocation_profile_uuid === p.public_uuid || (!item && p.is_default), text: p.name }),
-    ));
+    const allocationInfo = createEl("span", { className: "text-sm text-muted" });
     const amountInput = createEl("input", {
       type: "text", inputmode: "decimal", className: "input", required: true, autocomplete: "off",
-      value: item ? formatDecimalDisplay(item.total_requested, 2, lang) : "", "data-field": "total_requested",
+      value: item ? formatDecimalDisplay(item.total_requested, lang, { decimals: 2, useGrouping: false }) : "", "data-field": "total_requested",
     });
     const dueInput = createEl("input", { type: "date", className: "input", value: item?.due_date || "", "data-field": "due_date" });
     const notesInput = createEl("input", { type: "text", className: "input", maxlength: "1000", value: item?.notes || "", "data-field": "notes" });
-    const submitBtn = createEl("button", { type: "submit", className: "btn btn-primary", text: t("actions.save") });
+    const submitBtn = createEl("button", { type: "submit", className: "btn btn-primary", text: t("actions.save"), disabled: !expenses.length });
+    const syncExpense = (fillDefaults) => {
+      const bill = expenses.find((expense) => expense.public_uuid === expenseSelect.value);
+      allocationInfo.textContent = bill
+        ? [bill.apartment_name || bill.allocation_profile_name || t("expenses.manual_allocation"), bill.payer_responsibility === "shared"
+          ? t("finance_v2.advance_shared") : t(`payments.payer_type_${bill.payer_responsibility}`)].join(" · ")
+        : t("finance_v2.advance_invalid_expense");
+      if (!fillDefaults || !bill) return;
+      titleInput.value = bill.title;
+      amountInput.value = formatDecimalDisplay(bill.amount_base, lang, { decimals: 2, useGrouping: false });
+      dueInput.value = bill.due_date || "";
+    };
+    syncExpense(false);
+    expenseSelect.addEventListener("change", () => syncExpense(true));
 
     return createEl("form", {
       className: "stack",
@@ -92,9 +113,7 @@ export function openAdvanceDraftDialog({ dialogHost, buildingUuid, allocationPro
         }
         const payload = {
           title: titleInput.value.trim(),
-          purpose_type: purposeSelect.value,
-          payer_responsibility: respSelect.value,
-          allocation_profile_uuid: profileSelect.value || null,
+          expense_bill_uuid: expenseSelect.value,
           total_requested: parsed,
           due_date: dueInput.value || null,
           notes: notesInput.value.trim() || null,
@@ -121,20 +140,18 @@ export function openAdvanceDraftDialog({ dialogHost, buildingUuid, allocationPro
         createEl("button", { type: "button", className: "btn btn-ghost btn-sm", "aria-label": t("actions.close"), text: "×", onClick: close }),
       ]),
       errorBox,
-      createEl("label", { className: "stack" }, [createEl("span", { className: "text-sm", text: t("expenses.field_title") }), titleInput]),
-      createEl("div", { className: "grid-2" }, [
-        createEl("label", { className: "stack" }, [createEl("span", { className: "text-sm", text: t("finance_v2.advance_purpose_label") }), purposeSelect]),
-        createEl("label", { className: "stack" }, [createEl("span", { className: "text-sm", text: t("expenses.field_payer_responsibility") }), respSelect]),
+      createEl("label", { className: "stack" }, [
+        createEl("span", { className: "text-sm", text: t("finance_v2.advance_future_expense") }), expenseSelect, allocationInfo,
       ]),
       createEl("div", { className: "grid-2" }, [
-        createEl("label", { className: "stack" }, [createEl("span", { className: "text-sm", text: t("expenses.field_allocation_profile") }), profileSelect]),
+        createEl("label", { className: "stack" }, [createEl("span", { className: "text-sm", text: t("expenses.field_title") }), titleInput]),
         createEl("label", { className: "stack" }, [createEl("span", { className: "text-sm", text: t("finance_v2.advance_requested_total") }), amountInput]),
       ]),
       createEl("div", { className: "grid-2" }, [
         createEl("label", { className: "stack" }, [createEl("span", { className: "text-sm", text: t("finance_v2.advance_due_date_label") }), dueInput]),
         createEl("label", { className: "stack" }, [createEl("span", { className: "text-sm", text: t("reserve_fund.notes_label") }), notesInput]),
       ]),
-      createEl("div", { className: "cluster" }, [
+      createEl("div", { className: "dialog-footer" }, [
         submitBtn,
         createEl("button", { type: "button", className: "btn btn-secondary", text: t("actions.cancel"), onClick: close }),
       ]),
@@ -157,11 +174,11 @@ function openAdvanceCollectionDialog({ dialogHost, req, onSaved }) {
     ));
     const amountInput = createEl("input", {
       type: "text", inputmode: "decimal", className: "input", required: true, autocomplete: "off",
-      value: formatDecimalDisplay(openCommitments[0].remaining_requested, 2, lang), "data-field": "amount",
+      value: formatDecimalDisplay(openCommitments[0].remaining_requested, lang, { decimals: 2, useGrouping: false }), "data-field": "amount",
     });
     commitSelect.addEventListener("change", () => {
       const sel = openCommitments.find((c) => c.public_uuid === commitSelect.value);
-      if (sel) amountInput.value = formatDecimalDisplay(sel.remaining_requested, 2, lang);
+      if (sel) amountInput.value = formatDecimalDisplay(sel.remaining_requested, lang, { decimals: 2, useGrouping: false });
     });
     const dateInput = createEl("input", { type: "date", className: "input", required: true, value: today, "data-field": "payment_date" });
     const notesInput = createEl("input", { type: "text", className: "input", maxlength: "500", "data-field": "notes" });
@@ -209,7 +226,7 @@ function openAdvanceCollectionDialog({ dialogHost, req, onSaved }) {
         createEl("label", { className: "stack" }, [createEl("span", { className: "text-sm", text: t("payments.field_payment_date") }), dateInput]),
       ]),
       createEl("label", { className: "stack" }, [createEl("span", { className: "text-sm", text: t("payments.field_notes") }), notesInput]),
-      createEl("div", { className: "cluster" }, [
+      createEl("div", { className: "dialog-footer" }, [
         submitBtn,
         createEl("button", { type: "button", className: "btn btn-secondary", text: t("actions.cancel"), onClick: close }),
       ]),
@@ -217,7 +234,19 @@ function openAdvanceCollectionDialog({ dialogHost, req, onSaved }) {
   });
 }
 
-export function renderAdvancesSection({ advances, statusFilter, onStatusFilter, canWriteBuilding, buildingUuid, allocationProfiles, dialogHost, onSaved }) {
+export function renderAdvancesSection({
+  advances,
+  statusFilter,
+  onStatusFilter,
+  allAdvances,
+  respFilter = "",
+  onRespFilter,
+  scopeControls = [],
+  canWriteBuilding,
+  buildingUuid,
+  onSaved,
+  dialogHost,
+}) {
   const lang = getLanguage();
   const filterBtns = STATUS_FILTERS.map((s) =>
     createEl("button", {
@@ -229,15 +258,26 @@ export function renderAdvancesSection({ advances, statusFilter, onStatusFilter, 
       onClick: () => onStatusFilter(s.key),
     }),
   );
-  const toolbar = createEl("section", { className: "card filter-toolbar" }, [
+  const respSelect = createEl("select", {
+    className: "input-sm",
+    "aria-label": t("expenses.field_payer_responsibility"),
+    "data-filter": "advance_payer_responsibility",
+    onChange: (ev) => onRespFilter?.(ev.target.value || ""),
+  }, [
+    createEl("option", { value: "", selected: respFilter === "", text: t("finance_v2.filter_all") }),
+    createEl("option", { value: "tenant", selected: respFilter === "tenant", text: t("payments.payer_type_tenant") }),
+    createEl("option", { value: "owner", selected: respFilter === "owner", text: t("payments.payer_type_owner") }),
+    createEl("option", { value: "shared", selected: respFilter === "shared", text: t("finance_v2.advance_shared") }),
+  ]);
+  const toolbar = createEl("section", { className: "card filter-toolbar", "data-guide-id": "advances-filters" }, [
     createEl("div", { className: "filter-pills" }, filterBtns),
-    canWriteBuilding
-      ? createEl("button", {
-          type: "button", className: "btn btn-primary btn-sm", "data-action": "create-advance",
-          text: t("finance_v2.advance_add_btn"),
-          onClick: () => openAdvanceDraftDialog({ dialogHost, buildingUuid, allocationProfiles, onSaved }),
-        })
-      : createEl("span", {}),
+    createEl("div", { className: "cluster" }, [
+      createEl("label", { className: "filter-select-group" }, [
+        createEl("span", { text: t("expenses.field_payer_responsibility") }),
+        respSelect,
+      ]),
+      ...scopeControls,
+    ]),
   ]);
 
   if (!Array.isArray(advances) || !advances.length) {
@@ -265,7 +305,10 @@ export function renderAdvancesSection({ advances, statusFilter, onStatusFilter, 
           onClick: async (ev) => {
             await withButtonLock(ev.currentTarget, async () => {
               try {
-                await issueAdvanceRequest(req.public_uuid, {});
+                const issued = await withOwnerConfirmation(
+                  (payload) => issueAdvanceRequest(req.public_uuid, payload), {},
+                );
+                if (!issued) return;
                 showToast(t("finance_v2.advance_issued_toast"), { variant: "success" });
                 await onSaved?.();
               } catch (err) {
@@ -277,11 +320,12 @@ export function renderAdvancesSection({ advances, statusFilter, onStatusFilter, 
         createEl("button", {
           type: "button", className: "btn btn-secondary btn-sm", "data-action": "edit-advance",
           text: t("actions.edit"),
-          onClick: () => openAdvanceDraftDialog({ dialogHost, buildingUuid, allocationProfiles, item: req, onSaved }),
+          onClick: () => openAdvanceDraftDialog({ dialogHost, buildingUuid, allAdvances, item: req, onSaved }),
         }),
       );
     }
-    if (canWriteBuilding && req.status === "issued") {
+    const missingBreakdown = req.status === "issued" && !req.commitments?.length;
+    if (canWriteBuilding && req.status === "issued" && !missingBreakdown) {
       if (Number(req.total_remaining_requested || 0) > 0) {
         actions.push(createEl("button", {
           type: "button", className: "btn btn-secondary btn-sm", "data-action": "collect-advance",
@@ -295,11 +339,30 @@ export function renderAdvancesSection({ advances, statusFilter, onStatusFilter, 
         onClick: () => openAdvancePurchaseSettleDialog({ dialogHost, req, onSaved }),
       }));
     }
-    if (canWriteBuilding && (req.status === "draft" || req.status === "issued")) {
+    if (canWriteBuilding && !missingBreakdown && (req.status === "draft" || req.status === "issued")) {
       actions.push(createEl("button", {
         type: "button", className: "btn btn-danger btn-sm", "data-action": "cancel-advance",
         text: t("finance_v2.advance_cancel_action"),
         onClick: () => openAdvanceCancelDialog({ dialogHost, req, onSaved }),
+      }));
+    }
+
+    if (canWriteBuilding && req.can_delete) {
+      actions.push(createEl("button", {
+        type: "button", className: "btn btn-danger btn-sm", "data-action": "delete-advance",
+        text: t("actions.delete"),
+        onClick: (ev) => {
+          if (!window.confirm(t("finance_v2.advance_delete_confirm", { title: req.title }))) return;
+          return withButtonLock(ev.currentTarget, async () => {
+            try {
+              await deleteAdvanceRequest(req.public_uuid);
+              showToast(t("finance_v2.advance_deleted_toast"), { variant: "success" });
+              await onSaved?.();
+            } catch (err) {
+              showToast(err instanceof ApiError ? err.userMessage : t("errors.unknown_error"), { variant: "danger" });
+            }
+          });
+        },
       }));
     }
 
@@ -319,13 +382,18 @@ export function renderAdvancesSection({ advances, statusFilter, onStatusFilter, 
       createEl("td", { "data-label": headers[0] }, [
         createEl("div", { className: "stack-2xs" }, [
           createEl("span", { text: req.title }),
-          createEl("span", { className: "text-xs text-muted", text: `${purposeLabel(req.purpose_type)}${req.due_date ? ` · ${formatLocalizedDate(req.due_date, lang)}` : ""}` }),
+          createEl("span", { className: "text-xs text-muted", text: [
+            req.expense_bill_title || req.allocation_profile_name,
+            req.due_date ? formatLocalizedDate(req.due_date, lang) : "",
+          ].filter(Boolean).join(" · ") }),
+          missingBreakdown && createEl("span", { className: "text-xs", text: t("finance_v2.advance_missing_breakdown") }),
+          req.notes && createEl("span", { className: "text-xs text-muted", text: req.notes }),
           commitDetails,
         ]),
       ]),
       createEl("td", { "data-label": headers[1], className: "num", text: formatCurrency(req.total_requested, req.currency, lang) }),
-      createEl("td", { "data-label": headers[2], className: "num", text: formatCurrency(req.total_collected, req.currency, lang) }),
-      createEl("td", { "data-label": headers[3], className: "num", text: formatCurrency(req.total_remaining_requested, req.currency, lang) }),
+      createEl("td", { "data-label": headers[2], className: "num", text: missingBreakdown ? "—" : formatCurrency(req.total_collected, req.currency, lang) }),
+      createEl("td", { "data-label": headers[3], className: "num", text: missingBreakdown ? "—" : formatCurrency(req.total_remaining_requested, req.currency, lang) }),
       createEl("td", { "data-label": headers[4] }, [createEl("span", { className: "badge badge-neutral", text: advanceStatusLabel(req) })]),
       createEl("td", { "data-label": headers[5] }, actions.length ? [createEl("div", { className: "cluster" }, actions)] : []),
     ]);

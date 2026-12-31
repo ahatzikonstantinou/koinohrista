@@ -16,6 +16,8 @@ from app.iam.policy_engine import AccessMode, DataSilo, PolicyTarget
 from app.services import _property_auth as _a
 from app.services import _property_helpers as _h
 from app.services._property_helpers import UNSET, BuildingView, PropertyConflictError, PropertyValidationError
+from app.services._property_linking import normalize_address_key
+from app.domain.building import POST_ISSUE_CORRECTION_MODES
 from app.services._property_jurisdiction import (
     BuildingJurisdiction,
     JurisdictionChangePreview,
@@ -117,6 +119,7 @@ class _PropertyBuildingsMixin:
         reserve_fund_target: Decimal | None = None, oil_tank_length_cm: Decimal | None = None,
         oil_tank_width_cm: Decimal | None = None, oil_tank_capacity_liters: Decimal | None = None,
         oil_tank_height_cm: Decimal | None = None, iban: str | None = None,
+        post_issue_correction_mode: str = "reissue",
         totp_code: str | None = None, current_password: str | None = None, ip_address: str | None = None,
     ) -> BuildingView:
         """Create a building (1st-building bootstrap allowed for ``org_admin`` & org-level ``unit_owner``)."""
@@ -159,15 +162,23 @@ class _PropertyBuildingsMixin:
             totp_code=totp_code, current_password=current_password,
             get_crypto_fn=self._get_crypto, password_service=self._password_service, now=now,
         )
+        clean_mode = (post_issue_correction_mode or "reissue").strip().lower()
+        if clean_mode not in POST_ISSUE_CORRECTION_MODES:
+            raise PropertyValidationError(
+                f"Unsupported post_issue_correction_mode {post_issue_correction_mode!r}; expected one of {sorted(POST_ISSUE_CORRECTION_MODES)}."
+            )
+        clean_addr = _h.clean_optional_text(address, field_name="address", max_length=300) or ""
         created = self._building_repo.create_building(
             BuildingRecord(
                 organization_id=org.id, name=_h.clean_required_text(name, field_name="name", max_length=200),
                 city=clean_city,
-                address=_h.clean_optional_text(address, field_name="address", max_length=300) or "",
+                address=clean_addr,
                 includes_utilities=True, module_overrides=overrides,
                 initial_reserve_fund=reserve, oil_tank_length_cm=length_cm, oil_tank_width_cm=width_cm,
                 oil_tank_height_cm=height_cm, oil_cm_to_liters=cm_to_liters,
                 iban_encrypted=iban_enc, iban_hmac=iban_hmac,
+                post_issue_correction_mode=clean_mode,
+                normalized_address_key=normalize_address_key(clean_addr, clean_postal, clean_city),
                 **asdict(jurisdiction),
             )
         )
@@ -190,6 +201,7 @@ class _PropertyBuildingsMixin:
         city: Any = UNSET, postal_code: Any = UNSET, country_code: Any = UNSET, has_oil_tank: Any = UNSET,
         reserve_fund_target: Any = UNSET, oil_tank_length_cm: Any = UNSET, oil_tank_width_cm: Any = UNSET,
         oil_tank_capacity_liters: Any = UNSET, oil_tank_height_cm: Any = UNSET,
+        post_issue_correction_mode: Any = UNSET,
         iban: str | None = None, clear_iban: bool = False, totp_code: str | None = None,
         current_password: str | None = None, ip_address: str | None = None,
     ) -> BuildingView:
@@ -204,6 +216,7 @@ class _PropertyBuildingsMixin:
             has_oil_tank=has_oil_tank, reserve_fund_target=reserve_fund_target,
             oil_tank_length_cm=oil_tank_length_cm, oil_tank_width_cm=oil_tank_width_cm,
             oil_tank_capacity_liters=oil_tank_capacity_liters, oil_tank_height_cm=oil_tank_height_cm,
+            post_issue_correction_mode=post_issue_correction_mode,
             iban=iban, clear_iban=clear_iban, totp_code=totp_code, current_password=current_password,
             get_crypto_fn=self._get_crypto, password_service=self._password_service, now=now,
         )

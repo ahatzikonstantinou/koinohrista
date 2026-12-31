@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date
 from dataclasses import replace
 from decimal import Decimal
 from typing import Any
@@ -18,6 +18,7 @@ from app.domain.building import (
 )
 from app.domain.ledger import CommonChargeAssessmentRecord, PaymentAllocationRecord, PaymentRecord
 from app.engines._common import quantize_money
+from app.engines.allocation_engine import resolve_apartment_occupancy
 from app.engines._split_ledger_payers import PayerLiabilityShare, split_tenant_liability
 from app.engines.billing_cycle_engine import ApartmentMonthlyBreakdown, build_monthly_actual_statement
 from app.engines.split_ledger_engine import (
@@ -241,7 +242,13 @@ def load_utilities_table_document(
     if bld is None or bld.id is None:
         raise SiloAccessDeniedError("Target not found.")
     eff_year, eff_month = _resolve_period_for_building(ledger_repo, bld.id, org_id, year, month)
-    apartments, leases, owners, payers = _load_building_collections(building_repo, bld.id, org_id)
+    apartments = building_repo.list_apartments_for_building(bld.id, organization_id=org_id, active_only=True)
+    owners = [
+        owner for apartment in apartments if apartment.id is not None
+        for owner in building_repo.list_unit_owners_for_apartment(
+            apartment.id, organization_id=org_id, on_date=date(eff_year, eff_month, 1)
+        )
+    ]
     profiles = building_repo.list_allocation_profiles_for_building(bld.id, organization_id=org_id)
     bills = ledger_repo.list_expense_bills(
         bld.id,
@@ -255,7 +262,7 @@ def load_utilities_table_document(
     stmt_result = build_monthly_actual_statement(
         building=bld,
         apartments=apartments,
-        leases=leases,
+        occupancy_periods=building_repo.list_occupancy_periods_for_building(bld.id, organization_id=org_id),
         bills=bills,
         year=eff_year,
         month=eff_month,
@@ -276,7 +283,7 @@ def load_utilities_table_document(
             reconciliation = reconcile_assessments(assessments, payments, allocs)
     elif apartments:
         assessments = list(
-            build_period_assessments(stmt_result, unit_owners=owners, lease_payers=payers, statement_id=0).assessments
+            build_period_assessments(stmt_result, unit_owners=owners, statement_id=0).assessments
         )
 
     prev_carryovers = _compute_previous_carryovers(ledger_repo, bld.id, org_id, eff_year, eff_month)
@@ -319,16 +326,15 @@ def load_doorbells_document(
     lang: str,
     include_closed: bool,
 ) -> DoorbellsDocumentData:
-    """Load building apartments and leases to build `DoorbellsDocumentData`."""
+    """Load apartments and building-silo occupancy for the doorbell labels."""
     bld = building_repo.get_building_by_uuid(building_uuid, organization_id=org_id)
     if bld is None or bld.id is None:
         raise SiloAccessDeniedError("Target not found.")
     eff_year, eff_month = _resolve_period_for_building(ledger_repo, bld.id, org_id, year, month)
-    apartments, leases, _, _ = _load_building_collections(building_repo, bld.id, org_id)
     return DoorbellsDocumentData(
         building=bld,
-        apartments=apartments,
-        leases=leases,
+        apartments=building_repo.list_apartments_for_building(bld.id, organization_id=org_id),
+        occupancy_periods=building_repo.list_occupancy_periods_for_building(bld.id, organization_id=org_id),
         year=eff_year,
         month=eff_month,
         lang=lang,
@@ -358,7 +364,7 @@ def _load_lease_period_context(
         raise SiloAccessDeniedError("Target not found.")
 
     eff_year, eff_month = _resolve_period_for_building(ledger_repo, bld.id, org_id, year, month)
-    apartments, leases, owners, _ = _load_building_collections(building_repo, bld.id, org_id)
+    apartments, _, owners, _ = _load_building_collections(building_repo, bld.id, org_id)
     profiles = building_repo.list_allocation_profiles_for_building(bld.id, organization_id=org_id)
     bills = ledger_repo.list_expense_bills(
         bld.id,
@@ -375,7 +381,7 @@ def _load_lease_period_context(
         stmt_res = build_monthly_actual_statement(
             building=bld,
             apartments=apartments,
-            leases=leases,
+            occupancy_periods=building_repo.list_occupancy_periods_for_building(bld.id, organization_id=org_id),
             bills=bills,
             year=eff_year,
             month=eff_month,
@@ -476,6 +482,62 @@ def load_lease_receipt_document(
         org_id=org_id, selected_payer_id=document.lease_payer.id if document.lease_payer else None,
     )
     return replace(document, oil_tank_charge=oil_charge) if oil_charge is not None else document
+
+
+def load_common_charge_notice_document(
+    *,
+    building_uuid: str,
+    assessment_uuid: str,
+    year: int,
+    month: int,
+    org_id: int,
+    actor: ActorContext,
+    iam_repo: IAMRepositoryPort,
+    building_repo: BuildingRepositoryPort,
+    ledger_repo: LedgerRepositoryPort,
+    policy_engine: SiloPolicyEngine,
+    lang: str,
+) -> NoticeDocumentData:
+    """Load an issued notice for the manager responsible for this apartment."""
+    building = building_repo.get_building_by_uuid(building_uuid, organization_id=org_id)
+    if building is None or building.id is None or not building.is_active:
+        raise SiloAccessDeniedError("Target not found.")
+    statement = ledger_repo.get_statement_by_period(building.id, year, month, organization_id=org_id)
+    if statement is None or statement.status not in {"issued", "partially_paid", "paid"}:
+        raise SiloAccessDeniedError("Target not found.")
+    assessment = ledger_repo.get_assessment_by_uuid(assessment_uuid, organization_id=org_id)
+    if assessment is None or assessment.statement_id != statement.id:
+        raise SiloAccessDeniedError("Target not found.")
+    apartment = building_repo.get_apartment_by_id(assessment.apartment_id, organization_id=org_id)
+    if apartment is None or apartment.id is None or apartment.building_id != building.id:
+        raise SiloAccessDeniedError("Target not found.")
+    policy_engine.evaluate(
+        actor, DataSilo.BUILDING_SILO,
+        PolicyTarget(building_uuid=building.public_uuid, apartment_uuid=apartment.public_uuid),
+        AccessMode.WRITE,
+    )
+    periods = building_repo.list_occupancy_periods_for_apartment(apartment.id, organization_id=org_id)
+    occupancy = resolve_apartment_occupancy([apartment], periods, year, month)[apartment.id]
+    owner = None
+    if assessment.unit_owner_id is not None:
+        owners = building_repo.list_unit_owners_for_apartment(
+            apartment.id, organization_id=org_id, active_only=False
+        )
+        owner = next((candidate for candidate in owners if candidate.id == assessment.unit_owner_id), None)
+    tpl = resolve_effective_document_template(
+        iam_repo, organization_id=org_id, template_key="notice", lang=lang, building_id=building.id,
+    )
+    return NoticeDocumentData(
+        building=building, apartment=apartment, year=year, month=month,
+        unit_owner=owner, assessment=assessment,
+        occupant_name=occupancy.occupant_display_name,
+        is_closed=occupancy.is_closed,
+        issue_date=statement.issued_at.date() if statement.issued_at else None,
+        due_date=assessment.due_date or statement.due_date, lang=lang,
+        custom_title=tpl.custom_title if tpl is not None else None,
+        custom_body=tpl.custom_body if tpl is not None else None,
+        custom_css=tpl.custom_css if tpl is not None else None,
+    )
 
 
 def load_lease_notice_document(
@@ -727,10 +789,17 @@ def _check_non_rent_receipt_allocations(
             assessment = assessments.get(line.common_charge_assessment_id)
             if (
                 assessment is None or assessment.apartment_id != payment.apartment_id
-                or assessment.lease_payer_id != line.lease_payer_id or assessment.unit_owner_id != line.unit_owner_id
-                or (assessment.payer_responsibility == "tenant" and assessment.lease_id != payment.lease_id)
+                or assessment.unit_owner_id != line.unit_owner_id
             ):
                 raise SiloAccessDeniedError("Target not found.")
+            if assessment.payer_responsibility == "tenant":
+                apartment_charge = assessment.lease_id is None and assessment.lease_payer_id is None
+                if payment.payer_type == "owner" or (
+                    not apartment_charge and (
+                        assessment.lease_payer_id != line.lease_payer_id or assessment.lease_id != payment.lease_id
+                    )
+                ):
+                    raise SiloAccessDeniedError("Target not found.")
         if line.expense_bill_id is not None:
             bill = ledger_repo.get_expense_bill_by_id(line.expense_bill_id, organization_id=org_id)
             if bill is None or bill.building_id != payment.building_id:

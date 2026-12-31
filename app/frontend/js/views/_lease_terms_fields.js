@@ -1,5 +1,5 @@
 import { formatLocalizedDate, getLanguage, t } from "../core/i18n.js";
-import { createEl, setChildren } from "../core/ui_primitives.js";
+import { createEl, makeFieldHelp, setChildren } from "../core/ui_primitives.js";
 import { formatCurrency } from "../utils.js";
 
 export function makeField(id, labelText, inputEl) {
@@ -9,45 +9,52 @@ export function makeField(id, labelText, inputEl) {
   ]);
 }
 
-function termField(key, input) {
-  return makeField(input.id, t(`leases.${key}`), input);
+function termField(key, input, withHelp = false) {
+  const label = t(`leases.${key}`);
+  if (!withHelp) return makeField(input.id, label, input);
+  return createEl("div", { className: "field" }, [
+    createEl("div", { className: "cluster" }, [
+      createEl("label", { for: input.id, text: label }),
+      ...makeFieldHelp(`${input.id}-help`, label, t(`leases.${key}_help`)),
+    ]),
+    input,
+  ]);
 }
 
 function option(value, text) {
   return createEl("option", { value, text });
 }
 
-export function createTermFields({ lease, strategies = {}, renew = false, end }) {
+export function createTermFields({ lease, strategies = {} }) {
   const term = lease?.active_term || lease?.rent_terms?.[0];
-  const prefix = renew ? "lease-renew" : "lease";
   const cycleRule = strategies.cycle;
   const cycles = cycleRule?.override_at.includes("lease") ? cycleRule.allowed : [];
-  const cycleLabel = (definition) => t(`leases.cycle_option_${definition.unit}`, definition);
+  const cycleLabel = (definition) => {
+    const cadence = definition.unit === "week" ? "weekly" : "monthly";
+    const count = Number(definition.interval) === 1 ? "one" : "many";
+    return t(`leases.cycle_option_${cadence}_${count}`, definition);
+  };
   const cycle = lease
-    ? createEl("input", { id: `${prefix}-billing-cycle`, readonly: true,
+    ? createEl("input", { type: "text", id: "lease-billing-cycle", readonly: true,
         value: term?.cycle ? cycleLabel(term.cycle)
           : term ? t(`leases.cycle_${term.billing_cycle === "weekly" ? "week" : "month"}`) : "" })
-    : createEl("select", { id: `${prefix}-billing-cycle` }, [
+    : createEl("select", { id: "lease-billing-cycle" }, [
         option("", t("leases.policy_default")),
         ...cycles.map((item, index) => option(index, cycleLabel(item))),
       ]);
-  const effective = lease && createEl("input", {
-    type: "date", id: `${prefix}-effective-from`, min: lease.start_date, max: end.value,
-  });
-  if (effective) end.addEventListener("input", () => { effective.max = end.value; });
   const prorationRule = strategies.proration;
-  const proration = createEl("select", { id: `${prefix}-proration` }, [
+  const proration = createEl("select", { id: "lease-proration" }, [
     option("", t(lease ? "leases.keep_term_value" : "leases.policy_default")),
     ...(prorationRule?.override_at.includes("lease") ? prorationRule.allowed : [])
       .map((value) => option(value, t(`leases.proration_${value}`))),
   ]);
-  if (!renew && [...proration.options].some((item) => item.value === term?.proration_strategy)) {
+  if ([...proration.options].some((item) => item.value === term?.proration_strategy)) {
     proration.value = term.proration_strategy;
   }
   const prorationInitial = proration.value;
   const dueRule = strategies.due;
   const due = createEl("select", {
-    id: `${prefix}-due-day`,
+    id: "lease-due-day",
     disabled: !dueRule?.override_at.includes("lease"),
   });
   function updateDueOptions(selected) {
@@ -60,50 +67,36 @@ export function createTermFields({ lease, strategies = {}, renew = false, end })
     const choices = due.disabled ? [] : Array.from(
       { length: Math.max(0, max - min + 1) }, (_, index) => min + index,
     ).filter((day) => !allowed?.length || allowed.includes(day));
-    const defaultDay = term?.due_day ?? dueRule?.default?.billing_day;
-    const defaultLabel = t(lease ? "leases.keep_term_value" : "leases.policy_default");
+    const currentDay = term?.due_day;
+    if (currentDay != null && !choices.includes(currentDay)) {
+      choices.push(currentDay);
+      choices.sort((a, b) => a - b);
+    }
+    const defaultDay = dueRule?.default?.billing_day;
+    const defaultLabel = t("leases.policy_default");
     setChildren(due, [
-      option("", defaultDay ? `${defaultLabel} (${defaultDay})` : defaultLabel),
+      ...(currentDay == null ? [option("", defaultDay ? `${defaultLabel} (${defaultDay})` : defaultLabel)] : []),
       ...choices.map((day) => option(day, day)),
     ]);
     due.value = choices.includes(Number(selected)) ? String(selected) : "";
   }
   if (!lease) cycle.addEventListener("change", () => updateDueOptions(due.value));
-  updateDueOptions(renew ? "" : term?.due_day);
+  updateDueOptions(term?.due_day);
 
-  const clause = createEl("input", {
-    type: "text", id: `${prefix}-clause-code`, maxlength: 80, value: term?.clause_code ?? "",
-  });
   const dueInitial = due.value;
-  const clauseInitial = clause.value;
-  const review = strategies.review?.default;
   return {
-    element: createEl("fieldset", { id: `${prefix}-rent-terms`, className: "stack" }, [
-      createEl("legend", { text: t("leases.rent_terms") }),
-      createEl("div", { className: "form-grid-2" }, [
-        effective ? termField("effective_from", effective) : null,
-        termField("billing_cycle", cycle),
-        termField("due_day", due),
-        termField("proration", proration),
-      ]),
-      termField("clause_code", clause),
-      ...[["minimum_pct", "adjustment_minimum"], ["maximum_pct", "adjustment_maximum"]]
-        .filter(([bound]) => review?.[bound] != null)
-        .map(([bound, key]) => createEl("p", {
-          className: "text-sm", text: t(`leases.${key}`, { value: review[bound] }),
-        })),
+    element: createEl("div", { className: "form-grid-2" }, [
+      termField("billing_cycle", cycle, true),
+      termField("proration", proration, true),
+      termField("due_day", due),
     ]),
     payload() {
       return {
-        ...(effective?.value ? { effective_from: effective.value } : {}),
+        ...(term?.valid_from ? { effective_from: term.valid_from } : {}),
         ...(!lease && cycle.value !== "" ? { billing_cycle: cycles[Number(cycle.value)] } : {}),
         ...(!due.disabled && due.value !== "" && due.value !== dueInitial ? { due_day: Number(due.value) } : {}),
         ...(proration.value && proration.value !== prorationInitial ? { proration_strategy: proration.value } : {}),
-        ...(clause.value !== clauseInitial ? { clause_code: clause.value.trim() || null } : {}),
       };
-    },
-    isValid() {
-      return !effective || effective.checkValidity();
     },
   };
 }

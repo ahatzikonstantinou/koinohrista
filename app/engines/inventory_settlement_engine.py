@@ -23,6 +23,7 @@ from typing import Literal
 from app.countries.registry import EffectiveConfig
 from app.domain.building import (
     AllocationProfileRecord,
+    ApartmentOccupancyPeriodRecord,
     ApartmentRecord,
     BuildingRecord,
     LeasePayerRecord,
@@ -275,7 +276,7 @@ def calculate_oil_purchase_fields(
 
 def preview_oil_purchase_allocation(
     apartments: Sequence[ApartmentRecord],
-    leases: Sequence[LeaseRecord],
+    occupancy_periods: Sequence[ApartmentOccupancyPeriodRecord],
     *,
     year: int,
     month: int,
@@ -296,7 +297,7 @@ def preview_oil_purchase_allocation(
         total_cost=total_cost,
     )
 
-    occupancies = resolve_apartment_occupancy(apartments, leases, year, month)
+    occupancies = resolve_apartment_occupancy(apartments, occupancy_periods, year, month)
 
     if manual_share_overrides is not None:
         allocation = allocate_expense(

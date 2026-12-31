@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict
 
@@ -31,7 +31,7 @@ from app.presenters._helpers import (
     resolve_user_locale_inputs,
 )
 from app.repositories.iam_interfaces import IAMRepositoryPort
-from app.repositories.interfaces import BuildingRepositoryPort
+from app.repositories.interfaces import BuildingRepositoryPort, LedgerRepositoryPort
 
 _ZERO = Decimal("0.00")
 _BLOCKED_ROLES: frozenset[str] = frozenset({"tenant", "co_tenant", "magic_link", "field_staff", "agent"})
@@ -129,6 +129,7 @@ class BuildingOilPurchaseItem(BaseModel):
     invoice_number: str | None = None
     billing_year: int | None = None
     billing_month: int | None = None
+    expense_bill_uuid: str | None = None
     before_balance: BuildingOilPurchaseBalanceRef | None = None
     after_balance: BuildingOilPurchaseBalanceRef | None = None
 
@@ -143,6 +144,8 @@ class BuildingOilBalanceItem(BaseModel):
     level_cm: Decimal | None = None
     liters: Decimal
     measurement_type: str
+    apartment_name: str | None = None
+    estimated_value: Decimal | None = None
     notes: str | None = None
     source_purchase_uuid: str | None = None
 
@@ -199,6 +202,7 @@ class BuildingDetailViewModel(BaseModel):
     locality: str | None = None
     time_zone: str | None = None
     billing_model: str = "monthly_actual"
+    post_issue_correction_mode: Literal["reissue", "carryover_adjustment"] = "reissue"
     has_oil_tank: bool = False
     reserve_fund_target: Decimal | None = None
     oil_tank_length_cm: Decimal | None = None
@@ -225,11 +229,13 @@ class BuildingPresenter:
         iam_repo: IAMRepositoryPort,
         building_repo: BuildingRepositoryPort,
         policy_engine: SiloPolicyEngine,
+        ledger_repo: LedgerRepositoryPort | None = None,
         crypto_service: FieldCryptoService | None = None,
     ) -> None:
         self._iam_repo = iam_repo
         self._building_repo = building_repo
         self._policy_engine = policy_engine
+        self._ledger_repo = ledger_repo
         self._crypto_service = crypto_service
 
     def present(
@@ -318,10 +324,22 @@ class BuildingPresenter:
                 month=target_month,
                 period_end=period_end,
             )
+            bill_uuid_by_id: dict[int, str] = {}
+            if self._ledger_repo is not None:
+                bill_ids = [p.expense_bill_id for p in purchases if p.expense_bill_id is not None]
+                if bill_ids:
+                    for bill in self._ledger_repo.list_expense_bills_by_ids(bill_ids, organization_id=org.id):
+                        if bill.id is not None:
+                            bill_uuid_by_id[bill.id] = bill.public_uuid
             oil_data = BuildingOilDataViewModel(
                 summary=summary,
-                purchases=self._build_oil_purchases(purchases, balances=balances),
-                balances=self._build_oil_balances(balances, purchases=purchases),
+                purchases=self._build_oil_purchases(
+                    purchases, balances=balances, bill_uuid_by_id=bill_uuid_by_id
+                ),
+                balances=self._build_oil_balances(
+                    balances, purchases=purchases,
+                    apartment_names={a.id: a.name for a in scope.visible_apartments if a.id is not None},
+                ),
             )
 
         reserve_entries = self._building_repo.list_reserve_fund_entries(
@@ -366,6 +384,7 @@ class BuildingPresenter:
             postal_code=postal_code,
             country_code=building.country_code,
             base_currency=building.base_currency,
+            post_issue_correction_mode=building.post_issue_correction_mode,
             subdivision=building.subdivision,
             locality=building.locality,
             time_zone=building.time_zone,
@@ -545,7 +564,9 @@ class BuildingPresenter:
         purchases: list[OilPurchaseRecord],
         *,
         balances: list[OilTankBalanceRecord] = (),
+        bill_uuid_by_id: dict[int, str] | None = None,
     ) -> tuple[BuildingOilPurchaseItem, ...]:
+        uuid_map = bill_uuid_by_id or {}
         balances_by_purchase: dict[int, dict[str, BuildingOilPurchaseBalanceRef]] = {}
         for b in balances:
             if b.source_purchase_id is None:
@@ -574,6 +595,9 @@ class BuildingPresenter:
                 invoice_number=p.invoice_number,
                 billing_year=p.billing_year,
                 billing_month=p.billing_month,
+                expense_bill_uuid=(
+                    uuid_map.get(p.expense_bill_id) if p.expense_bill_id is not None else None
+                ),
                 before_balance=(
                     balances_by_purchase.get(p.id, {}).get("purchase_before")
                     if p.id is not None
@@ -592,6 +616,7 @@ class BuildingPresenter:
     def _build_oil_balances(
         balances: list[OilTankBalanceRecord],
         *,
+        apartment_names: dict[int, str],
         purchases: list[OilPurchaseRecord] = (),
     ) -> tuple[BuildingOilBalanceItem, ...]:
         purchase_uuid_by_id = {p.id: p.public_uuid for p in purchases if p.id is not None}
@@ -603,6 +628,11 @@ class BuildingPresenter:
                 level_cm=b.level_cm,
                 liters=b.liters,
                 measurement_type=b.measurement_type,
+                apartment_name=apartment_names.get(b.apartment_id) if b.apartment_id is not None else None,
+                estimated_value=b.estimated_value if (
+                    (b.apartment_id is None or b.apartment_id in apartment_names)
+                    and (b.estimated_value or b.unit_price is not None)
+                ) else None,
                 notes=b.notes,
                 source_purchase_uuid=(
                     purchase_uuid_by_id.get(b.source_purchase_id)

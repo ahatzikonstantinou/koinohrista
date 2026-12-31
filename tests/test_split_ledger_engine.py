@@ -13,6 +13,7 @@ import pytest
 from app.domain.building import (
     AllocationProfileRecord,
     AllocationProfileShareRecord,
+    ApartmentOccupancyPeriodRecord,
     ApartmentRecord,
     BuildingRecord,
     LeasePayerRecord,
@@ -336,8 +337,8 @@ class TestTenantLiabilitySplitting:
 
 
 class TestConsolidatedPeriodAssessmentsAndReconciliation:
-    def test_consolidates_multiple_bills_into_one_assessment_per_payer(self) -> None:
-        """Multiple monthly bills -> 1 consolidated assessment per payer (no per-bill FIFO)."""
+    def test_consolidates_multiple_bills_into_one_assessment_per_apartment_and_responsibility(self) -> None:
+        """Multiple monthly bills -> 1 tenant assessment per apartment (no roommate split per §10.2) + co-owner split."""
         building = _building()
         apartments = _apartments()
         profile = AllocationProfileRecord(
@@ -352,15 +353,27 @@ class TestConsolidatedPeriodAssessmentsAndReconciliation:
                 AllocationProfileShareRecord(apartment_id=102, share_value=Decimal("500.0000")),
             ),
         )
-        lease_101 = LeaseRecord(
-            id=1,
-            organization_id=10,
-            apartment_id=101,
-            tenant_name="Κοσσίδας & Σόνια",
-            start_date=date(2025, 1, 1),
-            monthly_rent=Decimal("450.00"),
-        )
-        # Apartment 102 is CLOSED (no active lease) -> 30% owner charge, 70% shifted to 101
+        # Apt 101 is OPEN (occupied), Apt 102 is CLOSED (vacant) -> 30% owner charge, 70% shifted to 101.
+        # No LeaseRecord or LeasePayerRecord required in BUILDING_SILO!
+        occupancy_periods = [
+            ApartmentOccupancyPeriodRecord(
+                id=1,
+                organization_id=10,
+                building_id=1,
+                apartment_id=101,
+                status="occupied",
+                valid_from=date(2025, 1, 1),
+                occupant_display_name="Κοσσίδας & Σόνια",
+            ),
+            ApartmentOccupancyPeriodRecord(
+                id=2,
+                organization_id=10,
+                building_id=1,
+                apartment_id=102,
+                status="vacant",
+                valid_from=date(2025, 1, 1),
+            ),
+        ]
         bills = [
             ExpenseBillRecord(
                 id=1,
@@ -391,7 +404,7 @@ class TestConsolidatedPeriodAssessmentsAndReconciliation:
         stmt_res = build_monthly_actual_statement(
             building,
             apartments,
-            [lease_101],
+            occupancy_periods,
             bills,
             2026,
             3,
@@ -400,24 +413,6 @@ class TestConsolidatedPeriodAssessmentsAndReconciliation:
         )
 
         # Total = 100.00 -> Apt 102 closed (50% * 30% = 15.00 owner), Apt 101 open (85.00 tenant)
-        lease_payers = [
-            LeasePayerRecord(
-                id=11,
-                organization_id=10,
-                lease_id=1,
-                payer_name="Κοσσίδας",
-                split_type="percentage",
-                split_value=Decimal("50"),
-            ),
-            LeasePayerRecord(
-                id=12,
-                organization_id=10,
-                lease_id=1,
-                payer_name="Σόνια",
-                split_type="percentage",
-                split_value=Decimal("50"),
-            ),
-        ]
         owners_102 = [
             UnitOwnerRecord(
                 id=21,
@@ -448,7 +443,6 @@ class TestConsolidatedPeriodAssessmentsAndReconciliation:
         res = build_period_assessments(
             stmt_res,
             owners_102,
-            lease_payers,
             statement_id=99,
         )
 
@@ -456,19 +450,25 @@ class TestConsolidatedPeriodAssessmentsAndReconciliation:
         assert res.total_amount_due == Decimal("100.00")
         assert res.total_tenant_due == Decimal("85.00")
         assert res.total_owner_due == Decimal("15.00")
-        # Exactly 4 consolidated assessments (2 co-tenants + 2 operational owners; bare excluded)
-        assert len(res.assessments) == 4
+        # Exactly 3 consolidated assessments: 1 apartment-level tenant assessment + 2 operational co-owners (bare excluded)
+        assert len(res.assessments) == 3
         tenant_as = [a for a in res.assessments if a.payer_responsibility == "tenant"]
         owner_as = [a for a in res.assessments if a.payer_responsibility == "owner"]
-        assert [(a.lease_payer_id, a.amount_due) for a in tenant_as] == [
-            (11, Decimal("42.50")),
-            (12, Decimal("42.50")),
-        ]
+        assert len(tenant_as) == 1
+        assert tenant_as[0].apartment_id == 101
+        assert tenant_as[0].lease_id is None
+        assert tenant_as[0].lease_payer_id is None
+        assert tenant_as[0].unit_owner_id is None
+        assert tenant_as[0].amount_due == Decimal("85.00")
+        assert tenant_as[0].due_date == date(2026, 3, 20)
         assert [(a.unit_owner_id, a.amount_due) for a in owner_as] == [
             (21, Decimal("7.50")),
             (22, Decimal("7.50")),
         ]
         assert all(a.unit_owner_id != 23 for a in owner_as)
+        tenant_breakdown = [c for c in res.cost_breakdown_lines if c.payer_responsibility == "tenant"]
+        assert len(tenant_breakdown) == 2
+        assert all(c.lease_id is None and c.lease_payer_id is None for c in tenant_breakdown)
 
         kwd_statement = replace(
             stmt_res,
@@ -478,10 +478,10 @@ class TestConsolidatedPeriodAssessmentsAndReconciliation:
                 replace(stmt_res.by_apartment()[102], total_owner_charge=Decimal("15.001")),
             ),
         )
-        kwd = build_period_assessments(kwd_statement, owners_102, lease_payers, statement_id=99)
+        kwd = build_period_assessments(kwd_statement, owners_102, statement_id=99)
         assert kwd.total_amount_due == Decimal("100.002")
         assert [assessment.amount_due for assessment in kwd.assessments] == [
-            Decimal("42.501"), Decimal("42.500"), Decimal("7.501"), Decimal("7.500"),
+            Decimal("85.001"), Decimal("7.501"), Decimal("7.500"),
         ]
         assert all(assessment.amount_paid.same_quantum(Decimal("0.000")) for assessment in kwd.assessments)
 
@@ -1418,6 +1418,18 @@ class TestMultiUnitStandaloneAllocations:
             def list_allocation_profiles_for_building(self, building_id: int, *, organization_id: int):
                 return [profile]
 
+            def list_occupancy_periods_for_building(self, building_id: int, *, organization_id: int):
+                return [
+                    ApartmentOccupancyPeriodRecord(
+                        id=1, organization_id=organization_id, building_id=building_id,
+                        apartment_id=101, status="occupied", valid_from=date(2025, 1, 1),
+                    ),
+                    ApartmentOccupancyPeriodRecord(
+                        id=2, organization_id=organization_id, building_id=building_id,
+                        apartment_id=102, status="vacant", valid_from=date(2025, 1, 1),
+                    ),
+                ]
+
             def list_leases_for_apartment(self, apartment_id: int, *, organization_id: int):
                 self.lease_queries += 1
                 return [lease_101] if apartment_id == 101 else []
@@ -1488,7 +1500,7 @@ class TestMultiUnitStandaloneAllocations:
             ("tenant", 11, None, Decimal("2.50")),
             ("tenant", 12, None, Decimal("2.50")),
         ]
-        assert b_repo.lease_queries == 3  # 2 for profile pass + 1 for fx_bill (no duplicate query)
+        assert b_repo.lease_queries == 1  # owner-only profile bill does not query leases; only fx_bill queries apt 101
 
         # Mismatched amount_by_apartment sum rejected
         with pytest.raises(ExpenseValidationError, match="must equal bill amount"):

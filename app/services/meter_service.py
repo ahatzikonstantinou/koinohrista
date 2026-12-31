@@ -483,6 +483,7 @@ def create_and_snapshot_metered_expense(
     preview_fingerprint: str | None = None,
     notes: str | None = None,
     origin_type: str = "manual",
+    collection_mode: str | None = None,
     audit_action: str = "metered_expense_issued",
     audit_extra: dict[str, object] | None = None,
     exclude_bill_id: int | None = None,
@@ -498,7 +499,9 @@ def create_and_snapshot_metered_expense(
     )
     if preview_fingerprint is not None and preview.preview_fingerprint != preview_fingerprint:
         raise ExpenseConflictError("Meter allocation preview is stale; recalculate preview before issuing.")
-    mode = prof.default_collection_mode if prof.default_collection_mode in ("common_charges", "standalone") else "common_charges"
+    mode = collection_mode or prof.default_collection_mode
+    if mode not in ("common_charges", "standalone"):
+        raise ExpenseValidationError(f"Unsupported collection_mode {mode!r}.")
     bill_record = ExpenseBillRecord(
         organization_id=org_id, building_id=bld.id, allocation_profile_id=prof.id,
         title=clean_required_str(title, max_len=200, field_name="title"),

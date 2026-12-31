@@ -1,14 +1,15 @@
 """Canonical rent cycles, historical terms and local payment deadlines."""
 
 from dataclasses import replace
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, localcontext
 from uuid import uuid4
 
 import pytest
 
 from app.countries.registry import CountryRegistry
-from app.domain.building import LeasePayerRecord, LeaseRecord, UnitOwnerRecord
+from app.db.models.building import Apartment, Building, Lease, LeaseChargeRule, LeaseChargeRuleMember, LeasePayer, UnitOwner
+from app.domain.building import IssuedRentSplit, IssuedRentSplitMember, LeasePayerRecord, LeaseRecord, UnitOwnerRecord
 from app.domain.rent import LeaseRentTermRecord
 from app.engines._common import EngineValidationError
 from app.engines.rent_billing_engine import (
@@ -17,6 +18,12 @@ from app.engines.rent_billing_engine import (
     calculate_rent_charges,
     rent_periods,
 )
+from app.repositories.building_repo import SQLAlchemyBuildingRepository
+from app.repositories.iam_repo import SQLAlchemyIAMRepository
+from app.repositories.rent_repo import SQLAlchemyRentRepository
+from app.services.lease_service import LeaseService
+from app.services.rent_backfill_service import RentBackfillService
+from app.services.rent_billing_service import RentBillingService
 
 
 JUNE = date(2026, 6, 1)
@@ -268,6 +275,147 @@ def _payer_amounts(allocations):
 
 def _owner_amounts(allocations):
     return {entry.owner.id: entry.amount_expected for entry in allocations.beneficiaries}
+
+
+def _rent_rule(start, stop, shares, *, split_type="percentage", remainder_payer_id=None):
+    return IssuedRentSplit(
+        split_type, start, stop,
+        tuple(IssuedRentSplitMember(payer_id, Decimal(value)) for payer_id, value in shares),
+        remainder_payer_id=remainder_payer_id,
+    )
+
+
+def test_rent_rules_change_midcycle_and_share_the_actual_weighted_charge():
+    next_term = replace(TERM, valid_from=MID, public_uuid=str(uuid4()), monthly_amount=Decimal("900"))
+    charge, = _charges(terms=[replace(TERM, valid_to=MID, monthly_amount=Decimal("300")), next_term])
+    payers = [_payer(1, 100), _payer(2, 0, charge_category="common_charges")]
+    first = _rent_rule(JUNE, MID, [(1, 60), (2, 40)])
+    second = _rent_rule(MID, None, [(1, 20), (2, 80)])
+    result = allocate_rent_charge(
+        LEASE, charge, payers, [_owner(11, 100)], rental_settings=_settings(),
+        issued_rules=[first, second],
+    )
+
+    assert charge.amount_due == Decimal("600")
+    assert _payer_amounts(result) == {1: Decimal("180"), 2: Decimal("420")}
+    assert _owner_amounts(result) == {11: Decimal("600")}
+    assert [row.coverage for row in result.payers] == [((JUNE, MID), (MID, JULY))] * 2
+    assert [row.allocation_value for row in result.payers] == [Decimal("30"), Decimal("70")]
+
+
+def test_rent_rule_uses_existing_split_on_uncovered_days():
+    charge, = _charges()
+    result = allocate_rent_charge(
+        LEASE, charge, [_payer(1, 100), _payer(2, 0, charge_category="common_charges")],
+        [_owner(11, 100)], rental_settings=_settings(),
+        issued_rules=[_rent_rule(MID, None, [(1, 60), (2, 40)])],
+    )
+    assert _payer_amounts(result) == {1: Decimal("480"), 2: Decimal("120")}
+    assert result.payers[1].coverage == ((MID, JULY),)
+
+
+def test_fixed_rent_rule_routes_remainder_and_rejects_excess():
+    charge, = _charges()
+    rule = _rent_rule(JUNE, None, [(1, 200), (2, 100)], split_type="fixed_amount", remainder_payer_id=2)
+    args = (LEASE, charge, [_payer(1, 100), _payer(2, 0)], [_owner(11, 100)])
+    result = allocate_rent_charge(*args, rental_settings=_settings(), issued_rules=[rule])
+    assert _payer_amounts(result) == {1: Decimal("200"), 2: Decimal("400")}
+    assert [row.allocation_value for row in result.payers] == [Decimal("200"), Decimal("100")]
+
+    excess = replace(rule, members=(IssuedRentSplitMember(2, Decimal("601")),))
+    with pytest.raises(EngineValidationError, match="exceed the charge"):
+        allocate_rent_charge(*args, rental_settings=_settings(), issued_rules=[excess])
+
+
+def test_rent_rule_requires_complete_scoped_payer_coverage():
+    charge, = _charges()
+    rule = _rent_rule(JUNE, None, [(1, 60), (2, 40)])
+    for ineligible in (_payer(2, 40, lease_id=100), _payer(2, 40, valid_to=MID)):
+        with pytest.raises(EngineValidationError, match="Gap in rent rule payer coverage"):
+            allocate_rent_charge(
+                LEASE, charge, [_payer(1, 60), ineligible], [_owner(11, 100)],
+                rental_settings=_settings(), issued_rules=[rule],
+            )
+
+
+def test_contractual_percentages_drive_preview_issuance_and_backfill_despite_stored_rules(db_session, default_org):
+    org_id = default_org.id
+    building = Building(
+        name="Building", organization_id=org_id, country_code="GR", time_zone="UTC",
+        jurisdiction_source="organization", jurisdiction_effective_from=JUNE, policy_version="gr-residential-v1",
+    )
+    unit = Apartment(name="Unit", organization_id=org_id, building=building)
+    lease = Lease(organization_id=org_id, apartment=unit, tenant_name="Tenant", start_date=JUNE)
+    first = LeasePayer(organization_id=org_id, lease=lease, payer_name="Tenant", split_value=Decimal(60))
+    second = LeasePayer(
+        organization_id=org_id, lease=lease, payer_name="Roommate", payer_role="roommate",
+        charge_category="rent", split_value=Decimal(40),
+    )
+    db_session.add_all([first, second])
+    db_session.flush()
+    db_session.add(UnitOwner(organization_id=org_id, apartment_id=unit.id, owner_name="Owner"))
+    buildings = SQLAlchemyBuildingRepository(db_session)
+    rent = SQLAlchemyRentRepository(db_session)
+    term = rent.create_rent_term(replace(
+        TERM, id=None, organization_id=org_id, lease_id=lease.id, coverage_from=JUNE, coverage_to=JULY,
+    ))
+    stored_rule = LeaseChargeRule(
+        organization_id=org_id, lease_id=lease.id, category_key="rent", split_type="percentage", valid_from=JUNE,
+    )
+    db_session.add(stored_rule)
+    db_session.flush()
+    db_session.add_all([
+        LeaseChargeRuleMember(organization_id=org_id, lease_id=lease.id, rule_id=stored_rule.id,
+                              lease_payer_id=payer.id, split_value=Decimal(value))
+        for payer, value in ((first, 20), (second, 80))
+    ])
+    db_session.commit()
+
+    billing = RentBillingService(rent, buildings)
+    historical = RentBackfillService(rent, buildings)
+    scope = (org_id, lease.public_uuid)
+    config = CountryRegistry.resolve("GR", contract_category="residential", reference_date=JUNE)
+    august = date(2026, 8, 1)
+    options = dict(config=config, window_end=august, now=datetime(2026, 8, 5, tzinfo=timezone.utc))
+    preview = billing.generate_missing(*scope, **options, dry_run=True)
+    assert not rent.list_rent_charges(org_id, lease_id=lease.id)
+    assert [(row.period_start, row.reason) for row in preview.skipped] == [(JULY, "unconfirmed_coverage")]
+    assert _payer_amounts(preview.drafts[0].allocations) == {first.id: Decimal(360), second.id: Decimal(240)}
+
+    issued, = billing.generate_missing(*scope, **options).created
+    original_rows = rent.list_charge_payers(issued.id, organization_id=org_id)
+    assert {row.payer_id: row.allocation_value for row in original_rows} == {first.id: 60, second.id: 40}
+    assert {row.payer_id: row.amount_responsible for row in original_rows} == {first.id: 360, second.id: 240}
+    assert "rent_split_rules" not in issued.calculation_snapshot
+    lease_service = LeaseService(building_repo=buildings, iam_repo=SQLAlchemyIAMRepository(db_session), rent_repo=rent)
+    persisted_lease = buildings.get_lease_by_uuid(lease.public_uuid, organization_id=org_id)
+    repriced_term = replace(term, monthly_amount=Decimal("500"))
+    corrections = dict(lease_service._differences(persisted_lease, [repriced_term], [issued]))
+    assert {row.payer_id: corrections[row.id].proposed for row in original_rows} == {first.id: 300, second.id: 200}
+    # Charges issued by older versions replay the payer inputs frozen with that charge.
+    frozen = replace(issued, calculation_snapshot={**issued.calculation_snapshot, "rent_split_rules": [{
+        "valid_from": JUNE.isoformat(), "valid_to": None, "split_type": "percentage",
+        "members": [{"payer_uuid": first.public_uuid, "split_value": "50"},
+                    {"payer_uuid": second.public_uuid, "split_value": "50"}],
+        "remainder_payer_uuid": None,
+    }]})
+    historic_corrections = dict(lease_service._differences(persisted_lease, [repriced_term], [frozen]))
+    assert {row.payer_id: historic_corrections[row.id].proposed for row in original_rows} == {
+        first.id: 250, second.id: 250,
+    }
+    assert not billing.generate_missing(*scope, **options).created
+    backfill = historical.preview(*scope, **options)
+    june, july = backfill.cycles
+    assert june.issued.public_uuid == issued.public_uuid
+    assert {row.payer_uuid: row.amount_due for row in june.payers} == {first.public_uuid: 360, second.public_uuid: 240}
+    assert {row.payer_uuid: row.amount_due for row in july.payers} == {first.public_uuid: 360, second.public_uuid: 240}
+    historical.commit(*scope, **options, window_start=JUNE, preview_fingerprint=backfill.fingerprint,
+                      idempotency_key="rent-rule-history")
+    assert rent.list_charge_payers(issued.id, organization_id=org_id) == original_rows
+    july_charge = next(row for row in rent.list_rent_charges(org_id, lease_id=lease.id) if row.period_start == JULY)
+    assert {row.payer_id: row.amount_responsible for row in rent.list_charge_payers(
+        july_charge.id, organization_id=org_id,
+    )} == {first.id: 360, second.id: 240}
 
 
 def test_800_rent_allocates_liability_and_expected_income_independently():

@@ -315,7 +315,12 @@ def _resolve_layer_share_for_move_out(
             return _ZERO_PCT, "closed_unit_excluded", alloc.id
         return _validate_share_pct(alloc.share_pct, "allocation.share_pct"), "oil_purchase_allocation", alloc.id
 
-    # 4. No allocation record stored for this purchase -> fall back to Move-In / default share.
+    if entry_date is not None:
+        raise EngineValidationError(
+            f"Missing historical oil purchase allocation (purchase_id={purchase.id}, "
+            f"date={purchase.purchase_date.isoformat()})"
+        )
+
     pct, source = _resolve_fallback_share(
         move_in_pct,
         default_pct,

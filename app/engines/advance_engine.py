@@ -9,7 +9,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 
-from app.domain.ledger import ADVANCE_REQUEST_STATUSES, FinancialRelationshipKey
+from app.domain.ledger import ADVANCE_REQUEST_STATUSES, ExpenseBillRecord, FinancialRelationshipKey
 from app.engines._common import EngineValidationError, quantize_money, to_decimal
 
 ADVANCE_ALLOWED_TRANSITIONS: Mapping[str, frozenset[str]] = {
@@ -20,6 +20,19 @@ ADVANCE_ALLOWED_TRANSITIONS: Mapping[str, frozenset[str]] = {
 }
 
 SETTLEMENT_OUTCOMES: frozenset[str] = frozenset({"credit", "receivable", "settled_exact"})
+
+
+def is_future_advance_bill(bill: ExpenseBillRecord, *, currency: str) -> bool:
+    """Check bill fields only. Callers verify access, allocations and profile eligibility."""
+    return (
+        bill.status == "draft" and bill.bill_date is None
+        and bill.silo == "building" and bill.collection_mode == "standalone"
+        and bill.entry_direction == "charge" and bill.beneficiary_type == "building"
+        and bill.base_currency == bill.currency_original == currency
+        and sum(target is not None for target in (
+            bill.allocation_profile_id, bill.apartment_id, bill.manual_amounts,
+        )) == 1
+    )
 
 
 @dataclass(frozen=True, slots=True)

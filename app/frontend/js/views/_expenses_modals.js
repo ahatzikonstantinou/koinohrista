@@ -14,14 +14,12 @@ import {
   withButtonLock,
 } from "../core/api.js";
 import { getLanguage, t } from "../core/i18n.js";
-import { closeDialog, createEl, openDialog, setChildren, setupDialog, showToast } from "../core/ui_primitives.js";
+import { closeDialog, createEl, makeFieldHelp, openDialog, setChildren, setupDialog, showToast } from "../core/ui_primitives.js";
 import { formatCurrency, parseDecimalInput } from "../utils.js";
+import { createManualExpenseFields } from "./_expenses_manual_fields.js";
 import { createMeteredExpenseControls } from "./_expenses_metered_section.js";
+import { collectionModeLabel, DEFAULT_COLLECTION_MODES } from "./_building_profiles_helpers.js";
 
-const CATEGORIES = [
-  "general", "electricity", "water", "natural_gas", "heating", "elevator",
-  "cleaning", "maintenance", "insurance", "management", "garbage", "internet", "other",
-];
 const PAYERS = ["tenant", "owner", "shared"];
 
 function buildSelect(options, selectedValue) {
@@ -62,7 +60,7 @@ function toCents(raw) {
 }
 
 export function openExpenseFormDialog({
-  dialogHost, buildingUuid, year, month, item = null,
+  dialogHost, buildingUuid, year, month, item = null, currency = item?.base_currency || "EUR",
   allocationProfiles = [], apartments = [], canWriteBuilding = false, onSaved,
 }) {
   const isEdit = Boolean(item);
@@ -75,12 +73,8 @@ export function openExpenseFormDialog({
   const titleInput = createEl("input", {
     type: "text", className: "input", value: item?.title || "", required: true, maxlength: "200",
   });
-  const categorySelect = buildSelect(
-    CATEGORIES.map((c) => ({ value: c, label: t(`ingestion.category_${c}`) })),
-    item?.category || "general",
-  );
   const amountInput = createEl("input", {
-    type: "text", inputmode: "decimal", className: "input num",
+    type: "text", inputmode: "decimal", className: "input num", "data-currency": currency,
     value: item ? String(item.amount_base ?? "") : "",
     placeholder: t("ingestion.total_amount_placeholder"), required: true,
   });
@@ -89,43 +83,51 @@ export function openExpenseFormDialog({
     item?.payer_responsibility || "tenant",
   );
 
-  const aptOptions = [];
-  if (canWriteBuilding || (isEdit && item?.collection_mode === "common_charges")) {
-    aptOptions.push({ value: "", label: t("expenses.filter_common") });
-  }
-  for (const apt of apartments) {
-    if (canWriteBuilding || apt.can_write || item?.apartment_uuid === apt.public_uuid) {
-      aptOptions.push({ value: apt.public_uuid, label: apt.name });
-    }
-  }
-  const apartmentSelect = buildSelect(aptOptions, item?.apartment_uuid || "");
+  const buildingExpense = isEdit ? item.silo !== "ownership" : canWriteBuilding;
+  const modeSelect = buildSelect(
+    DEFAULT_COLLECTION_MODES.map((value) => ({ value, label: collectionModeLabel(value) })),
+    item?.collection_mode || (buildingExpense ? "common_charges" : "standalone"),
+  );
+  modeSelect.name = "collection_mode";
+  modeSelect.disabled = !buildingExpense || (isEdit && item.status !== "draft");
+  const apartmentSelect = buildSelect([
+    ...(buildingExpense ? [{ value: "", label: t("expenses.field_allocation_profile") }] : []),
+    ...(buildingExpense && (apartments.length > 1 || item?.manual_amounts)
+      ? [{ value: "manual", label: t("expenses.manual_allocation") }] : []),
+    ...apartments.filter((a) => buildingExpense || a.can_write || a.public_uuid === item?.apartment_uuid)
+      .map((a) => ({ value: a.public_uuid, label: a.name })),
+  ], item?.manual_amounts ? "manual" : item?.apartment_uuid);
+  apartmentSelect.name = "apartment_uuid";
+  apartmentSelect.disabled = isEdit && !buildingExpense;
+  apartmentSelect.required = !buildingExpense;
+  const apartmentField = fieldGroup(t("expenses.field_charge_target"), apartmentSelect);
   const profileSelect = buildSelect(
     [{ value: "", label: t("ingestion.profile_default_auto") }, ...allocationProfiles.map((p) => ({ value: p.public_uuid, label: p.name }))],
     item?.allocation_profile_uuid || "",
   );
+  profileSelect.name = "allocation_profile_uuid";
   const profileField = fieldGroup(t("expenses.field_allocation_profile"), profileSelect);
 
-  const initialInclude = item
-    ? item.collection_mode === "common_charges"
-    : true;
-  const includeCheck = createEl("input", { type: "checkbox", checked: initialInclude });
-  const isFutureCheck = createEl("input", { type: "checkbox", checked: item ? Boolean(item.is_future) : false });
   const defaultDate = `${year}-${String(month).padStart(2, "0")}-01`;
   const billDateInput = createEl("input", {
-    type: "date", className: "input", value: item?.bill_date || defaultDate,
+    type: "date", name: "bill_date", className: "input", value: isEdit ? item.bill_date || "" : defaultDate,
+    required: isEdit && item.status === "issued" && Boolean(item.bill_date),
   });
   const billDateField = fieldGroup(t("expenses.field_bill_date"), billDateInput);
+  const billDateHint = createEl("small", { className: "text-muted" });
+  billDateField.append(billDateHint);
   const reminderInput = createEl("input", { type: "date", className: "input", value: item?.reminder_start_date || "" });
   const reminderField = fieldGroup(t("expenses.field_reminder_start"), reminderInput);
   const paidDateInput = createEl("input", { type: "date", className: "input", value: item?.provider_paid_date || "" });
 
-  const isMeteredMode = () => {
-    if (isEdit || apartmentSelect.value) {
-      return false;
-    }
-    const prof = profileByUuid.get(profileSelect.value);
-    return prof?.allocation_method === "submeter";
-  };
+  const isManual = () => modeSelect.value === "standalone" && apartmentSelect.value === "manual";
+  const targetApartment = () => modeSelect.value === "standalone" && !isManual() ? apartmentSelect.value || null : null;
+  const isMeteredMode = () => !isEdit && !targetApartment() && !isManual()
+    && profileByUuid.get(profileSelect.value)?.allocation_method === "submeter";
+
+  const manualAllocation = createManualExpenseFields({
+    apartments, currency, initialAmounts: item?.manual_amounts, buildSelect, fieldGroup,
+  });
 
   const metered = createMeteredExpenseControls({
     buildingUuid,
@@ -134,7 +136,7 @@ export function openExpenseFormDialog({
     profileSelect,
     errorBanner,
     aptNameByUuid,
-    currency: item?.base_currency || "EUR",
+    currency,
     lang,
     isMeteredMode,
   });
@@ -162,71 +164,66 @@ export function openExpenseFormDialog({
     fieldGroup(t("expenses.field_end_month"), endMonthInput),
   ]);
 
-  const syncVisibility = () => {
-    const isSpecific = Boolean(apartmentSelect.value);
-    profileField.hidden = isSpecific;
-    if (isSpecific && !isEdit) {
-      includeCheck.checked = false;
-    }
-    const metered = isMeteredMode();
-    meteredSection.hidden = !metered;
-    const isFuture = isFutureCheck.checked;
-    billDateField.hidden = isFuture;
-    reminderField.hidden = !isFuture;
-    if (!isEdit) {
-      recurringFieldsWrap.hidden = metered || !isRecurringCheck.checked;
+  const recurringToggle = createEl("div", { className: "cluster" }, [
+    createEl("label", { className: "cluster" }, [
+      isRecurringCheck, createEl("span", { text: t("expenses.field_is_recurring") }),
+    ]),
+    ...makeFieldHelp("expense-recurring-help", t("expenses.field_is_recurring"), [
+      t("expenses.recurring_help_schedule"), t("expenses.recurring_help_drafts"), t("expenses.recurring_help_changes"),
+    ]),
+  ]);
+  const dates = createEl("div", { className: "grid-auto" }, [
+    billDateField, reminderField, fieldGroup(t("expenses.field_provider_paid_date"), paidDateInput),
+  ]);
+  const syncDates = () => {
+    reminderField.hidden = Boolean(billDateInput.value);
+    billDateHint.textContent = billDateInput.required
+      ? t("expenses.issued_date_hint") : t("expenses.bill_date_hint");
+    if (item?.status === "draft" && billDateInput.value) {
+      billDateHint.textContent += " " + t("expenses.issue_draft_hint");
     }
   };
-  apartmentSelect.addEventListener("change", () => {
-    invalidatePreview();
-    syncVisibility();
-  });
-  profileSelect.addEventListener("change", () => {
-    const prof = profileByUuid.get(profileSelect.value);
-    if (!isEdit && prof?.default_collection_mode) {
-      includeCheck.checked = prof.default_collection_mode === "common_charges";
-    }
-    syncVisibility();
-    if (isMeteredMode()) {
-      loadSubmetersForProfile(profileSelect.value);
-    } else {
-      invalidatePreview();
-    }
-  });
-  isFutureCheck.addEventListener("change", syncVisibility);
-  isRecurringCheck.addEventListener("change", syncVisibility);
-  syncVisibility();
-  if (isMeteredMode()) {
-    loadSubmetersForProfile(profileSelect.value);
-  }
+  const syncRecurring = () => { recurringFieldsWrap.hidden = isMeteredMode() || !isRecurringCheck.checked; };
+  const syncTarget = () => {
+    const standalone = modeSelect.value === "standalone";
+    apartmentField.hidden = !standalone;
+    profileField.hidden = Boolean(targetApartment()) || isManual();
+    profileSelect.required = standalone && !profileField.hidden;
+    profileSelect.options[0].textContent = t(standalone ? "expenses.choose_profile" : "ingestion.profile_default_auto");
+    const metered = isMeteredMode();
+    manualAllocation.setActive(isManual());
+    meteredSection.hidden = !metered;
+    dates.hidden = recurringToggle.hidden = metered;
+    syncRecurring();
+    if (metered) loadSubmetersForProfile(profileSelect.value);
+    else invalidatePreview();
+  };
+  for (const control of [modeSelect, apartmentSelect, profileSelect]) control.addEventListener("change", syncTarget);
+  billDateInput.addEventListener("input", syncDates);
+  billDateInput.addEventListener("change", syncDates);
+  isRecurringCheck.addEventListener("change", syncRecurring);
+  syncDates();
+  syncTarget();
 
   const submitBtn = createEl("button", { type: "submit", className: "btn btn-primary", text: t("actions.save") });
   const formBody = [
     errorBanner,
     fieldGroup(t("expenses.field_title"), titleInput),
     createEl("div", { className: "grid-auto" }, [
-      fieldGroup(t("expenses.field_category"), categorySelect),
       fieldGroup(t("expenses.field_amount"), amountInput),
       fieldGroup(t("expenses.field_payer_responsibility"), payerSelect),
     ]),
     createEl("div", { className: "grid-auto" }, [
-      fieldGroup(t("expenses.field_apartment"), apartmentSelect),
+      fieldGroup(t("expenses.collection_mode"), modeSelect),
+      apartmentField,
       profileField,
     ]),
+    manualAllocation.section,
     meteredSection,
-    createEl("label", { className: "cluster" }, [includeCheck, createEl("span", { text: t("expenses.field_include_in_sheet") })]),
-    createEl("label", { className: "cluster" }, [isFutureCheck, createEl("span", { text: t("expenses.field_is_future") })]),
-    createEl("div", { className: "grid-auto" }, [
-      billDateField,
-      reminderField,
-      fieldGroup(t("expenses.field_provider_paid_date"), paidDateInput),
-    ]),
+    dates,
   ];
   if (!isEdit) {
-    formBody.push(
-      createEl("label", { className: "cluster" }, [isRecurringCheck, createEl("span", { text: t("expenses.field_is_recurring") })]),
-      recurringFieldsWrap,
-    );
+    formBody.push(recurringToggle, recurringFieldsWrap);
   }
 
   const form = createEl("form", { className: "stack" }, [
@@ -266,11 +263,11 @@ export function openExpenseFormDialog({
             title: titleInput.value.trim(),
             billing_year: year,
             billing_month: month,
-            amount_base: parsedAmount.toFixed(2),
+            amount_base: parsedAmount,
             reading_bill_type: meterBillTypeSelect.value,
             reading_date: readingDateInput.value,
             readings_by_apartment_uuid: readings,
-            currency: item?.base_currency || "EUR",
+            currency, collection_mode: modeSelect.value,
             payer_responsibility: payerSelect.value,
             period_start: periodStartInput.value || null,
             period_end: periodEndInput.value || null,
@@ -287,18 +284,23 @@ export function openExpenseFormDialog({
       return;
     }
 
-    const aptUuid = apartmentSelect.value || null;
-    const isFuture = isFutureCheck.checked;
+    const aptUuid = targetApartment();
+    const manualAmounts = isManual() ? manualAllocation.read() : null;
+    if (isManual() && !manualAmounts) {
+      errorBanner.textContent = t("expenses.manual_allocation_invalid");
+      errorBanner.hidden = false;
+      return;
+    }
     const sharedPayload = {
       title: titleInput.value.trim(),
-      category: categorySelect.value,
-      amount_base: parsedAmount.toFixed(2),
+      amount_base: parsedAmount,
       payer_responsibility: payerSelect.value,
-      collection_mode: includeCheck.checked ? "common_charges" : "standalone",
+      collection_mode: modeSelect.value,
       apartment_uuid: aptUuid,
-      allocation_profile_uuid: aptUuid ? null : profileSelect.value || null,
-      bill_date: isFuture ? null : billDateInput.value || null,
-      reminder_start_date: isFuture ? reminderInput.value || null : null,
+      allocation_profile_uuid: aptUuid || isManual() ? null : profileSelect.value || null,
+      ...(isManual() || item?.manual_amounts ? { manual_amounts: manualAmounts } : {}),
+      bill_date: billDateInput.value || null,
+      reminder_start_date: billDateInput.value ? null : reminderInput.value || null,
       provider_paid_date: paidDateInput.value || null,
     };
 
@@ -309,7 +311,9 @@ export function openExpenseFormDialog({
           showToast(t("expenses.saved_toast"), { variant: "success" });
         } else {
           const created = await createExpense({
-            ...sharedPayload, building_uuid: buildingUuid, billing_year: year, billing_month: month,
+            ...sharedPayload, building_uuid: buildingUuid, billing_year: year, billing_month: month, currency,
+            silo: buildingExpense ? "building" : "ownership",
+            status: sharedPayload.bill_date ? "issued" : "draft",
           });
           if (isRecurringCheck.checked) {
             const generated = await createRecurringExpenses({
@@ -349,7 +353,7 @@ export function openExpenseSplitDialog({ dialogHost, item, allocationProfiles = 
   const errorBanner = createEl("div", { className: "alert alert-danger", hidden: true });
   const linesWrap = createEl("div", { className: "stack" });
   const sumStatusEl = createEl("div", { className: "badge" });
-  const isSpecific = Boolean(item.apartment_uuid) || item.silo === "ownership" || item.collection_mode === "standalone";
+  const isSpecific = Boolean(item.apartment_uuid);
   const lineRows = [];
 
   const updateSumDisplay = () => {
@@ -393,7 +397,6 @@ export function openExpenseSplitDialog({ dialogHost, item, allocationProfiles = 
             fieldGroup(t("expenses.field_amount"), row.amountInput),
           ]),
           createEl("div", { className: "grid-auto" }, [
-            fieldGroup(t("expenses.field_category"), row.categorySelect),
             fieldGroup(t("expenses.field_payer_responsibility"), row.payerSelect),
             fieldGroup(isSpecific ? t("expenses.field_apartment") : t("expenses.field_allocation_profile"), row.targetSelect),
           ]),
@@ -404,15 +407,16 @@ export function openExpenseSplitDialog({ dialogHost, item, allocationProfiles = 
 
   const addLine = (initialAmount = "") => {
     const titleInput = createEl("input", { type: "text", className: "input", value: item.title, required: true });
-    const amountInput = createEl("input", { type: "text", inputmode: "decimal", className: "input num", value: initialAmount, required: true });
+    const amountInput = createEl("input", { type: "text", inputmode: "decimal", "data-currency": currency, className: "input num", value: initialAmount, required: true });
     amountInput.addEventListener("input", updateSumDisplay);
-    const categorySelect = buildSelect(CATEGORIES.map((c) => ({ value: c, label: t(`ingestion.category_${c}`) })), item.category || "general");
     const payerSelect = buildSelect(PAYERS.map((p) => ({ value: p, label: t(`ingestion.payer_${p}`) })), item.payer_responsibility || "tenant");
     const targetOptions = isSpecific
       ? apartments.map((a) => ({ value: a.public_uuid, label: a.name }))
       : [{ value: "", label: t("ingestion.profile_default_auto") }, ...allocationProfiles.map((p) => ({ value: p.public_uuid, label: p.name }))];
     const targetSelect = buildSelect(targetOptions, isSpecific ? item.apartment_uuid || "" : item.allocation_profile_uuid || "");
-    lineRows.push({ titleInput, amountInput, categorySelect, payerSelect, targetSelect });
+    targetSelect.required = item.collection_mode === "standalone";
+    targetSelect.disabled = item.silo === "ownership";
+    lineRows.push({ titleInput, amountInput, payerSelect, targetSelect });
   };
 
   const halfCents = Math.floor(targetCents / 2);
@@ -450,8 +454,7 @@ export function openExpenseSplitDialog({ dialogHost, item, allocationProfiles = 
     }
     const linesPayload = lineRows.map((row) => ({
       title: row.titleInput.value.trim(),
-      amount_base: parseDecimalInput(row.amountInput.value).toFixed(2),
-      category: row.categorySelect.value,
+      amount_base: parseDecimalInput(row.amountInput.value),
       payer_responsibility: row.payerSelect.value,
       apartment_uuid: isSpecific ? row.targetSelect.value || item.apartment_uuid : null,
       allocation_profile_uuid: isSpecific ? null : row.targetSelect.value || null,

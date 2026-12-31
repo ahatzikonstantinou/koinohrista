@@ -18,6 +18,13 @@ COLLECTION_MODES: frozenset[str] = frozenset({"common_charges", "standalone"})
 METER_READING_TYPES: frozenset[str] = frozenset(
     {"initial", "estimate", "settlement", "replacement_final", "replacement_initial"}
 )
+POST_ISSUE_CORRECTION_MODES: frozenset[str] = frozenset({"reissue", "carryover_adjustment"})
+PREFERRED_DELIVERY_METHODS: frozenset[str] = frozenset({"email", "print", "messaging"})
+OCCUPANCY_PERIOD_STATUSES: frozenset[str] = frozenset({"occupied", "vacant", "owner_occupied"})
+UNIT_JOIN_CODE_TARGET_ROLES: frozenset[str] = frozenset({"unit_owner"})
+BUILDING_LINK_REQUEST_STATUSES: frozenset[str] = frozenset(
+    {"pending", "approved", "rejected", "cancelled"}
+)
 
 
 def _new_uuid() -> str:
@@ -62,6 +69,18 @@ class BuildingRecord:
     updated_at: datetime | None = None
     iban_encrypted: str | None = None
     iban_hmac: str | None = None
+    post_issue_correction_mode: str = "reissue"
+    normalized_address_key: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.post_issue_correction_mode not in POST_ISSUE_CORRECTION_MODES:
+            raise ValueError(
+                f"unsupported post_issue_correction_mode {self.post_issue_correction_mode!r}; "
+                f"expected one of {sorted(POST_ISSUE_CORRECTION_MODES)}"
+            )
+        if self.normalized_address_key is not None:
+            cleaned = self.normalized_address_key.strip()
+            object.__setattr__(self, "normalized_address_key", cleaned or None)
 
     @property
     def has_oil_tank(self) -> bool:
@@ -115,6 +134,17 @@ class UnitOwnerRecord:
     updated_at: datetime | None = None
     payout_iban_encrypted: str | None = None
     payout_iban_hmac: str | None = None
+    contact_email: str | None = None
+    contact_phone: str | None = None
+    postal_address: str | None = None
+    preferred_delivery: str = "print"
+
+    def __post_init__(self) -> None:
+        if self.preferred_delivery not in PREFERRED_DELIVERY_METHODS:
+            raise ValueError(
+                f"unsupported preferred_delivery {self.preferred_delivery!r}; "
+                f"expected one of {sorted(PREFERRED_DELIVERY_METHODS)}"
+            )
 
     @property
     def is_current(self) -> bool:
@@ -345,6 +375,8 @@ class LeasePayerRecord:
     is_active: bool = True
     created_at: datetime | None = None
     updated_at: datetime | None = None
+    contact_email: str | None = None
+    contact_phone: str | None = None
 
     def is_valid_on(self, on_date: date) -> bool:
         """Return whether this payer covers ``on_date`` in ``[from, to)``."""
@@ -352,6 +384,23 @@ class LeasePayerRecord:
             (self.valid_from is None or self.valid_from <= on_date)
             and (self.valid_to is None or on_date < self.valid_to)
         )
+
+
+@dataclass(frozen=True, slots=True)
+class IssuedRentSplitMember:
+    lease_payer_id: int
+    split_value: Decimal
+
+
+@dataclass(frozen=True, slots=True)
+class IssuedRentSplit:
+    """Frozen payer inputs for replaying a previously issued rent charge."""
+
+    split_type: str
+    valid_from: date
+    valid_to: date | None
+    members: tuple[IssuedRentSplitMember, ...]
+    remainder_payer_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -395,6 +444,7 @@ class OilPurchaseRecord:
     remaining_liters: Decimal | None = None
     provider_paid_date: date | None = None
     receipt_document_path: str | None = None
+    expense_bill_id: int | None = None
     notes: str | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
@@ -522,4 +572,124 @@ class BuildingTaskRecord:
     notes: str | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ApartmentOccupancyPeriodRecord:
+    """Building-silo apartment occupancy period (open/closed status & occupant contacts, decoupled from leases)."""
+
+    organization_id: int
+    building_id: int
+    apartment_id: int
+    valid_from: date
+    status: str = "occupied"
+    id: int | None = None
+    public_uuid: str = field(default_factory=_new_uuid)
+    valid_to: date | None = None
+    occupant_display_name: str | None = None
+    contact_email: str | None = None
+    contact_phone: str | None = None
+    postal_address: str | None = None
+    preferred_delivery: str = "print"
+    notes: str | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+    def __post_init__(self) -> None:
+        _require_positive_int(self.organization_id, "organization_id")
+        _require_positive_int(self.building_id, "building_id")
+        _require_positive_int(self.apartment_id, "apartment_id")
+        if self.status not in OCCUPANCY_PERIOD_STATUSES:
+            raise ValueError(
+                f"unsupported occupancy status {self.status!r}; "
+                f"expected one of {sorted(OCCUPANCY_PERIOD_STATUSES)}"
+            )
+        if self.preferred_delivery not in PREFERRED_DELIVERY_METHODS:
+            raise ValueError(
+                f"unsupported preferred_delivery {self.preferred_delivery!r}; "
+                f"expected one of {sorted(PREFERRED_DELIVERY_METHODS)}"
+            )
+        if self.valid_to is not None and self.valid_to < self.valid_from:
+            raise ValueError("valid_to must be on or after valid_from")
+
+    def is_active_on(self, on_date: date) -> bool:
+        """Return whether this occupancy period covers ``on_date`` inclusively."""
+        return self.valid_from <= on_date and (self.valid_to is None or on_date <= self.valid_to)
+
+
+@dataclass(frozen=True, slots=True)
+class UnitJoinCodeRecord:
+    """Expiring single-use hashed join code issued by a building admin to link a unit owner."""
+
+    organization_id: int
+    building_id: int
+    apartment_id: int
+    code_hash: str
+    expires_at: datetime
+    id: int | None = None
+    public_uuid: str = field(default_factory=_new_uuid)
+    target_role: str = "unit_owner"
+    used_at: datetime | None = None
+    used_by_user_id: int | None = None
+    revoked_at: datetime | None = None
+    created_by_user_id: int | None = None
+    created_at: datetime | None = None
+
+    def __post_init__(self) -> None:
+        _require_positive_int(self.organization_id, "organization_id")
+        _require_positive_int(self.building_id, "building_id")
+        _require_positive_int(self.apartment_id, "apartment_id")
+        code_hash = self.code_hash.strip().lower()
+        if len(code_hash) != 64:
+            raise ValueError("code_hash must be a 64-character SHA-256 hex digest")
+        object.__setattr__(self, "code_hash", code_hash)
+        if self.target_role not in UNIT_JOIN_CODE_TARGET_ROLES:
+            raise ValueError(
+                f"unsupported target_role {self.target_role!r}; "
+                f"expected one of {sorted(UNIT_JOIN_CODE_TARGET_ROLES)}"
+            )
+        if self.used_at is not None and self.revoked_at is not None:
+            raise ValueError("join code cannot be both used and revoked")
+        if self.used_by_user_id is not None:
+            _require_positive_int(self.used_by_user_id, "used_by_user_id")
+        if self.created_by_user_id is not None:
+            _require_positive_int(self.created_by_user_id, "created_by_user_id")
+
+
+@dataclass(frozen=True, slots=True)
+class BuildingLinkRequestRecord:
+    """Owner request to link to an existing building discovered via opt-in address discovery."""
+
+    organization_id: int
+    building_id: int
+    apartment_label: str
+    requester_user_id: int
+    id: int | None = None
+    public_uuid: str = field(default_factory=_new_uuid)
+    status: str = "pending"
+    decided_by_user_id: int | None = None
+    decided_at: datetime | None = None
+    notes: str | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+    def __post_init__(self) -> None:
+        _require_positive_int(self.organization_id, "organization_id")
+        _require_positive_int(self.building_id, "building_id")
+        _require_positive_int(self.requester_user_id, "requester_user_id")
+        apartment_label = self.apartment_label.strip()
+        if not apartment_label:
+            raise ValueError("apartment_label must be non-empty")
+        object.__setattr__(self, "apartment_label", apartment_label)
+        if self.status not in BUILDING_LINK_REQUEST_STATUSES:
+            raise ValueError(
+                f"unsupported link request status {self.status!r}; "
+                f"expected one of {sorted(BUILDING_LINK_REQUEST_STATUSES)}"
+            )
+        if self.status == "pending" and self.decided_at is not None:
+            raise ValueError("pending link request must not set decided_at")
+        if self.status in {"approved", "rejected"} and self.decided_at is None:
+            raise ValueError("decided link request requires decided_at")
+        if self.decided_by_user_id is not None:
+            _require_positive_int(self.decided_by_user_id, "decided_by_user_id")
 

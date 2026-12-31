@@ -15,6 +15,7 @@ from typing import Any
 from app.domain.building import (
     AllocationProfileRecord,
     AllocationProfileShareRecord,
+    ApartmentOccupancyPeriodRecord,
     ApartmentRecord,
     BuildingRecord,
     LeasePayerRecord,
@@ -86,6 +87,9 @@ def upsert_buildings(
             updated = building_repo.update_building(
                 replace(
                     existing,
+                    post_issue_correction_mode=(
+                        row.post_issue_correction_mode or existing.post_issue_correction_mode
+                    ),
                     name=row.name,
                     address=row.address,
                     city=row.city,
@@ -116,6 +120,7 @@ def upsert_buildings(
             created = building_repo.create_building(
                 BuildingRecord(
                     organization_id=org_id,
+                    post_issue_correction_mode=row.post_issue_correction_mode or "reissue",
                     name=row.name,
                     address=row.address,
                     city=row.city,
@@ -283,6 +288,15 @@ def upsert_owners(
             crypto_service=crypto_service,
         )
 
+        contact_fields = {}
+        if row.preferred_delivery is not None or any((row.contact_email, row.contact_phone, row.postal_address)):
+            contact_fields = {
+                "contact_email": row.contact_email,
+                "contact_phone": row.contact_phone,
+                "postal_address": row.postal_address,
+                "preferred_delivery": row.preferred_delivery or (existing.preferred_delivery if existing else "print"),
+            }
+
         if existing is not None:
             updated = building_repo.update_unit_owner(
                 replace(
@@ -298,6 +312,7 @@ def upsert_owners(
                     payout_iban_encrypted=iban_enc,
                     payout_iban_hmac=iban_hmac,
                     is_active=row.is_active,
+                    **contact_fields,
                 ),
                 organization_id=org_id,
             )
@@ -319,6 +334,7 @@ def upsert_owners(
                     organization_id=org_id,
                     apartment_id=apt.id,
                     user_id=preserved_uid,
+                    **contact_fields,
                     owner_name=row.owner_name,
                     ownership_share_pct=row.ownership_share_pct,
                     ownership_type=row.ownership_type,
@@ -340,6 +356,68 @@ def upsert_owners(
             imported[created.public_uuid] = created
 
     return owners_by_apt, tuple(imported.values())
+
+
+def upsert_occupancy_periods(
+    building_repo: BuildingRepositoryPort,
+    bundle: WorkbookBundle,
+    org_id: int,
+    apt_by_key: dict[tuple[str, str], ApartmentRecord],
+    counts: dict[str, int],
+) -> None:
+    """Apply workbook rows by UUID or apartment/start date after validating each final timeline."""
+    timelines: dict[int, dict[str, ApartmentOccupancyPeriodRecord]] = {}
+    pending: dict[str, ApartmentOccupancyPeriodRecord] = {}
+    for row in bundle.occupancy_periods:
+        apt = apt_by_key.get((row.building_address, row.apartment_name))
+        if apt is None or apt.id is None:
+            raise ImportValidationError(ZERO_ENUMERATION_ERROR_MSG)
+
+        if apt.id not in timelines:
+            timelines[apt.id] = {
+                period.public_uuid: period
+                for period in building_repo.list_occupancy_periods_for_apartment(apt.id, organization_id=org_id)
+            }
+        timeline = timelines[apt.id]
+        if row.public_uuid:
+            existing = building_repo.get_occupancy_period_by_uuid(row.public_uuid, organization_id=org_id)
+            if existing is not None and existing.apartment_id != apt.id:
+                raise ImportValidationError(ZERO_ENUMERATION_ERROR_MSG)
+        else:
+            existing = next((period for period in timeline.values() if period.valid_from == row.valid_from), None)
+        uuid_kwargs = {"public_uuid": row.public_uuid} if row.public_uuid else {}
+        try:
+            candidate = ApartmentOccupancyPeriodRecord(
+                organization_id=org_id, building_id=apt.building_id, apartment_id=apt.id,
+                valid_from=row.valid_from, valid_to=row.valid_to, status=row.status,
+                occupant_display_name=row.occupant_display_name, contact_email=row.contact_email,
+                contact_phone=row.contact_phone, postal_address=row.postal_address,
+                preferred_delivery=row.preferred_delivery or (existing.preferred_delivery if existing else "print"),
+                notes=row.notes, id=existing.id if existing is not None else None,
+                **({"public_uuid": existing.public_uuid} if existing is not None else uuid_kwargs),
+            )
+        except ValueError as exc:
+            raise ImportValidationError(str(exc)) from exc
+
+        if candidate.public_uuid in pending:
+            raise ImportValidationError("Διπλή εγγραφή περιόδου κατοίκησης.")
+        timeline[candidate.public_uuid] = candidate
+        pending[candidate.public_uuid] = candidate
+
+    for timeline in timelines.values():
+        ordered = sorted(timeline.values(), key=lambda period: period.valid_from)
+        for previous, following in zip(ordered, ordered[1:]):
+            if previous.valid_to is None or previous.valid_to >= following.valid_from:
+                raise ImportValidationError("Οι περίοδοι κατοίκησης του διαμερίσματος επικαλύπτονται.")
+
+    for candidate in pending.values():
+        if candidate.id is None:
+            building_repo.create_occupancy_period(candidate)
+            counts["occupancy_periods_created"] += 1
+        else:
+            if building_repo.update_occupancy_period(candidate, organization_id=org_id) is None:
+                raise ImportValidationError(ZERO_ENUMERATION_ERROR_MSG)
+            counts["occupancy_periods_updated"] += 1
 
 
 def upsert_allocation_profiles(

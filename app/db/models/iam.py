@@ -14,6 +14,7 @@ from sqlalchemy import (
     String,
     event,
     false,
+    text,
 )
 from sqlalchemy.orm import Mapped, Session, mapped_column, relationship
 
@@ -83,6 +84,12 @@ class IamOrganization(Base):
     )
     allow_multi_country: Mapped[bool] = mapped_column(
         Boolean(create_constraint=True, name="allow_multi_country"),
+        nullable=False,
+        default=False,
+        server_default=false(),
+    )
+    allow_address_discovery: Mapped[bool] = mapped_column(
+        Boolean(create_constraint=True, name="allow_address_discovery"),
         nullable=False,
         default=False,
         server_default=false(),
@@ -346,6 +353,12 @@ class IamSession(Base):
     revoked_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utcnow)
     last_seen_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    active_roles_json: Mapped[list[str]] = mapped_column(
+        JSON,
+        nullable=False,
+        default=list,
+        server_default=text("'[]'"),
+    )
 
     organization: Mapped[IamOrganization] = relationship(back_populates="sessions")
     user: Mapped[IamUser] = relationship(back_populates="sessions")

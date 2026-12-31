@@ -19,16 +19,28 @@ metadata:
    - **Κάθετη Ομαδοποίηση (Vertical Slices):** Προτίμησε ομαδοποίηση ανά λειτουργική ροή (π.χ. DB/Service → API/UI/i18n → Consolidated Tests & `ARCHITECTURE.md`) αντί για υπερβολικά κατακερματισμένα οριζόντια βήματα.
    - **Ενσωμάτωση Spec (Zero Doc-Hunting):** Γράψε τους ακριβείς μαθηματικούς τύπους, ονόματα πεδίων, endpoints και ενότητες του `ARCHITECTURE.md` απευθείας μέσα στο βήμα, ώστε το `/step` να μην χρειάζεται να ψάχνει στα `01_*.md`–`06_*.md`.
 
-3. **Εκτίμηση Βαθμού Δυσκολίας (Provider-Agnostic):**
-   Αξιολόγησε την **πραγματική λογική πολυπλοκότητα** κάθε βήματος (όχι απλώς το πλήθος γραμμών) και ανάθεσε έναν από τους 5 βαθμούς δυσκολίας:
-   - **`Low` (Boilerplate & Δηλωτικά Αρχεία):** i18n (`el.json`/`en.json`), CSS (`tokens.css`/`workspace.css`), `schemas/*.py`, `api.js` wrappers, `ARCHITECTURE.md` & contract tests.
-   - **`Medium` (Standard CRUD, UI & Unit Tests — Προεπιλογή για 70–80% των βημάτων):** Standard CRUD services, `def` routers, Presenters, Vanilla ES6+ views/modals (`<500` γρ.), SQLAlchemy queries & unit/API tests.
-   - **`Medium-High` (Ασφάλεια, Δικαιώματα & Μαθηματικοί Υπολογισμοί):** IAM / 3-Silo RBAC / 2FA & `FieldCryptoService`, `Decimal` αλγόριθμοι (`1000‰`, proration, FIFO allocations) & SSRF/OCR sanitization pipelines.
-   - **`High` (Schema Migrations, Engines & Multi-File Refactors):** Alembic migrations (`render_as_batch=True`, constraints, FKs), state machines (`BreakGlass`, `Handover`, `OwnershipTransfer`), νέες πολυπαραγοντικές μηχανές (`app/engines/`) & σύνθετα multi-file refactors.
-   - **`Very High` (Αρχιτεκτονική & Δύσκολα Bugs):** Επίμονα concurrency/race-condition bugs ή βαθιές αρχιτεκτονικές αναδιαρθρώσεις.
+
+3. **Αξιολόγηση Τεχνικής Δυσκολίας (Provider-Agnostic):**
+   Αξιολόγησε την **πραγματική λογική πολυπλοκότητα** κάθε βήματος, όχι το πλήθος γραμμών ή τυπικών CRUD endpoints.
+
+   | Επίπεδο Δυσκολίας | Είδος Απαίτησης | Κριτήρια Κατάταξης |
+   | :--- | :--- | :--- |
+   | **1. Low** | Boilerplate | Μηχανικές αλλαγές & δηλωτικά αρχεία: i18n (`el.json`/`en.json`), CSS (`tokens.css`/`workspace.css`), `schemas/*.py`, `api.js` wrappers, route cleanups, `ARCHITECTURE.md` & απλά contract tests. |
+   | **2. Medium** | Standard Implementation | Standard CRUD services & `def` routers, Presenters, Vanilla ES6+ views/modals, SQLAlchemy queries & unit/API tests χωρίς σύνθετους επιχειρησιακούς κανόνες. |
+   | **3. Medium-High** | Security / Math | IAM / 3-Silo RBAC / 2FA, `FieldCryptoService`, μεμονωμένοι `Decimal` αλγόριθμοι (`1000‰`, Mod 97), SSRF/OCR sanitization pipelines. |
+   | **4. High** | Complex Refactor | Πολύπλοκο multi-file refactoring ή δύσκολα integration tests με listeners/mocks, χωρίς κρίσιμη αλλαγή σχήματος ΒΔ. |
+   | **5. High** | Migrations / State / Engines | Alembic migrations (`render_as_batch=True`, constraints, FKs), state machines (`BreakGlass`, `Handover`, `OwnershipTransfer`), νέες πολυπαραγοντικές μηχανές (`app/engines/` με multi-currency/FIFO/escrow). |
+   | **6. Very High** | Architecture / Concurrency | Σύνθετες αρχιτεκτονικές αλλαγές, cross-domain invariants, επίμονα concurrency/race-condition bugs και κρίσιμες transactional απαιτήσεις. |
+
+   - **Κανόνες Κατάταξης:**
+     1. Αξιολόγησε τη λογική πολυπλοκότητα, τις εξαρτήσεις, το τεχνικό ρίσκο και τις συνέπειες πιθανής αστοχίας.
+     2. Μην αυξάνεις τη δυσκολία αποκλειστικά λόγω μεγέθους αρχείου ή πλήθους αλλαγών.
+     3. Αν ένα βήμα περιλαμβάνει απαιτήσεις διαφορετικής δυσκολίας, χρησιμοποίησε την υψηλότερη ουσιαστική δυσκολία.
+     4. Διάκρινε σαφώς τις δύο υποκατηγορίες του `High` μέσω του είδους απαίτησης και της τεχνικής αιτιολόγησης.
+     5. Μην επιλέγεις AI Provider, Model ή Effort. Η επιλογή τους αποτελεί αποκλειστική αρμοδιότητα του `/choose-model-effort`.
 
    - **Μορφή ετικέτας στον τίτλο κάθε βήματος:**
-     `[Δυσκολία: Low|Medium|Medium-High|High|Very High] | Αιτιολόγηση επιλογής: <Σύντομη τεχνική αιτιολόγηση>`
+     `[Δυσκολία: Low|Medium|Medium-High|High|Very High] | Αιτιολόγηση δυσκολίας: <Σύντομη τεχνική αιτιολόγηση>`
 
 4. **Πρότυπο Εγγραφής στο `PROGRESS.md`:**
    Γράψε το `PROGRESS.md` ακριβώς με την παρακάτω δομή:
@@ -45,8 +57,8 @@ metadata:
    ---
 
    ## Πλάνο Υλοποίησης (<N> Ατομικά Βήματα)
-
-   ### - [ ] Βήμα 1: <Σαφής Τίτλος Βήματος> `[Δυσκολία: Low|Medium|Medium-High|High|Very High] | Αιτιολόγηση επιλογής: <Σύντομη τεχνική αιτιολόγηση>`
+   
+### - [ ] Βήμα 1: <Σαφής Τίτλος Βήματος> `[Δυσκολία: Low|Medium|Medium-High|High|Very High] | Αιτιολόγηση δυσκολίας: <Σύντομη τεχνική αιτιολόγηση>`
    - **Αρχεία:** `path/to/file1`, `path/to/file2`
    - **Context (Στοχευμένο):** `ARCHITECTURE.md` (§<ενότητα>) *(μόνο αν χρειάζεται)*
    - **Τι θα γίνει:**
@@ -58,14 +70,15 @@ metadata:
 
    ---
 
-   ## Τρέχουσα Κατάσταση
-   - **Τελευταίο ολοκληρωμένο βήμα:** Κανένα (νέο πλάνο).
-   - **Επόμενο βήμα:** Βήμα 1 (`<αρχεία>`, `[Δυσκολία: Medium]` — `<σύντομη περιγραφή>`).
+## Τρέχουσα Κατάσταση
+- **Τελευταίο ολοκληρωμένο βήμα:** Κανένα (νέο πλάνο).
+- **Επόμενο βήμα:** Βήμα 1 (`<αρχεία>`, `[Δυσκολία: <Επίπεδο Δυσκολίας>]` — `<σύντομη περιγραφή>`).
    ```
 
 5. **Αυστηροί Περιορισμοί & Τελική Παρουσίαση στον Χρήστη:**
    - **Μην τροποποιήσεις κανένα αρχείο κώδικα** (`app/`, `templates/`, `tests/`). Ενημέρωσε **μόνο** το `PROGRESS.md`.
    - Κράτα το `PROGRESS.md` συμπυκνωμένο και τεχνικά ακριβές.
+   - Μην αναθέτεις Model ή Effort σε κανένα βήμα.
    - Στο τέλος της απάντησής σου προς τον χρήστη, παρουσίασε υποχρεωτικά έναν **πίνακα σύνοψης** όλων των βημάτων με τις εξής στήλες:
-     `| Βήμα | Δυσκολία | Είδος Απαίτησης | Αιτιολόγηση Επιλογής |`
-   - Κλείσε προτείνοντας στον χρήστη να τρέξει **`/choose-model-effort`** (ή την εντολή *Choose Models & Efforts* του Autopilot) πριν ξεκινήσει το `/step`.
+     `| Βήμα | Δυσκολία | Είδος Απαίτησης | Αιτιολόγηση Δυσκολίας |`
+   - Κλείσε προτείνοντας στον χρήστη να εκτελέσει `/choose-model-effort antigravity` ή `/choose-model-effort chatgpt`, ανάλογα με το περιβάλλον στο οποίο θα υλοποιηθεί το πλάνο.

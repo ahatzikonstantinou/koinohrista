@@ -7,6 +7,7 @@ from SQLAlchemy or any specific database backend.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Protocol, runtime_checkable
 
@@ -228,12 +229,22 @@ class IAMRepositoryPort(Protocol):
         at: datetime | None = None,
     ) -> IamSessionRecord | None: ...
 
+    def update_session_active_roles(
+        self,
+        public_uuid: str,
+        active_roles: Sequence[str],
+        *,
+        organization_id: int | None = None,
+        at: datetime | None = None,
+    ) -> IamSessionRecord | None: ...
+
     def update_session_organization_and_role(
         self,
         public_uuid: str,
         target_organization_id: int,
         active_role: str,
         *,
+        active_roles: Sequence[str] | None = None,
         organization_id: int | None = None,
         at: datetime | None = None,
     ) -> IamSessionRecord | None: ...
@@ -265,7 +276,8 @@ class IAMRepositoryPort(Protocol):
         entity_uuid: str | None = None,
         action: str | None = None,
         actor_user_id: int | None = None,
-        limit: int = 100,
+        entity_uuids: Sequence[str] | None = None,
+        limit: int | None = 100,
     ) -> list[IamAuditLogRecord]: ...
 
     # --- Document Templates ---

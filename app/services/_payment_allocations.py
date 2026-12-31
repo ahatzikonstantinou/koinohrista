@@ -132,24 +132,28 @@ def _build_relationship(
 def _load_assessment_balances(
     *, ledger_repo: LedgerRepositoryPort, building_id: int, apt_id: int, org_id: int, scope: PaymentActorScope
 ) -> list[tuple[CommonChargeStatementRecord, CommonChargeAssessmentRecord, Decimal]]:
+    if not (scope.is_org_admin or scope.is_building_admin or scope.is_tenant):
+        return []
     stmts = ledger_repo.list_statements_for_building(building_id, organization_id=org_id)
     results: list[tuple[CommonChargeStatementRecord, CommonChargeAssessmentRecord, Decimal]] = []
     for stmt in sorted(stmts, key=lambda s: (s.year, s.month, s.id or 0)):
-        if stmt.id is None or stmt.status == "void":
+        if stmt.id is None or stmt.status not in {"issued", "partially_paid", "paid"}:
             continue
         for assess in ledger_repo.list_assessments_for_statement(stmt.id, organization_id=org_id):
             if assess.id is None or assess.apartment_id != apt_id:
                 continue
-            if scope.is_tenant and (
-                assess.payer_responsibility != "tenant"
-                or assess.lease_id not in scope.accessible_lease_ids
-                or assess.lease_payer_id not in scope.accessible_payer_ids
-            ):
-                continue
-            if not scope.is_org_admin:
-                if scope.is_owner and not scope.is_building_admin and assess.payer_responsibility != "owner":
+            if scope.is_tenant:
+                if assess.payer_responsibility != "tenant":
                     continue
-                if scope.is_building_admin and not scope.is_owner and assess.payer_responsibility != "tenant":
+                if assess.lease_id is None and assess.lease_payer_id is None:
+                    period_start = date(stmt.year, stmt.month, 1)
+                    if not any(
+                        lease.apartment_id == apt_id and lease.start_date <= period_start
+                        and (lease.end_date is None or lease.end_date >= period_start)
+                        for lease in scope.accessible_leases
+                    ):
+                        continue
+                elif assess.lease_id not in scope.accessible_lease_ids or assess.lease_payer_id not in scope.accessible_payer_ids:
                     continue
             eff_paid = compute_assessment_verified_paid(
                 ledger_repo=ledger_repo, assessment_id=assess.id, base_amount_paid=assess.amount_paid,
@@ -228,6 +232,11 @@ def _finish_plan(
         for r_line in result.lines
     )
     ref_rel = result.lines[0].target.relationship if result.lines else result.surplus_relationship
+    if result.payment_domain == "combined":
+        ref_rel = next((
+            line.target.relationship for line in result.lines
+            if line.target.relationship.lease_payer_id is not None
+        ), ref_rel)
     assert ref_rel is not None
     return AllocationPlan(
         lines=planned_lines,
@@ -295,14 +304,16 @@ def _build_rent_candidates(
     automatic: bool,
     collector_key: str | None = None,
 ) -> list[tuple[ReceiptTarget, PlannedAllocationLine]]:
-    balances = rent_repo.list_open_payer_balances([c.id for c in charges if c.id is not None], organization_id=org_id)
+    charge_ids = [charge.id for charge in charges if charge.id is not None]
+    balances = rent_repo.list_open_payer_balances(charge_ids, organization_id=org_id)
     lease = eligible[charges[0].lease_id]
     paid = verified_rent_paid(
         ledger_repo, org_id=org_id, building_id=building_id, apartment_id=lease.apartment_id,
         lease_id=charges[0].lease_id, currency=currency, share_ids=set(balances),
     )
-    for share_id, total in paid.items():
-        balances[share_id] -= total
+    applied_credit = rent_repo.list_applied_rent_credit(charge_ids, organization_id=org_id)
+    for share_id in balances:
+        balances[share_id] -= paid.get(share_id, _ZERO) + applied_credit.get(share_id, _ZERO)
 
     candidates: list[tuple[ReceiptTarget, PlannedAllocationLine]] = []
     matched_share = False
@@ -620,6 +631,16 @@ def plan_payment_allocations(
     cutoff = (req_year, req_month) if automatic else None
 
     def matches_payer(responsibility: str, lease: int | None, payer: int | None, owner: int | None) -> bool:
+        if target_type != "specific_bill":
+            if responsibility == "tenant" and lease is None and payer is None:
+                return owner_id is None and payer_type != "owner"
+            if responsibility == "owner" and owner is None:
+                return (
+                    not scope.is_tenant
+                    and lease_id_filter is None
+                    and payer_id is None
+                    and payer_type in (None, "owner")
+                )
         return (
             (lease_id_filter is None or lease == lease_id_filter)
             and (payer_id is None or payer == payer_id)
@@ -629,6 +650,8 @@ def plan_payment_allocations(
         )
 
     if target_type != "specific_bill":
+        if automatic and scope.is_building_admin and payer_type is None and owner_id is None:
+            payer_type = "tenant"
         candidates = _collect_assessment_candidates(
             ledger_repo=ledger_repo, building=building, apt=apt, org_id=org_id, scope=scope,
             requested=requested, cutoff=cutoff, automatic=automatic, matches_payer=matches_payer,
@@ -687,20 +710,42 @@ def plan_combined_allocations(
             and (not scope.is_tenant or (lease in scope.accessible_lease_ids and payer in scope.accessible_payer_ids))
         )
 
+    def matches_assessment_payer(responsibility: str, lease: int | None, payer: int | None, owner: int | None) -> bool:
+        if responsibility == "tenant" and lease is None and payer is None:
+            return owner_id is None and payer_type != "owner"
+        if responsibility == "owner" and owner is None:
+            return (
+                not scope.is_tenant
+                and lease_id_filter is None
+                and payer_id is None
+                and payer_type in (None, "owner")
+            )
+        return matches_payer(responsibility, lease, payer, owner)
+
     candidates: list[tuple[ReceiptTarget, PlannedAllocationLine]] = []
     candidates.extend(
         _collect_assessment_candidates(
             ledger_repo=ledger_repo, building=building, apt=apt, org_id=org_id, scope=scope,
-            requested=None, cutoff=None, automatic=False, matches_payer=matches_payer,
+            requested=None, cutoff=None, automatic=False, matches_payer=matches_assessment_payer,
             collector_key=collector_key,
         )
     )
+    def matches_standalone_payer(responsibility: str, lease: int | None, payer: int | None, owner: int | None) -> bool:
+        if responsibility == "owner" and owner is None:
+            return (
+                not scope.is_tenant
+                and lease_id_filter is None
+                and payer_id is None
+                and payer_type in (None, "owner")
+            )
+        return matches_payer(responsibility, lease, payer, owner)
+
     candidates.extend(
         _collect_standalone_candidates(
             ledger_repo=ledger_repo, building_repo=building_repo, building=building, apt=apt,
             apt_leases=apt_leases, org_id=org_id, scope=scope, requested=None,
             selected_amounts=norm_selected, cutoff=None, automatic=False,
-            matches_payer=matches_payer, collector_key=collector_key,
+            matches_payer=matches_standalone_payer, collector_key=collector_key,
         )
     )
     if rent_repo is not None and (scope.is_org_admin or scope.is_owner or scope.is_tenant):

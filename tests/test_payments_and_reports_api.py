@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
 from app.domain.building import (
+    ApartmentOccupancyPeriodRecord,
     AllocationProfileRecord,
     AllocationProfileShareRecord,
     ApartmentRecord,
@@ -171,6 +172,10 @@ def _seed_world(db_session: Session, *, org_id: int, org_uuid: str) -> dict[str,
             is_active=True,
         )
     )
+    bld_repo.create_occupancy_period(ApartmentOccupancyPeriodRecord(
+        organization_id=org_id, building_id=apt_a.building_id, apartment_id=apt_a.id,
+        valid_from=date(2026, 1, 1),
+    ))
     lease_a = bld_repo.create_lease(
         LeaseRecord(
             organization_id=org_id,
@@ -329,11 +334,13 @@ def test_payments_record_idempotency_verify_reject_and_receipt_pdf(
             "payment_date": "2026-04-10",
             "payment_method": "bank_transfer",
             "reference_code": "RF-100",
+            "actual_payer_name": "Family member",
         },
     )
-    assert tenant_pay.status_code == 201
+    assert tenant_pay.status_code == 201, tenant_pay.text
     pmt_uuid = tenant_pay.json()["public_uuid"]
     assert tenant_pay.json()["verification_status"] == "pending_review"
+    assert tenant_pay.json()["actual_payer_name"] == "Family member"
     receipt_path = f"/api/v2/payments/{pmt_uuid}/pdf/receipt?format=html"
     assert client.get(receipt_path, headers=tenant_a_headers).status_code == 404
 
@@ -350,6 +357,7 @@ def test_payments_record_idempotency_verify_reject_and_receipt_pdf(
             "payment_date": "2026-04-10",
             "payment_method": "bank_transfer",
             "reference_code": "RF-100",
+            "actual_payer_name": "Family member",
         },
     )
     assert replay.status_code == 201
@@ -363,11 +371,12 @@ def test_payments_record_idempotency_verify_reject_and_receipt_pdf(
             "building_uuid": bld.public_uuid,
             "apartment_uuid": apt_a.public_uuid,
             "lease_uuid": lease_a.public_uuid,
-            "amount_base": "120.00",
+            "amount_base": "100.00",
             "currency": "EUR",
             "payment_date": "2026-04-10",
             "payment_method": "bank_transfer",
             "reference_code": "RF-100",
+            "actual_payer_name": "Different payer",
         },
     )
     assert conflict.status_code == 409

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -34,6 +34,7 @@ from app.schemas.ledger import (
     CommonChargeManualAdjustmentRequest,
     CommonChargeManualAdjustmentResponse,
     CommonChargeRecalculateAdjustmentRequest,
+    CommonChargeReissueRequest,
     CommonChargeStatementOut,
     RecalculateAdjustmentLine,
     RecalculateAdjustmentResponse,
@@ -91,6 +92,8 @@ def _statement_view_to_out(view: StatementCalculationView) -> CommonChargeStatem
         year=stmt.year,
         month=stmt.month,
         status=stmt.status,
+        revision_number=stmt.revision_number,
+        post_issue_correction_mode=view.post_issue_correction_mode,
         currency=stmt.currency,
         total_amount=view.total_amount,
         total_tenant_charge=view.total_tenant_charge,
@@ -118,6 +121,7 @@ def _statement_view_to_out(view: StatementCalculationView) -> CommonChargeStatem
 
 @router.get("", response_model=CommonChargesViewModel)
 def get_common_charges(
+    response: Response,
     actor: Annotated[ActorContext, Depends(get_current_actor)],
     iam_repo: Annotated[IAMRepositoryPort, Depends(get_iam_repository)],
     building_repo: Annotated[BuildingRepositoryPort, Depends(get_building_repository)],
@@ -128,6 +132,7 @@ def get_common_charges(
     month: int | None = Query(default=None, ge=1, le=12),
 ) -> CommonChargesViewModel:
     """Return Silo-scoped Common Charges ViewModel for ``building_uuid``."""
+    response.headers["Cache-Control"] = "private, no-store"
     presenter = CommonChargesPresenter(
         iam_repo=iam_repo,
         building_repo=building_repo,
@@ -162,6 +167,30 @@ def calculate_common_charges(
             month=payload.month,
             due_date=payload.due_date,
             notes=payload.notes,
+            ip_address=_client_ip(request),
+        )
+    except (SiloAccessDeniedError, CommonChargesError, EngineError) as exc:
+        db.rollback()
+        raise _handle_charges_error(exc) from exc
+    db.commit()
+    return _statement_view_to_out(view)
+
+
+@router.post("/statements/{statement_uuid}/reissue", response_model=CommonChargeStatementOut)
+def reissue_common_charges_statement(
+    request: Request,
+    statement_uuid: str,
+    actor: Annotated[ActorContext, Depends(get_current_actor)],
+    db: Annotated[Session, Depends(get_db)],
+    service: Annotated[CommonChargesService, Depends(_get_common_charges_service)],
+    payload: CommonChargeReissueRequest | None = None,
+) -> CommonChargeStatementOut:
+    """Reissue an issued common-charge statement (``revision_number += 1``) when allowed by building policy."""
+    try:
+        view = service.reissue_statement(
+            actor,
+            statement_uuid=statement_uuid,
+            notes=payload.notes if payload is not None else None,
             ip_address=_client_ip(request),
         )
     except (SiloAccessDeniedError, CommonChargesError, EngineError) as exc:

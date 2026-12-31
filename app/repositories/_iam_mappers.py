@@ -42,6 +42,7 @@ ORGANIZATION_FIELDS = (
     "property_subdivision",
     "property_time_zone",
     "allow_multi_country",
+    "allow_address_discovery",
 )
 
 USER_FIELDS = (
@@ -195,10 +196,12 @@ def to_magic_link_record(orm: IamMagicLink) -> IamMagicLinkRecord:
 
 
 def to_session_record(orm: IamSession) -> IamSessionRecord:
+    raw_roles = tuple(str(r).strip() for r in (orm.active_roles_json or ()) if str(r).strip())
     return IamSessionRecord(
         id=orm.id,
         public_uuid=orm.public_uuid,
         organization_id=orm.organization_id,
+        active_roles=raw_roles or (orm.active_role,),
         created_at=orm.created_at,
         **extract_fields(orm, SESSION_FIELDS),
     )

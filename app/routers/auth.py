@@ -17,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.iam.dependencies import SESSION_COOKIE_NAME, get_auth_provider
+from app.iam.dependencies import SESSION_COOKIE_NAME, get_auth_provider, get_current_actor
 from app.iam.interfaces import (
     ActorContext,
     AuthenticationError,
@@ -25,8 +25,9 @@ from app.iam.interfaces import (
     InvalidCredentialsError,
     InvalidTokenError,
     IssuedSession,
+    validate_active_roles_combination,
 )
-from app.presenters.context import resolve_shell_for_role
+from app.presenters.context import ShellType, ShellUrl, resolve_shell_for_role
 from app.routers._auth_onboarding import (
     _NO_STORE_HEADERS,
     LoginResponse,
@@ -112,6 +113,32 @@ class SwitchOrganizationResponse(BaseModel):
 
     organization_uuid: str
     active_role: str
+
+
+class UpdateActiveRolesRequest(BaseModel):
+    """Target active role set for ``PUT /api/v2/auth/active-roles``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    active_roles: list[str] = Field(..., min_length=1, max_length=16)
+
+    @field_validator("active_roles")
+    @classmethod
+    def _validate_active_roles(cls, value: list[str]) -> list[str]:
+        normalized = validate_active_roles_combination(value, is_magic_link=False)
+        return list(normalized)
+
+
+class ActiveRolesResponse(BaseModel):
+    """Updated active role set and shell target returned by ``PUT /api/v2/auth/active-roles``."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    organization_uuid: str
+    active_role: str
+    active_roles: list[str]
+    shell_type: ShellType
+    shell_url: ShellUrl
 
 
 def _magic_link_max_age(actor: ActorContext) -> int | None:
@@ -276,6 +303,65 @@ def switch_organization(
     return SwitchOrganizationResponse(
         organization_uuid=switched.organization_uuid,
         active_role=switched.active_role,
+    )
+
+
+@router.put("/api/v2/auth/active-roles", response_model=ActiveRolesResponse)
+def update_active_roles(
+    payload: UpdateActiveRolesRequest,
+    response: Response,
+    db: Annotated[Session, Depends(get_db)],
+    actor: Annotated[ActorContext, Depends(get_current_actor)],
+    auth_provider: Annotated[BaseAuthProvider, Depends(get_auth_provider)],
+) -> ActiveRolesResponse:
+    """Update the current stateful session's active management checkboxes or exclusive portal role."""
+    if actor.is_magic_link or actor.session_uuid is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Magic-link actors cannot update active roles.",
+            headers=_NO_STORE_HEADERS,
+        )
+
+    try:
+        updated = auth_provider.update_session_active_roles(
+            actor.session_uuid,
+            payload.active_roles,
+            organization_uuid=actor.organization_uuid,
+        )
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+            headers=_NO_STORE_HEADERS,
+        ) from exc
+    except InvalidCredentialsError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+            headers=_NO_STORE_HEADERS,
+        ) from exc
+    except InvalidTokenError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired authentication credentials.",
+            headers={"WWW-Authenticate": "Bearer", **_NO_STORE_HEADERS},
+        ) from exc
+
+    db.commit()
+    _apply_no_store_headers(response)
+    shell_type, shell_url = resolve_shell_for_role(
+        updated.active_role,
+        magic_link_scope=updated.magic_link_scope,
+    )
+    return ActiveRolesResponse(
+        organization_uuid=updated.organization_uuid,
+        active_role=updated.active_role,
+        active_roles=list(updated.active_roles),
+        shell_type=shell_type,
+        shell_url=shell_url,
     )
 
 

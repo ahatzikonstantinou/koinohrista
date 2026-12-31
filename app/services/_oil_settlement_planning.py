@@ -82,11 +82,11 @@ class _OilSettlementPlanningMixin:
         assert bld.id is not None and apt.id is not None and lease.id is not None
         currency = bld.base_currency.strip().upper()
         apartments = self._building_repo.list_apartments_for_building(bld.id, organization_id=org_id, active_only=True)
-        profiles = self._building_repo.list_allocation_profiles_for_building(bld.id, organization_id=org_id)
-        chosen_prof = self._resolve_profile(org_id, bld.id, allocation_profile_uuid)
-        profile_share = resolve_apartment_heating_share_pct(
-            apartments=apartments, apartment_id=apt.id, profiles=profiles, profile=chosen_prof, settlement_date=settlement_date,
-        )
+        if settlement_type == "move_out":
+            if any(value is not None for value in (allocation_profile_uuid, share_pct, default_share_pct, move_in_date)):
+                raise OilValidationError("Move-Out uses recorded oil purchase and Move-In participation.")
+            if valuation_method != "fifo_layers" or unit_price is not None:
+                raise OilValidationError("Move-Out valuation must be calculated per purchase.")
         purchases = self._building_repo.list_oil_purchases(bld.id, organization_id=org_id)
         purchase_ids = [p.id for p in purchases if p.id is not None]
         purchase_allocs = (
@@ -102,7 +102,12 @@ class _OilSettlementPlanningMixin:
         eligible_debt_views: list[OilSettlementEligibleDebtView] = []
         try:
             if settlement_type == "move_in":
-                eff_share = share_pct if share_pct is not None else profile_share
+                chosen_prof = self._resolve_profile(org_id, bld.id, allocation_profile_uuid)
+                eff_share = share_pct
+                if eff_share is None and chosen_prof is not None:
+                    eff_share = resolve_apartment_heating_share_pct(
+                        apartments=apartments, apartment_id=apt.id, profile=chosen_prof, settlement_date=settlement_date,
+                    )
                 if eff_share is None:
                     raise OilValidationError("Move-In requires share_pct or a building heating allocation profile.")
                 plan = calculate_move_in_oil_settlement_plan(
@@ -123,13 +128,8 @@ class _OilSettlementPlanningMixin:
                     ),
                     None,
                 )
-                resolved_move_in_pct = (
-                    share_pct if share_pct is not None else (existing_move_in.share_pct if existing_move_in else None)
-                )
-                resolved_move_in_date = (
-                    move_in_date if move_in_date is not None else (existing_move_in.settlement_date if existing_move_in else lease.start_date)
-                )
-                resolved_default_pct = default_share_pct if default_share_pct is not None else profile_share
+                resolved_move_in_pct = existing_move_in.share_pct if existing_move_in else None
+                resolved_move_in_date = existing_move_in.settlement_date if existing_move_in else lease.start_date
                 open_debts, eligible_debt_views, uuid_to_key = load_open_building_silo_debts(
                     ledger_repo=self._ledger_repo, org_id=org_id, building=bld, lease=lease,
                     lease_payers=lease_payers, currency=currency, exclude_bill_id=exclude_bill_id,
@@ -139,7 +139,7 @@ class _OilSettlementPlanningMixin:
                     lease=lease, lease_payers=lease_payers, settlement_date=settlement_date, level_cm=level_cm,
                     remaining_liters=remaining_liters, purchases=purchases, purchase_allocations=purchase_allocs,
                     move_in_share_pct=resolved_move_in_pct, move_in_date=resolved_move_in_date,
-                    default_share_pct=resolved_default_pct, unit_price=unit_price,
+                    unit_price=unit_price,
                     fallback_unit_price=fallback_unit_price, valuation_method=valuation_method,
                     override_gross_amount=override_gross_amount, currency=currency, building=bld, config=config,
                     charge_category=charge_category, base_due_date=due_date, open_debts=open_debts,

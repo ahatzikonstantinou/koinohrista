@@ -146,9 +146,7 @@ export function createIbanStepUpDialog({ dialogHost, detail, onSaved }) {
           current_password: pwd,
         });
         await savePaymentProfiles(detail.building_uuid, {
-          payment_domain: "common_charges",
           currency,
-          apply_to_all_domains: true,
           approval: {
             beneficiary_name: beneficiaryName,
             iban,

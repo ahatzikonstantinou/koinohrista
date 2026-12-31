@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session
 
 from app.countries import CountryPackError
 from app.database import get_db
-from app.domain.building import OilTankBalanceRecord, SubmeterRecord
+from app.domain.building import ApartmentOccupancyPeriodRecord, OilTankBalanceRecord, SubmeterRecord
 from app.engines._common import EngineError
 from app.iam.crypto import CryptoConfigurationError, FieldCryptoService, get_field_crypto_service
 from app.iam.dependencies import (
@@ -36,6 +36,8 @@ from app.routers._building_oil_routes import router as _building_oil_router
 from app.routers._ingestion_deps import get_ledger_repository
 from app.routers._payments_credits_routes import get_finance_repository
 from app.schemas.property import (
+    AddressDiscoveryOut,
+    AddressDiscoveryRequest,
     AllocationProfileCreateRequest,
     AllocationProfileOut,
     AllocationProfileShareOut,
@@ -48,11 +50,18 @@ from app.schemas.property import (
     BuildingJurisdictionInput,
     BuildingJurisdictionOut,
     BuildingJurisdictionPreviewOut,
+    BuildingLinkRequestCreate,
+    BuildingLinkRequestDecisionRequest,
+    BuildingLinkRequestOut,
+    BuildingLinkRequestReceipt,
     BuildingOut,
     BuildingTaskCreateRequest,
     BuildingTaskOut,
     BuildingTaskUpdateRequest,
     BuildingUpdateRequest,
+    OccupancyPeriodCreateRequest,
+    OccupancyPeriodOut,
+    OccupancyPeriodUpdateRequest,
     OilPurchaseCreateRequest,
     OilPurchaseLinkedBalanceOut,
     OilPurchaseOut,
@@ -62,6 +71,10 @@ from app.schemas.property import (
     OilTankBalanceUpdateRequest,
     SubmeterOut,
     SubmeterParticipantOut,
+    UnitJoinCodeCreateRequest,
+    UnitJoinCodeIssuedOut,
+    UnitJoinCodeRedeemOut,
+    UnitJoinCodeRedeemRequest,
     UnitOwnerCreateRequest,
     UnitOwnerOut,
     UnitOwnerUpdateRequest,
@@ -193,6 +206,7 @@ def _building_to_out(view: BuildingView) -> BuildingOut:
         postal_code=view.postal_code,
         **BuildingJurisdictionOut.model_validate(b, from_attributes=True).model_dump(),
         has_oil_tank=b.has_oil_tank,
+        post_issue_correction_mode=b.post_issue_correction_mode,
         reserve_fund_target=b.initial_reserve_fund,
         oil_tank_length_cm=b.oil_tank_length_cm,
         oil_tank_width_cm=b.oil_tank_width_cm,
@@ -293,9 +307,9 @@ def _apartment_to_out(view: ApartmentView) -> ApartmentOut:
         name=a.name,
         floor=a.floor,
         sqm=a.sqm,
-        occupant_count=a.occupant_count,
+        occupant_count=a.occupant_count if view.can_view_ownership_fields else None,
         is_closed=view.is_closed,
-        property_identifiers=dict(a.property_identifiers),
+        property_identifiers=dict(a.property_identifiers) if view.can_view_ownership_fields else {},
     )
 
 
@@ -312,8 +326,36 @@ def _owner_to_out(view: UnitOwnerView) -> UnitOwnerOut:
         valid_from=o.valid_from,
         valid_to=o.valid_to,
         is_current=o.is_current,
+        contact_email=o.contact_email,
+        contact_phone=o.contact_phone,
+        postal_address=o.postal_address,
+        preferred_delivery=o.preferred_delivery,
         payout_iban_masked=view.payout_iban_masked,
         has_payout_iban=view.has_payout_iban,
+    )
+
+
+def _occupancy_to_out(
+    rec: ApartmentOccupancyPeriodRecord,
+    *,
+    building_uuid: str,
+    apartment_uuid: str,
+) -> OccupancyPeriodOut:
+    return OccupancyPeriodOut(
+        public_uuid=rec.public_uuid,
+        building_uuid=building_uuid,
+        apartment_uuid=apartment_uuid,
+        status=rec.status,
+        valid_from=rec.valid_from,
+        valid_to=rec.valid_to,
+        occupant_display_name=rec.occupant_display_name,
+        contact_email=rec.contact_email,
+        contact_phone=rec.contact_phone,
+        postal_address=rec.postal_address,
+        preferred_delivery=rec.preferred_delivery,
+        notes=rec.notes,
+        created_at=rec.created_at,
+        updated_at=rec.updated_at,
     )
 
 
@@ -459,6 +501,81 @@ def preview_building_jurisdiction(
     )
 
 
+@router.post("/join-by-code", response_model=UnitJoinCodeRedeemOut)
+def redeem_unit_join_code(
+    request: Request,
+    payload: UnitJoinCodeRedeemRequest,
+    actor: Annotated[ActorContext, Depends(get_current_actor)],
+    db: Annotated[Session, Depends(get_db)],
+    service: Annotated[PropertyService, Depends(_get_property_service)],
+) -> UnitJoinCodeRedeemOut:
+    """Redeem a single-use unit join code to link the current user as ``unit_owner``."""
+    try:
+        view = service.redeem_unit_join_code(
+            actor,
+            code=payload.code,
+            ip_address=_client_ip(request),
+        )
+    except (SiloAccessDeniedError, PropertyError) as exc:
+        db.rollback()
+        raise _handle_domain_error(exc) from exc
+    db.commit()
+    return UnitJoinCodeRedeemOut(
+        organization_uuid=view.organization_uuid,
+        building_uuid=view.building_uuid,
+        apartment_uuid=view.apartment_uuid,
+        granted_role=view.granted_role,
+        role_created=view.role_created,
+    )
+
+
+@router.post("/address-discovery", response_model=AddressDiscoveryOut)
+def discover_building_by_address(
+    payload: AddressDiscoveryRequest,
+    actor: Annotated[ActorContext, Depends(get_current_actor)],
+    service: Annotated[PropertyService, Depends(_get_property_service)],
+) -> AddressDiscoveryOut:
+    """Zero-enumeration opt-in address check returning only ``match_found`` and an opaque token."""
+    try:
+        view = service.discover_building_by_address(
+            actor,
+            address=payload.address,
+            city=payload.city,
+            postal_code=payload.postal_code,
+            country_code=payload.country_code,
+        )
+    except (SiloAccessDeniedError, PropertyError) as exc:
+        raise _handle_domain_error(exc) from exc
+    return AddressDiscoveryOut(
+        match_found=view.match_found,
+        request_token=view.request_token,
+    )
+
+
+@router.post("/link-requests", response_model=BuildingLinkRequestReceipt, status_code=status.HTTP_201_CREATED)
+def create_building_link_request(
+    request: Request,
+    payload: BuildingLinkRequestCreate,
+    actor: Annotated[ActorContext, Depends(get_current_actor)],
+    db: Annotated[Session, Depends(get_db)],
+    service: Annotated[PropertyService, Depends(_get_property_service)],
+) -> BuildingLinkRequestReceipt:
+    """Submit a link request using an opaque token returned by ``/address-discovery``."""
+    try:
+        view = service.create_link_request(
+            actor,
+            request_token=payload.request_token,
+            apartment_label=payload.apartment_label,
+            notes=payload.notes,
+            ip_address=_client_ip(request),
+        )
+    except (SiloAccessDeniedError, PropertyError) as exc:
+        db.rollback()
+        raise _handle_domain_error(exc) from exc
+    db.commit()
+    return BuildingLinkRequestReceipt(public_uuid=view.request.public_uuid)
+
+
 @router.get("/{building_uuid}", response_model=BuildingOut)
 def get_building(
     building_uuid: str,
@@ -493,6 +610,7 @@ def create_building(
             time_zone=payload.time_zone,
             expected_jurisdiction=payload.expected_jurisdiction.model_dump() if payload.expected_jurisdiction else None,
             has_oil_tank=payload.has_oil_tank,
+            post_issue_correction_mode=payload.post_issue_correction_mode,
             reserve_fund_target=payload.reserve_fund_target,
             oil_tank_length_cm=payload.oil_tank_length_cm,
             oil_tank_width_cm=payload.oil_tank_width_cm,
@@ -529,6 +647,7 @@ def update_building(
             "postal_code",
             "country_code",
             "has_oil_tank",
+            "post_issue_correction_mode",
             "reserve_fund_target",
             "oil_tank_length_cm",
             "oil_tank_width_cm",
@@ -933,7 +1052,7 @@ def update_apartment(
     db: Annotated[Session, Depends(get_db)],
     service: Annotated[PropertyService, Depends(_get_property_service)],
 ) -> ApartmentOut:
-    """Update apartment attributes (``BUILDING_SILO``) or identifiers/meters (``OWNERSHIP_SILO``)."""
+    """Update building attributes and ownership fields using their respective silo grants."""
     kwargs: dict[str, Any] = {
         field: getattr(payload, field)
         for field in (
@@ -1027,6 +1146,10 @@ def create_unit_owner(
             ownership_pct=payload.ownership_pct,
             valid_from=payload.valid_from,
             valid_to=payload.valid_to,
+            contact_email=payload.contact_email,
+            contact_phone=payload.contact_phone,
+            postal_address=payload.postal_address,
+            preferred_delivery=payload.preferred_delivery,
             payout_iban=payload.payout_iban,
             totp_code=payload.totp_code,
             current_password=payload.current_password,
@@ -1061,6 +1184,10 @@ def update_unit_owner(
             "ownership_pct",
             "valid_from",
             "valid_to",
+            "contact_email",
+            "contact_phone",
+            "postal_address",
+            "preferred_delivery",
         )
         if field in payload.model_fields_set
     }
@@ -1415,4 +1542,244 @@ def delete_building_task(
         raise _handle_domain_error(exc) from exc
     db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# ---------------------------------------------------------------------------
+# Apartment Occupancy Periods, Join Codes & Link Requests (BUILDING_SILO)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/{building_uuid}/apartments/{apartment_uuid}/occupancy", response_model=list[OccupancyPeriodOut])
+def list_apartment_occupancy(
+    building_uuid: str,
+    apartment_uuid: str,
+    actor: Annotated[ActorContext, Depends(get_current_actor)],
+    service: Annotated[PropertyService, Depends(_get_property_service)],
+) -> list[OccupancyPeriodOut]:
+    """List occupancy history for an apartment (``BUILDING_SILO`` READ)."""
+    try:
+        rows = service.list_occupancy_periods(actor, building_uuid, apartment_uuid)
+    except (SiloAccessDeniedError, PropertyError) as exc:
+        raise _handle_domain_error(exc) from exc
+    return [_occupancy_to_out(r, building_uuid=building_uuid, apartment_uuid=apartment_uuid) for r in rows]
+
+
+@router.post(
+    "/{building_uuid}/apartments/{apartment_uuid}/occupancy",
+    response_model=OccupancyPeriodOut,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_apartment_occupancy(
+    request: Request,
+    building_uuid: str,
+    apartment_uuid: str,
+    payload: OccupancyPeriodCreateRequest,
+    actor: Annotated[ActorContext, Depends(get_current_actor)],
+    db: Annotated[Session, Depends(get_db)],
+    service: Annotated[PropertyService, Depends(_get_property_service)],
+) -> OccupancyPeriodOut:
+    """Create a non-overlapping apartment occupancy period (``BUILDING_SILO`` WRITE)."""
+    try:
+        created = service.create_occupancy_period(
+            actor,
+            building_uuid,
+            apartment_uuid,
+            status=payload.status,
+            valid_from=payload.valid_from,
+            valid_to=payload.valid_to,
+            occupant_display_name=payload.occupant_display_name,
+            contact_email=payload.contact_email,
+            contact_phone=payload.contact_phone,
+            postal_address=payload.postal_address,
+            preferred_delivery=payload.preferred_delivery,
+            notes=payload.notes,
+            ip_address=_client_ip(request),
+        )
+    except (SiloAccessDeniedError, PropertyError) as exc:
+        db.rollback()
+        raise _handle_domain_error(exc) from exc
+    db.commit()
+    return _occupancy_to_out(created, building_uuid=building_uuid, apartment_uuid=apartment_uuid)
+
+
+@router.patch(
+    "/{building_uuid}/apartments/{apartment_uuid}/occupancy/{period_uuid}",
+    response_model=OccupancyPeriodOut,
+)
+def update_apartment_occupancy(
+    request: Request,
+    building_uuid: str,
+    apartment_uuid: str,
+    period_uuid: str,
+    payload: OccupancyPeriodUpdateRequest,
+    actor: Annotated[ActorContext, Depends(get_current_actor)],
+    db: Annotated[Session, Depends(get_db)],
+    service: Annotated[PropertyService, Depends(_get_property_service)],
+) -> OccupancyPeriodOut:
+    """Update an apartment occupancy period (``BUILDING_SILO`` WRITE)."""
+    kwargs: dict[str, Any] = {
+        field: getattr(payload, field)
+        for field in (
+            "status",
+            "valid_from",
+            "valid_to",
+            "occupant_display_name",
+            "contact_email",
+            "contact_phone",
+            "postal_address",
+            "preferred_delivery",
+            "notes",
+        )
+        if field in payload.model_fields_set
+    }
+    try:
+        updated = service.update_occupancy_period(
+            actor,
+            building_uuid,
+            apartment_uuid,
+            period_uuid,
+            **kwargs,
+            ip_address=_client_ip(request),
+        )
+    except (SiloAccessDeniedError, PropertyError) as exc:
+        db.rollback()
+        raise _handle_domain_error(exc) from exc
+    db.commit()
+    return _occupancy_to_out(updated, building_uuid=building_uuid, apartment_uuid=apartment_uuid)
+
+
+@router.delete(
+    "/{building_uuid}/apartments/{apartment_uuid}/occupancy/{period_uuid}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+def delete_apartment_occupancy(
+    request: Request,
+    building_uuid: str,
+    apartment_uuid: str,
+    period_uuid: str,
+    actor: Annotated[ActorContext, Depends(get_current_actor)],
+    db: Annotated[Session, Depends(get_db)],
+    service: Annotated[PropertyService, Depends(_get_property_service)],
+) -> Response:
+    """Delete an apartment occupancy period (``BUILDING_SILO`` WRITE)."""
+    try:
+        service.delete_occupancy_period(
+            actor,
+            building_uuid,
+            apartment_uuid,
+            period_uuid,
+            ip_address=_client_ip(request),
+        )
+    except (SiloAccessDeniedError, PropertyError) as exc:
+        db.rollback()
+        raise _handle_domain_error(exc) from exc
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post(
+    "/{building_uuid}/apartments/{apartment_uuid}/join-codes",
+    response_model=UnitJoinCodeIssuedOut,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_apartment_join_code(
+    request: Request,
+    building_uuid: str,
+    apartment_uuid: str,
+    payload: UnitJoinCodeCreateRequest,
+    actor: Annotated[ActorContext, Depends(get_current_actor)],
+    db: Annotated[Session, Depends(get_db)],
+    service: Annotated[PropertyService, Depends(_get_property_service)],
+) -> UnitJoinCodeIssuedOut:
+    """Issue a single-use expiring join code for a unit owner (``BUILDING_SILO`` WRITE)."""
+    try:
+        view = service.create_unit_join_code(
+            actor,
+            building_uuid,
+            apartment_uuid,
+            expires_in_days=payload.expires_in_days,
+            ip_address=_client_ip(request),
+        )
+    except (SiloAccessDeniedError, PropertyError) as exc:
+        db.rollback()
+        raise _handle_domain_error(exc) from exc
+    db.commit()
+    return UnitJoinCodeIssuedOut(
+        public_uuid=view.public_uuid,
+        building_uuid=view.building_uuid,
+        apartment_uuid=view.apartment_uuid,
+        code=view.code,
+        target_role=view.target_role,
+        expires_at=view.expires_at,
+    )
+
+
+@router.get("/{building_uuid}/link-requests", response_model=list[BuildingLinkRequestOut])
+def list_building_link_requests(
+    building_uuid: str,
+    actor: Annotated[ActorContext, Depends(get_current_actor)],
+    service: Annotated[PropertyService, Depends(_get_property_service)],
+    request_status: str | None = Query(default=None, alias="status"),
+) -> list[BuildingLinkRequestOut]:
+    """List link requests for a building (``BUILDING_SILO`` READ)."""
+    try:
+        views = service.list_link_requests(actor, building_uuid, status=request_status)
+    except (SiloAccessDeniedError, PropertyError) as exc:
+        raise _handle_domain_error(exc) from exc
+    return [
+        BuildingLinkRequestOut(
+            public_uuid=v.request.public_uuid,
+            building_uuid=v.building_uuid,
+            apartment_label=v.request.apartment_label,
+            requester_email=v.requester_email,
+            status=v.request.status,
+            decided_at=v.request.decided_at,
+            notes=v.request.notes,
+            created_at=v.request.created_at,
+            updated_at=v.request.updated_at,
+        )
+        for v in views
+    ]
+
+
+@router.post(
+    "/{building_uuid}/link-requests/{request_uuid}/decision",
+    response_model=BuildingLinkRequestOut,
+)
+def decide_building_link_request(
+    request: Request,
+    building_uuid: str,
+    request_uuid: str,
+    payload: BuildingLinkRequestDecisionRequest,
+    actor: Annotated[ActorContext, Depends(get_current_actor)],
+    db: Annotated[Session, Depends(get_db)],
+    service: Annotated[PropertyService, Depends(_get_property_service)],
+) -> BuildingLinkRequestOut:
+    """Approve or reject a pending building link request (``BUILDING_SILO`` WRITE)."""
+    try:
+        view = service.decide_link_request(
+            actor,
+            building_uuid,
+            request_uuid,
+            decision=payload.decision,
+            apartment_uuid=payload.apartment_uuid,
+            notes=payload.notes,
+            ip_address=_client_ip(request),
+        )
+    except (SiloAccessDeniedError, PropertyError) as exc:
+        db.rollback()
+        raise _handle_domain_error(exc) from exc
+    db.commit()
+    r = view.request
+    return BuildingLinkRequestOut(
+        public_uuid=r.public_uuid,
+        building_uuid=view.building_uuid,
+        apartment_label=r.apartment_label,
+        requester_email=view.requester_email,
+        status=r.status,
+        decided_at=r.decided_at,
+        notes=r.notes,
+        created_at=r.created_at,
+        updated_at=r.updated_at,
+    )
 

@@ -15,7 +15,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict
 
 from app.domain.building import ApartmentRecord, LeasePayerRecord, LeaseRecord, UnitOwnerRecord
-from app.domain.ledger import CommonChargeAssessmentRecord, CommonChargeStatementRecord
+from app.domain.ledger import CommonChargeAssessmentRecord
 from app.engines._common import EngineValidationError, currency_minor_units, quantize_money, zero_if_dust
 from app.engines.allocation_engine import resolve_apartment_occupancy
 from app.engines.billing_cycle_engine import MonthlyActualStatementResult, build_monthly_actual_statement
@@ -37,9 +37,6 @@ from app.repositories.interfaces import BuildingRepositoryPort, LedgerRepository
 
 _ZERO = Decimal("0.00")
 _BLOCKED_ROLES: frozenset[str] = frozenset({"tenant", "co_tenant", "magic_link", "field_staff", "agent"})
-_READ_ONLY_ROLES: frozenset[str] = frozenset(
-    {"unit_owner", "co_owner", "property_manager", "accountant", "emergency_delegate"}
-)
 
 __all__ = [
     "AdjustmentPreviewItem",
@@ -147,6 +144,8 @@ class CommonChargesViewModel(BaseModel):
     billing_month: int
     statement_uuid: str | None = None
     statement_status: str = "preview"
+    revision_number: int | None = None
+    post_issue_correction_mode: Literal["reissue", "carryover_adjustment"] = "reissue"
     is_persisted: bool = False
     issued_at: datetime | None = None
     due_date: date | None = None
@@ -192,7 +191,7 @@ class CommonChargesPresenter:
     ) -> dict[int, Decimal]:
         prev_by_apt: dict[int, Decimal] = {}
         for st in self._ledger_repo.list_statements_for_building(building_id, organization_id=org_id):
-            if st.id is None or (st.year, st.month) >= (target_year, target_month) or st.status == "void":
+            if st.id is None or (st.year, st.month) >= (target_year, target_month) or st.status not in {"issued", "partially_paid", "paid"}:
                 continue
             for assess in self._ledger_repo.list_assessments_for_statement(st.id, organization_id=org_id):
                 if assess.apartment_id not in visible_apt_ids:
@@ -299,9 +298,7 @@ class CommonChargesPresenter:
         _, user_locale = resolve_user_locale_inputs(actor=actor, user=user)
         eff_cfg = resolve_building_effective_config(building=building, user_locale_input=user_locale)
         can_write = (
-            (not scope.is_read_only)
-            and scope.building_silo_write
-            and normalized_role not in _READ_ONLY_ROLES
+            scope.building_silo_write
             and scope.effective_role in {"org_admin", "building_admin"}
         )
 
@@ -313,20 +310,22 @@ class CommonChargesPresenter:
             if a.id is not None
         ]
         apt_by_id = {a.id: a for a in all_apts if a.id is not None}
+        occupancy_periods = self._building_repo.list_occupancy_periods_for_building(
+            building.id, organization_id=org.id
+        )
+        occ_by_apt = resolve_apartment_occupancy(all_apts, occupancy_periods, target_year, target_month)
         profiles = self._building_repo.list_allocation_profiles_for_building(building.id, organization_id=org.id)
         prof_by_id = {p.id: p for p in profiles if p.id is not None}
-        all_leases: list[LeaseRecord] = []
         all_owners: list[UnitOwnerRecord] = []
         all_payers: list[LeasePayerRecord] = []
         for apt in all_apts:
             assert apt.id is not None
             all_owners.extend(self._building_repo.list_unit_owners_for_apartment(apt.id, organization_id=org.id, on_date=period_start))
-            for lease in self._building_repo.list_leases_for_apartment(apt.id, organization_id=org.id):
-                all_leases.append(lease)
-                if lease.id is not None:
-                    all_payers.extend(self._building_repo.list_lease_payers(lease.id, organization_id=org.id, active_only=False))
+        for lease in scope.accessible_leases:
+            if lease.id is not None:
+                all_payers.extend(self._building_repo.list_lease_payers(lease.id, organization_id=org.id, active_only=False))
 
-        leases_by_id = {ls.id: ls for ls in all_leases if ls.id is not None}
+        leases_by_id = {ls.id: ls for ls in scope.accessible_leases if ls.id is not None}
         payers_by_id = {p.id: p for p in all_payers if p.id is not None}
         owners_by_id = {o.id: o for o in all_owners if o.id is not None}
 
@@ -358,7 +357,7 @@ class CommonChargesPresenter:
                 stmt_res = build_monthly_actual_statement(
                     building=building,
                     apartments=all_apts,
-                    leases=all_leases,
+                    occupancy_periods=occupancy_periods,
                     bills=period_bills,
                     year=target_year,
                     month=target_month,
@@ -378,7 +377,6 @@ class CommonChargesPresenter:
                     build_period_assessments(
                         stmt_res,
                         all_owners,
-                        all_payers,
                         statement_id=persisted_stmt.id if persisted_stmt and persisted_stmt.id else 0,
                         on_date=period_start,
                     ).assessments
@@ -391,7 +389,8 @@ class CommonChargesPresenter:
             if persisted_stmt is not None and persisted_stmt.id is not None
             else []
         )
-        effective_assessments = persisted_assessments if persisted_assessments else live_assessments
+        issued = persisted_stmt is not None and persisted_stmt.status in {"issued", "partially_paid", "paid"}
+        effective_assessments = persisted_assessments if issued else live_assessments
 
         prev_by_apt = self._compute_previous_balances(
             org_id=org.id,
@@ -435,26 +434,17 @@ class CommonChargesPresenter:
         assess_items: list[CommonChargeAssessmentItem] = []
         paid_by_apt: dict[int, Decimal] = {}
         due_by_apt: dict[int, Decimal] = {}
-        lease_by_apt: dict[int, LeaseRecord] = {}
-        occ_by_apt = resolve_apartment_occupancy(all_apts, all_leases, target_year, target_month)
-        for apt in scope.visible_apartments:
-            if apt.id is None:
-                continue
-            occ = occ_by_apt[apt.id]
-            if occ.active_lease is not None:
-                lease_by_apt[apt.id] = occ.active_lease
-
         for assess in effective_assessments:
             if assess.apartment_id not in scope.visible_apartment_ids:
                 continue
             apt = apt_by_id.get(assess.apartment_id)
             if apt is None:
                 continue
-            amt_due = quantize_money(assess.amount_due, decimals=2)
-            amt_paid = quantize_money(assess.amount_paid, decimals=2)
-            bal = max(_ZERO, quantize_money(amt_due - amt_paid, decimals=2))
-            due_by_apt[assess.apartment_id] = quantize_money(due_by_apt.get(assess.apartment_id, _ZERO) + amt_due, decimals=2)
-            paid_by_apt[assess.apartment_id] = quantize_money(paid_by_apt.get(assess.apartment_id, _ZERO) + amt_paid, decimals=2)
+            amt_due = quantize_money(assess.amount_due, decimals=base_decimals)
+            amt_paid = quantize_money(assess.amount_paid, decimals=base_decimals)
+            bal = max(_ZERO, amt_due - amt_paid)
+            due_by_apt[assess.apartment_id] = due_by_apt.get(assess.apartment_id, _ZERO) + amt_due
+            paid_by_apt[assess.apartment_id] = paid_by_apt.get(assess.apartment_id, _ZERO) + amt_paid
 
             lease_rec = leases_by_id.get(assess.lease_id) if assess.lease_id is not None else None
             lp_rec = payers_by_id.get(assess.lease_payer_id) if assess.lease_payer_id is not None else None
@@ -462,13 +452,16 @@ class CommonChargesPresenter:
             lease_uuid = lease_rec.public_uuid if lease_rec is not None else None
             resp_lit: Literal["tenant", "owner"] = "owner" if assess.payer_responsibility == "owner" else "tenant"
 
+            payer_name = self._resolve_payer_name(assess, leases_by_id, payers_by_id, owners_by_id)
+            if payer_name is None and resp_lit == "tenant":
+                payer_name = occ_by_apt[apt.id].occupant_display_name
             assess_items.append(
                 CommonChargeAssessmentItem(
-                    assessment_uuid=assess.public_uuid if persisted_assessments else None,
+                    assessment_uuid=assess.public_uuid if issued else None,
                     apartment_uuid=apt.public_uuid,
                     apartment_name=apt.name,
                     payer_responsibility=resp_lit,
-                    payer_name=self._resolve_payer_name(assess, leases_by_id, payers_by_id, owners_by_id),
+                    payer_name=payer_name,
                     lease_uuid=lease_uuid,
                     lease_payer_uuid=lp_rec.public_uuid if lp_rec is not None else None,
                     unit_owner_uuid=owner_rec.public_uuid if owner_rec is not None else None,
@@ -478,8 +471,9 @@ class CommonChargesPresenter:
                     previous_balance=prev_by_apt.get(assess.apartment_id, _ZERO),
                     status=derive_settlement_status(amt_due, amt_paid, bal),
                     notice_pdf_url=(
-                        f"/api/v2/leases/{lease_uuid}/pdf/notice?year={target_year}&month={target_month}"
-                        if lease_uuid is not None
+                        f"/api/v2/buildings/{building.public_uuid}/common-charge-notices/{assess.public_uuid}"
+                        f"?year={target_year}&month={target_month}"
+                        if issued and can_write
                         else None
                     ),
                 )
@@ -501,15 +495,12 @@ class CommonChargesPresenter:
                 )
             total_due = due_by_apt.get(apt.id, apt_stmt.total_charge if apt_stmt is not None else _ZERO)
             total_paid = paid_by_apt.get(apt.id, _ZERO)
-            bal = max(_ZERO, quantize_money(total_due - total_paid, decimals=2))
-            active_lease = lease_by_apt.get(apt.id)
-            lease_uuid = active_lease.public_uuid if active_lease is not None else None
-
+            bal = max(_ZERO, quantize_money(total_due - total_paid, decimals=base_decimals))
             apt_rows.append(
                 CommonChargeApartmentRow(
                     apartment_uuid=apt.public_uuid,
                     apartment_name=apt.name,
-                    display_name=apt_stmt.display_name if apt_stmt is not None else (active_lease.tenant_name if active_lease else apt.name),
+                    display_name=occ.display_name,
                     occupancy_code=occ_code,
                     is_closed_owner_30pct=(occ_code == "Κ"),
                     general_tenant_charge=apt_stmt.general_tenant_charge if apt_stmt is not None else _ZERO,
@@ -524,20 +515,13 @@ class CommonChargesPresenter:
                     amount_paid=total_paid,
                     balance=bal,
                     settlement_status=derive_settlement_status(total_due, total_paid, bal),
-                    lease_uuid=lease_uuid,
-                    notice_pdf_url=(
-                        f"/api/v2/leases/{lease_uuid}/pdf/notice?year={target_year}&month={target_month}"
-                        if lease_uuid is not None
-                        else None
-                    ),
                 )
             )
 
         adj_preview: tuple[AdjustmentPreviewItem, ...] = ()
         if (
-            persisted_stmt is not None
-            and persisted_stmt.status in ("issued", "partially_paid", "paid")
-            and live_assessments
+            issued
+            and (stmt_res is not None or not period_bills)
         ):
             raw_preview = self._build_adjustment_preview(
                 persisted_assessments=persisted_assessments,
@@ -547,11 +531,11 @@ class CommonChargesPresenter:
             visible_uuids = {a.public_uuid for a in scope.visible_apartments}
             adj_preview = tuple(p for p in raw_preview if p.apartment_uuid in visible_uuids)
 
-        tot_amt = quantize_money(sum((r.total_charge for r in apt_rows), _ZERO), decimals=2)
-        tot_tenant = quantize_money(sum((r.total_tenant_charge for r in apt_rows), _ZERO), decimals=2)
-        tot_owner = quantize_money(sum((r.total_owner_charge for r in apt_rows), _ZERO), decimals=2)
-        tot_paid = quantize_money(sum((r.amount_paid for r in apt_rows), _ZERO), decimals=2)
-        tot_bal = quantize_money(sum((r.balance for r in apt_rows), _ZERO), decimals=2)
+        tot_amt = quantize_money(sum((r.total_charge for r in apt_rows), _ZERO), decimals=base_decimals)
+        tot_tenant = quantize_money(sum((r.total_tenant_charge for r in apt_rows), _ZERO), decimals=base_decimals)
+        tot_owner = quantize_money(sum((r.total_owner_charge for r in apt_rows), _ZERO), decimals=base_decimals)
+        tot_paid = quantize_money(sum((r.amount_paid for r in apt_rows), _ZERO), decimals=base_decimals)
+        tot_bal = quantize_money(sum((r.balance for r in apt_rows), _ZERO), decimals=base_decimals)
 
         return CommonChargesViewModel(
             organization_uuid=org.public_uuid,
@@ -563,6 +547,8 @@ class CommonChargesPresenter:
             billing_month=target_month,
             statement_uuid=persisted_stmt.public_uuid if persisted_stmt is not None else None,
             statement_status=persisted_stmt.status if persisted_stmt is not None else "preview",
+            revision_number=persisted_stmt.revision_number if persisted_stmt is not None else None,
+            post_issue_correction_mode=building.post_issue_correction_mode,
             is_persisted=persisted_stmt is not None,
             issued_at=persisted_stmt.issued_at if persisted_stmt is not None else None,
             due_date=persisted_stmt.due_date if persisted_stmt is not None else None,

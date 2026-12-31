@@ -33,6 +33,41 @@ export function fetchUnitCard(apartmentUuid, { year = null, month = null } = {},
   return apiGet(`/api/v2/ui/units/${encodeURIComponent(apartmentUuid)}`, { year, month }, options);
 }
 
+function unitPath({ building_uuid, apartment_uuid }, resource) {
+  return `/api/v2/buildings/${encodeURIComponent(building_uuid)}/apartments/${encodeURIComponent(apartment_uuid)}/${resource}`;
+}
+
+export function fetchUnitOccupancy(card, options = {}) {
+  return apiGet(unitPath(card, "occupancy"), {}, options);
+}
+
+export function saveUnitOccupancy(card, periodUuid, payload, options = {}) {
+  const path = unitPath(card, "occupancy");
+  return periodUuid
+    ? apiPatch(`${path}/${encodeURIComponent(periodUuid)}`, payload, options)
+    : apiPost(path, payload, options);
+}
+
+export function issueUnitJoinCode(card, payload, options = {}) {
+  return apiPost(unitPath(card, "join-codes"), payload, options);
+}
+
+export function redeemUnitJoinCode(code, options = {}) {
+  return apiPost("/api/v2/buildings/join-by-code", { code }, options);
+}
+
+export function discoverBuildingAddress(payload, options = {}) {
+  return apiPost("/api/v2/buildings/address-discovery", payload, options);
+}
+
+export function requestBuildingLink(payload, options = {}) {
+  return apiPost("/api/v2/buildings/link-requests", payload, options);
+}
+
+export function recordTenantExpenseOffset(payload, options = {}) {
+  return apiPost("/api/v2/expenses/tenant-rent-offset", payload, options);
+}
+
 export function fetchTenantPortal({ buildingUuid = null, leaseUuid = null, year = null, month = null } = {}, options = {}) {
   return apiGet("/api/v2/ui/portal/tenant", { building_uuid: buildingUuid, lease_uuid: leaseUuid, year, month }, options);
 }
@@ -43,6 +78,14 @@ export function previewTenantPaymentInstructions(query, options = {}) {
 
 export function switchWorkspace({ targetRole, buildingUuid = null, screen = "units" }, options = {}) {
   return apiPost("/api/v2/ui/workspace/switch", { target_role: targetRole, building_uuid: buildingUuid, screen }, options);
+}
+
+export function updateActiveRoles(activeRoles, options = {}) {
+  return apiRequest("/api/v2/auth/active-roles", {
+    ...options,
+    method: "PUT",
+    body: { active_roles: activeRoles },
+  });
 }
 
 export function patchUiPreferences(payload, options = {}) {

@@ -27,7 +27,7 @@ from app.iam.dependencies import (
 )
 from app.iam.interfaces import ActorContext, SiloAccessDeniedError
 from app.iam.policy_engine import AccessMode, DataSilo, PolicyTarget, SiloPolicyEngine
-from app.presenters._helpers import resolve_building_in_org, resolve_building_silo_scope, resolve_org_and_user
+from app.presenters._helpers import resolve_building_in_org, resolve_lease_scope, resolve_org_and_user
 from app.presenters.rent_presenter import (
     RentPresenter, present_rent_backfill, present_rent_generation, present_rent_review,
 )
@@ -37,7 +37,7 @@ from app.repositories.rent_interfaces import RentRepositoryPort
 from app.repositories.rent_repo import SQLAlchemyIndicatorRepository
 from app.routers._ingestion_deps import get_ledger_repository
 from app.routers._payments_credits_routes import get_finance_repository
-from app.routers._payment_profile_routes import router as payment_profile_router
+from app.routers._payment_profile_routes import RENT_PROFILE_ROLES, router as payment_profile_router
 from app.routers._rent_indicator_routes import router as indicator_router
 from app.schemas.rent import (
     RentBillingLeaseRunOut,
@@ -56,11 +56,12 @@ from app.schemas.rent import (
     RentReviewOut,
     RentReviewsOut,
     RentTabOverviewOut,
+    RentTabProfileDestinationOut,
     RentWindow,
 )
 from app.scheduler import DEFAULT_RENT_BILLING_BATCH_SIZE, run_scheduled_rent_billing
 from app.services.rent_billing_service import RentBillingService, RentBillingNotFoundError
-from app.services._lease_helpers import LeaseConflictError, LeaseValidationError
+from app.services._lease_rules import LeaseConflictError, LeaseValidationError
 from app.services.rent_backfill_service import RentBackfillService, RentBackfillTarget
 from app.services.rent_review_service import RentReviewEvidence, RentReviewService
 from app.engines._common import EngineValidationError
@@ -144,13 +145,14 @@ def _org_and_lease(
     policy: SiloPolicyEngine,
     *,
     mode: AccessMode = AccessMode.READ,
+    silo: DataSilo = DataSilo.TENANCY_SILO,
 ) -> tuple[object, object]:
     org, user = resolve_org_and_user(iam_repo=iam_repo, actor=actor)
     lease = building_repo.get_lease_by_uuid(lease_uuid, organization_id=org.id)
     if lease is None or lease.id is None:
         raise SiloAccessDeniedError("Target not found.")
     policy.evaluate(
-        actor, DataSilo.TENANCY_SILO, PolicyTarget(lease_uuid=lease.public_uuid), mode,
+        actor, silo, PolicyTarget(lease_uuid=lease.public_uuid), mode,
     )
     return org, lease
 
@@ -197,40 +199,23 @@ def building_rent_tab_overview(
     try:
         org, user = resolve_org_and_user(iam_repo=iam_repo, actor=actor)
         assert org.id is not None
-        normalized_role = actor.active_role.strip().lower()
-        blocked = {"building_admin", "field_staff", "agent", "tenant", "co_tenant", "magic_link"}
-        if actor.is_magic_link or normalized_role in (blocked - {"building_admin"}):
-            raise SiloAccessDeniedError("Target not found.")
-
         building = resolve_building_in_org(
             building_repo=building_repo, org_id=org.id, building_uuid=building_uuid,
         )
         now = datetime.now(timezone.utc)
-        scope = resolve_building_silo_scope(
-            actor=actor, org_id=org.id, user=user, building=building,
-            iam_repo=iam_repo, building_repo=building_repo, policy_engine=policy, as_of=now,
+        scope = resolve_lease_scope(
+            actor=actor, org_id=org.id, building=building,
+            building_repo=building_repo, policy_engine=policy, as_of=now,
         )
-        if scope.effective_role in blocked:
-            raise SiloAccessDeniedError("Target not found.")
-        if scope.effective_role != "org_admin" and "OWNERSHIP_SILO" not in scope.allowed_silos:
-            raise SiloAccessDeniedError("Target not found.")
 
+        apartments = {apt.id: apt for apt in scope.visible_apartments if apt.id is not None}
         if apartment_uuid is not None and apartment_uuid.strip():
             target_uuid = apartment_uuid.strip().lower()
-            matching = [apt for apt in scope.visible_apartments if apt.public_uuid.lower() == target_uuid]
-            if not matching:
+            apartments = {apt_id: apt for apt_id, apt in apartments.items() if apt.public_uuid.lower() == target_uuid}
+            if not apartments:
                 raise SiloAccessDeniedError("Target not found.")
-            filter_apt_ids = frozenset(a.id for a in matching if a.id is not None)
-        else:
-            filter_apt_ids = frozenset(a.id for a in scope.visible_apartments if a.id is not None)
 
-        leases = []
-        seen_ids: set[int] = set()
-        for apt_id in sorted(filter_apt_ids):
-            for lease in building_repo.list_leases_for_apartment(apt_id, organization_id=org.id):
-                if lease.id is not None and lease.id not in seen_ids:
-                    seen_ids.add(lease.id)
-                    leases.append(lease)
+        leases = [lease for lease in scope.accessible_leases if lease.apartment_id in apartments]
 
         lease_ids = tuple(lease.id for lease in leases if lease.id is not None)
         reviews_by_lease: dict[int, list] = {}
@@ -240,26 +225,41 @@ def building_rent_tab_overview(
             ):
                 reviews_by_lease.setdefault(proposal.lease_id, []).append(proposal)
 
-        write_roles = {"org_admin", "unit_owner", "co_owner", "property_manager"}
-        can_write_role = scope.effective_role in write_roles and not scope.is_read_only
         can_decide_by_lease = {
-            lease.id: (
-                can_write_role
-                and (scope.effective_role == "org_admin" or lease.apartment_id in scope.writable_apartment_ids)
-            )
+            lease.id: lease.apartment_id in scope.writable_apartment_ids
             for lease in leases
             if lease.id is not None
         }
+        profile_destinations: list[RentTabProfileDestinationOut] = []
+        profile_roles = tuple(role for role in actor.active_roles if role in RENT_PROFILE_ROLES)
+        if user is not None and profile_roles and not actor.is_magic_link and actor.active_role != "emergency_delegate":
+            profile_actor = actor.model_copy(update={"active_roles": profile_roles})
+            for apt_id, apt in apartments.items():
+                if apt_id not in scope.writable_apartment_ids:
+                    continue
+                try:
+                    decision = policy.evaluate(profile_actor, DataSilo.OWNERSHIP_SILO, PolicyTarget(
+                        building_uuid=building.public_uuid, apartment_uuid=apt.public_uuid,
+                    ), AccessMode.WRITE, as_of=now)
+                except SiloAccessDeniedError:
+                    continue
+                for owner in building_repo.list_unit_owners_for_apartment(apt_id, organization_id=org.id):
+                    if owner.is_active and (decision.effective_role == "org_admin" or owner.user_id == user.id):
+                        profile_destinations.append(RentTabProfileDestinationOut(
+                            owner_uuid=owner.public_uuid, owner_name=owner.owner_name, apartment_uuid=apt.public_uuid,
+                        ))
         presenter = RentPresenter(rent_repo, building_repo)
-        return presenter.overview(
+        overview = presenter.overview(
             organization_id=org.id,
             leases=leases,
+            apartments=apartments,
             reviews_by_lease=reviews_by_lease,
             can_decide_by_lease=can_decide_by_lease,
             as_of=now.date(),
-            can_pay=actor.active_role in {"org_admin", "unit_owner", "co_owner", "property_manager", "tenant", "co_tenant"},
+            can_pay=not actor.is_magic_link,
             window=RentWindow(window_start=window_start, window_end=window_end),
         )
+        return overview.model_copy(update={"profile_destinations": tuple(profile_destinations)})
     except (SiloAccessDeniedError, RentBillingNotFoundError):
         raise _not_found()
     except (ValueError, TypeError) as exc:
@@ -279,12 +279,25 @@ def rent_history(
 ) -> RentHistoryOut:
     try:
         org, lease = _org_and_lease(actor, lease_uuid, iam_repo, building_repo, policy)
-        org, user = resolve_org_and_user(iam_repo=iam_repo, actor=actor)
+        _, user = resolve_org_and_user(iam_repo=iam_repo, actor=actor)
+        can_pay = actor.active_role in {"tenant", "co_tenant"} and not actor.is_magic_link
+        if not actor.has_any_role(("tenant", "co_tenant")) and not actor.is_magic_link:
+            apartment = building_repo.get_apartment_by_id(lease.apartment_id, organization_id=org.id)
+            if apartment is not None:
+                try:
+                    policy.evaluate_payment_write(
+                        actor, DataSilo.OWNERSHIP_SILO,
+                        PolicyTarget(apartment_uuid=apartment.public_uuid, lease_uuid=lease.public_uuid),
+                    )
+                except SiloAccessDeniedError:
+                    pass
+                else:
+                    can_pay = True
         presenter = RentPresenter(rent_repo, building_repo)
         return presenter.history(
             lease, as_of=datetime.now(timezone.utc).date(),
             visible_payer_ids=_visible_payers(actor, user, building_repo, lease),
-            can_pay=actor.active_role in {"org_admin", "unit_owner", "co_owner", "property_manager", "tenant", "co_tenant"},
+            can_pay=can_pay,
             window=RentWindow(window_start=window_start, window_end=window_end),
         )
     except (SiloAccessDeniedError, RentBillingNotFoundError):
@@ -348,7 +361,10 @@ def preview_rent_backfill(
     policy: Annotated[SiloPolicyEngine, Depends(get_silo_policy_engine)],
 ) -> RentBackfillPreviewOut:
     try:
-        org, lease = _org_and_lease(actor, lease_uuid, iam_repo, building_repo, policy, mode=AccessMode.WRITE)
+        org, lease = _org_and_lease(
+            actor, lease_uuid, iam_repo, building_repo, policy,
+            mode=AccessMode.WRITE, silo=DataSilo.OWNERSHIP_SILO,
+        )
         config = _effective_config(building_repo, rent_repo, lease, org.id)
         preview = RentBackfillService(rent_repo, building_repo).preview(
             org.id, lease.public_uuid, config=config, window_start=payload.window_start,
@@ -378,7 +394,10 @@ def commit_rent_backfill(
     idempotency_key: Annotated[str, Header(alias="Idempotency-Key")],
 ) -> RentBackfillCommitOut:
     try:
-        org, lease = _org_and_lease(actor, lease_uuid, iam_repo, building_repo, policy, mode=AccessMode.WRITE)
+        org, lease = _org_and_lease(
+            actor, lease_uuid, iam_repo, building_repo, policy,
+            mode=AccessMode.WRITE, silo=DataSilo.OWNERSHIP_SILO,
+        )
         _, user = resolve_org_and_user(iam_repo=iam_repo, actor=actor)
         config = _effective_config(building_repo, rent_repo, lease, org.id)
         result = RentBackfillService(rent_repo, building_repo).commit(

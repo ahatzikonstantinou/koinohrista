@@ -28,7 +28,8 @@ from app.repositories.interfaces import BuildingRepositoryPort
 from app.repositories.rent_interfaces import (
     IndicatorRepositoryPort, RentRepositoryPort, RentReviewRepositoryPort,
 )
-from app.services._lease_helpers import LeaseConflictError, LeaseValidationError, _LeaseServiceHelpersMixin
+from app.services._lease_helpers import _LeaseServiceHelpersMixin
+from app.services._lease_rules import LeaseConflictError, LeaseValidationError
 from app.services._property_auth import authorize_silo, ensure_utc, normalize_uuid_or_404, resolve_org_and_user
 
 

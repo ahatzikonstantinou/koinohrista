@@ -9,6 +9,7 @@ import pytest
 from sqlalchemy.orm import Session
 
 from app.domain.building import (
+    ApartmentOccupancyPeriodRecord,
     AllocationProfileRecord,
     AllocationProfileShareRecord,
     ApartmentRecord,
@@ -16,6 +17,8 @@ from app.domain.building import (
     LeasePayerRecord,
     LeaseRecord,
     MeterReadingSnapshotRecord,
+    OilTankBalanceRecord,
+    OilTankSettlementRecord,
     SubmeterParticipantRecord,
     SubmeterRecord,
     UnitOwnerRecord,
@@ -148,6 +151,10 @@ def _seed_building(
             ownership_share_pct=Decimal("100.00"),
         )
     )
+    building_repo.create_occupancy_period(ApartmentOccupancyPeriodRecord(
+        organization_id=org_id, building_id=a1.building_id, apartment_id=a1.id,
+        valid_from=date(2026, 1, 1), occupant_display_name="Tenant One",
+    ))
     lease_a1 = building_repo.create_lease(
         LeaseRecord(
             organization_id=org_id,
@@ -509,7 +516,8 @@ def test_common_charges_presenter_live_issued_adjustment_preview_and_read_only(
     assert preview_vm.utilities_table_pdf_url == f"/api/v2/buildings/{bld.public_uuid}/pdf/utilities-table?year=2026&month=3"
     rows_by_name = {r.apartment_name: r for r in preview_vm.apartments}
     assert rows_by_name["A1"].occupancy_code == "Α"
-    assert rows_by_name["A1"].notice_pdf_url == f"/api/v2/leases/{lease_a1.public_uuid}/pdf/notice?year=2026&month=3"
+    assert rows_by_name["A1"].notice_pdf_url is None
+    assert rows_by_name["A1"].lease_uuid is None
     assert rows_by_name["A2"].occupancy_code == "Κ"
     assert rows_by_name["A2"].is_closed_owner_30pct is True
     assert rows_by_name["A1"].reserve_fund_charge == Decimal("20.00")
@@ -566,6 +574,34 @@ def test_common_charges_presenter_live_issued_adjustment_preview_and_read_only(
     )
     with pytest.raises(SiloAccessDeniedError):
         charges_presenter.present(ten_actor, building_uuid=bld.public_uuid, year=2026, month=3)
+
+
+def test_expenses_presenter_exposes_only_editable_linked_oil_settlement(db_session: Session, default_org) -> None:
+    iam, buildings, ledger, _, presenter, _, _ = _setup_repos(db_session)
+    bld, apt, _, _, lease, _, _, admin, owner, _, _ = _seed_building(iam, buildings, org_id=default_org.id)
+    actor = ActorContext(user_uuid=admin.public_uuid, organization_uuid=default_org.public_uuid, active_role="building_admin")
+    owner_actor = ActorContext(user_uuid=owner.public_uuid, organization_uuid=default_org.public_uuid, active_role="unit_owner")
+    bill = ledger.create_expense_bill(ExpenseBillRecord(
+        organization_id=default_org.id, building_id=bld.id, apartment_id=apt.id, lease_id=lease.id,
+        title="Oil", collection_mode="standalone", status="issued", issued_at=_ISSUED_AT,
+        origin_type="oil_move_in", billing_year=2026, billing_month=3, bill_date=_ISSUED_AT.date(),
+        amount_base=Decimal("70.00"),
+    ))
+
+    def item(context):
+        return presenter.present(context, building_uuid=bld.public_uuid, year=2026, month=3).items[0]
+
+    assert item(actor).oil_settlement_uuid is None
+    tank = buildings.record_oil_tank_balance(OilTankBalanceRecord(
+        organization_id=default_org.id, building_id=bld.id, measured_at=_ISSUED_AT, liters=Decimal("100"),
+    ))
+    settlement = buildings.create_oil_tank_settlement(OilTankSettlementRecord(
+        organization_id=default_org.id, building_id=bld.id, apartment_id=apt.id, lease_id=lease.id,
+        oil_tank_balance_id=tank.id, expense_bill_id=bill.id, settlement_type="move_in",
+        settlement_date=_ISSUED_AT.date(), remaining_liters=Decimal("100"), share_pct=Decimal("50"),
+    ))
+    assert item(actor).oil_settlement_uuid == settlement.public_uuid
+    assert item(owner_actor).oil_settlement_uuid is None
 
 
 def test_expenses_presenter_allocations_meter_bases_direction_and_manual_override(

@@ -14,6 +14,7 @@ from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 from app.domain.building import (
+    ApartmentOccupancyPeriodRecord,
     AllocationProfileRecord,
     AllocationProfileShareRecord,
     ApartmentRecord,
@@ -282,6 +283,11 @@ def _build_portal_and_oil_world(db_session: Session, org_id: int, org_uuid: str)
     # - apt2 is closed (vacant) for 30%/70% oil test
     # - apt3 has active lease3 with co-tenants co_t3a_u (50%) & co_t3b_u (50%)
     # - apt_no_tank has active lease_nt (no common charges)
+    for apartment in (apt1, apt3):
+        b_repo.create_occupancy_period(ApartmentOccupancyPeriodRecord(
+            organization_id=org_id, building_id=apartment.building_id, apartment_id=apartment.id,
+            valid_from=date(2026, 1, 1),
+        ))
     lease_old = b_repo.create_lease(
         LeaseRecord(
             organization_id=org_id,

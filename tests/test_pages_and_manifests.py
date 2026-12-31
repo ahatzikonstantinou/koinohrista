@@ -261,7 +261,6 @@ def test_main_workspace_shell_html_and_module_contracts(
 
     for token in (
         "fetchUiContext",
-        "switchWorkspace",
         "setUnauthorizedHandler",
         "ctx.shell_url",
         "./views/${resolvedId}.js",
@@ -269,6 +268,7 @@ def test_main_workspace_shell_html_and_module_contracts(
     ):
         assert token in js_text, f"Missing {token!r} in main_shell.js"
     assert "patchUiPreferences" in controls_text
+    assert "updateActiveRoles" in controls_text
 
     for view_path in (
         "/static/js/views/dashboard.js",

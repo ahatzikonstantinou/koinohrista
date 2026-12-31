@@ -14,11 +14,11 @@ from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
 from app.countries import CountryRegistry, registry
+from app.db.models.rent import RentCharge
 from app.domain.building import BuildingRecord
 from app.domain.iam import IamUserRecord, IamUserRoleRecord
 from app.iam import SESSION_COOKIE_NAME, LocalBuiltInAuthProvider
 from app.iam._auth_helpers import Argon2PasswordService
-from app.iam.crypto import FieldCryptoService
 from app.iam.interfaces import ActorContext, SiloAccessDeniedError
 from app.iam.policy_engine import DataSilo, PolicyTarget, SiloPolicyEngine
 from app.repositories import SQLAlchemyBuildingRepository, SQLAlchemyIAMRepository
@@ -601,11 +601,94 @@ def test_oil_module_400_guard_and_crud(
     ).status_code == 204
 
 
+def test_lease_filing_reminder_tracks_the_agreement_change(
+    client: TestClient, db_session: Session, default_org, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime(2026, 3, 10, 12, tzinfo=timezone.utc)
+    monkeypatch.setattr("app.services.lease_service.utcnow", lambda: now)
+    repo = SQLAlchemyBuildingRepository(db_session)
+    building = repo.create_building(BuildingRecord(
+        organization_id=default_org.id, name="Filing building", country_code="GR",
+    ))
+    db_session.commit()
+    _, token = _create_user_with_session(
+        db_session, org_id=default_org.id, org_uuid=default_org.public_uuid,
+        email="filing-owner@example.com", role="org_admin", scope_type="organization",
+    )
+    _, other_token = _create_user_with_session(
+        db_session, org_id=default_org.id, org_uuid=default_org.public_uuid,
+        email="filing-manager@example.com", role="building_admin", scope_type="building", scope_id=building.id,
+    )
+    headers = _bearer(token)
+    apartment = client.post(
+        f"/api/v2/buildings/{building.public_uuid}/apartments", headers=headers, json={"name": "A1"},
+    ).json()
+    created = client.post("/api/v2/leases", headers=headers, json={
+        "apartment_uuid": apartment["public_uuid"], "start_date": "2026-03-10", "end_date": "2026-12-31",
+        "monthly_rent": "300", "tenants": [{"full_name": "Tenant", "percentage": "100"}],
+    })
+    assert created.status_code == 201, created.text
+    path = f"/api/v2/leases/{created.json()['public_uuid']}"
+    history = f"{path}/filing-history"
+    dashboard = f"/api/v2/ui/dashboard?building_uuid={building.public_uuid}&year=2026&month=1"
+    draft = {"change_intent": "amendment", "monthly_rent": "330", "effective_from": "2026-04-01"}
+    preview = client.patch(path, headers=headers, json={**draft, "dry_run": True})
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["filing"]["action"] == "amendment_filing"
+    assert preview.json()["filing"]["after"] == {"monthly_rent": "330"}
+    assert client.get(history, headers=headers).json() == []
+    assert client.patch(path, headers=headers, json=draft).status_code == 409
+    saved = client.patch(path, headers=headers, json={
+        **draft, "confirmed_preview": preview.json(), "filing_reminder": True,
+    })
+    assert saved.status_code == 200, saved.text
+    row, = client.get(history, headers=headers).json()
+    assert row["status"] == "pending"
+    assert row["effective_from"] == "2026-04-01"
+    reminder, = client.get(dashboard, headers=headers).json()["lease_filing_reminders"]
+    assert reminder["change_uuid"] == row["uuid"]
+    assert client.get(dashboard, headers=_bearer(other_token)).json()["lease_filing_reminders"] == []
+    assert client.get(history, headers=_bearer(other_token)).status_code == 404
+
+    action = f"{history}/{row['uuid']}"
+    completed = client.patch(action, headers=headers, json={"operation": "complete", "completed_on": "2026-03-10"})
+    assert completed.status_code == 200, completed.text
+    assert completed.json()["completed_on"] == "2026-03-10"
+    assert client.get(dashboard, headers=headers).json()["lease_filing_reminders"] == []
+    corrected = client.patch(action, headers=headers, json={"operation": "reclassify"})
+    assert corrected.status_code == 200, corrected.text
+    assert corrected.json()["intent"] == "correction"
+    assert corrected.json()["status"] == "needs_review"
+    assert corrected.json()["completed_on"] == "2026-03-10"
+    assert len(client.get(dashboard, headers=headers).json()["lease_filing_reminders"]) == 1
+    reviewed = client.patch(action, headers=headers, json={"operation": "complete", "completed_on": "2026-03-10"})
+    assert reviewed.status_code == 200, reviewed.text
+    assert reviewed.json()["status"] == "reviewed"
+    assert reviewed.json()["reviewed_on"] == reviewed.json()["completed_on"] == "2026-03-10"
+    assert client.get(dashboard, headers=headers).json()["lease_filing_reminders"] == []
+    listing = client.get(f"/api/v2/leases?building_uuid={building.public_uuid}", headers=headers)
+    assert listing.status_code == 200, listing.text
+    assert {Decimal(term["monthly_amount"]) for term in listing.json()["active_leases"][0]["rent_terms"]} == {300, 330}
+
+    term_extension = {"end_date": "2027-12-31", "change_intent": "extension"}
+    renewal = client.patch(path, headers=headers, json={**term_extension, "dry_run": True})
+    assert renewal.status_code == 200, renewal.text
+    assert renewal.json()["filing"]["action"] == "none"
+    assert renewal.json()["filing"]["after"] == {"end_date": "2027-12-31"}
+    renewed = client.patch(path, headers=headers, json={
+        **term_extension, "confirmed_preview": renewal.json(),
+    })
+    assert renewed.status_code == 200, renewed.text
+    assert len(client.get(history, headers=headers).json()) == 2
+
+
+@pytest.mark.parametrize("charge_source", ["generated", "import"])
 def test_unit_owners_and_leases_silo_and_lifecycle(
     client: TestClient,
     db_session: Session,
     default_org,
     monkeypatch: pytest.MonkeyPatch,
+    charge_source: str,
 ) -> None:
     now = datetime(2026, 1, 1, tzinfo=timezone.utc)
     monkeypatch.setattr("app.services.lease_service.utcnow", lambda: now)
@@ -623,7 +706,7 @@ def test_unit_owners_and_leases_silo_and_lifecycle(
         org_id=default_org.id,
         org_uuid=default_org.public_uuid,
         email="silo_admin@example.com",
-        role="building_admin",
+        role="org_admin",
         scope_type="organization",
     )
     _, b_admin_token = _create_user_with_session(
@@ -710,6 +793,7 @@ def test_unit_owners_and_leases_silo_and_lifecycle(
             "apartment_uuid": apt_uuid,
             "start_date": "2026-06-01",
             "monthly_rent": "700.00",
+            "tenants": [{"full_name": "Prospective tenant", "percentage": "100"}],
         },
     )
     assert overlap.status_code == 409
@@ -736,9 +820,16 @@ def test_unit_owners_and_leases_silo_and_lifecycle(
     )
     db_session.commit()
     charge, = issuance.created
+    if charge_source == "import":
+        imported = db_session.get(RentCharge, charge.id)
+        imported.source = "import"
+        imported.calculation_snapshot = {}
+        db_session.commit()
 
     patch_path = f"/api/v2/leases/{lease_uuid}"
     change = {"effective_from": "2026-01-01", "monthly_rent": "675.00", "clause_code": None}
+    if charge_source == "import":
+        change["change_intent"] = "correction"
     assert client.patch(patch_path, headers=_bearer(b_admin_token), json=change).status_code == 404
     assert client.patch(patch_path, headers=_bearer(admin_token), json=change).status_code == 409
     dry_run = client.patch(patch_path, headers=_bearer(admin_token), json={**change, "dry_run": True})
@@ -761,16 +852,17 @@ def test_unit_owners_and_leases_silo_and_lifecycle(
     settlement, = rent_repo.list_settlements_by_charge_ids([charge.id], organization_id=default_org.id)
     assert settlement.amount == Decimal("-25")
 
-    # Renew lease
-    renew_resp = client.post(
-        f"/api/v2/leases/{lease_uuid}/renew",
-        headers=_bearer(admin_token),
-        json={
-            "new_end_date": "2027-12-31", "new_monthly_rent": "700.00",
-            "effective_from": "2027-01-01", "due_day": 12,
-            "proration_strategy": "full_period", "clause_code": "renewed-clause",
-        },
-    )
+    # Amend the rent and extend the lease in one change.
+    amendment = {
+        "end_date": "2027-12-31", "monthly_rent": "700.00", "change_intent": "amendment",
+        "effective_from": "2027-01-01", "due_day": 12,
+        "proration_strategy": "full_period", "clause_code": "renewed-clause",
+    }
+    dry_amendment = client.patch(patch_path, headers=_bearer(admin_token), json={**amendment, "dry_run": True})
+    assert dry_amendment.status_code == 200, dry_amendment.text
+    renew_resp = client.patch(patch_path, headers=_bearer(admin_token), json={
+        **amendment, "confirmed_preview": dry_amendment.json(),
+    })
     assert renew_resp.status_code == 200
     assert renew_resp.json()["end_date"] == "2027-12-31"
     assert Decimal(renew_resp.json()["monthly_rent"]) == Decimal("675")
@@ -928,6 +1020,7 @@ def test_lease_settlement_requires_current_preview_and_records_only_confirmed_fu
     created = client.post("/api/v2/leases", headers=headers, json={
         "apartment_uuid": apartment_uuid, "start_date": "2026-01-01", "end_date": "2026-01-31",
         "monthly_rent": "200", "deposit_amount": "700",
+        "filing_reminder": True,
         "payers": [{"full_name": "Rental payer", "split_value": "100"}],
     })
     assert created.status_code == 201, created.text
@@ -1020,9 +1113,15 @@ def test_lease_settlement_requires_current_preview_and_records_only_confirmed_fu
     assert Decimal(current["refund_to_tenant"]) == 350
     assert Decimal(current["additional_owed_by_tenant"]) == 0
     confirm["preview_fingerprint"] = current["fingerprint"]
+    confirm["filing_reminder"] = True
     result = client.post(confirm_path, headers=headers, json=confirm)
     assert result.status_code == 200 and result.json()["status"] == "terminated", result.text
     assert client.post(confirm_path, headers=headers, json=confirm).json() == result.json()
+    filings = client.get(f"{lease_path}/filing-history", headers=headers)
+    assert filings.status_code == 200, filings.text
+    assert [(row["action"], row["status"]) for row in filings.json()] == [
+        ("end_filing", "pending"), ("initial_filing", "pending"),
+    ]
     assert client.post(receipt_path, headers=receipt_headers, json=receipt_payload).json() == receipt.json()
     assert client.post(receipt_path, headers={**headers, "Idempotency-Key": "after-close"}, json=receipt_payload).status_code == 409
     offsets = rent_repo.list_settlements_by_charge_ids([charge.id], organization_id=default_org.id)
@@ -1049,6 +1148,7 @@ def test_past_lease_requires_coverage_decision(client, db_session, default_org, 
     payload = {
         "apartment_uuid": client.post(apartments, headers=headers, json={"name": "A1", "sqm": "65"}).json()["public_uuid"],
         "start_date": "2026-02-01", "monthly_rent": "500",
+        "tenants": [{"full_name": "Historical tenant", "percentage": "100"}],
         "billing_cycle": {"unit": "month", "interval": 1, "anchor_day": 15},
     }
 

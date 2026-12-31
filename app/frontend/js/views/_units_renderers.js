@@ -44,25 +44,30 @@ function buildStatusBadges(item, lang) {
   return badges;
 }
 
-function openPrefillFromItem(item, onQuickPayment, triggerBtn) {
-  const qa = item.quick_action;
-  onQuickPayment(
-    {
-      apartment_uuid: item.apartment_uuid,
-      amount: qa?.smart_prefill_amount,
-      payment_date: qa?.smart_prefill_date,
-      payment_method: qa?.smart_prefill_method,
-      target_type: qa?.smart_prefill_target_type || "mixed",
-      target_uuid: qa?.smart_prefill_target_uuid,
-    },
-    triggerBtn,
+function buildCollectionActions(item, idx, onQuickPayment, onRentCollection) {
+  const canCollect = (category) => item.category_breakdown?.some((part) =>
+    part.category === category && part.can_record_payment,
   );
+  return [
+    canCollect("common_charges") ? createEl("button", {
+      type: "button", className: "btn btn-primary",
+      "data-guide-id": idx === 0 ? "unit-quick-action" : null,
+      text: t("actions.record_common_collection"),
+      onClick: (event) => onQuickPayment({
+        apartment_uuid: item.apartment_uuid, target_type: "common_charge_assessment",
+      }, event.currentTarget),
+    }) : null,
+    canCollect("rent") ? createEl("button", {
+      type: "button", className: "btn btn-secondary", text: t("actions.record_rent_collection"),
+      onClick: (event) => onRentCollection(item.apartment_uuid, event.currentTarget),
+    }) : null,
+  ].filter(Boolean);
 }
 
 /**
  * Render an Adaptive Bento Card for a single unit (1-4 units or user-chosen card mode).
  */
-export function buildUnitBentoCard(item, idx, data, lang, { onOpenDrawer, onQuickPayment }) {
+export function buildUnitBentoCard(item, idx, data, lang, { onOpenDrawer, onQuickPayment, onRentCollection }) {
   const cur = item.currency || data.base_currency || "EUR";
   const subtitleParts = [];
   if (item.floor) {
@@ -102,22 +107,7 @@ export function buildUnitBentoCard(item, idx, data, lang, { onOpenDrawer, onQuic
     );
   }
 
-  const actionButtons = [];
-  if (
-    item.quick_action?.action_type === "record_payment" &&
-    !item.is_read_only &&
-    item.capabilities?.can_record_payment !== false
-  ) {
-    actionButtons.push(
-      createEl("button", {
-        type: "button",
-        className: "btn btn-primary",
-        "data-guide-id": idx === 0 ? "unit-quick-action" : null,
-        text: t(item.quick_action.label_key || "actions.record_payment"),
-        onClick: (ev) => openPrefillFromItem(item, onQuickPayment, ev.currentTarget),
-      }),
-    );
-  }
+  const actionButtons = buildCollectionActions(item, idx, onQuickPayment, onRentCollection);
   actionButtons.push(
     createEl("button", {
       type: "button",
@@ -143,7 +133,7 @@ export function buildUnitBentoCard(item, idx, data, lang, { onOpenDrawer, onQuic
 /**
  * Render the Compact Data Grid with `data-label` attributes for mobile Table-to-Card layout.
  */
-export function buildUnitsCompactGrid(items, data, lang, { onOpenDrawer, onQuickPayment }) {
+export function buildUnitsCompactGrid(items, data, lang, { onOpenDrawer, onQuickPayment, onRentCollection, onLinkOwner }) {
   const showFinancials = Boolean(data.show_financials);
   const showRentCol = showFinancials && items.some((it) => it.rent_balance_due !== null && it.rent_balance_due !== undefined);
 
@@ -168,7 +158,16 @@ export function buildUnitsCompactGrid(items, data, lang, { onOpenDrawer, onQuick
     const cells = [
       createEl("td", { "data-label": t("units.col_unit") }, [
         createEl("div", {}, [
-          createEl("strong", { text: item.apartment_name }),
+          createEl("strong", { className: "unit-table-name" }, [
+            item.has_linked_owner === false ? createEl("button", {
+              type: "button", className: "badge badge-warning unit-owner-warning",
+              title: t("units.no_linked_owner"),
+              "aria-label": t("units.no_linked_owner"), "aria-haspopup": "dialog",
+              text: "\u26A0",
+              onClick: (event) => onLinkOwner(item.apartment_uuid, event.currentTarget),
+            }) : null,
+            createEl("span", { text: item.apartment_name }),
+          ]),
           unitMeta ? createEl("div", { className: "text-xs text-secondary", text: unitMeta }) : null,
         ]),
       ]),
@@ -190,23 +189,7 @@ export function buildUnitsCompactGrid(items, data, lang, { onOpenDrawer, onQuick
       );
     }
 
-    const rowActions = [];
-    if (
-      item.quick_action?.action_type === "record_payment" &&
-      !item.is_read_only &&
-      item.capabilities?.can_record_payment !== false
-    ) {
-      rowActions.push(
-        createEl("button", {
-          type: "button",
-          className: "btn btn-primary",
-          "data-guide-id": idx === 0 ? "unit-quick-action" : null,
-          text: t("actions.record_payment_short"),
-          onClick: (ev) => openPrefillFromItem(item, onQuickPayment, ev.currentTarget),
-        }),
-      );
-    }
-    rowActions.push(
+    const rowActions = [
       createEl("button", {
         type: "button",
         className: "btn btn-secondary",
@@ -214,10 +197,11 @@ export function buildUnitsCompactGrid(items, data, lang, { onOpenDrawer, onQuick
         text: t("actions.view_unit_short"),
         onClick: (ev) => onOpenDrawer(item.apartment_uuid, ev.currentTarget),
       }),
-    );
+      ...buildCollectionActions(item, idx, onQuickPayment, onRentCollection),
+    ];
     cells.push(
       createEl("td", { "data-label": t("units.col_actions") }, [
-        createEl("div", { className: "cluster", style: { flexWrap: "nowrap" } }, rowActions),
+        createEl("div", { className: "cluster" }, rowActions),
       ]),
     );
 

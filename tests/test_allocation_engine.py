@@ -12,8 +12,8 @@ import pytest
 from app.domain.building import (
     AllocationProfileRecord,
     AllocationProfileShareRecord,
+    ApartmentOccupancyPeriodRecord,
     ApartmentRecord,
-    LeaseRecord,
 )
 from app.engines import (
     OCCUPANCY_CLOSED,
@@ -55,59 +55,87 @@ def _evdoxou_26_apartments() -> list[ApartmentRecord]:
     ]
 
 
-def _evdoxou_26_leases(closed_ids: set[int] | None = None) -> list[LeaseRecord]:
-    """Build active leases for Ευδόξου 26, leaving `closed_ids` without an active lease."""
+def _evdoxou_26_occupancy_periods(
+    closed_ids: set[int] | None = None,
+    *,
+    explicit_vacant_ids: set[int] | None = None,
+) -> list[ApartmentOccupancyPeriodRecord]:
+    """Build building-silo occupancy periods for Ευδόξου 26 without any leases (§10.1)."""
     closed = closed_ids or set()
-    leases: list[LeaseRecord] = []
+    explicit_vacant = explicit_vacant_ids or set()
+    periods: list[ApartmentOccupancyPeriodRecord] = []
     for apt_id in range(1, 12):
         if apt_id in closed:
+            if apt_id in explicit_vacant:
+                periods.append(
+                    ApartmentOccupancyPeriodRecord(
+                        id=100 + apt_id,
+                        organization_id=1,
+                        building_id=1,
+                        apartment_id=apt_id,
+                        status="vacant",
+                        valid_from=date(2024, 1, 1),
+                        valid_to=None,
+                    )
+                )
             continue
         is_owner_occ = apt_id in (2, 3, 10)
-        leases.append(
-            LeaseRecord(
+        periods.append(
+            ApartmentOccupancyPeriodRecord(
                 id=100 + apt_id,
                 organization_id=1,
+                building_id=1,
                 apartment_id=apt_id,
-                tenant_name=f"Ένοικος {apt_id}" if not is_owner_occ else "Χατζηκωνσταντίνου Αντώνης",
-                start_date=date(2024, 1, 1),
-                end_date=None,
-                monthly_rent=Decimal("0.00") if is_owner_occ else Decimal("450.00"),
-                is_owner_occupied=is_owner_occ,
+                status="owner_occupied" if is_owner_occ else "occupied",
+                valid_from=date(2024, 1, 1),
+                valid_to=None,
+                occupant_display_name=(
+                    "Χατζηκωνσταντίνου Αντώνης" if is_owner_occ else f"Ένοικος {apt_id}"
+                ),
             )
         )
-    return leases
+    return periods
 
 
 # ---------------------------------------------------------------------------
-# 1. Occupancy resolution (§2.1.3)
+# 1. Occupancy resolution (§10.1)
 # ---------------------------------------------------------------------------
 
 
 def test_resolve_occupancy_open_closed_and_display_name() -> None:
     apts = _evdoxou_26_apartments()
-    leases = _evdoxou_26_leases(closed_ids={6, 8})  # 2ος εξωτερικό, 3ος εξωτερικό closed
+    # 2ος εξωτερικό (6): explicit vacant period; 3ος εξωτερικό (8): no active period
+    periods = _evdoxou_26_occupancy_periods(closed_ids={6, 8}, explicit_vacant_ids={6})
 
-    occ = resolve_apartment_occupancy(apts, leases, year=2025, month=11)
+    occ = resolve_apartment_occupancy(apts, periods, year=2025, month=11)
 
     assert len(occ) == 11
     assert occ[1].status == OCCUPANCY_OPEN
+    assert occ[1].occupancy_status == "occupied"
     assert occ[1].is_open is True
     assert occ[1].display_name == "Ισόγειο"
-    assert occ[1].monthly_rent == Decimal("450.00")
+    assert occ[1].occupant_display_name == "Ένοικος 1"
+    assert occ[1].is_owner_occupied is False
     assert occ[1].is_first_month is False
+    assert occ[1].occupancy_period is not None
 
     assert occ[6].status == OCCUPANCY_CLOSED
+    assert occ[6].occupancy_status == "vacant"
     assert occ[6].is_closed is True
     assert occ[6].display_name == "2ος εξωτερικό (κλειστό)"
-    assert occ[6].tenant_name is None
-    assert occ[6].monthly_rent == Decimal("0.00")
+    assert occ[6].occupant_display_name is None
+    assert occ[6].occupancy_period is not None
+    assert occ[6].occupancy_period.status == "vacant"
 
     assert occ[8].status == OCCUPANCY_CLOSED
+    assert occ[8].occupancy_status == "vacant"
     assert occ[8].display_name == "3ος εξωτερικό (κλειστό)"
+    assert occ[8].occupancy_period is None
 
     assert occ[10].status == OCCUPANCY_OPEN
+    assert occ[10].occupancy_status == "owner_occupied"
     assert occ[10].is_owner_occupied is True
-    assert occ[10].monthly_rent == Decimal("0.00")
+    assert occ[10].occupant_display_name == "Χατζηκωνσταντίνου Αντώνης"
 
 
 def test_resolve_occupancy_is_first_month_rules() -> None:
@@ -115,84 +143,125 @@ def test_resolve_occupancy_is_first_month_rules() -> None:
         ApartmentRecord(id=1, organization_id=1, building_id=1, name="Α1"),
         ApartmentRecord(id=2, organization_id=1, building_id=1, name="Α2"),
         ApartmentRecord(id=3, organization_id=1, building_id=1, name="Α3"),
+        ApartmentRecord(id=4, organization_id=1, building_id=1, name="Α4"),
     ]
-    leases = [
-        # New tenant starting on 2025-11-01, open-ended -> is_first_month = True
-        LeaseRecord(
+    periods = [
+        # New occupant starting on 2025-11-01, open-ended -> is_first_month = True
+        ApartmentOccupancyPeriodRecord(
             id=1,
             organization_id=1,
+            building_id=1,
             apartment_id=1,
-            tenant_name="Νέος Ένοικος",
-            start_date=date(2025, 11, 1),
-            end_date=None,
-            monthly_rent=Decimal("500.00"),
-            is_owner_occupied=False,
+            status="occupied",
+            valid_from=date(2025, 11, 1),
+            valid_to=None,
+            occupant_display_name="Νέος Ένοικος",
         ),
-        # Fixed-term lease with end_date set -> is_first_month = False per §2.1.3
-        LeaseRecord(
+        # Fixed-term period with valid_to set -> is_first_month = False
+        ApartmentOccupancyPeriodRecord(
             id=2,
             organization_id=1,
+            building_id=1,
             apartment_id=2,
-            tenant_name="Βραχυχρόνιος",
-            start_date=date(2025, 11, 1),
-            end_date=date(2026, 11, 1),
-            monthly_rent=Decimal("500.00"),
-            is_owner_occupied=False,
+            status="occupied",
+            valid_from=date(2025, 11, 1),
+            valid_to=date(2026, 11, 1),
+            occupant_display_name="Βραχυχρόνιος",
         ),
         # Owner-occupied starting same month -> is_first_month = False
-        LeaseRecord(
+        ApartmentOccupancyPeriodRecord(
             id=3,
             organization_id=1,
+            building_id=1,
             apartment_id=3,
-            tenant_name="Ιδιοκτήτης",
-            start_date=date(2025, 11, 1),
-            end_date=None,
-            monthly_rent=Decimal("0.00"),
-            is_owner_occupied=True,
+            status="owner_occupied",
+            valid_from=date(2025, 11, 1),
+            valid_to=None,
+            occupant_display_name="Ιδιοκτήτης",
+        ),
+        # Vacant starting same month -> closed, is_first_month = False
+        ApartmentOccupancyPeriodRecord(
+            id=4,
+            organization_id=1,
+            building_id=1,
+            apartment_id=4,
+            status="vacant",
+            valid_from=date(2025, 11, 1),
+            valid_to=None,
         ),
     ]
 
-    occ = resolve_apartment_occupancy(apts, leases, year=2025, month=11)
+    occ = resolve_apartment_occupancy(apts, periods, year=2025, month=11)
     assert occ[1].is_first_month is True
     assert occ[2].is_first_month is False
     assert occ[3].is_first_month is False
+    assert occ[4].is_closed is True
+    assert occ[4].is_first_month is False
 
 
-def test_resolve_occupancy_latest_start_date_and_inactive_ignored() -> None:
-    apts = [ApartmentRecord(id=1, organization_id=1, building_id=1, name="Α1")]
-    leases = [
-        LeaseRecord(
+def test_resolve_occupancy_latest_valid_from_and_date_boundaries() -> None:
+    apts = [
+        ApartmentRecord(id=1, organization_id=1, building_id=1, name="Α1"),
+        ApartmentRecord(id=2, organization_id=1, building_id=1, name="Α2"),
+    ]
+    periods = [
+        ApartmentOccupancyPeriodRecord(
             id=1,
             organization_id=1,
+            building_id=1,
             apartment_id=1,
-            tenant_name="Παλαιός",
-            start_date=date(2023, 1, 1),
-            end_date=date(2025, 11, 1),
-            monthly_rent=Decimal("400.00"),
+            status="occupied",
+            valid_from=date(2023, 1, 1),
+            valid_to=date(2025, 11, 1),
+            occupant_display_name="Παλαιός",
         ),
-        LeaseRecord(
+        ApartmentOccupancyPeriodRecord(
             id=2,
             organization_id=1,
+            building_id=1,
             apartment_id=1,
-            tenant_name="Νεότερος",
-            start_date=date(2025, 11, 1),
-            end_date=None,
-            monthly_rent=Decimal("480.00"),
+            status="occupied",
+            valid_from=date(2025, 11, 1),
+            valid_to=None,
+            occupant_display_name="Νεότερος",
         ),
-        LeaseRecord(
+        # Future period must not match 2025-11-01
+        ApartmentOccupancyPeriodRecord(
             id=3,
             organization_id=1,
+            building_id=1,
             apartment_id=1,
-            tenant_name="Ανενεργό",
-            start_date=date(2025, 11, 1),
-            end_date=None,
-            monthly_rent=Decimal("999.00"),
-            is_active=False,
+            status="vacant",
+            valid_from=date(2025, 12, 1),
+            valid_to=None,
+        ),
+        # Apt 2 transitioned from occupied to vacant on 2025-11-01
+        ApartmentOccupancyPeriodRecord(
+            id=4,
+            organization_id=1,
+            building_id=1,
+            apartment_id=2,
+            status="occupied",
+            valid_from=date(2024, 1, 1),
+            valid_to=date(2025, 11, 1),
+            occupant_display_name="Αποχωρήσας",
+        ),
+        ApartmentOccupancyPeriodRecord(
+            id=5,
+            organization_id=1,
+            building_id=1,
+            apartment_id=2,
+            status="vacant",
+            valid_from=date(2025, 11, 1),
+            valid_to=None,
         ),
     ]
-    occ = resolve_apartment_occupancy(apts, leases, year=2025, month=11)
-    assert occ[1].tenant_name == "Νεότερος"
-    assert occ[1].monthly_rent == Decimal("480.00")
+    occ = resolve_apartment_occupancy(apts, periods, year=2025, month=11)
+    assert occ[1].is_open is True
+    assert occ[1].occupant_display_name == "Νεότερος"
+    assert occ[2].is_closed is True
+    assert occ[2].occupancy_status == "vacant"
+    assert occ[2].occupant_display_name is None
 
 
 def test_resolve_occupancy_validation_errors() -> None:
@@ -222,8 +291,8 @@ def test_resolve_occupancy_validation_errors() -> None:
 def test_allocate_evdoxou_26_general_with_two_closed_apartments() -> None:
     """Ευδόξου 26 general expenses with 2ος εξωτερικό (9%) & 3ος εξωτερικό (11%) closed."""
     apts = _evdoxou_26_apartments()
-    leases = _evdoxou_26_leases(closed_ids={6, 8})
-    occ = resolve_apartment_occupancy(apts, leases, year=2025, month=11)
+    periods = _evdoxou_26_occupancy_periods(closed_ids={6, 8}, explicit_vacant_ids={6})
+    occ = resolve_apartment_occupancy(apts, periods, year=2025, month=11)
 
     profile = AllocationProfileRecord(
         id=1,
@@ -282,8 +351,8 @@ def test_allocate_evdoxou_26_general_with_two_closed_apartments() -> None:
 def test_allocate_evdoxou_26_heating_with_zero_mill_and_closed_apartments() -> None:
     """Ευδόξου 26 oil/heating expenses with 2 closed units & 4 zero-mill units (§2.3.2)."""
     apts = _evdoxou_26_apartments()
-    leases = _evdoxou_26_leases(closed_ids={6, 8})
-    occ = resolve_apartment_occupancy(apts, leases, year=2025, month=11)
+    periods = _evdoxou_26_occupancy_periods(closed_ids={6, 8}, explicit_vacant_ids={6, 8})
+    occ = resolve_apartment_occupancy(apts, periods, year=2025, month=11)
 
     heating_profile = AllocationProfileRecord(
         id=2,
@@ -336,10 +405,17 @@ def test_allocate_profile_explicit_shares_and_custom_closed_pct() -> None:
         ApartmentRecord(id=1, organization_id=1, building_id=1, name="A"),
         ApartmentRecord(id=2, organization_id=1, building_id=1, name="B"),
     ]
-    leases = [
-        LeaseRecord(id=1, organization_id=1, apartment_id=1, tenant_name="T1", start_date=date(2025, 1, 1)),
+    periods = [
+        ApartmentOccupancyPeriodRecord(
+            id=1, organization_id=1, building_id=1, apartment_id=1,
+            status="occupied", valid_from=date(2025, 1, 1), occupant_display_name="T1",
+        ),
+        ApartmentOccupancyPeriodRecord(
+            id=2, organization_id=1, building_id=1, apartment_id=2,
+            status="vacant", valid_from=date(2025, 1, 1),
+        ),
     ]
-    occ = resolve_apartment_occupancy(apts, leases, year=2025, month=5)
+    occ = resolve_apartment_occupancy(apts, periods, year=2025, month=5)
     profile = AllocationProfileRecord(
         id=9,
         organization_id=1,
@@ -416,12 +492,18 @@ def test_allocate_per_occupant_per_sqm_per_sqft_and_equal() -> None:
             occupant_count=2,
         ),
     ]
-    leases = [
-        LeaseRecord(id=1, organization_id=1, apartment_id=1, tenant_name="T1", start_date=date(2025, 1, 1)),
-        LeaseRecord(id=2, organization_id=1, apartment_id=2, tenant_name="T2", start_date=date(2025, 1, 1)),
-        # A3 is closed
+    periods = [
+        ApartmentOccupancyPeriodRecord(
+            id=1, organization_id=1, building_id=1, apartment_id=1,
+            status="occupied", valid_from=date(2025, 1, 1), occupant_display_name="T1",
+        ),
+        ApartmentOccupancyPeriodRecord(
+            id=2, organization_id=1, building_id=1, apartment_id=2,
+            status="occupied", valid_from=date(2025, 1, 1), occupant_display_name="T2",
+        ),
+        # A3 is closed (no active period)
     ]
-    occ = resolve_apartment_occupancy(apts, leases, year=2025, month=5)
+    occ = resolve_apartment_occupancy(apts, periods, year=2025, month=5)
 
     # per_occupant: A3 is closed -> 0 occupants; A1=1, A2=3 -> 25% / 75%
     r_occ = allocate_expense(Decimal("100.00"), apts, occ, allocation_method="per_occupant")
@@ -456,11 +538,17 @@ def test_allocate_credit_and_zero_amount() -> None:
         ApartmentRecord(id=1, organization_id=1, building_id=1, name="A"),
         ApartmentRecord(id=2, organization_id=1, building_id=1, name="B"),
     ]
-    leases = [
-        LeaseRecord(id=1, organization_id=1, apartment_id=1, tenant_name="T1", start_date=date(2025, 1, 1)),
-        LeaseRecord(id=2, organization_id=1, apartment_id=2, tenant_name="T2", start_date=date(2025, 1, 1)),
+    periods = [
+        ApartmentOccupancyPeriodRecord(
+            id=1, organization_id=1, building_id=1, apartment_id=1,
+            status="occupied", valid_from=date(2025, 1, 1), occupant_display_name="T1",
+        ),
+        ApartmentOccupancyPeriodRecord(
+            id=2, organization_id=1, building_id=1, apartment_id=2,
+            status="occupied", valid_from=date(2025, 1, 1), occupant_display_name="T2",
+        ),
     ]
-    occ = resolve_apartment_occupancy(apts, leases, year=2025, month=5)
+    occ = resolve_apartment_occupancy(apts, periods, year=2025, month=5)
     profile = AllocationProfileRecord(
         id=1,
         organization_id=1,

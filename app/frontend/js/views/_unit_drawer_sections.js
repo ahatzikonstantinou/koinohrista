@@ -112,8 +112,11 @@ export function buildPayerBalancesSection(card, lang) {
   const rows = rowsData.map((row) => {
     const cur = row.currency || card.base_currency;
     const metrics = [
-      buildMetricCell(t("unit_card.balance_due"), formatCurrency(row.total_due, cur, lang)),
-    ];
+      ["common_charges_due", "finance_v2.filter_common_charges"],
+      ["specific_bills_due", "unit_card.unit_standalone"],
+      ["rent_due", "payments.domain_rent"],
+    ].filter(([field]) => Number(row[field]) > 0)
+      .map(([field, label]) => buildMetricCell(t(label), formatCurrency(row[field], cur, lang)));
     if (Number(row.free_credit_available || 0) > 0) {
       metrics.push(
         buildMetricCell(
@@ -142,22 +145,25 @@ export function buildPayerBalancesSection(card, lang) {
     ]);
   });
 
-  return createEl("section", { className: "unit-card-section stack" }, [
-    createEl("h3", { text: t("unit_card.payers_title") }),
-    ...rows,
+  return createEl("details", { className: "disclosure" }, [
+    createEl("summary", {}, [createEl("span", { text: t("unit_card.payer_balances_title") })]),
+    createEl("div", { className: "stack" }, rows),
   ]);
 }
 
-export function buildRentSection(card, lang, actions) {
+export function buildRentSection(card, lang, rentLink, paymentAction) {
   const rent = card.rent_summary;
   if (!rent) {
     return null;
   }
   const cur = rent.currency || card.base_currency;
 
-  return createEl("section", { className: "unit-card-section stack" }, [
-    createEl("div", { className: "card-header" }, [
-      createEl("h3", { text: t("unit_card.section_rent") }),
+  return createEl("section", { className: "unit-card-section stack-sm" }, [
+    createEl("div", { className: "cluster-between" }, [
+      createEl("div", { className: "cluster" }, [
+        createEl("h3", { text: t("unit_card.section_rent") }),
+        rentLink,
+      ]),
       createEl("span", { className: STATUS_BADGE_MAP[rent.status] || "badge badge-neutral", text: t(`status.${rent.status || "unpaid"}`) }),
     ]),
     createEl("p", { className: "text-sm text-secondary", text: rent.tenant_name }),
@@ -167,8 +173,28 @@ export function buildRentSection(card, lang, actions) {
       buildMetricCell(t("unit_card.amount_paid"), formatCurrency(rent.amount_paid, cur, lang)),
       buildMetricCell(t("unit_card.balance_due"), formatCurrency(rent.balance_due, cur, lang)),
     ]),
-    actions,
+    paymentAction ? createEl("div", { className: "cluster" }, [paymentAction]) : null,
   ]);
+}
+
+export function buildUnpaidRentSection(cycles, lang, formatCoverage, onCollect) {
+  const unpaid = cycles.filter((cycle) => Number(cycle.balance_due) > 0);
+  return createEl("section", { className: "unit-card-section stack" }, unpaid.length
+    ? unpaid.map((cycle) => createEl("article", { className: "card stack-sm" }, [
+      createEl("h3", { text: formatCoverage(cycle.period_start, cycle.period_end, lang) }),
+      cycle.payer_name ? createEl("p", { className: "text-secondary", text: cycle.payer_name }) : null,
+      createEl("div", { className: "summary-metrics" }, [
+        buildMetricCell(t("unit_card.amount_due"), formatCurrency(cycle.amount_due, cycle.currency, lang)),
+        buildMetricCell(t("unit_card.amount_paid"), formatCurrency(cycle.amount_paid, cycle.currency, lang)),
+        buildMetricCell(t("unit_card.balance_due"), formatCurrency(cycle.balance_due, cycle.currency, lang)),
+      ]),
+      cycle.can_record_payment && onCollect ? createEl("button", {
+        type: "button", className: "btn btn-secondary btn-sm", text: t("actions.record_collection"),
+        "data-drawer-focus": `rent-${cycle.charge_uuid}-${cycle.lease_payer_uuid}`,
+        onClick: (event) => onCollect(cycle, event.currentTarget),
+      }) : null,
+    ]))
+    : [createEl("p", { className: "text-secondary", text: t("unit_card.no_unpaid_rent") })]);
 }
 
 function buildExpenseBreakdownDetails(lines, fallbackCurrency, lang) {
@@ -221,7 +247,7 @@ function buildExpenseBreakdownDetails(lines, fallbackCurrency, lang) {
   ]);
 }
 
-export function buildAssessmentCard(assess, card, lang) {
+export function buildAssessmentCard(assess, card, lang, collectAction = null) {
   const cur = assess.currency || card.base_currency;
   const periodTitle = `${formatLocalizedMonth(assess.month, lang)} ${assess.year}`;
   const badges = [
@@ -267,6 +293,7 @@ export function buildAssessmentCard(assess, card, lang) {
   if (breakdownEl) {
     children.push(breakdownEl);
   }
+  if (collectAction) children.push(createEl("div", { className: "cluster" }, [collectAction]));
   return createEl("article", { className: "card stack" }, children);
 }
 
@@ -330,7 +357,7 @@ export function buildSpecificBillCard(bill, card, lang) {
     children.push(
       createEl("details", { className: "disclosure" }, [
         createEl("summary", {}, [
-          createEl("span", { text: t("unit_card.payers_title") }),
+          createEl("span", { text: t("unit_card.bill_payers_title") }),
           createEl("span", { className: "badge badge-neutral num", text: String(bill.payer_settlements.length) }),
         ]),
         createEl("div", {}, payerRows),

@@ -131,7 +131,7 @@ def build_statement_expense_breakdown(
                     computed = build_monthly_actual_statement(
                         building=ctx.building,
                         apartments=ctx.all_apartments,
-                        leases=ctx.all_leases,
+                        occupancy_periods=ctx.occupancy_periods,
                         bills=period_bills,
                         year=stmt.year,
                         month=stmt.month,

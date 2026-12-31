@@ -50,6 +50,8 @@ class RentRepositoryPort(Protocol):
         self, public_uuid: str, *, organization_id: int
     ) -> RentChargeRecord | None: ...
 
+    def latest_rent_coverage_by_lease(self, organization_id: int, lease_ids: Sequence[int]) -> dict[int, date]: ...
+
     def list_rent_charges(
         self,
         organization_id: int,
@@ -142,6 +144,12 @@ class RentRepositoryPort(Protocol):
         self, rent_charge_ids: Sequence[int], *, organization_id: int
     ) -> dict[int, Decimal]:
         """Return positive balances by charge-payer ID, net of signed ledger settlements."""
+        ...
+
+    def list_applied_rent_credit(
+        self, rent_charge_ids: Sequence[int], *, organization_id: int,
+    ) -> dict[int, Decimal]:
+        """Return verified net credit applications by charge-payer ID."""
         ...
 
 

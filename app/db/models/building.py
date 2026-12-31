@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import date, datetime, timezone
 from decimal import Decimal
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import (
     JSON,
@@ -27,6 +27,9 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
 from app.db.types import MoneyDecimal, UTCDateTime, UUIDString
+
+if TYPE_CHECKING:
+    from app.db.models.ledger import ExpenseBill
 
 _ZERO = Decimal("0.0000")
 _THIRTY = Decimal("30.0000")
@@ -82,6 +85,14 @@ class Building(Base):
             name="jurisdiction_source",
         ),
         CheckConstraint("length(trim(policy_version)) > 0", name="policy_version"),
+        CheckConstraint(
+            "post_issue_correction_mode IN ('reissue', 'carryover_adjustment')",
+            name="post_issue_correction_mode",
+        ),
+        CheckConstraint(
+            "normalized_address_key IS NULL OR length(trim(normalized_address_key)) > 0",
+            name="normalized_address_key",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -138,6 +149,17 @@ class Building(Base):
     jurisdiction_source: Mapped[str] = mapped_column(String(24), nullable=False)
     jurisdiction_effective_from: Mapped[date] = mapped_column(Date, nullable=False)
     policy_version: Mapped[str] = mapped_column(String(128), nullable=False)
+    post_issue_correction_mode: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default="reissue",
+        server_default="reissue",
+    )
+    normalized_address_key: Mapped[str | None] = mapped_column(
+        String(255),
+        index=True,
+        nullable=True,
+    )
 
     apartments: Mapped[list[Apartment]] = relationship(
         back_populates="building",
@@ -258,6 +280,10 @@ class UnitOwner(Base):
             "valid_to IS NULL OR valid_from IS NULL OR valid_to >= valid_from",
             name="valid_ownership_dates",
         ),
+        CheckConstraint(
+            "preferred_delivery IN ('email', 'print', 'messaging')",
+            name="preferred_delivery",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -306,6 +332,15 @@ class UnitOwner(Base):
     )
     payout_iban_encrypted: Mapped[str | None] = mapped_column(String(512), nullable=True)
     payout_iban_hmac: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
+    contact_email: Mapped[str | None] = mapped_column(String(320), nullable=True)
+    contact_phone: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    postal_address: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    preferred_delivery: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default="print",
+        server_default="print",
+    )
 
     apartment: Mapped[Apartment] = relationship(back_populates="owners")
 
@@ -755,6 +790,7 @@ class Lease(Base):
 
     __tablename__ = "leases"
     __table_args__ = (
+        Index("ux_leases_apartment_scope", "id", "apartment_id", "organization_id", unique=True),
         Index("ux_leases_scope", "id", "organization_id", unique=True),
         CheckConstraint("end_date IS NULL OR end_date >= start_date", name="valid_lease_dates"),
         CheckConstraint("monthly_rent >= 0", name="non_negative_monthly_rent"),
@@ -815,6 +851,7 @@ class LeasePayer(Base):
 
     __tablename__ = "lease_payers"
     __table_args__ = (
+        Index("ux_lease_payers_lease_scope", "id", "lease_id", "organization_id", unique=True),
         Index("ux_lease_payers_scope", "id", "organization_id", unique=True),
         Index("ix_lease_payers_org_lease_valid_from", "organization_id", "lease_id", "valid_from"),
         CheckConstraint(
@@ -852,6 +889,8 @@ class LeasePayer(Base):
 
     payer_name: Mapped[str] = mapped_column(String(200), nullable=False)
     payer_role: Mapped[str] = mapped_column(String(32), nullable=False, default="primary_tenant")
+    contact_email: Mapped[str | None] = mapped_column(String(254))
+    contact_phone: Mapped[str | None] = mapped_column(String(64))
     charge_category: Mapped[str] = mapped_column(String(32), nullable=False, default="all")
     split_type: Mapped[str] = mapped_column(String(20), nullable=False, default="percentage")
     split_value: Mapped[Decimal] = mapped_column(MoneyDecimal(14, 4), nullable=False, default=_HUNDRED)
@@ -878,6 +917,19 @@ class OilPurchase(Base):
     __tablename__ = "oil_purchases"
     __table_args__ = (
         Index("ux_oil_purchases_scope", "id", "organization_id", unique=True),
+        Index(
+            "ux_oil_purchases_expense_bill",
+            "expense_bill_id",
+            unique=True,
+            sqlite_where=text("expense_bill_id IS NOT NULL"),
+            postgresql_where=text("expense_bill_id IS NOT NULL"),
+        ),
+        ForeignKeyConstraint(
+            ["expense_bill_id", "organization_id"],
+            ["expense_bills.id", "expense_bills.organization_id"],
+            name="fk_oil_purchases_expense_bill_scope",
+            ondelete="RESTRICT",
+        ),
         CheckConstraint("liters > 0", name="positive_liters"),
         CheckConstraint("price_per_liter >= 0", name="non_negative_price_per_liter"),
         CheckConstraint("total_cost >= 0", name="non_negative_total_cost"),
@@ -929,8 +981,12 @@ class OilPurchase(Base):
         default=utcnow,
         onupdate=utcnow,
     )
+    expense_bill_id: Mapped[int | None] = mapped_column(Integer, index=True, nullable=True)
 
     building: Mapped[Building] = relationship(back_populates="oil_purchases")
+    expense_bill: Mapped[ExpenseBill | None] = relationship(
+        foreign_keys=[expense_bill_id, organization_id],
+    )
     allocations: Mapped[list[OilPurchaseAllocation]] = relationship(
         back_populates="oil_purchase",
         cascade="all, delete-orphan",
@@ -1504,3 +1560,267 @@ class BuildingTask(Base):
     building: Mapped[Building] = relationship(back_populates="tasks")
 
 
+class ApartmentOccupancyPeriod(Base):
+    """Building-silo apartment occupancy period (open/closed status and occupant contacts, decoupled from leases)."""
+
+    __tablename__ = "apartment_occupancy_periods"
+    __table_args__ = (
+        Index(
+            "ix_apartment_occupancy_periods_org_apt_dates",
+            "organization_id",
+            "apartment_id",
+            "valid_from",
+            "valid_to",
+        ),
+        ForeignKeyConstraint(
+            ["building_id", "organization_id"],
+            ["buildings.id", "buildings.organization_id"],
+            name="fk_apartment_occupancy_periods_building_scope",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["apartment_id", "building_id", "organization_id"],
+            ["apartments.id", "apartments.building_id", "apartments.organization_id"],
+            name="fk_apartment_occupancy_periods_apartment_scope",
+            ondelete="CASCADE",
+        ),
+        CheckConstraint(
+            "status IN ('occupied', 'vacant', 'owner_occupied')",
+            name="status",
+        ),
+        CheckConstraint(
+            "valid_to IS NULL OR valid_to >= valid_from",
+            name="valid_occupancy_dates",
+        ),
+        CheckConstraint(
+            "preferred_delivery IN ('email', 'print', 'messaging')",
+            name="preferred_delivery",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    public_uuid: Mapped[str] = mapped_column(
+        UUIDString(),
+        unique=True,
+        index=True,
+        nullable=False,
+        default=new_uuid,
+    )
+    organization_id: Mapped[int] = mapped_column(
+        ForeignKey("iam_organizations.id", ondelete="RESTRICT"),
+        index=True,
+        nullable=False,
+    )
+    building_id: Mapped[int] = mapped_column(Integer, index=True, nullable=False)
+    apartment_id: Mapped[int] = mapped_column(Integer, index=True, nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default="occupied",
+        server_default="occupied",
+    )
+    valid_from: Mapped[date] = mapped_column(Date, index=True, nullable=False)
+    valid_to: Mapped[date | None] = mapped_column(Date, index=True, nullable=True)
+    occupant_display_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    contact_email: Mapped[str | None] = mapped_column(String(320), nullable=True)
+    contact_phone: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    postal_address: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    preferred_delivery: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default="print",
+        server_default="print",
+    )
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        nullable=False,
+        default=utcnow,
+        onupdate=utcnow,
+    )
+
+
+class UnitJoinCode(Base):
+    """Expiring single-use hashed join code issued by a building admin to link a unit owner."""
+
+    __tablename__ = "unit_join_codes"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["building_id", "organization_id"],
+            ["buildings.id", "buildings.organization_id"],
+            name="fk_unit_join_codes_building_scope",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["apartment_id", "building_id", "organization_id"],
+            ["apartments.id", "apartments.building_id", "apartments.organization_id"],
+            name="fk_unit_join_codes_apartment_scope",
+            ondelete="CASCADE",
+        ),
+        CheckConstraint("target_role IN ('unit_owner')", name="target_role"),
+        CheckConstraint("length(trim(code_hash)) = 64", name="code_hash_length"),
+        CheckConstraint(
+            "NOT (used_at IS NOT NULL AND revoked_at IS NOT NULL)",
+            name="used_or_revoked",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    public_uuid: Mapped[str] = mapped_column(
+        UUIDString(),
+        unique=True,
+        index=True,
+        nullable=False,
+        default=new_uuid,
+    )
+    code_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    organization_id: Mapped[int] = mapped_column(
+        ForeignKey("iam_organizations.id", ondelete="RESTRICT"),
+        index=True,
+        nullable=False,
+    )
+    building_id: Mapped[int] = mapped_column(Integer, index=True, nullable=False)
+    apartment_id: Mapped[int] = mapped_column(Integer, index=True, nullable=False)
+    target_role: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="unit_owner",
+        server_default="unit_owner",
+    )
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True, nullable=False)
+    used_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    used_by_user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("iam_users.id", ondelete="SET NULL"),
+        index=True,
+        nullable=True,
+    )
+    revoked_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    created_by_user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("iam_users.id", ondelete="SET NULL"),
+        index=True,
+        nullable=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utcnow)
+
+
+class BuildingLinkRequest(Base):
+    """Owner request to link to an existing building discovered via opt-in address discovery."""
+
+    __tablename__ = "building_link_requests"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["building_id", "organization_id"],
+            ["buildings.id", "buildings.organization_id"],
+            name="fk_building_link_requests_building_scope",
+            ondelete="CASCADE",
+        ),
+        CheckConstraint("length(trim(apartment_label)) > 0", name="required_apartment_label"),
+        CheckConstraint(
+            "status IN ('pending', 'approved', 'rejected', 'cancelled')",
+            name="status",
+        ),
+        CheckConstraint(
+            "(status = 'pending' AND decided_at IS NULL) OR "
+            "(status IN ('approved', 'rejected') AND decided_at IS NOT NULL) OR "
+            "(status = 'cancelled')",
+            name="decision_timestamp_consistency",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    public_uuid: Mapped[str] = mapped_column(
+        UUIDString(),
+        unique=True,
+        index=True,
+        nullable=False,
+        default=new_uuid,
+    )
+    organization_id: Mapped[int] = mapped_column(
+        ForeignKey("iam_organizations.id", ondelete="RESTRICT"),
+        index=True,
+        nullable=False,
+    )
+    building_id: Mapped[int] = mapped_column(Integer, index=True, nullable=False)
+    apartment_label: Mapped[str] = mapped_column(String(120), nullable=False)
+    requester_user_id: Mapped[int] = mapped_column(
+        ForeignKey("iam_users.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    status: Mapped[str] = mapped_column(
+        String(20),
+        index=True,
+        nullable=False,
+        default="pending",
+        server_default="pending",
+    )
+    decided_by_user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("iam_users.id", ondelete="SET NULL"),
+        index=True,
+        nullable=True,
+    )
+    decided_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        nullable=False,
+        default=utcnow,
+        onupdate=utcnow,
+    )
+
+
+class LeaseChargeRule(Base):
+    __tablename__ = "lease_charge_rules"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["lease_id", "organization_id"],
+            ["leases.id", "leases.organization_id"],
+            name="fk_lease_charge_rules_lease_scope", ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["remainder_payer_id", "lease_id", "organization_id"],
+            ["lease_payers.id", "lease_payers.lease_id", "lease_payers.organization_id"],
+            name="fk_lease_charge_rules_remainder_scope", ondelete="RESTRICT",
+        ),
+        UniqueConstraint("id", "lease_id", "organization_id", name="uq_lease_charge_rules_scope"),
+        UniqueConstraint("organization_id", "lease_id", "category_key", "valid_from", name="uq_lease_charge_rules_start"),
+        CheckConstraint("category_key IN ('rent', 'common_charges', 'general', 'elevator', 'heating')", name="category"),
+        CheckConstraint("split_type IN ('percentage', 'fixed_amount')", name="split_type"),
+        CheckConstraint("remainder_payer_id IS NULL OR split_type = 'fixed_amount'", name="remainder"),
+        CheckConstraint("valid_to IS NULL OR valid_from < valid_to", name="interval"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    organization_id: Mapped[int] = mapped_column(Integer)
+    lease_id: Mapped[int] = mapped_column(Integer)
+    category_key: Mapped[str] = mapped_column(String(32))
+    split_type: Mapped[str] = mapped_column(String(20))
+    valid_from: Mapped[date] = mapped_column(Date)
+    valid_to: Mapped[date | None] = mapped_column(Date)
+    remainder_payer_id: Mapped[int | None] = mapped_column(Integer)
+
+
+class LeaseChargeRuleMember(Base):
+    __tablename__ = "lease_charge_rule_members"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["rule_id", "lease_id", "organization_id"],
+            ["lease_charge_rules.id", "lease_charge_rules.lease_id", "lease_charge_rules.organization_id"],
+            name="fk_lease_charge_rule_members_rule_scope", ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["lease_payer_id", "lease_id", "organization_id"],
+            ["lease_payers.id", "lease_payers.lease_id", "lease_payers.organization_id"],
+            name="fk_lease_charge_rule_members_payer_scope", ondelete="RESTRICT",
+        ),
+        UniqueConstraint("rule_id", "lease_payer_id", "lease_id", "organization_id", name="uq_lease_charge_rule_members_scope"),
+        CheckConstraint("split_value >= 0", name="value"),
+    )
+
+    rule_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    lease_payer_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    organization_id: Mapped[int] = mapped_column(Integer)
+    lease_id: Mapped[int] = mapped_column(Integer)
+    split_value: Mapped[Decimal] = mapped_column(MoneyDecimal(14, 4))

@@ -49,20 +49,19 @@ function renderTable(titleKey, columns, rows) {
 
 function renderLayersTable(layers, currency, lang) {
   if (!Array.isArray(layers) || !layers.length) return null;
-  const columns = ["index", "date", "liters", "price", "tank_value", "share", "tenant_liters", "tenant_amount"]
+  const columns = ["date", "liters", "price", "tank_value", "share", "tenant_liters", "tenant_amount"]
     .map((key) => t(`oil_settlement.layer_col_${key}`));
-  const rows = layers.map((layer, index) => {
+  const rows = layers.map((layer) => {
     const source = SHARE_SOURCE_KEYS[layer.share_source] || SHARE_SOURCE_KEYS.default_fallback;
     const label = layer.purchase_date ? formatLocalizedDate(layer.purchase_date, lang) : t("oil_settlement.layer_fallback_date");
     return createEl("tr", {}, [
-      createEl("td", { "data-label": columns[0] }, [createEl("span", { className: "badge badge-info num", text: index ? `N-${index}` : "N" })]),
-      createEl("td", { "data-label": columns[1], text: label }),
-      createEl("td", { className: "num", "data-label": columns[2], text: t("units.liters_unit", { liters: formatDecimalDisplay(layer.liters_used, lang, { decimals: 2 }) }) }),
-      createEl("td", { className: "num", "data-label": columns[3], text: formatCurrency(layer.unit_price, currency, lang, { minimumFractionDigits: 2, maximumFractionDigits: 4 }) }),
-      createEl("td", { className: "num", "data-label": columns[4], text: formatCurrency(layer.layer_tank_value, currency, lang) }),
-      createEl("td", { "data-label": columns[5], text: `${formatDecimalDisplay(layer.share_pct, lang, { decimals: 2 })}% ${t(source)}` }),
-      createEl("td", { className: "num", "data-label": columns[6], text: t("units.liters_unit", { liters: formatDecimalDisplay(layer.tenant_liters, lang, { decimals: 2 }) }) }),
-      createEl("td", { "data-label": columns[7] }, [createEl("strong", { className: "num", text: formatCurrency(layer.tenant_amount, currency, lang) })]),
+      createEl("td", { "data-label": columns[0], text: label }),
+      createEl("td", { className: "num", "data-label": columns[1], text: t("units.liters_unit", { liters: formatDecimalDisplay(layer.liters_used, lang, { decimals: 2 }) }) }),
+      createEl("td", { className: "num", "data-label": columns[2], text: formatCurrency(layer.unit_price, currency, lang, { minimumFractionDigits: 2, maximumFractionDigits: 4 }) }),
+      createEl("td", { className: "num", "data-label": columns[3], text: formatCurrency(layer.layer_tank_value, currency, lang) }),
+      createEl("td", { "data-label": columns[4], text: `${formatDecimalDisplay(layer.share_pct, lang, { decimals: 2 })}% ${t(source)}` }),
+      createEl("td", { className: "num", "data-label": columns[5], text: t("units.liters_unit", { liters: formatDecimalDisplay(layer.tenant_liters, lang, { decimals: 2 }) }) }),
+      createEl("td", { "data-label": columns[6] }, [createEl("strong", { className: "num", text: formatCurrency(layer.tenant_amount, currency, lang) })]),
     ]);
   });
   return renderTable("oil_settlement.layers_title", columns, rows);
@@ -144,9 +143,23 @@ export function createOilSettlementDialog({ hostContainer, dialogHost, onSaved }
     if (!hasCm && !hasLiters) { if (reportErrors) showError(t("oil_settlement.validation_measurement_required")); return null; }
     const method = ctx.methodSelect.value; const unitPrice = parseDecimalInput(ctx.unitPriceInput.value);
     if (method === "manual" && (unitPrice === null || Number(unitPrice) <= 0)) { if (reportErrors) showError(t("oil_settlement.validation_unit_price_required")); return null; }
-    const fallback = parseDecimalInput(ctx.fallbackPriceInput.value); const share = parseDecimalInput(ctx.sharePctInput.value);
-    const payload = { lease_uuid: ctx.leaseUuid, settlement_date: ctx.dateInput.value, level_cm: hasCm ? cm : null, remaining_liters: ctx.qtySource === "cm" && hasCm ? null : (hasLiters ? liters : null), share_pct: share !== null && Number(share) >= 0 ? share : null, allocation_profile_uuid: ctx.profileSelect.value || null, valuation_method: method, unit_price: method === "manual" ? unitPrice : null, fallback_unit_price: method !== "manual" && fallback !== null && Number(fallback) > 0 ? fallback : null, due_date: ctx.dueDateInput.value || null, notes: ctx.notesInput.value.trim() || null };
-    if (ctx.settlementType === "move_out") { payload.allow_offset = Boolean(ctx.allowOffsetInput.checked); payload.prioritize_oil_debts = Boolean(ctx.prioritizeOilInput.checked); }
+    const fallback = parseDecimalInput(ctx.fallbackPriceInput.value);
+    const payload = { lease_uuid: ctx.leaseUuid, settlement_date: ctx.dateInput.value, level_cm: hasCm ? cm : null, remaining_liters: ctx.qtySource === "cm" && hasCm ? null : (hasLiters ? liters : null), valuation_method: method, unit_price: method === "manual" ? unitPrice : null, fallback_unit_price: method !== "manual" && fallback !== null && Number(fallback) > 0 ? fallback : null, due_date: ctx.dueDateInput.value || null, notes: ctx.notesInput.value.trim() || null };
+    if (ctx.settlementType === "move_in") {
+      const share = parseDecimalInput(ctx.sharePctInput.value);
+      const validShare = share !== null && Number(share) >= 0 && Number(share) <= 100;
+      if ((!validShare && share !== null) || (!validShare && !ctx.profileSelect.value)) {
+        if (reportErrors) showError(t("oil_settlement.validation_participation_required"));
+        return null;
+      }
+      payload.share_pct = validShare ? share : null;
+      payload.allocation_profile_uuid = ctx.profileSelect.value || null;
+    }
+    if (ctx.settlementType === "move_out") {
+      delete payload.unit_price;
+      payload.allow_offset = Boolean(ctx.allowOffsetInput.checked);
+      payload.prioritize_oil_debts = Boolean(ctx.prioritizeOilInput.checked);
+    }
     return payload;
   }
   async function runLivePreview(ctx, reportErrors = false) {
@@ -173,7 +186,7 @@ export function createOilSettlementDialog({ hostContainer, dialogHost, onSaved }
       if (ctx.manualOverrideInput.checked) {
         const gross = parseDecimalInput(ctx.manualGrossInput.value); const offset = ctx.settlementType === "move_out" ? (parseDecimalInput(ctx.manualOffsetInput.value) ?? "0") : "0"; const net = parseDecimalInput(ctx.manualNetInput.value);
         if (gross === null || Number(gross) < 0 || offset === null || Number(offset) < 0 || Number(offset) > Number(gross) || (net !== null && Number(net) < 0)) return showError(t("oil_settlement.validation_manual_amounts"));
-        patch = { manual_override: true, settlement_date: ctx.dateInput.value, remaining_liters: parseDecimalInput(ctx.litersInput.value) || undefined, share_pct: parseDecimalInput(ctx.sharePctInput.value) || undefined, effective_unit_price: parseDecimalInput(ctx.manualPriceInput.value) || undefined, gross_amount: gross, offset_amount: offset, net_amount: net || undefined, status: ctx.statusSelect.value, notes: ctx.notesInput.value.trim() || null };
+        patch = { manual_override: true, settlement_date: ctx.dateInput.value, remaining_liters: parseDecimalInput(ctx.litersInput.value) || undefined, share_pct: ctx.sharePctInput ? parseDecimalInput(ctx.sharePctInput.value) || undefined : undefined, effective_unit_price: parseDecimalInput(ctx.manualPriceInput.value) || undefined, gross_amount: gross, offset_amount: offset, net_amount: net || undefined, status: ctx.statusSelect.value, notes: ctx.notesInput.value.trim() || null };
       } else if (ctx.statusSelect.value === "void") patch = { manual_override: false, status: "void", notes: ctx.notesInput.value.trim() || null };
       else { const base = buildPreviewPayload(ctx, true); if (!base) return; const { lease_uuid: _leaseUuid, ...fields } = base; patch = { ...fields, status: ctx.statusSelect.value, manual_override: false }; }
       return executeSave(ctx, async () => { abortPendingPreview(); const saved = await updateOilSettlement(ctx.buildingUuid, ctx.settlementUuid, patch); if (dialogEl.open) closeDialog(dialogEl, "saved"); showToast(t("oil_settlement.updated_toast"), { variant: "success" }); await onSaved?.(saved); });

@@ -73,6 +73,7 @@ class LoginResponse(BaseModel):
     organization_uuid: str
     user_uuid: str | None = None
     active_role: str
+    active_roles: list[str] = Field(default_factory=list)
     shell_type: ShellType
     shell_url: ShellUrl
     user_locale_pack: dict[str, Any] = Field(default_factory=dict)
@@ -225,6 +226,7 @@ def build_login_response_from_session(
         organization_uuid=issued.actor.organization_uuid,
         user_uuid=issued.actor.user_uuid,
         active_role=issued.actor.active_role,
+        active_roles=list(issued.actor.active_roles),
         shell_type=shell_type,
         shell_url=shell_url,
         user_locale_pack=dict(issued.actor.user_locale_pack),

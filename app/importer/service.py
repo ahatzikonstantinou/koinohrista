@@ -16,6 +16,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.importer._owner_accounts import provision_owner_accounts
+from app.importer._replace_ledger import clear_organization_ledgers, replacement_state_hash
 
 from app.db.models.building import (
     AllocationProfile,
@@ -48,6 +49,7 @@ from app.importer._service_building_upserts import (
     upsert_oil_balances,
     upsert_oil_purchases,
     upsert_owners,
+    upsert_occupancy_periods,
 )
 from app.importer._service_guards import (
     PREVIEW_TOKEN_TTL_SECONDS,
@@ -98,6 +100,7 @@ def _bundle_counts(bundle: WorkbookBundle) -> dict[str, int]:
         "buildings": len(bundle.buildings),
         "apartments": len(bundle.apartments),
         "owners": len(bundle.owners),
+        "occupancy_periods": len(bundle.occupancy_periods),
         "allocation_shares": len(bundle.allocation_shares),
         "leases": len(bundle.leases),
         "expense_bills": len(bundle.expense_bills),
@@ -164,11 +167,16 @@ class WorkbookImportService:
         )
         if not any(w.severity == "error" for w in (*existing_warnings, *guard_warnings)):
             try:
-                self._validate_ledger_import(bundle, auth_ctx, effective_scope, actor.active_role)
+                self._validate_ledger_import(bundle, auth_ctx, effective_scope)
             except ImportAuthorizationError:
-                guard_warnings.append(ImportWarning(
-                    sheet_name="", code="unauthorized_scope", severity="error", message=ZERO_ENUMERATION_ERROR_MSG,
-                ))
+                code, message = "unauthorized_scope", ZERO_ENUMERATION_ERROR_MSG
+                if (
+                    effective_scope.import_strategy == "replace_scope" and effective_scope.target_building_uuid is None
+                    and auth_ctx.role == "building_admin" and (bundle.rent_ledger_row_count or bundle.oil_ledger_row_count)
+                ):
+                    code = "ledger_replace_requires_org_admin"
+                    message = "Η αντικατάσταση όλων των ακινήτων με αυτό το αρχείο απαιτεί ενεργό ρόλο διαχειριστή οργανισμού."
+                guard_warnings.append(ImportWarning(sheet_name="", code=code, severity="error", message=message))
             except ImportValidationError as exc:
                 guard_warnings.append(ImportWarning(
                     sheet_name="", code="invalid_ledger_import", severity="error", message=str(exc),
@@ -176,13 +184,7 @@ class WorkbookImportService:
         all_warnings = tuple(existing_warnings) + tuple(guard_warnings)
         can_commit = not any(w.severity == "error" for w in all_warnings)
 
-        state_hash = compute_scope_state_hash(
-            self._building_repo,
-            self._ledger_repo,
-            auth_ctx.org.id,
-            target_building_uuid=effective_scope.target_building_uuid,
-            finance_repo=self._finance_repo,
-        )
+        state_hash = self._state_hash(bundle, auth_ctx, effective_scope)
         token_rec = self._preview_store.issue(
             state_hash=state_hash,
             actor=actor,
@@ -230,8 +232,6 @@ class WorkbookImportService:
             now=now,
         )
         assert auth_ctx.org.id is not None
-        org_id = auth_ctx.org.id
-
         if not skip_preview_token and not preview_token:
             raise PreviewTokenError("Απαιτείται έγκυρο preview_token από το dry-run preview.")
 
@@ -240,17 +240,14 @@ class WorkbookImportService:
                 self._ledger_repo.payment_transaction(auth_ctx.org.public_uuid)
                 if bundle.rent_ledger_row_count or bundle.oil_ledger_row_count
                 or bundle.finance_ledger_row_count
+                or bundle.occupancy_periods
                 or effective_scope.import_strategy == "replace_scope"
                 or effective_scope.create_owner_users
                 else nullcontext()
             )
             with ledger_lock:
                 if not skip_preview_token:
-                    current_state_hash = compute_scope_state_hash(
-                        self._building_repo, self._ledger_repo, org_id,
-                        target_building_uuid=effective_scope.target_building_uuid,
-                        finance_repo=self._finance_repo,
-                    )
+                    current_state_hash = self._state_hash(bundle, auth_ctx, effective_scope)
                     self._preview_store.validate(
                         preview_token, current_state_hash=current_state_hash, actor=actor,
                         scope=effective_scope, now=now,
@@ -266,7 +263,7 @@ class WorkbookImportService:
                     if error.code == "unauthorized_scope":
                         raise ImportAuthorizationError(error.message)
                     raise ImportValidationError(error.message)
-                self._validate_ledger_import(bundle, auth_ctx, effective_scope, actor.active_role, lock=True)
+                self._validate_ledger_import(bundle, auth_ctx, effective_scope, lock=True)
                 result = self._execute_atomic_write(
                     bundle=bundle,
                     auth_ctx=auth_ctx,
@@ -283,6 +280,7 @@ class WorkbookImportService:
                 bundle.rent_ledger_row_count
                 or bundle.oil_ledger_row_count
                 or bundle.finance_ledger_row_count
+                or bundle.occupancy_periods
                 or effective_scope.create_owner_users
             ):
                 raise ImportValidationError(
@@ -297,11 +295,27 @@ class WorkbookImportService:
             self._preview_store.consume(preview_token)
         return result
 
+    @staticmethod
+    def _replaces_organization_ledgers(bundle, auth, scope) -> bool:
+        return (
+            scope.import_strategy == "replace_scope" and scope.target_building_uuid is None
+            and auth.role == "org_admin" and bool(bundle.buildings)
+        )
+
+    def _state_hash(self, bundle, auth, scope) -> str:
+        property_hash = compute_scope_state_hash(
+            self._building_repo, self._ledger_repo, auth.org.id,
+            target_building_uuid=scope.target_building_uuid, finance_repo=self._finance_repo,
+        )
+        if self._replaces_organization_ledgers(bundle, auth, scope):
+            return replacement_state_hash(self._session, auth.org.id, property_hash)
+        return property_hash
+
     def _validate_ledger_import(
-        self, bundle: WorkbookBundle, auth: AuthorizedImportContext, scope: ImportScope, active_role: str,
+        self, bundle: WorkbookBundle, auth: AuthorizedImportContext, scope: ImportScope,
         *, lock: bool = False,
     ) -> None:
-        active_role = active_role.strip().lower()
+        active_role = auth.role
         if bundle.rent_ledger_row_count:
             RentWorkbookImport(self._session, auth).validate_references(
                 bundle, active_role=active_role, lock=lock,
@@ -315,7 +329,7 @@ class WorkbookImportService:
             OilWorkbookImport(self._session, auth).validate(bundle, active_role)
         if bundle.finance_ledger_row_count:
             FinanceWorkbookImport(self._session, auth).validate(bundle, active_role)
-        if scope.import_strategy == "replace_scope":
+        if scope.import_strategy == "replace_scope" and not self._replaces_organization_ledgers(bundle, auth, scope):
             protect_replace_scope(self._session, auth.org.id, scope.target_building_uuid, lock=lock)
             protect_oil_replace_scope(self._session, auth.org.id, scope.target_building_uuid)
             protect_finance_replace_scope(self._session, auth.org.id, scope.target_building_uuid)
@@ -342,6 +356,8 @@ class WorkbookImportService:
         old_apt_ids: dict[str, int] = {}
 
         if scope.import_strategy == "replace_scope":
+            if self._replaces_organization_ledgers(bundle, auth_ctx, scope):
+                clear_organization_ledgers(self._session, org_id)
             self._snapshot_and_clear_scope(
                 org_id=org_id,
                 target_building_uuid=scope.target_building_uuid,
@@ -395,6 +411,8 @@ class WorkbookImportService:
                     },
                 },
             )
+
+        upsert_occupancy_periods(self._building_repo, bundle, org_id, apt_by_key, counts)
 
         # 3. Owners
         owners_by_apt, imported_owners = upsert_owners(
@@ -486,13 +504,12 @@ class WorkbookImportService:
 
         # 10. Record Carryovers
         record_carryovers(
-            self._building_repo,
             self._ledger_repo,
             bundle,
             org_id,
             bld_by_key,
             apt_by_key,
-            leases_by_apt,
+            owners_by_apt,
             counts,
         )
         if bundle.oil_ledger_row_count:

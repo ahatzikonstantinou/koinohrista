@@ -1,8 +1,5 @@
 /**
  * Koinohrista v2 — Expenses, Provider Payments & Earmarked Advances View (Vanilla ES6+).
- * Responds to `periodChanged` & `buildingChanged`, supports Silo-scoped filters,
- * Table-to-Card (<768px), OCR queue CTA (#ingestion), receipt upload/download,
- * 1-to-N Split, Provider Payments, Earmarked Advances, and stable `data-guide-id` hooks outside `<dialog>`.
  */
 
 import {
@@ -14,22 +11,57 @@ import {
   uploadExpenseReceipt,
 } from "../core/api.js";
 import { getLanguage, onLanguageChange, t } from "../core/i18n.js";
-import { createEl, renderSkeleton, setChildren, showToast } from "../core/ui_primitives.js";
+import { createEl, createInfoIconSvg, renderSkeleton, setChildren, showToast } from "../core/ui_primitives.js";
 import { createTableWithViewToggle } from "../core/view_mode_toggle.js";
 import { openExpenseFormDialog, openExpenseSplitDialog } from "./_expenses_modals.js";
 import { createOilSettlementDialog } from "./_oil_settlement_dialog.js";
 import { openAdvanceDraftDialog, renderAdvancesSection } from "./_expenses_advances.js";
 import { openProviderPaymentsDialog } from "./_expenses_provider_dialog.js";
-import { FILTER_KEYS, buildExpensesTable, buildFilterCountLabel, filterItems } from "./_expenses_renderers.js";
+import { FILTER_KEYS, buildExpensesTable, buildFilterCountLabel, filterItems, openExpensePaymentDialog } from "./_expenses_renderers.js";
 import { PENDING_EXPENSE_CREATE_KEY } from "../_shell_controls.js";
 
-/**
- * Mount the Expenses & Advances view inside `root`.
- *
- * @param {{ root: HTMLElement, store: any }} ctx
- * @returns {Promise<() => void>}
- */
-export async function mount({ root, store }) {
+function buildSplitHelpPopover() {
+  const popoverId = "expenses-split-help-popover";
+  const titleId = `${popoverId}-title`;
+  const helpBtn = createEl("button", {
+    type: "button",
+    className: "field-help-btn",
+    popovertarget: popoverId,
+    "aria-label": t("expenses.split_help_aria"),
+    title: t("expenses.split_help_aria"),
+  }, [createInfoIconSvg()]);
+  const closeBtn = createEl("button", {
+    type: "button",
+    className: "btn btn-ghost btn-icon",
+    popovertarget: popoverId,
+    popovertargetaction: "hide",
+    "aria-label": t("actions.close"),
+    text: "×",
+  });
+  const popoverEl = createEl("div", {
+    id: popoverId,
+    className: "field-help-popover",
+    popover: "auto",
+    role: "dialog",
+    "aria-labelledby": titleId,
+  }, [
+    createEl("div", { className: "stack" }, [
+      createEl("div", { className: "field-help-header" }, [
+        createEl("h3", { id: titleId, text: t("expenses.split_help_title") }),
+        closeBtn,
+      ]),
+      createEl("p", { className: "text-secondary", text: t("expenses.split_help_summary") }),
+      createEl("ul", { className: "field-help-list" }, [
+        createEl("li", {}, [createEl("strong", { text: `${t("expenses.split_help_item_mixed_title")}: ` }), t("expenses.split_help_item_mixed_desc")]),
+        createEl("li", {}, [createEl("strong", { text: `${t("expenses.split_help_item_payer_title")}: ` }), t("expenses.split_help_item_payer_desc")]),
+      ]),
+      createEl("p", { className: "field-help-note", text: t("expenses.split_help_note") }),
+    ]),
+  ]);
+  return { helpBtn, popoverEl };
+}
+
+export function mountExpensesTab({ root, store }) {
   const mainArea = createEl("div", { className: "stack" });
   const dialogHost = createEl("div", {});
   const receiptInput = createEl("input", {
@@ -40,11 +72,18 @@ export async function mount({ root, store }) {
   setChildren(root, [mainArea, dialogHost, receiptInput]);
 
   let unmounted = false;
+  let requestId = 0;
+  let createRequested = false;
   let activeTab = "expenses";
-  let activeFilter = "all";
-  let activeCollectionMode = "";
+  const filterKeys = FILTER_KEYS.filter((key) => key !== "all");
+  const activeFilters = new Set(filterKeys);
   let activeStatus = "";
   let advanceStatusFilter = "";
+  let advanceScope = "all";
+  let advanceFrom = "";
+  let advanceTo = "";
+  let advanceError = "";
+  let advanceRespFilter = "";
   let activeScope = "period";
   let dateFrom = "";
   let dateTo = "";
@@ -52,7 +91,7 @@ export async function mount({ root, store }) {
   let lastAdvances = [];
   let pendingUploadUuid = null;
   const oilSettlementDialog = createOilSettlementDialog({
-    dialogHost,
+    hostContainer: root,
     onSaved: () => loadAndRender(),
   });
 
@@ -73,51 +112,87 @@ export async function mount({ root, store }) {
     }
   });
 
+  function buildScopeControls() {
+    const forAdvances = activeTab === "advances";
+    const selected = forAdvances ? advanceScope : activeScope;
+    const scopeBtns = ["period", "range", "all"].map((sc) =>
+      createEl("button", {
+        type: "button",
+        className: "scope-pill",
+        "aria-pressed": String(selected === sc),
+        text: t(`period_filter.${sc}`),
+        onClick: () => {
+          if (selected === sc) return;
+          if (forAdvances) { advanceScope = sc; renderView(); }
+          else { activeScope = sc; loadAndRender(); }
+        },
+      }),
+    );
+    const controls = [createEl("div", { className: "scope-segmented" }, scopeBtns)];
+    if (selected === "range") {
+      controls.push(
+        createEl("input", {
+          type: "date", className: "input-sm", "aria-label": t("period_filter.from"),
+          title: t("period_filter.from"), value: forAdvances ? advanceFrom : dateFrom,
+          onChange: (ev) => {
+            if (forAdvances) { advanceFrom = ev.target.value || ""; renderView(); }
+            else { dateFrom = ev.target.value || ""; loadAndRender(); }
+          },
+        }),
+        createEl("input", {
+          type: "date", className: "input-sm", "aria-label": t("period_filter.to"),
+          title: t("period_filter.to"), value: forAdvances ? advanceTo : dateTo,
+          onChange: (ev) => {
+            if (forAdvances) { advanceTo = ev.target.value || ""; renderView(); }
+            else { dateTo = ev.target.value || ""; loadAndRender(); }
+          },
+        }),
+      );
+    }
+    return controls;
+  }
+
+  function filterAdvancesByScope(advances, state) {
+    return advances.filter((req) => {
+      if (advanceStatusFilter && req.status !== advanceStatusFilter) return false;
+      if (advanceRespFilter && req.payer_responsibility !== advanceRespFilter) return false;
+      if (advanceScope === "all") return true;
+      const rawDate = (req.due_date || req.issued_at || req.settled_at || req.created_at || "").slice(0, 10);
+      if (!rawDate) return true;
+      if (advanceScope === "period") {
+        const prefix = `${state.year}-${String(state.month).padStart(2, "0")}`;
+        return rawDate.startsWith(prefix);
+      }
+      if (advanceScope === "range") {
+        if (advanceFrom && rawDate < advanceFrom) return false;
+        if (advanceTo && rawDate > advanceTo) return false;
+      }
+      return true;
+    });
+  }
+
   function renderExpensesBody(vm, lang) {
     const filterBtns = FILTER_KEYS.map((key) =>
       createEl("button", {
         type: "button",
         className: "filter-pill",
-        "aria-pressed": String(activeFilter === key),
+        "aria-pressed": String(key === "all" ? activeFilters.size === filterKeys.length : activeFilters.has(key)),
         text: buildFilterCountLabel(vm, key),
-        onClick: () => { activeFilter = key; renderView(); },
+        onClick: () => {
+          if (key === "all") {
+            if (activeFilters.size === filterKeys.length) activeFilters.clear();
+            else filterKeys.forEach((filter) => activeFilters.add(filter));
+          } else if (activeFilters.has(key)) {
+            activeFilters.delete(key);
+          } else {
+            activeFilters.add(key);
+          }
+          renderView();
+          mainArea.querySelector(`[data-expense-filter="${key}"]`)?.focus();
+        },
+        "data-expense-filter": key,
       }),
     );
-    const scopeBtns = ["period", "range", "all"].map((sc) =>
-      createEl("button", {
-        type: "button",
-        className: "scope-pill",
-        "aria-pressed": String(activeScope === sc),
-        text: t(`period_filter.${sc}`),
-        onClick: () => { if (activeScope !== sc) { activeScope = sc; loadAndRender(); } },
-      }),
-    );
-    const scopeControls = [createEl("div", { className: "scope-segmented" }, scopeBtns)];
-    if (activeScope === "range") {
-      scopeControls.push(
-        createEl("input", {
-          type: "date", className: "input-sm", "aria-label": t("period_filter.from"),
-          title: t("period_filter.from"), value: dateFrom,
-          onChange: (ev) => { dateFrom = ev.target.value || ""; loadAndRender(); },
-        }),
-        createEl("input", {
-          type: "date", className: "input-sm", "aria-label": t("period_filter.to"),
-          title: t("period_filter.to"), value: dateTo,
-          onChange: (ev) => { dateTo = ev.target.value || ""; loadAndRender(); },
-        }),
-      );
-    }
-
-    const modeSelect = createEl("select", {
-      className: "input-sm",
-      "aria-label": t("finance_v2.collection_mode_label"),
-      "data-filter": "collection_mode",
-      onChange: (ev) => { activeCollectionMode = ev.target.value || ""; loadAndRender(); },
-    }, [
-      createEl("option", { value: "", selected: activeCollectionMode === "", text: t("finance_v2.filter_all") }),
-      createEl("option", { value: "common_charges", selected: activeCollectionMode === "common_charges", text: t("finance_v2.filter_common_charges") }),
-      createEl("option", { value: "standalone", selected: activeCollectionMode === "standalone", text: t("finance_v2.filter_standalone") }),
-    ]);
 
     const statusSelect = createEl("select", {
       className: "input-sm",
@@ -131,13 +206,21 @@ export async function mount({ root, store }) {
     ]);
 
     const toolbar = createEl("section", { className: "card filter-toolbar", "data-guide-id": "expenses-filters" }, [
-      createEl("div", { className: "filter-pills" }, [...filterBtns, modeSelect, statusSelect]),
-      createEl("div", { className: "cluster" }, scopeControls),
+      createEl("div", { className: "filter-pills expense-filters" }, filterBtns),
+      createEl("div", { className: "cluster" }, [
+        createEl("label", { className: "filter-select-group" }, [
+          createEl("span", { text: t("expenses.col_status") }),
+          statusSelect,
+        ]),
+        ...buildScopeControls(),
+      ]),
     ]);
 
-    const filtered = filterItems(vm.items, activeFilter);
+    const filtered = filterItems(vm.items, activeFilters);
+    const showActions = !["unit_owner", "co_owner"].includes(vm.active_role);
     const content = filtered.length > 0
       ? buildExpensesTable(filtered, lang, {
+          showActions, dialogHost,
           onEdit: (item) =>
             openExpenseFormDialog({
               dialogHost, buildingUuid: vm.building_uuid, year: item.billing_year, month: item.billing_month,
@@ -152,14 +235,19 @@ export async function mount({ root, store }) {
             }),
           onEditOil: (item) => oilSettlementDialog.open({
             buildingUuid: vm.building_uuid, leaseUuid: item.lease_uuid || null,
-            expenseBillUuid: item.public_uuid, originType: item.origin_type,
+            settlementUuid: item.oil_settlement_uuid, originType: item.origin_type,
+            allocationProfiles: vm.allocation_profiles || [],
             currency: item.base_currency || vm.base_currency,
+          }),
+          onRecordPayment: (item) => openExpensePaymentDialog({
+            dialogHost, buildingUuid: vm.building_uuid, item, onSaved: () => loadAndRender(),
           }),
           onUploadReceipt: (item) => {
             pendingUploadUuid = item.public_uuid;
             receiptInput.click();
           },
           onDelete: async (item) => {
+            if (!window.confirm(t("expenses.delete_confirm"))) return;
             try {
               await deleteExpense(item.public_uuid);
               showToast(t("expenses.deleted_toast"), { variant: "success" });
@@ -177,10 +265,10 @@ export async function mount({ root, store }) {
       for (const item of filtered) {
         const actionsWrap = content.querySelector(`tr[data-expense-uuid="${item.public_uuid}"] td[data-label="${t("expenses.col_actions")}"] .cluster`);
         if (!actionsWrap) continue;
-        if (item.can_write && item.status === "draft") {
+        if (item.can_write && item.status === "draft" && item.bill_date) {
           actionsWrap.prepend(createEl("button", {
             type: "button", className: "btn btn-primary btn-sm", "data-action": "issue-expense",
-            text: t("finance_v2.advance_status_issued"),
+            text: t("expenses.issue_draft"),
             onClick: async () => {
               try {
                 await issueExpense(item.public_uuid);
@@ -192,7 +280,7 @@ export async function mount({ root, store }) {
             },
           }));
         }
-        if (item.status !== "void") {
+        if (item.status !== "void" && (item.can_write || actionsWrap.childElementCount > 0)) {
           actionsWrap.append(createEl("button", {
             type: "button", className: "btn btn-secondary btn-sm", "data-action": "provider-payment",
             text: t("finance_v2.record_provider_payment"),
@@ -235,8 +323,14 @@ export async function mount({ root, store }) {
         text: t("finance_v2.advance_add_btn"),
         onClick: () => openAdvanceDraftDialog({
           dialogHost, buildingUuid: vm.building_uuid,
-          allocationProfiles: vm.allocation_profiles || [],
-          onSaved: () => { activeTab = "advances"; return loadAndRender(); },
+          allAdvances: lastAdvances,
+          onSaved: () => {
+            activeTab = "advances";
+            advanceScope = "all";
+            advanceStatusFilter = "";
+            advanceRespFilter = "";
+            return loadAndRender();
+          },
         }),
       }));
     }
@@ -245,7 +339,7 @@ export async function mount({ root, store }) {
         type: "button", className: "btn btn-primary", "data-guide-id": "expenses-add-btn",
         text: t("expenses.add_btn"),
         onClick: () => openExpenseFormDialog({
-          dialogHost, buildingUuid: vm.building_uuid, year: state.year, month: state.month,
+          dialogHost, buildingUuid: vm.building_uuid, year: state.year, month: state.month, currency: vm.base_currency,
           allocationProfiles: vm.allocation_profiles || [], apartments: vm.apartments || [],
           canWriteBuilding: vm.can_write_building, canWriteOwnership: vm.can_write_ownership,
           onSaved: () => loadAndRender(),
@@ -253,39 +347,50 @@ export async function mount({ root, store }) {
       }));
     }
 
+    const splitHelp = buildSplitHelpPopover();
     const header = createEl("section", { className: "page-header" }, [
       createEl("div", { className: "page-header-main" }, [
-        createEl("h1", { className: "section-title", text: t("expenses.title") }),
-        createEl("p", { className: "section-subtitle", text: t("expenses.subtitle") }),
+        createEl("p", { className: "section-subtitle" }, [
+          t("expenses.subtitle_prefix"),
+          createEl("span", { className: "field-label-row", style: "display:inline-flex;vertical-align:baseline;gap:0.25rem;" }, [
+            createEl("strong", { text: t("expenses.subtitle_split_term") }),
+            splitHelp.helpBtn,
+          ]),
+          t("expenses.subtitle_suffix"),
+          splitHelp.popoverEl,
+        ]),
       ]),
       createEl("div", { className: "page-header-actions" }, headerActions),
     ]);
 
-    const tabBar = createEl("div", { className: "page-tabs", role: "tablist" }, [
+    const tabBar = createEl("div", { className: "oil-subtabs", role: "tablist" }, [
       createEl("button", {
         type: "button", role: "tab", "aria-selected": String(activeTab === "expenses"),
         "data-tab": "expenses",
-        className: "page-tab",
+        className: activeTab === "expenses" ? "oil-subtab-btn is-active" : "oil-subtab-btn",
         text: `${t("finance_v2.tab_expenses_list")} (${vm.items?.length || 0})`,
         onClick: () => { activeTab = "expenses"; renderView(); },
       }),
       createEl("button", {
         type: "button", role: "tab", "aria-selected": String(activeTab === "advances"),
         "data-tab": "advances",
-        className: "page-tab",
-        text: `${t("finance_v2.tab_advances_list")} (${lastAdvances.length})`,
+        className: activeTab === "advances" ? "oil-subtab-btn is-active" : "oil-subtab-btn",
+        text: advanceError ? t("finance_v2.tab_advances_list") : `${t("finance_v2.tab_advances_list")} (${lastAdvances.length})`,
         onClick: () => { activeTab = "advances"; renderView(); },
       }),
     ]);
 
     const body = activeTab === "advances"
-      ? renderAdvancesSection({
-          advances: advanceStatusFilter ? lastAdvances.filter((a) => a.status === advanceStatusFilter) : lastAdvances,
+      ? advanceError ? createEl("div", { className: "alert alert-danger", role: "alert", text: advanceError }) : renderAdvancesSection({
+          advances: filterAdvancesByScope(lastAdvances, state),
           statusFilter: advanceStatusFilter,
           onStatusFilter: (st) => { advanceStatusFilter = st; renderView(); },
+          allAdvances: lastAdvances,
+          respFilter: advanceRespFilter,
+          onRespFilter: (r) => { advanceRespFilter = r; renderView(); },
+          scopeControls: buildScopeControls(),
           canWriteBuilding: Boolean(vm.can_write_building),
           buildingUuid: vm.building_uuid,
-          allocationProfiles: vm.allocation_profiles || [],
           dialogHost,
           onSaved: () => loadAndRender(),
         })
@@ -296,7 +401,9 @@ export async function mount({ root, store }) {
 
   async function loadAndRender() {
     if (unmounted) return;
+    const loadId = ++requestId;
     const state = store.getState();
+    lastVm = null;
     if (!state.buildingUuid) return;
     renderSkeleton(mainArea, 4, "card");
     try {
@@ -308,17 +415,18 @@ export async function mount({ root, store }) {
           scope: activeScope,
           dateFrom: activeScope === "range" && dateFrom ? dateFrom : null,
           dateTo: activeScope === "range" && dateTo ? dateTo : null,
-          collectionMode: activeCollectionMode || null,
           status: activeStatus || null,
         }),
-        fetchAdvanceRequests({ buildingUuid: state.buildingUuid }).catch(() => []),
+        fetchAdvanceRequests({ buildingUuid: state.buildingUuid }).catch((error) => ({ error })),
       ]);
-      if (unmounted) return;
+      if (unmounted || loadId !== requestId) return;
       lastVm = vm;
+      advanceError = Array.isArray(advances) ? "" : advances?.error?.userMessage || t("errors.unknown_error");
       lastAdvances = Array.isArray(advances) ? advances : [];
       renderView();
+      if (createRequested) openCreateFromFab();
     } catch (err) {
-      if (unmounted) return;
+      if (unmounted || loadId !== requestId) return;
       setChildren(mainArea, [
         createEl("div", { className: "alert alert-danger" }, [
           createEl("span", { text: err instanceof ApiError ? err.userMessage : t("errors.unknown_error") }),
@@ -330,29 +438,36 @@ export async function mount({ root, store }) {
   const unsubPeriod = store.on("periodChanged", () => loadAndRender());
   const unsubBuilding = store.on("buildingChanged", () => loadAndRender());
   const unsubLang = onLanguageChange(() => renderView());
-  await loadAndRender();
 
   const openCreateFromFab = () => {
-    if (unmounted || !lastVm?.can_write) return;
+    if (unmounted || !lastVm) return;
+    createRequested = false;
+    try {
+      globalThis.sessionStorage?.removeItem(PENDING_EXPENSE_CREATE_KEY);
+    } catch {
+      // Ignore sessionStorage restrictions.
+    }
+    if (!lastVm.can_write) return;
     const state = store.getState();
     openExpenseFormDialog({
-      dialogHost, buildingUuid: lastVm.building_uuid, year: state.year, month: state.month,
+      dialogHost, buildingUuid: lastVm.building_uuid, year: state.year, month: state.month, currency: lastVm.base_currency,
       allocationProfiles: lastVm.allocation_profiles || [], apartments: lastVm.apartments || [],
       canWriteBuilding: lastVm.can_write_building, canWriteOwnership: lastVm.can_write_ownership,
       onSaved: () => loadAndRender(),
     });
   };
-  const onExpenseCreateRequested = () => openCreateFromFab();
+  const onExpenseCreateRequested = () => {
+    createRequested = true;
+    openCreateFromFab();
+  };
   globalThis.window?.addEventListener("expenseCreateRequested", onExpenseCreateRequested);
   try {
-    if (globalThis.sessionStorage?.getItem(PENDING_EXPENSE_CREATE_KEY) === "1") {
-      globalThis.sessionStorage.removeItem(PENDING_EXPENSE_CREATE_KEY);
-      openCreateFromFab();
-    }
+    createRequested = globalThis.sessionStorage?.getItem(PENDING_EXPENSE_CREATE_KEY) === "1";
   } catch {
     // Ignore sessionStorage restrictions.
   }
 
+  void loadAndRender();
   return () => {
     unmounted = true;
     unsubPeriod();

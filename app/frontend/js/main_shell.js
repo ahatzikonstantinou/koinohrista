@@ -10,7 +10,6 @@ import {
   logout,
   setUnauthorizedHandler,
   switchOrganization,
-  switchWorkspace,
   withButtonLock,
 } from "./core/api.js";
 import { getLanguage, hydrateDom, onLanguageChange, setLanguage, t } from "./core/i18n.js";
@@ -41,6 +40,15 @@ let activeViewCleanup = null;
 let activeViewRequestId = 0;
 let initialized = false;
 let ingestionDrawerCtrl = null;
+function resolveWorkspaceRoute() {
+  const viewId = routeToViewId(globalThis.location.hash);
+  if (viewId !== "expenses" && viewId !== "payments") return viewId;
+  const tab = viewId === "expenses" ? "expenses" : "collections";
+  const params = new URLSearchParams(globalThis.location.hash.split("?")[1]);
+  params.set("tab", tab);
+  globalThis.history.replaceState(null, "", `#common-charges?${params}`);
+  return "common_charges";
+}
 function resolveAvailableViewId(ctx, requestedViewId) {
   const items = Array.isArray(ctx?.navigation_items) ? ctx.navigation_items : [];
   const hashItems = items.filter((it) => !it.route || it.route.startsWith("#"));
@@ -66,6 +74,7 @@ async function loadAndMountView(refs, viewId) {
   if (!refs.viewRoot) {
     return;
   }
+  const requestId = ++activeViewRequestId;
   const state = store.getState();
   const resolvedId = resolveAvailableViewId(state.context, viewId);
   if (!/^[a-z0-9_]+$/.test(resolvedId)) {
@@ -81,7 +90,7 @@ async function loadAndMountView(refs, viewId) {
     }
     activeViewCleanup = null;
   }
-  if (!state.buildingUuid && ["dashboard", "tasks", "units", "leases", "ingestion", "expenses", "common_charges", "payments", "reports"].includes(resolvedId)) {
+  if (!state.buildingUuid && ["dashboard", "tasks", "units", "leases", "ingestion", "common_charges", "reports"].includes(resolvedId)) {
     const canCreate = Boolean(state.context?.can_create_building);
     renderViewPlaceholder(refs, {
       titleKey: `nav.${resolvedId}`,
@@ -95,7 +104,6 @@ async function loadAndMountView(refs, viewId) {
     });
     return;
   }
-  const requestId = ++activeViewRequestId;
   renderSkeleton(refs.viewRoot, 3, "card");
   try {
     const viewMod = await import(`./views/${resolvedId}.js`);
@@ -186,7 +194,7 @@ async function resolveOrganizationSwitcher(ctx) {
   }
 }
 async function loadContextAndBoot(refs) {
-  const requestedView = routeToViewId(globalThis.location?.hash);
+  const requestedView = resolveWorkspaceRoute();
   let buildingUuid = resolveInitialBuildingUuid();
   if (refs.viewRoot) {
     renderSkeleton(refs.viewRoot, 3, "card");
@@ -323,28 +331,6 @@ function bindShellEvents(refs) {
       showToast(err instanceof ApiError ? err.userMessage : t("errors.forbidden"), { variant: "danger" });
     }
   });
-  refs.switcherSelect?.addEventListener("change", async () => {
-    const targetRole = refs.switcherSelect?.value;
-    const state = store.getState();
-    if (!targetRole || targetRole === state.activeRole) {
-      return;
-    }
-    try {
-      const nextCtx = await switchWorkspace({
-        targetRole,
-        buildingUuid: state.buildingUuid,
-        screen: state.activeView,
-      });
-      await applyContextAndRender(refs, nextCtx, state.activeView);
-    } catch (err) {
-      if (refs.switcherSelect && state.activeRole) {
-        refs.switcherSelect.value = state.activeRole;
-      }
-      showToast(err instanceof ApiError ? err.userMessage : t("errors.forbidden"), {
-        variant: "danger",
-      });
-    }
-  });
   refs.guideBtn?.addEventListener("click", () => {
     const nextActive = refs.guideBtn?.getAttribute("aria-pressed") !== "true";
     refs.guideBtn?.setAttribute("aria-pressed", String(nextActive));
@@ -372,7 +358,7 @@ function bindShellEvents(refs) {
   });
   globalThis.window?.addEventListener("hashchange", () => {
     if (store.getState().authenticated) {
-      loadAndMountView(refs, routeToViewId(globalThis.location.hash));
+      loadAndMountView(refs, resolveWorkspaceRoute());
     }
   });
   globalThis.window?.addEventListener("buildingContextRefreshRequested", async (event) => {

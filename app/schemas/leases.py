@@ -10,6 +10,7 @@ from __future__ import annotations
 from datetime import date
 from decimal import Decimal
 from typing import Annotated, Literal
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
@@ -104,6 +105,16 @@ class LeasePayerOut(BaseModel):
     is_active: bool
 
 
+class LeaseTenantInput(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    public_uuid: UUID | None = None
+    full_name: str = Field(min_length=1, max_length=200)
+    contact_email: str | None = Field(default=None, max_length=254)
+    contact_phone: str | None = Field(default=None, max_length=64)
+    percentage: Decimal = Field(gt=0, le=100, decimal_places=4)
+
+
 class LeaseCreateRequest(LeaseTermFields):
     """Request payload for ``POST /api/v2/leases``."""
 
@@ -117,12 +128,16 @@ class LeaseCreateRequest(LeaseTermFields):
     currency: str = Field(default="EUR", min_length=3, max_length=8)
     notes: str | None = Field(default=None, max_length=500)
     payers: list[LeasePayerCreateRequest] = Field(default_factory=list)
+    tenants: list[LeaseTenantInput] | None = Field(default=None, min_length=1)
     coverage_from: date | None = None
+    filing_reminder: bool | None = None
 
     @model_validator(mode="after")
     def valid_dates(self) -> "LeaseCreateRequest":
         if self.effective_from is not None and self.effective_from != self.start_date:
             raise ValueError("The initial term must take effect on start_date")
+        if not self.tenants and not self.payers:
+            raise ValueError("A tenancy needs at least one tenant")
         return _validate_date_interval(self)  # type: ignore[return-value]
 
 
@@ -139,28 +154,38 @@ class LeaseUpdateRequest(LeaseTermFields):
     notes: str | None = Field(default=None, max_length=500)
     confirmed_preview: LeaseChangePreview | None = None
     dry_run: bool = False
+    tenants: list[LeaseTenantInput] | None = Field(default=None, min_length=1)
+    tenant_change_from: date | None = None
+    tenant_declaration_number: str | None = Field(default=None, max_length=100)
+    change_intent: Literal["correction", "amendment", "extension"] | None = None
+    filing_reminder: bool = False
 
     @model_validator(mode="after")
     def valid_dates(self) -> "LeaseUpdateRequest":
         return _validate_date_interval(self)  # type: ignore[return-value]
 
 
-class LeaseRenewRequest(LeaseTermFields):
-    """Request payload for ``POST /api/v2/leases/{lease_uuid}/renew``."""
-
+class LeaseFilingHistoryUpdate(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    new_end_date: date
-    new_monthly_rent: Decimal | None = Field(default=None, ge=Decimal("0"))
-    notes: str | None = Field(default=None, max_length=500)
-    confirmed_preview: LeaseChangePreview | None = None
-    dry_run: bool = False
+    operation: Literal["complete", "reclassify"]
+    completed_on: date | None = Field(default=None, gt=date.min)
 
-    @model_validator(mode="after")
-    def valid_effective_date(self) -> "LeaseRenewRequest":
-        if self.effective_from is not None and self.effective_from > self.new_end_date:
-            raise ValueError("effective_from must be on or before new_end_date")
-        return self
+
+class LeaseFilingHistoryOut(BaseModel):
+    uuid: UUID
+    lease_uuid: UUID
+    intent: str
+    before: dict[str, str | None]
+    after: dict[str, str | None]
+    action: str
+    authority: str | None
+    policy_version: str | None
+    source: str | None
+    effective_from: date
+    status: Literal["none", "pending", "completed", "cancelled", "needs_review", "reviewed"]
+    completed_on: date | None
+    reviewed_on: date | None = None
 
 
 class LeaseSettlementDeductionRequest(BaseModel):
@@ -197,6 +222,7 @@ class LeaseSettlementRequest(BaseModel):
 
 class LeaseTerminateRequest(LeaseSettlementRequest):
     preview_fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
+    filing_reminder: bool | None = None
 
 
 class LeaseDepositReceiptRequest(BaseModel):

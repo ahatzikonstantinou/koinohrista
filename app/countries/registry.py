@@ -15,6 +15,7 @@ from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
+from urllib.parse import urlsplit
 
 from .rental_policy import (
     IndicatorSourceProfile,
@@ -80,6 +81,47 @@ def _freeze_value(value: Any) -> Any:
     return value
 
 
+def _validate_lease_filing(value: Any) -> Mapping[str, Any] | None:
+    if value is None:
+        return None
+    fields = {"authority", "version", "categories", "source", "rules"}
+    if not isinstance(value, dict) or set(value) != fields:
+        raise ValueError("Invalid lease_filing profile fields")
+    if any(not isinstance(value[key], str) or not value[key].strip() for key in ("authority", "version", "source")):
+        raise ValueError("Invalid lease_filing profile metadata")
+    source = urlsplit(value["source"])
+    if source.scheme != "https" or not source.hostname or source.username or source.password:
+        raise ValueError("lease_filing source must be an HTTPS URL")
+    if not isinstance(value["categories"], list) or not value["categories"] or any(
+        not isinstance(category, str) or not category for category in value["categories"]
+    ):
+        raise ValueError("Invalid lease_filing categories")
+    actions = {"none", "amendment_filing", "new_filing", "initial_filing", "end_filing", "review_required"}
+    intents = {"amendment", "correction", "extension", "new_lease", "termination"}
+    matching = {"any_fields", "only_fields", "lease_started_from"}
+    changed = {"monthly_rent", "end_date", "currency", "proration_strategy", "due_day",
+               "deposit_amount", "tenant_names", "start_date"}
+    if not isinstance(value["rules"], list) or not value["rules"]:
+        raise ValueError("Invalid lease_filing rules")
+    for rule in value["rules"]:
+        if not isinstance(rule, dict) or set(rule) - matching - {"intent", "action"}:
+            raise ValueError("Invalid lease_filing rule fields")
+        if not isinstance(rule.get("intent"), str) or rule["intent"] not in intents:
+            raise ValueError("Invalid lease_filing intent")
+        if not isinstance(rule.get("action"), str) or rule["action"] not in actions:
+            raise ValueError("Invalid lease_filing action")
+        for key in ("any_fields", "only_fields"):
+            if key in rule and (not isinstance(rule[key], list) or not rule[key] or any(
+                not isinstance(item, str) or item not in changed for item in rule[key]
+            )):
+                raise ValueError(f"Invalid lease_filing {key}")
+        if "lease_started_from" in rule:
+            if not isinstance(rule["lease_started_from"], str):
+                raise ValueError("Invalid lease_filing lease_started_from")
+            date.fromisoformat(rule["lease_started_from"])
+    return _freeze_value(value)
+
+
 def _to_decimal(value: Any, *, field_name: str) -> Decimal:
     try:
         return Decimal(str(value))
@@ -137,6 +179,7 @@ class CountryPack:
     rental_policies: tuple[RentalPolicy, ...] = ()
     property_address_rules: tuple[PropertyAddressRule, ...] = ()
     indicator_source_profiles: tuple[IndicatorSourceProfile, ...] = ()
+    lease_filing: Mapping[str, Any] | None = None
 
     @property
     def heating_oil_tank(self) -> bool:
@@ -319,6 +362,7 @@ def _validate_pack_payload(data: dict[str, Any], expected_code: str) -> CountryP
         rental_policies = parse_rental_policies(data.get("rental_policies", []))
         address_rules = parse_property_address_rules(data.get("property_address_rules", []), rental_policies)
         indicator_source_profiles = parse_indicator_source_profiles(data.get("indicator_source_profiles", []))
+        lease_filing = _validate_lease_filing(data.get("lease_filing"))
     except ValueError as exc:
         raise CountryPackValidationError(f"Country pack '{code}': {exc}") from exc
 
@@ -346,6 +390,7 @@ def _validate_pack_payload(data: dict[str, Any], expected_code: str) -> CountryP
         rental_policies=rental_policies,
         property_address_rules=address_rules,
         indicator_source_profiles=indicator_source_profiles,
+        lease_filing=lease_filing,
     )
 
 

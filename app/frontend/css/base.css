@@ -263,6 +263,7 @@ input[inputmode="decimal"] {
 }
 
 input:disabled,
+input[readonly],
 select:disabled,
 textarea:disabled {
   background-color: var(--bg-surface-subtle);

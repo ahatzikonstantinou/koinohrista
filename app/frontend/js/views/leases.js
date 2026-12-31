@@ -6,15 +6,14 @@ import { createTableWithViewToggle } from "../core/view_mode_toggle.js";
 import { formatCurrency } from "../utils.js";
 import {
   createLeaseFormDialog,
-  createLeasePayersDialog,
-  createLeaseRenewDialog,
 } from "./_lease_modals.js";
 import { createLeaseSettlementDialog } from "./_lease_settlement_dialog.js";
 import { createOilSettlementDialog } from "./_oil_settlement_dialog.js";
-import { fetchRentTab, formatRentCoverage, renderRentTab } from "./_lease_rent_tab.js";
+import { fetchRentTab, formatRentCoverage, renderRentSummary, renderRentTab } from "./_lease_rent_tab.js";
 import { createLeaseBackfillDialog } from "./_lease_backfill_dialog.js";
 import { createRentPaymentDialog } from "./_rent_payment_dialog.js";
 import { createPaymentProfilesDialog } from "./_payment_profiles.js";
+import { leaseTenantHistory } from "./_lease_tenant_fields.js";
 const TABS = {
   leases: "rent_ledger.leases",
   rent: "rent_ledger.rent",
@@ -28,13 +27,14 @@ const STATUS_BADGE_MAP = {
   terminated: "badge badge-neutral",
 };
 
-function buildLeaseTable(leases, lang, { onEdit, onRenew, onTerminate, onPayers, onBackfill, onMoveIn, onMoveOut, propertyToday, isPast }) {
+function buildLeaseTable(leases, lang, {
+  onEdit, onTerminate, onBackfill, onMoveIn, onMoveOut, propertyToday, isPast,
+}) {
   const rows = leases.map((ls) => {
     const cur = ls.currency || "EUR";
     const periodText = `${formatLocalizedDate(ls.start_date, lang)} — ${
       ls.end_date ? formatLocalizedDate(ls.end_date, lang) : t("leases.open_ended")
     }`;
-    const payersCount = Array.isArray(ls.payers) ? ls.payers.length : 0;
     const actionBtns = [];
     if (ls.write_capabilities.can_update) {
       actionBtns.push(
@@ -46,29 +46,11 @@ function buildLeaseTable(leases, lang, { onEdit, onRenew, onTerminate, onPayers,
         }),
       );
     }
-    if (ls.write_capabilities.can_manage_payers) {
-      actionBtns.push(
-        createEl("button", {
-          type: "button",
-          className: "btn btn-secondary btn-sm",
-          text: t("leases.payers_btn", { count: payersCount }),
-          onClick: () => onPayers(ls),
-        }),
-      );
-    }
     if (ls.can_write && !ls.is_owner_occupied && ls.start_date < propertyToday) {
       actionBtns.push(createEl("button", {
         type: "button", className: "btn btn-secondary btn-sm", text: t("rent_ledger.backfill"),
         "aria-haspopup": "dialog", "aria-controls": "rent-backfill",
         onClick: (event) => onBackfill(ls, event.currentTarget),
-      }));
-    }
-    if (!isPast && ls.write_capabilities.can_renew) {
-      actionBtns.push(createEl("button", {
-        type: "button",
-        className: "btn btn-secondary btn-sm",
-        text: t("leases.renew_btn"),
-        onClick: () => onRenew(ls),
       }));
     }
     if (ls.can_write) {
@@ -100,7 +82,13 @@ function buildLeaseTable(leases, lang, { onEdit, onRenew, onTerminate, onPayers,
 
     return createEl("tr", { "data-lease-uuid": ls.public_uuid }, [
       createEl("td", { "data-label": t("leases.apartment_label"), text: ls.apartment_name }),
-      createEl("td", { "data-label": t("leases.tenant_label"), text: ls.tenant_name || "—" }),
+      createEl("td", { "data-label": t("leases.tenant_label") }, [
+        ls.tenant_name || "—",
+        isPast && leaseTenantHistory((ls.payers || []).filter((payer) =>
+          ["primary_tenant", "roommate"].includes(payer.payer_role)
+          && ["rent", "all"].includes(payer.charge_category)
+        ), ls.start_date),
+      ]),
       createEl("td", { "data-label": t("leases.period_label"), text: periodText }),
       createEl("td", { "data-label": t("leases.monthly_rent_label") }, [
         createEl("strong", { className: "num", text: formatCurrency(ls.monthly_rent, cur, lang) }),
@@ -145,6 +133,8 @@ function readRoute() {
   return {
     tab: Object.hasOwn(TABS, tab) ? tab : "leases",
     apartment: apartment.trim().toLowerCase(),
+    filingLease: params.get("lease"),
+    filingChange: params.get("filing"),
   };
 }
 
@@ -161,11 +151,14 @@ function writeRoute({ tab, apartment }) {
 }
 
 export function mount({ root, store }) {
-  const toolbar = createEl("header", { className: "page-header", "data-guide-id": "leases-header" });
+  const toolbar = createEl("header", { className: "page-header leases-header", "data-guide-id": "leases-header" });
   const tablist = createEl("div", { className: "page-tabs", role: "tablist" });
   const panel = createEl("div", { id: "lease-tab-panel", role: "tabpanel", className: "stack", tabindex: "0" });
   const dialogHost = createEl("div");
-  setChildren(root, [createEl("div", { className: "stack" }, [toolbar, tablist, panel]), dialogHost]);
+  setChildren(root, [createEl("div", { className: "stack" }, [
+    createEl("div", { className: "stack-sm" }, [toolbar, tablist]),
+    panel,
+  ]), dialogHost]);
   const route = readRoute();
   let activeController = null;
   let disposed = false;
@@ -187,18 +180,38 @@ export function mount({ root, store }) {
       backfill.open(lease, propertyToday, panel);
       return refresh();
     },
+    onAlternate: (intent, lease, changes) => {
+      if (intent === "termination") {
+        terminate.open(lease, vm.property_today, changes.end_date, vm.filing_actions?.termination);
+      } else {
+        form.open({
+          lease: null, apartments: vm.apartments, defaultCurrency: vm.base_currency || "EUR",
+          propertyToday: vm.property_today, allowedStrategies: vm.allowed_strategies,
+          filingAction: vm.filing_actions?.new_lease,
+          prefill: {
+            apartmentUuid: lease.apartment_uuid, monthlyRent: changes.monthly_rent ?? lease.monthly_rent,
+            currency: changes.currency ?? lease.currency,
+          },
+        });
+      }
+    },
   });
-  const renew = createLeaseRenewDialog({ hostContainer: dialogHost, onSaved: refresh });
   const oilSettlement = createOilSettlementDialog({ hostContainer: dialogHost, onSaved: refresh });
   const terminate = createLeaseSettlementDialog({
     hostContainer: dialogHost,
-    onOilSettlement: (lease, options) => oilSettlement.open({ ...options, lease, buildingUuid: vm?.building_uuid }),
     onSaved: refresh,
   });
-  const payers = createLeasePayersDialog({ hostContainer: dialogHost, onSaved: refresh });
   const rentPayment = createRentPaymentDialog({
-    hostContainer: dialogHost, formatCoverage: formatRentCoverage, onCommitted: refresh,
+    hostContainer: dialogHost, formatCoverage: formatRentCoverage,
+    onCommitted: () => refresh({ reuseLeases: true }),
   });
+
+  function openLeaseEditor(lease, filingChange) {
+    form.open({
+      lease, apartments: vm.apartments, defaultCurrency: vm.base_currency || "EUR",
+      propertyToday: vm.property_today, countryCode: vm.country_code, filingChange,
+    });
+  }
   const paymentProfiles = createPaymentProfilesDialog({ hostContainer: dialogHost });
   const tabs = Object.keys(TABS);
   const buttons = tabs.map((tab, index) => createEl("button", {
@@ -240,8 +253,16 @@ export function mount({ root, store }) {
     return route.apartment && !vm.apartments.some((apt) => apt.public_uuid === route.apartment);
   }
 
-  function filterLeases(leases) {
-    return leases.filter((lease) => !route.apartment || lease.apartment_uuid === route.apartment);
+  function filterLeases(isPast) {
+    const { year, month } = store.getState();
+    const period = `${year}-${String(month).padStart(2, "0")}`;
+    const candidates = isPast ? vm.past_leases : [...vm.active_leases, ...vm.past_leases];
+    return candidates.filter((lease) => {
+      if (route.apartment && lease.apartment_uuid !== route.apartment) return false;
+      // Contract dates are inclusive, including a lease that ends on the first day.
+      return isPast || (lease.start_date.slice(0, 7) <= period
+        && (!lease.end_date || lease.end_date.slice(0, 7) >= period));
+    });
   }
 
   function renderToolbar() {
@@ -277,6 +298,7 @@ export function mount({ root, store }) {
           onClick: () => form.open({
             lease: null, apartments: vm.apartments, defaultCurrency: vm.base_currency || "EUR",
             propertyToday: vm.property_today, allowedStrategies: vm.allowed_strategies,
+            filingAction: vm.filing_actions?.new_lease,
           }),
         }) : null,
       ]),
@@ -285,35 +307,42 @@ export function mount({ root, store }) {
 
   function renderLeaseList() {
     const isPast = route.tab === "history";
-    const leases = filterLeases(isPast ? vm.past_leases : vm.active_leases);
+    const leases = filterLeases(isPast);
     const handlers = {
       isPast,
       propertyToday: vm.property_today,
-      onEdit: (lease) => form.open({ lease, apartments: vm.apartments, defaultCurrency: vm.base_currency || "EUR" }),
-      onRenew: (lease) => renew.open(lease),
-      onTerminate: (lease) => terminate.open(lease, vm.property_today),
-      onOilSettlement: (lease, options) => oilSettlement.open({ ...options, lease, buildingUuid: vm.building_uuid }),
+      onEdit: openLeaseEditor,
+      onTerminate: (lease) => terminate.open(lease, vm.property_today, undefined, vm.filing_actions?.termination),
       onMoveIn: (lease) => oilSettlement.open({ lease, buildingUuid: vm.building_uuid, settlementType: "move_in" }),
       onMoveOut: (lease) => oilSettlement.open({ lease, buildingUuid: vm.building_uuid, settlementType: "move_out" }),
-      onPayers: (lease) => payers.open(lease, vm.property_today),
       onBackfill: (lease, trigger) => backfill.open(lease, vm.property_today, trigger),
     };
+    const heading = createEl("div", { className: "cluster" }, [
+      createEl("h2", { text: t(isPast ? "leases.past_title" : "leases.active_title") }),
+      createEl("span", { className: "badge badge-neutral num", text: String(leases.length) }),
+    ]);
     return createEl("section", {
-      className: "card stack",
+      className: "card stack-sm lease-list-section",
       "data-guide-id": isPast ? "leases-past-section" : "leases-active-section",
-    }, [
-      createEl("div", { className: "card-header" }, [
-        createEl("h2", { text: t(isPast ? "leases.past_title" : "leases.active_title") }),
-        createEl("span", { className: "badge badge-neutral num", text: String(leases.length) }),
-      ]),
-      leases.length
-        ? createTableWithViewToggle({
+    }, leases.length
+        ? [createTableWithViewToggle({
           tableKey: isPast ? "leases_history" : "leases_active",
+          leftContent: heading,
           tableEl: buildLeaseTable(leases, getLanguage(), handlers),
           guideId: isPast ? "leases-history-density-toggle" : "leases-active-density-toggle",
-        })
-        : createEl("p", { className: "text-secondary", text: t(isPast ? "leases.no_past_leases" : "leases.no_active_leases") }),
-    ]);
+        })]
+        : [heading, createEl("p", { className: "text-secondary", text: t(isPast ? "leases.no_past_leases" : "leases.no_active_leases") })]);
+  }
+
+  function rentSummaryOptions() {
+    return {
+      currency, baseCurrency: vm.base_currency, lang: getLanguage(),
+      onCurrencyChange: (value) => {
+        currency = value;
+        renderPanel();
+        panel.querySelector("[data-rent-summary] select")?.focus();
+      },
+    };
   }
 
   function renderPanel() {
@@ -334,17 +363,12 @@ export function mount({ root, store }) {
       renderSkeleton(panel, 2, "card");
     } else if (route.tab === "rent") {
       setChildren(panel, renderRentTab(rent, {
-        currency, lang: getLanguage(),
+        ...rentSummaryOptions(),
         onReviewChanged: refresh,
         onPayment: (options) => rentPayment.open({
           ...options, propertyToday: vm.property_today, fallbackFocus: panel,
         }),
-        onPaymentProfiles: (targetUuid, trigger) => paymentProfiles.open(targetUuid, trigger),
-        onCurrencyChange: (value) => {
-          currency = value;
-          renderPanel();
-          panel.querySelector("select")?.focus();
-        },
+        onPaymentProfiles: (targetUuid, trigger) => paymentProfiles.open(targetUuid, trigger, { rentOnly: true }),
       }));
     } else {
       setChildren(panel, [renderLeaseList()]);
@@ -367,24 +391,45 @@ export function mount({ root, store }) {
     if (!state.buildingUuid) return;
 
     try {
+      const needsRent = route.tab === "rent" && (!vm || !missingApartment());
+      const [leaseResult, rentResult] = await Promise.allSettled([
+        vm ? Promise.resolve(vm) : fetchLeases({ buildingUuid: state.buildingUuid }, { signal }),
+        needsRent ? fetchRentTab({ state, apartmentUuid: route.apartment, signal }) : null,
+      ]);
+      if (!isCurrent()) return;
+      if (leaseResult.status === "rejected") throw leaseResult.reason;
       if (!vm) {
-        const response = await fetchLeases({ buildingUuid: state.buildingUuid }, { signal });
-        if (!isCurrent()) return;
-        vm = response;
+        vm = leaseResult.value;
         renderToolbar();
+        if (route.filingLease) {
+          const lease = [...vm.active_leases, ...vm.past_leases].find(
+            (item) => item.can_write && item.public_uuid === route.filingLease,
+          );
+          const filingChange = route.filingChange;
+          route.filingLease = route.filingChange = null;
+          const url = new URL(location.href);
+          const params = new URLSearchParams(url.hash.split("?")[1]);
+          params.delete("lease");
+          params.delete("filing");
+          url.hash = params.size ? `leases?${params}` : "leases";
+          history.replaceState(history.state, "", url);
+          if (lease) openLeaseEditor(lease, filingChange);
+        }
       }
-      if (route.tab === "rent" && !missingApartment()) {
-        const leases = filterLeases([...vm.active_leases, ...vm.past_leases]);
-        const data = await fetchRentTab({
-          state, apartmentUuid: route.apartment, leases, currency: vm.base_currency, signal,
-          profileTargetUuid: vm.building_uuid,
-          canEditProfile: ["org_admin", "building_admin"].includes(vm.effective_role),
-          profileReason: ["org_admin", "building_admin"].includes(vm.effective_role)
-            ? null : t("payment_profiles.read_only_reason"),
-        });
-        if (!isCurrent()) return;
+      if (rentResult.status === "rejected" && !missingApartment()) throw rentResult.reason;
+      const data = rentResult.value;
+      if (data) {
         rent = data;
-        if (!data.totals.has(currency) && !data.cashTotals.has(currency)) currency = "";
+        if (currency && !data.totals.has(currency)) currency = "";
+        void data.receipts.then((result) => {
+          if (!isCurrent() || rent !== data) return;
+          Object.assign(data, result);
+          const summary = panel.querySelector("[data-rent-summary]");
+          if (!summary) return;
+          const restoreFocus = summary.contains(document.activeElement);
+          setChildren(summary, renderRentSummary(data, rentSummaryOptions()));
+          if (restoreFocus) summary.querySelector("select")?.focus();
+        });
       }
     } catch (error) {
       if (!isCurrent() || (error instanceof ApiError && error.isAborted)) return;
@@ -421,10 +466,8 @@ export function mount({ root, store }) {
     offPeriod();
     offLang();
     form.destroy();
-    renew.destroy();
     terminate.destroy();
     oilSettlement.destroy();
-    payers.destroy();
     backfill.destroy();
     rentPayment.destroy();
     paymentProfiles.destroy();

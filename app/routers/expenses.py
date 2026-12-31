@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.engines._common import EngineError
 from app.iam.dependencies import (
-    get_building_repository, get_current_actor, get_iam_repository, get_silo_policy_engine,
+    get_building_repository, get_current_actor, get_iam_repository, get_rent_repository, get_silo_policy_engine,
 )
 from app.iam.interfaces import ActorContext, SiloAccessDeniedError
 from app.iam.policy_engine import SiloPolicyEngine
@@ -25,7 +25,8 @@ from app.ingestion import MAX_INGESTION_FILE_BYTES, IngestionGuardError
 from app.presenters import ExpensesPresenter, ExpensesViewModel
 from app.repositories.iam_interfaces import IAMRepositoryPort
 from app.repositories.ingestion_interfaces import IngestionRepositoryPort
-from app.repositories.interfaces import BuildingRepositoryPort, LedgerRepositoryPort
+from app.repositories.interfaces import BuildingRepositoryPort, FinanceLedgerRepositoryPort, LedgerRepositoryPort
+from app.repositories.rent_interfaces import RentRepositoryPort
 from app.routers._expenses_advances_routes import router as advances_router
 from app.routers._expenses_helpers import (
     ExpenseMeteredCorrectionRequest, ExpenseProviderPaymentCreate, ExpenseProviderPaymentOut,
@@ -36,11 +37,14 @@ from app.routers._expenses_helpers import (
     get_finance_repository,
 )
 from app.routers._ingestion_deps import get_ingestion_repository, get_ledger_repository
+from app.routers._payments_credits_routes import CreditSvcDep, _handle_credit_error
 from app.schemas.ledger import (
     ExpenseBillCreate, ExpenseBillOut, ExpenseBillUpdate, ExpenseSplitRequest,
-    ExpenseSplitResponse, RecurringExpenseGenerateRequest,
+    ExpenseSplitResponse, RecurringExpenseGenerateRequest, TenantExpenseOffsetRequest,
 )
 from app.services import ExpenseError, ExpenseService, ExpenseSplitLineSpec
+from app.services.credit_service import CreditError
+from app.services.tenant_expense_offset import record_tenant_expense_offset
 
 router = APIRouter(prefix="/api/v2/expenses", tags=["expenses-v2"])
 __all__ = [
@@ -125,6 +129,7 @@ def issue_metered_expense(
             amount_base=payload.amount_base, reading_bill_type=payload.reading_bill_type,
             reading_date=payload.reading_date, readings_by_apartment_uuid=payload.readings_by_apartment_uuid,
             currency=payload.currency, payer_responsibility=payload.payer_responsibility,
+            collection_mode=payload.collection_mode,
             period_start=payload.period_start, period_end=payload.period_end, due_date=payload.due_date,
             preview_fingerprint=payload.preview_fingerprint, notes=payload.notes,
             origin_type=payload.origin_type, ip_address=_client_ip(request),
@@ -157,6 +162,8 @@ def create_expense(
             billing_month=payload.billing_month, amount_base=payload.amount_base, currency=payload.currency,
             payer_responsibility=payload.payer_responsibility,
             collection_mode=payload.collection_mode,
+            silo=payload.silo,
+            manual_amounts=payload.manual_amounts,
             status=payload.status,
             bill_type=payload.bill_type,
             include_in_monthly_sheet=payload.include_in_monthly_sheet, bill_date=payload.bill_date,
@@ -168,6 +175,39 @@ def create_expense(
         raise _handle_expense_error(exc) from exc
     db.commit()
     return _expense_to_out(view, building_repo=building_repo)
+
+
+@router.post("/tenant-rent-offset", status_code=status.HTTP_201_CREATED)
+def create_tenant_expense_offset(
+    payload: TenantExpenseOffsetRequest,
+    request: Request,
+    actor: Annotated[ActorContext, Depends(get_current_actor)],
+    db: Annotated[Session, Depends(get_db)],
+    expense_service: Annotated[ExpenseService, Depends(_get_expense_service)],
+    credit_service: CreditSvcDep,
+    building_repo: Annotated[BuildingRepositoryPort, Depends(get_building_repository)],
+    ledger_repo: Annotated[LedgerRepositoryPort, Depends(get_ledger_repository)],
+    finance_repo: Annotated[FinanceLedgerRepositoryPort, Depends(get_finance_repository)],
+    rent_repo: Annotated[RentRepositoryPort, Depends(get_rent_repository)],
+    iam_repo: Annotated[IAMRepositoryPort, Depends(get_iam_repository)],
+    policy_engine: Annotated[SiloPolicyEngine, Depends(get_silo_policy_engine)],
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=80)],
+) -> dict[str, str]:
+    try:
+        bill_uuid = record_tenant_expense_offset(
+            actor, expense_service=expense_service, credit_service=credit_service,
+            building_repo=building_repo, ledger_repo=ledger_repo, finance_repo=finance_repo,
+            rent_repo=rent_repo, iam_repo=iam_repo, policy_engine=policy_engine,
+            **payload.model_dump(), idempotency_key=idempotency_key, ip_address=_client_ip(request),
+        )
+    except CreditError as exc:
+        db.rollback()
+        raise _handle_credit_error(exc) from exc
+    except (SiloAccessDeniedError, ExpenseError, EngineError) as exc:
+        db.rollback()
+        raise _handle_expense_error(exc) from exc
+    db.commit()
+    return {"expense_uuid": bill_uuid}
 
 
 @router.post("/recurring", response_model=list[ExpenseBillOut], status_code=status.HTTP_201_CREATED)
@@ -219,7 +259,7 @@ def update_expense(
         "apartment_uuid", "allocation_profile_uuid", "lease_uuid", "title", "category",
         "billing_year", "billing_month", "amount_base", "payer_responsibility", "collection_mode",
         "bill_type", "include_in_monthly_sheet", "bill_date", "due_date", "reminder_start_date",
-        "provider_paid_date", "notes",
+        "provider_paid_date", "notes", "manual_amounts",
     )
     kwargs: dict[str, Any] = {f: getattr(payload, f) for f in editable if f in payload.model_fields_set}
     if "manual_override" in payload.model_fields_set and payload.manual_override is not None:

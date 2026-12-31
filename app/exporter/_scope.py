@@ -28,6 +28,7 @@ from app.importer.schema import (
     SHEET_LEASES,
     SHEET_LEASE_PAYERS,
     SHEET_METER_READINGS,
+    SHEET_OCCUPANCY_PERIODS,
     SHEET_OIL_MEASUREMENTS,
     SHEET_OIL_PURCHASES,
     SHEET_OIL_SETTLEMENTS,
@@ -144,6 +145,7 @@ def decrypt_and_mask_iban(
 _SECTION_ALIASES = {
     "buildings": SHEET_BUILDINGS,
     "apartments_owners": SHEET_APARTMENTS_OWNERS,
+    "occupancy_periods": SHEET_OCCUPANCY_PERIODS,
     "allocation_shares": SHEET_ALLOCATION_PROFILES,
     "leases": SHEET_LEASES,
     "expense_bills": SHEET_EXPENSE_BILLS,
@@ -211,7 +213,7 @@ class ExportScope:
                 }
             )
         elif self.silo == "OWNERSHIP_SILO":
-            silo_allowed = (frozenset(EXPORT_SHEETS) - frozenset(FINANCE_LEDGER_SHEETS)) | frozenset(
+            silo_allowed = (frozenset(EXPORT_SHEETS) - frozenset(FINANCE_LEDGER_SHEETS) - {SHEET_OCCUPANCY_PERIODS}) | frozenset(
                 {SHEET_CREDIT_SOURCES, SHEET_CREDIT_ENTRIES}
             )
         elif self.silo == "TENANCY_SILO":
@@ -362,10 +364,11 @@ def filter_bundle_by_scope(bundle: WorkbookBundle, scope: ExportScope | None) ->
     else:
         lease_tenants = None
 
-    if SHEET_EXPENSE_BILLS not in effective:
+    if not effective.intersection({SHEET_EXPENSE_BILLS, SHEET_ADVANCE_REQUESTS, SHEET_ADVANCE_SETTLEMENTS}):
         expense_bills: tuple[ExpenseBillRow, ...] = ()
     else:
         allowed_lease_uuids = {l.public_uuid for l in leases if l.public_uuid}
+        allowed_apartment_uuids = {apt.public_uuid for apt in apartments}
         expense_bills = tuple(
             replace(
                 eb,
@@ -376,7 +379,7 @@ def filter_bundle_by_scope(bundle: WorkbookBundle, scope: ExportScope | None) ->
             )
             for eb in bundle.expense_bills
             if eb.building_address in allowed_bld_addrs
-            and _matches_period(eb.billing_year, eb.billing_month, scope)
+            and (not eb.manual_amounts or (silo != "TENANCY_SILO" and not eb.manual_amounts.keys() - allowed_apartment_uuids))
             and (eb.apartment_name is None or (eb.building_address, eb.apartment_name) in allowed_apts)
             and not (
                 silo in ("BUILDING_SILO", "TENANCY_SILO")
@@ -418,9 +421,10 @@ def filter_bundle_by_scope(bundle: WorkbookBundle, scope: ExportScope | None) ->
         carryovers: tuple[CarryoverRow, ...] = ()
     else:
         carryovers = tuple(
-            c
+            replace(c, unit_owner_uuid=None) if silo == "BUILDING_SILO" else c
             for c in bundle.carryovers
             if (c.building_address, c.apartment_name) in allowed_apts
+            and (silo != "TENANCY_SILO" or c.payer_responsibility == "tenant")
             and _matches_period(c.billing_year, c.billing_month, scope)
             and (lease_tenants is None or (c.building_address, c.apartment_name, c.tenant_name) in lease_tenants)
         )
@@ -457,9 +461,16 @@ def filter_bundle_by_scope(bundle: WorkbookBundle, scope: ExportScope | None) ->
             buildings=buildings if SHEET_BUILDINGS in effective else (),
             apartments=apartments if SHEET_APARTMENTS_OWNERS in effective else (),
             owners=owners if SHEET_APARTMENTS_OWNERS in effective else (),
+            occupancy_periods=tuple(
+                period for period in bundle.occupancy_periods
+                if SHEET_OCCUPANCY_PERIODS in effective
+                and (period.building_address, period.apartment_name) in allowed_apts
+            ),
             allocation_shares=allocation_shares,
             leases=leases if SHEET_LEASES in effective else (),
-            expense_bills=expense_bills,
+            expense_bills=tuple(
+                eb for eb in expense_bills if _matches_period(eb.billing_year, eb.billing_month, scope)
+            ) if SHEET_EXPENSE_BILLS in effective else (),
             payments=payments,
             oil_purchases=oil_purchases,
             oil_tank_balances=oil_tank_balances,

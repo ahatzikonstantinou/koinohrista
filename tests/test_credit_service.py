@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -16,6 +17,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.countries.registry import CountryRegistry
 from app.db.models import IamOrganization
 from app.domain.building import (
+    ApartmentOccupancyPeriodRecord,
     ApartmentRecord,
     BuildingRecord,
     LeasePayerRecord,
@@ -147,6 +149,10 @@ def _make_env(session: Session, *, currency: str = "EUR") -> dict[str, object]:
         ApartmentRecord(building_id=bld.id, organization_id=org.id, name="Γκαρσονιέρα")
     )
     assert apt.id is not None and apt2.id is not None
+    b_repo.create_occupancy_period(ApartmentOccupancyPeriodRecord(
+        organization_id=org.id, building_id=bld.id, apartment_id=apt.id,
+        valid_from=date(2025, 1, 1),
+    ))
 
     owner_actor, owner_user_id = _create_actor(
         iam_repo, pwd_svc, org=org, email="owner@test.local",
@@ -274,10 +280,12 @@ def _make_verified_payment(env: dict[str, object], amount: Decimal, *, status: s
     lease: LeaseRecord = env["lease"]  # type: ignore[assignment]
     payer1: LeasePayerRecord = env["payer1"]  # type: ignore[assignment]
     currency: str = env["currency"]  # type: ignore[assignment]
+    lease_id = alloc_assess.lease_id if alloc_assess is not None else lease.id
+    lease_payer_id = alloc_assess.lease_payer_id if alloc_assess is not None else payer1.id
     pmt = l_repo.create_payment(
         PaymentRecord(
             organization_id=org.id, building_id=bld.id, apartment_id=apt.id,
-            payment_domain="common_charges", lease_id=lease.id, lease_payer_id=payer1.id,
+            payment_domain="common_charges", lease_id=lease_id, lease_payer_id=lease_payer_id,
             payment_date=payment_date, amount_base=amount, base_currency=currency,
             amount_original=amount, currency_original=currency,
             verification_status=status, recorded_by_user_id=env["admin_id"],  # type: ignore[arg-type]
@@ -289,7 +297,7 @@ def _make_verified_payment(env: dict[str, object], amount: Decimal, *, status: s
             PaymentAllocationRecord(
                 organization_id=org.id, payment_id=pmt.id, target_type="common_charge_assessment",
                 payment_domain="common_charges", common_charge_assessment_id=alloc_assess.id,
-                lease_payer_id=payer1.id, allocated_amount=alloc_amt,
+                lease_payer_id=lease_payer_id, allocated_amount=alloc_amt,
             )
         )
         allocs = (PaymentAllocationView(allocation=alloc, target_uuid=alloc_assess.public_uuid),)
@@ -868,29 +876,8 @@ def test_automatic_common_charges_fifo_18_minus_12_minus_6_and_multi_source_fifo
     org: IamOrganization = env["org"]  # type: ignore[assignment]
     bld: BuildingRecord = env["bld"]  # type: ignore[assignment]
     apt: ApartmentRecord = env["apt"]  # type: ignore[assignment]
-    lease: LeaseRecord = env["lease"]  # type: ignore[assignment]
-    payer1: LeasePayerRecord = env["payer1"]  # type: ignore[assignment]
-    payer2: LeasePayerRecord = env["payer2"]  # type: ignore[assignment]
     admin: ActorContext = env["admin"]  # type: ignore[assignment]
-    rel_p1: FinancialRelationshipKey = env["rel_b_p1"]  # type: ignore[assignment]
-
-    # Single active tenant (100%) on apt for clean 32 -> 12 -> 20 manual walkthrough
-    b_repo.update_lease_payer(
-        LeasePayerRecord(
-            id=payer1.id, public_uuid=payer1.public_uuid, lease_id=lease.id, organization_id=org.id,
-            payer_name=payer1.payer_name, payer_role="primary_tenant",
-            split_type="percentage", split_value=Decimal("100.0000"), is_active=True,
-        ),
-        organization_id=org.id,
-    )
-    b_repo.update_lease_payer(
-        LeasePayerRecord(
-            id=payer2.id, public_uuid=payer2.public_uuid, lease_id=lease.id, organization_id=org.id,
-            payer_name=payer2.payer_name, payer_role="co_tenant",
-            split_type="percentage", split_value=Decimal("0.0000"), is_active=False,
-        ),
-        organization_id=org.id,
-    )
+    rel_p1 = replace(env["rel_b_p1"], payer_role="tenant", lease_id=None, lease_payer_id=None)
 
     cc_svc = CommonChargesService(
         ledger_repo=l_repo, building_repo=b_repo, iam_repo=iam_repo,
@@ -1110,19 +1097,16 @@ def test_automatic_offsets_isolate_roommates_leases_beneficiaries_domains_and_re
     nikos: LeasePayerRecord = env["payer2"]  # type: ignore[assignment]
     admin: ActorContext = env["admin"]  # type: ignore[assignment]
     owner_actor: ActorContext = env["owner_actor"]  # type: ignore[assignment]
-    rel_b_maria: FinancialRelationshipKey = env["rel_b_p1"]  # type: ignore[assignment]
+    apartment_rel = replace(env["rel_b_p1"], payer_role="tenant", lease_id=None, lease_payer_id=None)
     rel_b_nikos: FinancialRelationshipKey = env["rel_b_p2"]  # type: ignore[assignment]
     rel_o_maria: FinancialRelationshipKey = env["rel_o_p1"]  # type: ignore[assignment]
     assert bld.id is not None and apt.id is not None and lease.id is not None
     assert maria.id is not None and nikos.id is not None and owner.id is not None
 
-    # 1. Roommates (Μαρία & Νίκος 50/50) + exclusions on Common Charges:
-    # - Maria has 20 EUR eligible free common-charges credit.
-    # - Nikos has 100 EUR RESTRICTED credit, 40 EUR standalone private_bill overpayment, 30 EUR unverified payment credit,
-    #   and 50 EUR ownership-silo rent credit -> NONE of Nikos's credits may auto-apply to common charges!
-    maria_cc_credit = svc.create_credit_source(
-        admin, relationship=rel_b_maria, source_type="opening_balance", amount=Decimal("20.00"),
-        effective_date=date(2026, 1, 10), notes="Πίστωση Μαρίας (50 - 30)",
+    # 1. Only the apartment's free credit can pay its common-charge assessment.
+    apartment_cc_credit = svc.create_credit_source(
+        admin, relationship=apartment_rel, source_type="opening_balance", amount=Decimal("20.00"),
+        effective_date=date(2026, 1, 10), notes="Πίστωση διαμερίσματος",
     )
     nikos_restricted = svc.create_credit_source(
         admin, relationship=rel_b_nikos, source_type="opening_balance", amount=Decimal("100.00"),
@@ -1154,7 +1138,7 @@ def test_automatic_offsets_isolate_roommates_leases_beneficiaries_domains_and_re
     l_repo.create_expense_bill(
         ExpenseBillRecord(
             organization_id=org.id, building_id=bld.id, apartment_id=apt.id,
-            title="Κοινόχρηστα Φεβρουαρίου (30 + 30)",
+            title="Κοινόχρηστα Φεβρουαρίου",
             billing_year=2026, billing_month=2, bill_date=date(2026, 2, 1),
             currency_original="EUR", amount_original=Decimal("60.00"),
             base_currency="EUR", amount_base=Decimal("60.00"),
@@ -1168,13 +1152,11 @@ def test_automatic_offsets_isolate_roommates_leases_beneficiaries_domains_and_re
     )
     cc_draft = cc_svc.calculate_statement(admin, building_uuid=bld.public_uuid, year=2026, month=2)
     cc_issued = cc_svc.issue_statement(admin, statement_uuid=cc_draft.statement.public_uuid)
-    by_payer = {a.assessment.lease_payer_id: a.assessment for a in cc_issued.assessments}
-    # Maria's 30 EUR charge gets her 20 EUR credit (10 EUR remaining); Nikos's 30 EUR charge stays 0 EUR paid!
-    assert by_payer[maria.id].amount_paid == Decimal("20.00")
-    assert by_payer[maria.id].balance_due == Decimal("10.00")
-    assert by_payer[nikos.id].amount_paid == Decimal("0.00")
-    assert by_payer[nikos.id].balance_due == Decimal("30.00")
-    assert svc.get_credit_source_summary(admin, maria_cc_credit.public_uuid).available_amount == Decimal("0.00")
+    (assessment,) = (row.assessment for row in cc_issued.assessments)
+    assert assessment.lease_payer_id is None
+    assert assessment.amount_paid == Decimal("20.00")
+    assert assessment.balance_due == Decimal("40.00")
+    assert svc.get_credit_source_summary(admin, apartment_cc_credit.public_uuid).available_amount == Decimal("0.00")
     assert svc.get_credit_source_summary(admin, nikos_restricted.public_uuid).available_amount == Decimal("100.00")
     assert svc.get_credit_source_summary(admin, nikos_standalone_credit.public_uuid).available_amount == Decimal("40.00")
     assert svc.get_credit_source_summary(owner_actor, nikos_rent_credit.public_uuid).available_amount == Decimal("10.00")

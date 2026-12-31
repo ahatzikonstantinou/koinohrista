@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
 from app.domain.building import (
+    ApartmentOccupancyPeriodRecord,
     AllocationProfileRecord,
     AllocationProfileShareRecord,
     ApartmentRecord,
@@ -207,6 +208,10 @@ def _seed_ui_world(db_session: Session, default_org, second_org) -> dict:
     )
 
     # Lease for apt1 + Multi-role user (building_admin on b1 + tenant on apt1)
+    b_repo.create_occupancy_period(ApartmentOccupancyPeriodRecord(
+        organization_id=org1_id, building_id=apt1.building_id, apartment_id=apt1.id,
+        valid_from=date(2026, 1, 1), occupant_display_name="Μαρία Γεωργίου",
+    ))
     lease1 = b_repo.create_lease(
         LeaseRecord(
             organization_id=org1_id,
@@ -1010,6 +1015,61 @@ def test_ui_heating_oil_what_if_endpoint_bidirectional_and_400_guard(
         assert r.json()["detail"] == "Not found"
 
 
+def test_owner_only_cannot_collect_an_owner_responsibility_common_charge(
+    client: TestClient, db_session: Session, default_org, second_org,
+) -> None:
+    world = _seed_ui_world(db_session, default_org, second_org)
+    apartment = world["apt1"]
+    building = world["b1"]
+    ledger = SQLAlchemyLedgerRepository(db_session)
+    assessment = ledger.create_assessment(CommonChargeAssessmentRecord(
+        organization_id=default_org.id, statement_id=world["assessment"].statement_id,
+        apartment_id=apartment.id, payer_responsibility="owner", amount_due=Decimal("10.00"),
+    ))
+    db_session.commit()
+    owner = _bearer(world["owner1_tok"])
+    payload = {
+        "apartment_uuid": apartment.public_uuid, "target_type": "common_charge_assessment",
+        "target_uuid": assessment.public_uuid, "payment_date": "2026-03-21",
+        "payment_method": "bank_transfer", "year": 2026, "month": 3,
+    }
+    assert client.post("/api/v2/ui/payments/quick", json={**payload, "amount": "10.00"}, headers=owner).status_code == 404
+    receipt = {**payload, "building_uuid": building.public_uuid, "amount_base": "10.00", "currency": "EUR"}
+    result = client.post("/api/v2/payments", json=receipt, headers=owner)
+    assert result.status_code == 404, result.text
+    assert ledger.list_payments(building.id, organization_id=default_org.id) == []
+
+    dashboard = client.get(
+        "/api/v2/ui/payments", params={"building_uuid": building.public_uuid, "year": 2026, "month": 3}, headers=owner,
+    )
+    assert dashboard.status_code == 200, dashboard.text
+    item = next(row for row in dashboard.json()["open_receivables"] if row["target_uuid"] == assessment.public_uuid)
+    assert not item["can_record_payment"]
+    assert item["can_apply_credit"]
+
+    SQLAlchemyIAMRepository(db_session).grant_user_role(IamUserRoleRecord(
+        organization_id=default_org.id, user_id=world["unit_owner"].user_id,
+        role="building_admin", scope_type="building", scope_id=building.id,
+    ))
+    db_session.commit()
+    result = client.post("/api/v2/payments", headers=owner, json={
+        **receipt, "target_type": "mixed", "target_uuid": None,
+        "selected_amounts": {assessment.public_uuid: "10.00"},
+    })
+    assert result.status_code == 404, result.text
+    roles = client.put(
+        "/api/v2/auth/active-roles", json={"active_roles": ["unit_owner", "building_admin"]}, headers=owner,
+    )
+    assert roles.status_code == 200, roles.text
+    with_management = client.get(
+        "/api/v2/ui/payments", params={"building_uuid": building.public_uuid, "year": 2026, "month": 3}, headers=owner,
+    )
+    assert with_management.status_code == 200, with_management.text
+    item = next(row for row in with_management.json()["open_receivables"] if row["target_uuid"] == assessment.public_uuid)
+    assert item["can_record_payment"]
+    assert client.post("/api/v2/ui/payments/quick", json={**payload, "amount": "10.00"}, headers=owner).status_code == 200
+
+
 def test_ui_quick_payment_idempotency_silo_decimal_validation_and_audit_log(
     client: TestClient, db_session: Session, default_org, second_org
 ) -> None:
@@ -1124,13 +1184,21 @@ def test_ui_quick_rent_requires_one_issued_charge_and_payer(
         **period, "apartment_uuid": world["apt1"].public_uuid, "amount": "50",
         "payment_date": "2026-03-21", "target_type": "rent", "target_uuid": charge.public_uuid,
     }
-    admin_card = client.get(card_url, params=period, headers=_bearer(world["b1_admin_tok"])).json()
+    admin = _bearer(world["b1_admin_tok"])
+    admin_card = client.get(card_url, params=period, headers=admin).json()
     assert admin_card["quick_rent_targets"] == []
     owner_card = client.get(card_url, params=period, headers=owner).json()
     assert {row["lease_payer_uuid"] for row in owner_card["quick_rent_targets"]} == {payer.public_uuid, other.public_uuid}
     assert {row["charge_uuid"] for row in owner_card["quick_rent_targets"]} == {charge.public_uuid}
     assert client.post(endpoint, json=data, headers=owner).status_code == 422
     assert client.post(endpoint, json={**data, "target_uuid": lease.public_uuid}, headers=owner).status_code == 404
+    assert client.post(endpoint, json={**data, "lease_payer_uuid": other.public_uuid}, headers=admin).status_code == 404
+    rent_payload = {key: value for key, value in data.items() if key != "amount"}
+    result = client.post("/api/v2/payments", headers=admin, json={
+        **rent_payload, "building_uuid": world["b1"].public_uuid, "amount_base": "50", "currency": "EUR",
+        "lease_payer_uuid": other.public_uuid, "payment_method": "bank_transfer",
+    })
+    assert result.status_code == 404, result.text
 
     posted = client.post(endpoint, json={**data, "lease_payer_uuid": other.public_uuid}, headers=owner)
     assert posted.status_code == 200, posted.text
@@ -1226,15 +1294,19 @@ def test_ui_uncollected_kind_filters_and_quick_advance_collection_api(
     db_session.commit()
 
     # Create & issue a 400 EUR advance across the 50/50 profile -> 200 EUR commitment per apartment
+    target = client.post("/api/v2/expenses", headers=admin, json={
+        "building_uuid": b1_uuid, "allocation_profile_uuid": world["heating_profile"].public_uuid,
+        "title": "Θέρμανση", "billing_year": 2026, "billing_month": 3, "amount_base": "400.00",
+        "collection_mode": "standalone", "status": "draft",
+    })
+    assert target.status_code == 201, target.text
     draft = client.post(
         "/api/v2/expenses/advances",
         headers=admin,
         json={
             "building_uuid": b1_uuid,
-            "allocation_profile_uuid": world["heating_profile"].public_uuid,
+            "expense_bill_uuid": target.json()["public_uuid"],
             "title": "Προκαταβολή Θέρμανσης",
-            "purpose_type": "oil_purchase",
-            "payer_responsibility": "tenant",
             "total_requested": "400.00",
         },
     )

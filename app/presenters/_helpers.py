@@ -202,9 +202,11 @@ def resolve_building_silo_scope(
         for apt in building_repo.list_apartments_for_building(building.id, organization_id=org_id, active_only=True)
         if apt.id is not None
     ]
+    normalized_roles = {r.strip().lower() for r in actor.active_roles}
     normalized_role = actor.active_role.strip().lower()
 
-    if not actor.is_magic_link and normalized_role in {"org_admin", "building_admin"}:
+    has_org_admin_role = bool(normalized_roles & {"org_admin", "building_admin"})
+    if not actor.is_magic_link and has_org_admin_role:
         if user is None or user.id is None:
             raise SiloAccessDeniedError("Target not found.")
         org_roles = [
@@ -218,7 +220,7 @@ def resolve_building_silo_scope(
                 apartments=all_apts,
                 is_read_only=all(r.is_read_only for r in org_roles),
             )
-        if normalized_role == "org_admin":
+        if normalized_role == "org_admin" and len(normalized_roles) == 1:
             raise SiloAccessDeniedError("Target not found.")
 
     if normalized_role == "emergency_delegate":
@@ -227,13 +229,36 @@ def resolve_building_silo_scope(
             building_repo=building_repo, policy_engine=policy_engine, as_of=as_of,
         )
 
-    if normalized_role == "building_admin":
-        dec = policy_engine.evaluate(
-            actor, DataSilo.BUILDING_SILO, PolicyTarget(building_uuid=building.public_uuid), AccessMode.READ, as_of=as_of
+    if "building_admin" in normalized_roles or ("org_admin" in normalized_roles and not actor.is_magic_link):
+        dec_bld = _evaluate_optional(
+            policy_engine, actor, DataSilo.BUILDING_SILO, PolicyTarget(building_uuid=building.public_uuid), as_of
         )
-        return _build_building_only_scope(
-            effective_role=dec.effective_role, apartments=all_apts, is_read_only=dec.is_read_only
-        )
+        if dec_bld is not None:
+            silos: set[SiloName] = {"BUILDING_SILO"}
+            leases: tuple[LeaseRecord, ...] = ()
+            if normalized_roles & _OWNER_OR_PM_ROLES:
+                _, owner_apts, _ = _collect_ownership_apartments(
+                    actor=actor, all_apts=all_apts, policy_engine=policy_engine, as_of=as_of, default_role=dec_bld.effective_role
+                )
+                if owner_apts:
+                    silos.add("OWNERSHIP_SILO")
+                    silos.add("TENANCY_SILO")
+                    leases = _collect_leases_for_apartments(building_repo, owner_apts, org_id=org_id)
+            apt_ids = frozenset(a.id for a in all_apts if a.id is not None)
+            eff_writable = frozenset() if dec_bld.is_read_only else apt_ids
+            return BuildingSiloScope(
+                effective_role=dec_bld.effective_role,
+                allowed_silos=frozenset(silos),
+                visible_apartments=tuple(all_apts),
+                visible_apartment_ids=apt_ids,
+                writable_apartment_ids=eff_writable,
+                building_silo_write=not dec_bld.is_read_only and bool(eff_writable or all_apts),
+                accessible_leases=leases,
+                accessible_lease_ids=frozenset(ls.id for ls in leases if ls.id is not None),
+                is_read_only=dec_bld.is_read_only,
+            )
+        if not (normalized_roles & (_OWNER_OR_PM_ROLES | {"accountant"})):
+            raise SiloAccessDeniedError("Target not found.")
 
     if normalized_role == "field_staff":
         dec_bld = _evaluate_optional(
@@ -387,6 +412,43 @@ def _make_ownership_scope(
         accessible_leases=leases,
         accessible_lease_ids=frozenset(ls.id for ls in leases if ls.id is not None),
         is_read_only=not bool(writable_ids),
+    )
+
+
+def resolve_lease_scope(
+    *,
+    actor: ActorContext,
+    org_id: int,
+    building: BuildingRecord,
+    building_repo: BuildingRepositoryPort,
+    policy_engine: SiloPolicyEngine,
+    as_of: datetime,
+) -> BuildingSiloScope:
+    """Resolve lease and apartment access exclusively through the ownership silo."""
+    blocked_roles = {"building_admin", "field_staff", "agent", "tenant", "co_tenant", "magic_link"}
+    active_roles = tuple(role for role in actor.active_roles if role not in blocked_roles)
+    if actor.is_magic_link or not active_roles:
+        raise SiloAccessDeniedError("Target not found.")
+    ownership_actor = actor.model_copy(update={"active_roles": active_roles})
+    assert building.id is not None
+    apartments = building_repo.list_apartments_for_building(
+        building.id, organization_id=org_id, active_only=True,
+    )
+    effective_role, visible, writable_ids = _collect_ownership_apartments(
+        actor=ownership_actor, all_apts=list(apartments), policy_engine=policy_engine,
+        as_of=as_of, default_role=ownership_actor.active_role,
+    )
+    if not visible:
+        decision = _evaluate_optional(
+            policy_engine, ownership_actor, DataSilo.OWNERSHIP_SILO,
+            PolicyTarget(building_uuid=building.public_uuid), as_of,
+        )
+        if decision is None:
+            raise SiloAccessDeniedError("Target not found.")
+        effective_role = decision.effective_role
+    return _make_ownership_scope(
+        effective_role=effective_role, visible=visible, writable_ids=writable_ids,
+        building_repo=building_repo, org_id=org_id,
     )
 
 

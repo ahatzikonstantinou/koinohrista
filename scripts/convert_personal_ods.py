@@ -19,7 +19,7 @@ from __future__ import annotations
 import argparse
 import sys
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from decimal import Decimal
 from itertools import zip_longest
@@ -33,16 +33,18 @@ if str(_REPO_ROOT) not in sys.path:
 
 from app.exporter import ExcelExporter
 from app.importer import CarryoverRow, PaymentRow, RawSheet, RawWorkbook, WorkbookBundle, read_spreadsheet
+from app.importer._smart_extractors import derive_occupancy_from_leases
+from app.importer.schema import OilTankSettlementRow, OilTankSettlementPayerRow
 from scripts._personal_cells import (
     _ZERO, _clean_apt_name, _col_map, _dec, _dt, _find_col, _find_header_row, _flag,
     _is_helper_header, _is_summary_row, _norm, _parse_int, _parse_month, _text,
 )
 from scripts._personal_expenses import (
-    ParsedNaturalGas, _parse_expense_bills, _parse_natural_gas, _parse_oil_payments,
+    OilHandover, ParsedNaturalGas, _parse_expense_bills, _parse_natural_gas, _parse_oil_payments,
     _parse_oil_purchases, _parse_oil_tank_balances,
 )
 from scripts._personal_import import import_bundle_direct, verify_parity
-from scripts._personal_ledger import _extract_offset_movement, with_ledger
+from scripts._personal_ledger import _extract_offset_movement, identity, with_ledger
 from scripts._personal_properties import _ensure_building, _parse_doorbells, _parse_tenants_sheet
 
 DEFAULT_PRIMARY_BUILDING = "Ευδόξου 26"
@@ -272,6 +274,51 @@ def _collect_review_warnings(bundle: WorkbookBundle, gas: ParsedNaturalGas) -> t
     return tuple(warnings)
 
 
+def _link_oil_handovers(bundle: WorkbookBundle, handovers: list[OilHandover]) -> WorkbookBundle:
+    buildings = {b.address: b for b in bundle.buildings}
+    apartments = {(a.building_address, a.name): a for a in bundle.apartments}
+    measurements = []
+    for measurement in bundle.oil_tank_balances:
+        purchases = [p for p in bundle.oil_purchases if p.building_address == measurement.building_address
+                     and p.purchase_date == measurement.reference_purchase_date]
+        measurements.append(replace(measurement, reference_purchase_uuid=(
+            purchases[0].public_uuid if len(purchases) == 1 else None
+        )))
+    settlements = []
+    payers = []
+    for row in handovers:
+        balance = row.balance
+        day = balance.measured_at.date()
+        leases = [lease for lease in bundle.leases
+                  if (lease.building_address, lease.apartment_name) == (balance.building_address, row.apartment)
+                  and _norm(lease.tenant_name) == _norm(row.tenant)
+                  and lease.start_date <= day <= (lease.end_date or day)]
+        if len(leases) != 1:
+            raise ValueError(f"{day}: expected one lease for {row.apartment} / {row.tenant}, found {len(leases)}")
+        lease = leases[0]
+        payer, = [p for p in bundle.lease_payers if p.lease_uuid == lease.public_uuid
+                  and _norm(p.payer_name) == _norm(row.tenant)]
+        uid = identity("oil-move-in", balance.public_uuid, lease.public_uuid)
+        settlements.append(OilTankSettlementRow(
+            public_uuid=uid, building_uuid=buildings[balance.building_address].public_uuid,
+            apartment_uuid=apartments[balance.building_address, row.apartment].public_uuid,
+            lease_uuid=lease.public_uuid, oil_tank_balance_uuid=balance.public_uuid,
+            expense_bill_uuid=None, settlement_type="move_in", settlement_date=day,
+            currency=lease.currency, valuation_method="manual", remaining_liters=balance.liters,
+            effective_unit_price=balance.unit_price or _ZERO, tank_total_value=balance.estimated_value,
+            share_pct=row.share_pct, gross_amount=row.amount, offset_amount=_ZERO, net_amount=row.amount,
+            status="settled" if row.paid_on else "confirmed", manual_override=False,
+            valuation_snapshot={"settled_date": row.paid_on.isoformat()} if row.paid_on else {}, notes=None,
+        ))
+        payers.append(OilTankSettlementPayerRow(
+            public_uuid=identity("oil-move-in-payer", uid, payer.public_uuid), settlement_uuid=uid,
+            lease_payer_uuid=payer.public_uuid, payer_name=payer.payer_name, split_pct=Decimal(100),
+            gross_amount=row.amount, offset_amount=_ZERO, net_amount=row.amount, offset_details=[],
+        ))
+    return replace(bundle, oil_tank_balances=tuple(measurements), oil_tank_settlements=tuple(settlements),
+                   oil_tank_settlement_payers=tuple(payers))
+
+
 def parse_personal_ods(
     source: Path | str | bytes,
     *,
@@ -325,15 +372,16 @@ def parse_personal_ods(
 
     carryovers = _parse_receipts_carryovers(receipts_sheet)
     movements = _parse_tenant_payments(payments_sheet, carryovers)
-    payments = _parse_oil_payments(oil_payments_sheet, primary_building)
+    payments, oil_advances = _parse_oil_payments(oil_payments_sheet, primary_building)
     oil_purchases = _parse_oil_purchases(oil_purchases_sheet, primary_building)
-    oil_balances = _parse_oil_tank_balances(oil_balance_sheet, primary_building)
+    oil_balances, handovers = _parse_oil_tank_balances(oil_balance_sheet, primary_building)
 
     # Ensure any building referenced by bills/payments/oil exists in `buildings`
     b_map = {b.address: b for b in buildings}
     for addr in (
         [b.building_address for b in expense_bills]
         + [p.building_address for p in payments]
+        + [a.building_address for a in oil_advances]
         + [c.building_address for c in carryovers]
         + [op.building_address for op in oil_purchases]
         + [ob.building_address for ob in oil_balances]
@@ -346,6 +394,7 @@ def parse_personal_ods(
         exported_at=datetime.now(timezone.utc).isoformat(),
         buildings=tuple(buildings),
         apartments=tuple(apartments),
+        occupancy_periods=derive_occupancy_from_leases(leases),
         owners=tuple(owners),
         allocation_shares=tuple(allocation_shares),
         leases=tuple(leases),
@@ -355,7 +404,8 @@ def parse_personal_ods(
         oil_tank_balances=tuple(oil_balances),
         carryovers=tuple(carryovers),
     )
-    bundle = with_ledger(bundle, movements, gas=parsed_gas)
+    bundle = with_ledger(bundle, movements, gas=parsed_gas, oil_advances=oil_advances)
+    bundle = _link_oil_handovers(bundle, handovers)
     warnings = _collect_review_warnings(bundle, parsed_gas)
     return ConversionResult(
         bundle=bundle,

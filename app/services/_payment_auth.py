@@ -257,13 +257,14 @@ def resolve_payment_actor_scope(
             )
         raise SiloAccessDeniedError("Target not found.")
 
-    silos = (
-        (DataSilo.OWNERSHIP_SILO,)
-        if target_type == "rent"
-        else (DataSilo.OWNERSHIP_SILO, DataSilo.BUILDING_SILO)
-        if target_type == "specific_bill"
-        else (DataSilo.BUILDING_SILO, DataSilo.OWNERSHIP_SILO)
-    )
+    if target_type == "rent":
+        silos = (DataSilo.OWNERSHIP_SILO,)
+    elif target_type == "common_charge_assessment":
+        silos = (DataSilo.BUILDING_SILO,)
+    elif target_type == "specific_bill":
+        silos = (DataSilo.OWNERSHIP_SILO, DataSilo.BUILDING_SILO)
+    else:
+        silos = (DataSilo.BUILDING_SILO, DataSilo.OWNERSHIP_SILO)
     for silo in silos:
         try:
             decision = policy_engine.evaluate_payment_write(actor, silo, target, as_of=now, ip_address=ip_address)
@@ -508,18 +509,22 @@ def authorize_payment_targets(
                     raise SiloAccessDeniedError("Target not found.")
             if bill.beneficiary_type == "unit_owner" and bill.beneficiary_unit_owner_id is not None:
                 required_owner_ben_ids.add(bill.beneficiary_unit_owner_id)
-            if (
-                bill.silo == "ownership" or bill.beneficiary_type == "unit_owner"
-                or bill.payer_responsibility == "owner"
-            ):
+            if bill.silo == "ownership" or bill.beneficiary_type == "unit_owner":
                 silo = DataSilo.OWNERSHIP_SILO
-            elif (
-                bill.silo == "building" and bill.beneficiary_type == "building"
-                and bill.payer_responsibility == "tenant" and allocation.unit_owner_id is None
-            ):
-                silo = DataSilo.BUILDING_SILO
-                if bill.lease_id is not None and lease is None:
-                    lease = leases.get(bill.lease_id)
+            elif bill.silo == "building" and bill.beneficiary_type == "building":
+                building_target = PolicyTarget(building.public_uuid, apartment.public_uuid)
+                try:
+                    policy_engine.evaluate(
+                        actor, DataSilo.BUILDING_SILO, building_target, AccessMode.WRITE, as_of=now,
+                    )
+                except SiloAccessDeniedError:
+                    silo = DataSilo.OWNERSHIP_SILO
+                else:
+                    silo = DataSilo.BUILDING_SILO
+                    if bill.lease_id is not None and lease is None:
+                        lease = leases.get(bill.lease_id)
+            elif bill.payer_responsibility == "owner":
+                silo = DataSilo.OWNERSHIP_SILO
             if tenant:
                 payer_id = allocation.lease_payer_id
                 if not _bill_has_tenant_share(bill, lease, payer_id, building_repo, ledger_repo):
@@ -530,13 +535,24 @@ def authorize_payment_targets(
             assessment = assessments.get(allocation.common_charge_assessment_id)
             if assessment is None:
                 raise SiloAccessDeniedError("Target not found.")
+            silo = DataSilo.BUILDING_SILO
             if assessment.payer_responsibility == "tenant":
-                silo = DataSilo.BUILDING_SILO
-                lease = leases.get(assessment.lease_id)
-                payer_id = assessment.lease_payer_id
+                if tenant and assessment.lease_id is None and assessment.lease_payer_id is None:
+                    lease = payment_lease
+                    payer_id = allocation.lease_payer_id
+                    if lease is None or allocation.billing_year is None or allocation.billing_month is None:
+                        raise SiloAccessDeniedError("Target not found.")
+                    period_start = date(allocation.billing_year, allocation.billing_month, 1)
+                    if lease.start_date > period_start or (lease.end_date is not None and lease.end_date < period_start):
+                        raise SiloAccessDeniedError("Target not found.")
+                else:
+                    lease = leases.get(assessment.lease_id)
+                    payer_id = assessment.lease_payer_id
                 if assessment.lease_id is not None and lease is None:
                     raise SiloAccessDeniedError("Target not found.")
-            elif assessment.payer_responsibility != "owner":
+            elif assessment.payer_responsibility == "owner":
+                lease = None
+            else:
                 raise SiloAccessDeniedError("Target not found.")
         elif eff_domain == "common_charges" and allocation.target_type in {"oil", "oil_buy_in", "reserve_fund", "opening_balance"}:
             if not combined and payment.beneficiary_type == "unit_owner":
@@ -557,7 +573,7 @@ def authorize_payment_targets(
 
     if not targets:
         silo = (
-            DataSilo.BUILDING_SILO if domain == "common_charges" and payment.unit_owner_id is None
+            DataSilo.BUILDING_SILO if domain == "common_charges"
             else DataSilo.OWNERSHIP_SILO
         )
         targets.add((silo, PolicyTarget(building.public_uuid, apartment.public_uuid)))
@@ -576,7 +592,7 @@ def authorize_payment_targets(
             beneficiaries_to_check.append(owner_rec.public_uuid)
         for ben_uuid in beneficiaries_to_check:
             policy_engine.evaluate_dual_silo(
-                actor, dual_target, AccessMode.WRITE, beneficiary_uuid=ben_uuid, as_of=now,
+                actor, dual_target, AccessMode.WRITE, beneficiary_uuid=ben_uuid, as_of=now, session_roles_only=True,
             )
     else:
         for silo, target in targets:

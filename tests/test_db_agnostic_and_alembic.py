@@ -57,6 +57,11 @@ _ADVANCE_TABLES = {
     "advance_settlements",
     "advance_commitments",
 }
+_OCCUPANCY_LINKING_TABLES = {
+    "apartment_occupancy_periods",
+    "unit_join_codes",
+    "building_link_requests",
+}
 _RENT_TABLES = {
     "lease_rent_terms",
     "rent_charges",
@@ -349,7 +354,7 @@ def test_init_database_runs_alembic_idempotently(tmp_path, monkeypatch):
         tables = set(inspect(test_engine).get_table_names())
         assert "alembic_version" in tables
         assert tables - {"alembic_version"} == set(Base.metadata.tables)
-        assert len(tables - {"alembic_version"}) == 51
+        assert len(tables - {"alembic_version"}) == 57
     finally:
         test_engine.dispose()
 
@@ -388,7 +393,7 @@ def test_all_v2_orm_models_use_custom_types_and_round_trip(tmp_path):
         UnitOwner,
     )
 
-    assert len(Base.metadata.tables) == 51
+    assert len(Base.metadata.tables) == 57
     for table_name, table in Base.metadata.tables.items():
         for col in table.columns:
             assert not isinstance(col.type, Numeric), f"{table_name}.{col.name} still uses raw Numeric"
@@ -745,7 +750,7 @@ def test_rent_ledger_models_register_portable_metadata():
     )
 
 
-@pytest.mark.parametrize("schema", ["orm", "0011_rent_ledger"])
+@pytest.mark.parametrize("schema", ["orm", "head"])
 def test_rent_ledger_round_trip_and_charge_constraints(tmp_path, schema):
     from alembic import command
     from alembic.config import Config
@@ -893,16 +898,81 @@ def test_rent_ledger_round_trip_and_charge_constraints(tmp_path, schema):
 
 
 def _payment_scope(session, name):
-    from app.db.models import Apartment, Building, IamOrganization
+    meta = MetaData()
+    bind = session.get_bind()
+    orgs = Table("iam_organizations", meta, autoload_with=bind)
+    bldgs = Table("buildings", meta, autoload_with=bind)
+    apts = Table("apartments", meta, autoload_with=bind)
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
 
-    org = IamOrganization(name=name, **_ORG_LOCATION)
-    session.add(org)
+    def _filter(tbl, values):
+        return {k: v for k, v in values.items() if k in tbl.c}
+
+    org_id = session.execute(
+        orgs.insert().values(
+            _filter(
+                orgs,
+                {
+                    "public_uuid": str(uuid.uuid4()),
+                    "name": name,
+                    "subscription_tier": "free",
+                    "is_active": True,
+                    "created_at": now,
+                    "updated_at": now,
+                    "subscription_status": "active",
+                    "allow_multi_country": False,
+                    "allow_address_discovery": False,
+                    **_ORG_LOCATION,
+                },
+            )
+        )
+    ).inserted_primary_key[0]
+    bldg_id = session.execute(
+        bldgs.insert().values(
+            _filter(
+                bldgs,
+                {
+                    "public_uuid": str(uuid.uuid4()),
+                    "organization_id": org_id,
+                    "name": name,
+                    "city": "",
+                    "address": "",
+                    "base_currency": "EUR",
+                    "billing_model": "monthly_actual",
+                    "rent_period_type": "calendar_month",
+                    "includes_utilities": True,
+                    "module_overrides_json": {},
+                    "initial_reserve_fund": Decimal("0.0000"),
+                    "is_active": True,
+                    "created_at": now,
+                    "updated_at": now,
+                    "post_issue_correction_mode": "reissue",
+                    **_BUILDING_LOCATION,
+                },
+            )
+        )
+    ).inserted_primary_key[0]
+    apt_id = session.execute(
+        apts.insert().values(
+            _filter(
+                apts,
+                {
+                    "public_uuid": str(uuid.uuid4()),
+                    "organization_id": org_id,
+                    "building_id": bldg_id,
+                    "name": "1",
+                    "unit_mode": "long_term",
+                    "occupant_count": 1,
+                    "property_identifiers_json": {},
+                    "is_active": True,
+                    "created_at": now,
+                    "updated_at": now,
+                },
+            )
+        )
+    ).inserted_primary_key[0]
     session.flush()
-    building = Building(name=name, organization_id=org.id, **_BUILDING_LOCATION)
-    unit = Apartment(name="1", building=building, organization_id=org.id)
-    session.add(unit)
-    session.flush()
-    return dict(organization_id=org.id, building_id=building.id, apartment_id=unit.id)
+    return dict(organization_id=org_id, building_id=bldg_id, apartment_id=apt_id)
 
 
 @pytest.mark.parametrize("schema", ["orm", "head"])
@@ -1010,12 +1080,12 @@ def test_rent_payment_scope_targets_and_verified_beneficiaries(tmp_path, schema)
         engine.dispose()
 
 
-@pytest.fixture(params=["orm", "0013_rent_reviews"])
+@pytest.fixture(params=["orm", "head"])
 def review_session(tmp_path, request):
     yield from _rent_session(tmp_path, request.param)
 
 
-@pytest.fixture(params=["orm", "0014_rent_settlement"])
+@pytest.fixture(params=["orm", "head"])
 def settlement_session(tmp_path, request):
     yield from _rent_session(tmp_path, request.param)
 
@@ -1629,34 +1699,65 @@ def test_0010_jurisdiction_cycle_and_constraints(tmp_path):
         ):
             columns = {column["name"]: column for column in inspector.get_columns(table_name)}
             assert columns[column_name]["default"] is None
+        meta_0010 = MetaData()
+        orgs_0010 = Table("iam_organizations", meta_0010, autoload_with=eng)
+        bldgs_0010 = Table("buildings", meta_0010, autoload_with=eng)
+        now = datetime(2026, 1, 1, 12, 0)
         with Session(eng) as session:
-            org = IamOrganization(name="Ontario", property_subdivision="CA-ON", **_ORG_LOCATION)
-            session.add(org)
-            session.flush()
-            building = Building(
-                name="Residence", organization_id=org.id, subdivision="CA-ON", locality="Toronto",
-                **_BUILDING_LOCATION,
-            )
-            session.add(building)
+            org_id = session.execute(
+                orgs_0010.insert().values(
+                    public_uuid=str(uuid.uuid4()),
+                    name="Ontario",
+                    subscription_tier="free",
+                    is_active=True,
+                    created_at=now,
+                    updated_at=now,
+                    subscription_status="active",
+                    property_subdivision="CA-ON",
+                    **_ORG_LOCATION,
+                )
+            ).inserted_primary_key[0]
+            bldg_id = session.execute(
+                bldgs_0010.insert().values(
+                    public_uuid=str(uuid.uuid4()),
+                    organization_id=org_id,
+                    name="Residence",
+                    city="",
+                    address="",
+                    base_currency="EUR",
+                    billing_model="monthly_actual",
+                    rent_period_type="calendar_month",
+                    includes_utilities=True,
+                    module_overrides_json={},
+                    initial_reserve_fund=Decimal("0.0000"),
+                    is_active=True,
+                    created_at=now,
+                    updated_at=now,
+                    subdivision="CA-ON",
+                    locality="Toronto",
+                    **_BUILDING_LOCATION,
+                )
+            ).inserted_primary_key[0]
             session.commit()
-            assert org.allow_multi_country is False
-            assert org.property_subdivision == building.subdivision == "CA-ON"
-            assert building.locality == "Toronto"
-            assert all(getattr(building, key) == value for key, value in _BUILDING_LOCATION.items())
-            for record, field, invalid in (
-                (org, "property_country_code", "ca"),
-                (org, "property_time_zone", " "),
-                (org, "property_subdivision", ""),
-                (building, "country_code", None),
-                (building, "country_code", "C"),
-                (building, "time_zone", ""),
-                (building, "jurisdiction_source", "locale"),
-                (building, "jurisdiction_effective_from", None),
-                (building, "policy_version", " "),
+            org_row = session.execute(select(orgs_0010).where(orgs_0010.c.id == org_id)).mappings().one()
+            bldg_row = session.execute(select(bldgs_0010).where(bldgs_0010.c.id == bldg_id)).mappings().one()
+            assert bool(org_row["allow_multi_country"]) is False
+            assert org_row["property_subdivision"] == bldg_row["subdivision"] == "CA-ON"
+            assert bldg_row["locality"] == "Toronto"
+            assert all(bldg_row[key] == value for key, value in _BUILDING_LOCATION.items())
+            for tbl, row_id, field, invalid in (
+                (orgs_0010, org_id, "property_country_code", "ca"),
+                (orgs_0010, org_id, "property_time_zone", " "),
+                (orgs_0010, org_id, "property_subdivision", ""),
+                (bldgs_0010, bldg_id, "country_code", None),
+                (bldgs_0010, bldg_id, "country_code", "C"),
+                (bldgs_0010, bldg_id, "time_zone", ""),
+                (bldgs_0010, bldg_id, "jurisdiction_source", "locale"),
+                (bldgs_0010, bldg_id, "jurisdiction_effective_from", None),
+                (bldgs_0010, bldg_id, "policy_version", " "),
             ):
                 with pytest.raises(IntegrityError), session.begin_nested():
-                    setattr(record, field, invalid)
-                    session.flush()
+                    session.execute(tbl.update().where(tbl.c.id == row_id).values({field: invalid}))
     finally:
         eng.dispose()
 
@@ -1694,15 +1795,11 @@ def test_0011_empty_cycle_and_rejection_before_ddl(tmp_path):
         assert not _RENT_TABLES.intersection(inspect(engine).get_table_names())
 
         with Session(engine) as session:
-            org = IamOrganization(name="Existing contract", **_ORG_LOCATION)
-            session.add(org)
-            session.flush()
-            scope = {"organization_id": org.id}
-            building = Building(name="Residence", **_BUILDING_LOCATION, **scope)
-            unit = Apartment(name="1", building=building, **scope)
+            scope = _payment_scope(session, "Existing contract")
             session.add(Lease(
-                tenant_name="Tenant", start_date=date(2026, 6, 1), apartment=unit,
-                monthly_rent=Decimal("600"), **scope,
+                tenant_name="Tenant", start_date=date(2026, 6, 1),
+                organization_id=scope["organization_id"], apartment_id=scope["apartment_id"],
+                monthly_rent=Decimal("600"),
             ))
             session.commit()
 
@@ -1853,10 +1950,14 @@ def test_0014_preserves_accounts_and_requires_empty_history_before_downgrade(tmp
     try:
         parents = ("leases", "rent_charges", "rent_charge_payers", "rent_settlements", "buildings", "unit_owners")
         before = {name: inspect(engine).get_indexes(name) for name in parents}
+        bldgs_0013 = Table("buildings", MetaData(), autoload_with=engine)
         with Session(engine) as session:
             scope = _payment_scope(session, "Existing")
-            building = session.get(Building, scope["building_id"])
-            building.iban_encrypted, building.iban_hmac = "existing-ciphertext", "d" * 64
+            session.execute(
+                bldgs_0013.update()
+                .where(bldgs_0013.c.id == scope["building_id"])
+                .values(iban_encrypted="existing-ciphertext", iban_hmac="d" * 64)
+            )
             lease = Lease(
                 organization_id=scope["organization_id"], apartment_id=scope["apartment_id"],
                 tenant_name="Tenant", start_date=date(2026, 1, 1), monthly_rent=600, deposit_amount=600,
@@ -1872,17 +1973,21 @@ def test_0014_preserves_accounts_and_requires_empty_history_before_downgrade(tmp
         assert {name: inspect(engine).get_indexes(name) for name in parents} == before
         command.upgrade(cfg, revision)
         now = datetime.now(timezone.utc)
+        bldgs_0014 = Table("buildings", MetaData(), autoload_with=engine)
         with Session(engine) as session:
             assert session.get(Lease, lease_id).deposit_amount == 600
             assert session.scalar(select(DepositMovement)) is None
-            building = session.get(Building, scope["building_id"])
-            assert building.iban_encrypted == "existing-ciphertext"
+            bldg_row = session.execute(
+                select(bldgs_0014).where(bldgs_0014.c.id == scope["building_id"])
+            ).mappings().one()
+            assert bldg_row["iban_encrypted"] == "existing-ciphertext"
             actor = IamUser(email="admin@example.com")
             session.add(actor)
             session.flush()
             actor_id = actor.id
             session.add(PaymentProfile(
-                organization_id=building.organization_id, building_id=building.id, destination_hmac=building.iban_hmac,
+                organization_id=bldg_row["organization_id"], building_id=bldg_row["id"],
+                destination_hmac=bldg_row["iban_hmac"],
                 payment_domain="common_charges", currency="EUR", method="bank_transfer", beneficiary_name="Manager",
                 approved_by_user_id=actor_id, approved_at=now,
             ))
@@ -2120,7 +2225,7 @@ def test_alembic_upgrade_downgrade_cycle_and_metadata_parity(tmp_path):
     try:
         insp = inspect(eng)
         migrated_tables = set(insp.get_table_names()) - {"alembic_version"}
-        assert len(migrated_tables) == 51
+        assert len(migrated_tables) == 57
         assert migrated_tables == set(Base.metadata.tables.keys())
 
         for table_name, orm_table in Base.metadata.tables.items():
@@ -2163,6 +2268,7 @@ def test_alembic_upgrade_downgrade_cycle_and_metadata_parity(tmp_path):
                 | _EXPENSE_TABLES
                 | _CREDIT_TABLES
                 | _ADVANCE_TABLES
+                | _OCCUPANCY_LINKING_TABLES
                 | {
                     "lease_payers",
                     "expense_bills",
@@ -2250,7 +2356,7 @@ def test_alembic_cli_uses_database_url_env_override(tmp_path):
     try:
         tables = set(inspect(eng).get_table_names())
         assert "alembic_version" in tables
-        assert len(tables - {"alembic_version"}) == 51
+        assert len(tables - {"alembic_version"}) == 57
     finally:
         eng.dispose()
 
@@ -3275,11 +3381,18 @@ def test_0015_preserves_existing_ledger_and_guards_downgrade(tmp_path):
             session.add(lease)
             session.flush()
             payer = LeasePayer(organization_id=scope["organization_id"], lease_id=lease.id, payer_name="T")
-            purchase = OilPurchase(
-                organization_id=scope["organization_id"], building_id=scope["building_id"],
-                purchase_date=date(2026, 5, 1), liters=Decimal("100"), price_per_liter=Decimal("1.2"),
+            op_0015 = Table("oil_purchases", MetaData(), autoload_with=engine)
+            purchase_id = session.execute(op_0015.insert().values(
+                public_uuid=str(uuid.uuid4()),
+                organization_id=scope["organization_id"],
+                building_id=scope["building_id"],
+                purchase_date=date(2026, 5, 1),
+                liters=Decimal("100"),
+                price_per_liter=Decimal("1.2"),
                 total_cost=Decimal("120"),
-            )
+                created_at=now,
+                updated_at=now,
+            )).inserted_primary_key[0]
             otb_0015 = Table("oil_tank_balances", MetaData(), autoload_with=engine)
             tank_bal_id = session.execute(otb_0015.insert().values(
                 public_uuid=str(uuid.uuid4()),
@@ -3291,10 +3404,10 @@ def test_0015_preserves_existing_ledger_and_guards_downgrade(tmp_path):
                 measurement_type="periodic",
                 created_at=now,
             )).inserted_primary_key[0]
-            session.add_all([payer, purchase])
+            session.add(payer)
             session.flush()
             purchase_alloc = OilPurchaseAllocation(
-                organization_id=scope["organization_id"], oil_purchase_id=purchase.id,
+                organization_id=scope["organization_id"], oil_purchase_id=purchase_id,
                 apartment_id=scope["apartment_id"], share_pct=Decimal("100"),
             )
             session.add(purchase_alloc)
@@ -3306,7 +3419,8 @@ def test_0015_preserves_existing_ledger_and_guards_downgrade(tmp_path):
             command.downgrade(cfg, previous)
 
         with Session(engine) as session:
-            session.delete(session.get(OilPurchaseAllocation, purchase_alloc_id))
+            opa_0015 = Table("oil_purchase_allocations", MetaData(), autoload_with=engine)
+            session.execute(opa_0015.delete().where(opa_0015.c.id == purchase_alloc_id))
             settlement = OilTankSettlement(
                 organization_id=org_id, building_id=building_id, apartment_id=apt_id,
                 lease_id=lease_id, oil_tank_balance_id=bal_id, settlement_type="move_in",
@@ -3905,7 +4019,7 @@ def test_0017_expenses_models_portable_metadata():
     } <= ea_cols
 
 
-@pytest.mark.parametrize("schema", ["orm", "0017_expenses"])
+@pytest.mark.parametrize("schema", ["orm", "head"])
 def test_0017_expenses_round_trip_and_constraints(tmp_path, schema):
     from alembic import command
     from alembic.config import Config
@@ -4372,16 +4486,21 @@ def test_0017_empty_db_upgrade_downgrade_and_guards(tmp_path):
         metadata = MetaData()
         eb_t = Table("expense_bills", metadata, autoload_with=engine)
         ea_t = Table("expense_allocations", metadata, autoload_with=engine)
+        uo_t = Table("unit_owners", metadata, autoload_with=engine)
         with Session(engine) as session:
             scope = _payment_scope(session, "Pre-0017 Org")
-            owner = UnitOwner(
+            owner_id = session.execute(uo_t.insert().values(
+                public_uuid=str(uuid.uuid4()),
                 organization_id=scope["organization_id"],
                 apartment_id=scope["apartment_id"],
                 owner_name="Owner Pre-0017",
-            )
-            session.add(owner)
-            session.flush()
-            owner_id = owner.id
+                ownership_share_pct=Decimal("100.0000"),
+                ownership_type="full_ownership",
+                acquisition_reason="initial",
+                is_active=True,
+                created_at=now,
+                updated_at=now,
+            )).inserted_primary_key[0]
             bill_id = session.execute(eb_t.insert().values(
                 public_uuid=str(uuid.uuid4()),
                 organization_id=scope["organization_id"],
@@ -4427,7 +4546,10 @@ def test_0017_empty_db_upgrade_downgrade_and_guards(tmp_path):
         command.upgrade(cfg, revision)
         with Session(engine) as session:
             bill_db = session.get(ExpenseBill, bill_id)
-            ea_db = session.get(ExpenseAllocation, ea_id)
+            ea_db = session.execute(
+                select(ExpenseAllocation.building_id, ExpenseAllocation.collection_mode)
+                .where(ExpenseAllocation.id == ea_id)
+            ).one()
             assert bill_db is not None and bill_db.collection_mode == "standalone"
             assert ea_db is not None
             assert ea_db.building_id == scope["building_id"]
@@ -4451,7 +4573,7 @@ def test_0017_empty_db_upgrade_downgrade_and_guards(tmp_path):
 
         # Guard 2: expense_bills using 0017 fields blocks downgrade
         with Session(engine) as session:
-            session.delete(session.get(ProviderPayment, pp_id))
+            session.execute(ProviderPayment.__table__.delete().where(ProviderPayment.id == pp_id))
             bill_db = session.get(ExpenseBill, bill_id)
             bill_db.silo = "ownership"
             bill_db.beneficiary_type = "unit_owner"
@@ -4467,9 +4589,9 @@ def test_0017_empty_db_upgrade_downgrade_and_guards(tmp_path):
             bill_db.silo = "building"
             bill_db.beneficiary_type = "building"
             bill_db.beneficiary_unit_owner_id = None
-            ea_db = session.get(ExpenseAllocation, ea_id)
-            ea_db.beneficiary_type = "unit_owner"
-            ea_db.beneficiary_unit_owner_id = owner_id
+            session.execute(ExpenseAllocation.__table__.update().where(ExpenseAllocation.id == ea_id).values(
+                beneficiary_type="unit_owner", beneficiary_unit_owner_id=owner_id,
+            ))
             session.commit()
 
         with pytest.raises(RuntimeError, match="expense_allocations using 0017 links"):
@@ -5059,6 +5181,7 @@ def test_0018_empty_db_upgrade_downgrade_and_guards(tmp_path):
         now = datetime(2026, 4, 1)
         metadata = MetaData()
         p_t = Table("payments", metadata, autoload_with=engine)
+        ccs_t = Table("common_charge_statements", metadata, autoload_with=engine)
         with Session(engine) as session:
             scope = _payment_scope(session, "Pre-0018 Credits Org")
             lease = Lease(
@@ -5074,19 +5197,23 @@ def test_0018_empty_db_upgrade_downgrade_and_guards(tmp_path):
                 lease_id=lease.id,
                 payer_name="Tenant Pre-0018",
             )
-            stmt = CommonChargeStatement(
+            session.add(payer)
+            session.flush()
+            stmt_id = session.execute(ccs_t.insert().values(
+                public_uuid=str(uuid.uuid4()),
                 organization_id=scope["organization_id"],
                 building_id=scope["building_id"],
                 year=2026,
                 month=4,
                 status="issued",
-                total_amount=Decimal("40.00"),
-            )
-            session.add_all([payer, stmt])
-            session.flush()
+                total_amount=Decimal("40.0000"),
+                currency="EUR",
+                created_at=now,
+                updated_at=now,
+            )).inserted_primary_key[0]
             assess = CommonChargeAssessment(
                 organization_id=scope["organization_id"],
-                statement_id=stmt.id,
+                statement_id=stmt_id,
                 apartment_id=scope["apartment_id"],
                 lease_id=lease.id,
                 lease_payer_id=payer.id,
@@ -6118,17 +6245,19 @@ def test_0020_empty_db_upgrade_downgrade_and_guards(tmp_path):
             session.commit()
 
         command.upgrade(cfg, revision)
+        op_0020 = Table("oil_purchases", MetaData(), autoload_with=engine)
         with Session(engine) as session:
-            purchase = OilPurchase(
+            purchase_id = session.execute(op_0020.insert().values(
+                public_uuid=str(uuid.uuid4()),
                 organization_id=org_id,
                 building_id=bldg_id,
                 purchase_date=date(2026, 11, 15),
                 liters=Decimal("500.0000"),
                 price_per_liter=Decimal("1.2500"),
                 total_cost=Decimal("625.0000"),
-            )
-            session.add(purchase)
-            session.flush()
+                created_at=datetime(2026, 11, 15, 0, 0),
+                updated_at=datetime(2026, 11, 15, 0, 0),
+            )).inserted_primary_key[0]
             linked_bal = OilTankBalance(
                 organization_id=org_id,
                 building_id=bldg_id,
@@ -6136,10 +6265,9 @@ def test_0020_empty_db_upgrade_downgrade_and_guards(tmp_path):
                 liters=Decimal("200.0000"),
                 estimated_value=Decimal("240.0000"),
                 measurement_type="purchase_before",
-                source_purchase_id=purchase.id,
+                source_purchase_id=purchase_id,
             )
             session.add(linked_bal)
-            purchase_id = purchase.id
             session.commit()
 
         with pytest.raises(RuntimeError, match="oil_tank_balances linked to oil_purchases"):
@@ -6147,9 +6275,7 @@ def test_0020_empty_db_upgrade_downgrade_and_guards(tmp_path):
 
         # Removing the purchase cascades the linked balance and allows a clean downgrade
         with Session(engine) as session:
-            purchase_row = session.get(OilPurchase, purchase_id)
-            assert purchase_row is not None
-            session.delete(purchase_row)
+            session.execute(op_0020.delete().where(op_0020.c.id == purchase_id))
             session.commit()
 
         command.downgrade(cfg, previous)
@@ -6161,3 +6287,873 @@ def test_0020_empty_db_upgrade_downgrade_and_guards(tmp_path):
             assert remaining == [existing_bal_id]
     finally:
         engine.dispose()
+
+
+def test_0021_oil_purchase_single_bill_constraints_and_restrict_delete(tmp_path):
+    from alembic import command
+    from alembic.config import Config
+
+    from app.db.models import Building, ExpenseBill, IamOrganization, OilPurchase
+
+    url = f"sqlite:///{(tmp_path / 'oil_purchase_single_bill_0021.db').as_posix()}"
+    cfg = Config(str(db_module.BASE_DIR / "alembic.ini"))
+    cfg.set_main_option("sqlalchemy.url", url)
+    command.upgrade(cfg, "head")
+
+    engine = db_module.create_db_engine(url)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", SAWarning)
+            with Session(engine) as session:
+                org_a = IamOrganization(name="Org Single Bill A", **_ORG_LOCATION)
+                org_b = IamOrganization(name="Org Single Bill B", **_ORG_LOCATION)
+                session.add_all([org_a, org_b])
+                session.flush()
+
+                bldg_a = Building(organization_id=org_a.id, name="Bldg Single A", **_BUILDING_LOCATION)
+                bldg_b = Building(organization_id=org_b.id, name="Bldg Single B", **_BUILDING_LOCATION)
+                session.add_all([bldg_a, bldg_b])
+                session.flush()
+
+                bill_a = ExpenseBill(
+                    organization_id=org_a.id,
+                    building_id=bldg_a.id,
+                    title="Oil Purchase #1",
+                    billing_year=2026,
+                    billing_month=11,
+                    amount_base=Decimal("1250.0000"),
+                    collection_mode="standalone",
+                    status="issued",
+                    silo="building",
+                    beneficiary_type="building",
+                    origin_type="oil_purchase",
+                )
+                bill_b = ExpenseBill(
+                    organization_id=org_b.id,
+                    building_id=bldg_b.id,
+                    title="Oil Purchase Org B",
+                    billing_year=2026,
+                    billing_month=11,
+                    amount_base=Decimal("600.0000"),
+                    collection_mode="standalone",
+                    status="issued",
+                    silo="building",
+                    beneficiary_type="building",
+                    origin_type="oil_purchase",
+                )
+                session.add_all([bill_a, bill_b])
+                session.flush()
+
+                purchase_linked = OilPurchase(
+                    organization_id=org_a.id,
+                    building_id=bldg_a.id,
+                    expense_bill_id=bill_a.id,
+                    purchase_date=date(2026, 11, 20),
+                    liters=Decimal("1000.0000"),
+                    price_per_liter=Decimal("1.2500"),
+                    total_cost=Decimal("1250.0000"),
+                )
+                # Multiple unlinked purchases (expense_bill_id=None) must be allowed by partial unique index
+                purchase_unlinked_1 = OilPurchase(
+                    organization_id=org_a.id,
+                    building_id=bldg_a.id,
+                    expense_bill_id=None,
+                    purchase_date=date(2026, 11, 21),
+                    liters=Decimal("400.0000"),
+                    price_per_liter=Decimal("1.2000"),
+                    total_cost=Decimal("480.0000"),
+                )
+                purchase_unlinked_2 = OilPurchase(
+                    organization_id=org_a.id,
+                    building_id=bldg_a.id,
+                    expense_bill_id=None,
+                    purchase_date=date(2026, 11, 22),
+                    liters=Decimal("300.0000"),
+                    price_per_liter=Decimal("1.2000"),
+                    total_cost=Decimal("360.0000"),
+                )
+                session.add_all([purchase_linked, purchase_unlinked_1, purchase_unlinked_2])
+                session.commit()
+
+                assert purchase_linked.expense_bill is bill_a
+
+                # Partial unique index blocks second OilPurchase pointing to the same expense_bill_id
+                with pytest.raises(IntegrityError, match="UNIQUE constraint failed"), session.begin_nested():
+                    session.add(
+                        OilPurchase(
+                            organization_id=org_a.id,
+                            building_id=bldg_a.id,
+                            expense_bill_id=bill_a.id,
+                            purchase_date=date(2026, 11, 23),
+                            liters=Decimal("200.0000"),
+                            price_per_liter=Decimal("1.2500"),
+                            total_cost=Decimal("250.0000"),
+                        )
+                    )
+                    session.flush()
+
+                # Org-scoped composite FK blocks cross-org expense_bill_id
+                with pytest.raises(IntegrityError, match="FOREIGN KEY constraint failed"), session.begin_nested():
+                    session.add(
+                        OilPurchase(
+                            organization_id=org_a.id,
+                            building_id=bldg_a.id,
+                            expense_bill_id=bill_b.id,
+                            purchase_date=date(2026, 11, 24),
+                            liters=Decimal("200.0000"),
+                            price_per_liter=Decimal("1.2500"),
+                            total_cost=Decimal("250.0000"),
+                        )
+                    )
+                    session.flush()
+
+                # ON DELETE RESTRICT blocks deleting an ExpenseBill while referenced by an OilPurchase
+                with pytest.raises(IntegrityError, match="FOREIGN KEY constraint failed"), session.begin_nested():
+                    session.delete(bill_a)
+                    session.flush()
+
+                # Deleting the OilPurchase first allows deleting the ExpenseBill cleanly
+                session.delete(purchase_linked)
+                session.flush()
+                session.delete(bill_a)
+                session.commit()
+    finally:
+        engine.dispose()
+
+
+def test_0021_empty_db_upgrade_downgrade_and_guards(tmp_path):
+    from alembic import command
+    from alembic.config import Config
+
+    from app.db.models import ExpenseBill, OilPurchase, OilTankBalance
+
+    url = f"sqlite:///{(tmp_path / 'oil_purchase_single_bill_0021_cycle.db').as_posix()}"
+    cfg = Config(str(db_module.BASE_DIR / "alembic.ini"))
+    cfg.set_main_option("sqlalchemy.url", url)
+    previous, revision = "0020_oil_purchase_levels", "0021_oil_purchase_single_bill"
+    command.upgrade(cfg, previous)
+    engine = db_module.create_db_engine(url)
+
+    def snapshot_schema():
+        insp = inspect(engine)
+        return (
+            {c["name"] for c in insp.get_columns("oil_purchases")},
+            {idx["name"]: idx for idx in insp.get_indexes("oil_purchases")},
+            {
+                (
+                    fk["name"],
+                    tuple(fk["constrained_columns"]),
+                    fk["referred_table"],
+                    tuple(fk["referred_columns"]),
+                    fk["options"].get("ondelete"),
+                )
+                for fk in insp.get_foreign_keys("oil_purchases")
+            },
+        )
+
+    try:
+        # 1. Empty DB upgrade -> downgrade restores exact 0020 schema
+        before = snapshot_schema()
+        command.upgrade(cfg, revision)
+        cols, idxs, fks = snapshot_schema()
+        assert "expense_bill_id" in cols
+        assert "ix_oil_purchases_expense_bill_id" in idxs
+        assert "ux_oil_purchases_expense_bill" in idxs
+        assert idxs["ux_oil_purchases_expense_bill"]["unique"] == 1
+        assert (
+            "fk_oil_purchases_expense_bill_scope",
+            ("expense_bill_id", "organization_id"),
+            "expense_bills",
+            ("id", "organization_id"),
+            "RESTRICT",
+        ) in fks
+
+        command.downgrade(cfg, previous)
+        assert snapshot_schema() == before
+
+        # 2. Pre-0021 referenced oil_purchases rows upgrade cleanly; downgrade guard blocks linked rows
+        op_0020 = Table("oil_purchases", MetaData(), autoload_with=engine)
+        with Session(engine) as session:
+            scope = _payment_scope(session, "Pre-0021 Oil Org")
+            existing_purchase_id = session.execute(
+                op_0020.insert().values(
+                    public_uuid=str(uuid.uuid4()),
+                    organization_id=scope["organization_id"],
+                    building_id=scope["building_id"],
+                    purchase_date=date(2026, 11, 1),
+                    liters=Decimal("500.0000"),
+                    price_per_liter=Decimal("1.2000"),
+                    total_cost=Decimal("600.0000"),
+                    created_at=datetime(2026, 11, 1, 12, 0),
+                    updated_at=datetime(2026, 11, 1, 12, 0),
+                )
+            ).inserted_primary_key[0]
+            linked_bal = OilTankBalance(
+                organization_id=scope["organization_id"],
+                building_id=scope["building_id"],
+                measured_at=datetime(2026, 11, 1, 12, 0, tzinfo=timezone.utc),
+                liters=Decimal("200.0000"),
+                estimated_value=Decimal("240.0000"),
+                measurement_type="purchase_before",
+                source_purchase_id=existing_purchase_id,
+            )
+            session.add(linked_bal)
+            org_id, bldg_id = scope["organization_id"], scope["building_id"]
+            session.commit()
+
+        command.upgrade(cfg, revision)
+        with Session(engine) as session:
+            bill = ExpenseBill(
+                organization_id=org_id,
+                building_id=bldg_id,
+                title="Oil Purchase Bill",
+                billing_year=2026,
+                billing_month=11,
+                amount_base=Decimal("600.0000"),
+                collection_mode="standalone",
+                status="issued",
+                silo="building",
+                beneficiary_type="building",
+                origin_type="oil_purchase",
+            )
+            session.add(bill)
+            session.flush()
+            purchase_row = session.get(OilPurchase, existing_purchase_id)
+            assert purchase_row is not None
+            purchase_row.expense_bill_id = bill.id
+            session.commit()
+
+        with pytest.raises(RuntimeError, match="oil_purchases linked to expense_bills"):
+            command.downgrade(cfg, previous)
+
+        # Unlinking expense_bill_id allows a clean downgrade while preserving existing oil_purchases
+        with Session(engine) as session:
+            purchase_row = session.get(OilPurchase, existing_purchase_id)
+            assert purchase_row is not None
+            purchase_row.expense_bill_id = None
+            session.commit()
+
+        command.downgrade(cfg, previous)
+        op_back_0020 = Table("oil_purchases", MetaData(), autoload_with=engine)
+        with Session(engine) as session:
+            remaining = session.scalars(
+                select(op_back_0020.c.id).where(op_back_0020.c.organization_id == org_id)
+            ).all()
+            assert remaining == [existing_purchase_id]
+    finally:
+        engine.dispose()
+
+
+def test_0022_occupancy_multirole_linking_constraints_and_fks(tmp_path):
+    from alembic import command
+    from alembic.config import Config
+
+    from app.db.models import (
+        Apartment,
+        ApartmentOccupancyPeriod,
+        Building,
+        BuildingLinkRequest,
+        CommonChargeStatement,
+        IamOrganization,
+        IamSession,
+        IamUser,
+        UnitJoinCode,
+        UnitOwner,
+    )
+
+    url = f"sqlite:///{(tmp_path / 'occupancy_multirole_0022.db').as_posix()}"
+    cfg = Config(str(db_module.BASE_DIR / "alembic.ini"))
+    cfg.set_main_option("sqlalchemy.url", url)
+    command.upgrade(cfg, "head")
+
+    engine = db_module.create_db_engine(url)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", SAWarning)
+            with Session(engine) as session:
+                org_a = IamOrganization(name="Org 0022 A", allow_address_discovery=True, **_ORG_LOCATION)
+                org_b = IamOrganization(name="Org 0022 B", **_ORG_LOCATION)
+                user_admin = IamUser(email="admin0022@example.com")
+                user_owner = IamUser(email="owner0022@example.com")
+                session.add_all([org_a, org_b, user_admin, user_owner])
+                session.flush()
+
+                bldg_a = Building(
+                    organization_id=org_a.id,
+                    name="Bldg 0022 A",
+                    post_issue_correction_mode="carryover_adjustment",
+                    normalized_address_key="gr:athens:11472:evdoxou 12",
+                    **_BUILDING_LOCATION,
+                )
+                bldg_b = Building(organization_id=org_b.id, name="Bldg 0022 B", **_BUILDING_LOCATION)
+                session.add_all([bldg_a, bldg_b])
+                session.flush()
+
+                apt_a = Apartment(organization_id=org_a.id, building_id=bldg_a.id, name="A1")
+                apt_b = Apartment(organization_id=org_b.id, building_id=bldg_b.id, name="B1")
+                session.add_all([apt_a, apt_b])
+                session.flush()
+
+                owner_a = UnitOwner(
+                    organization_id=org_a.id,
+                    apartment_id=apt_a.id,
+                    owner_name="Owner A",
+                    contact_email="owner-a@example.com",
+                    contact_phone="+302101234567",
+                    postal_address="Evdoxou 12, Athens",
+                    preferred_delivery="email",
+                )
+                occ_a = ApartmentOccupancyPeriod(
+                    organization_id=org_a.id,
+                    building_id=bldg_a.id,
+                    apartment_id=apt_a.id,
+                    status="vacant",
+                    valid_from=date(2026, 1, 1),
+                    valid_to=date(2026, 6, 30),
+                    occupant_display_name="Vacant Unit",
+                    contact_email="tenant@example.com",
+                    contact_phone="+306901234567",
+                    postal_address="Evdoxou 12",
+                    preferred_delivery="messaging",
+                )
+                join_code = UnitJoinCode(
+                    code_hash="a" * 64,
+                    organization_id=org_a.id,
+                    building_id=bldg_a.id,
+                    apartment_id=apt_a.id,
+                    expires_at=datetime(2027, 1, 1, 0, 0, tzinfo=timezone.utc),
+                    created_by_user_id=user_admin.id,
+                )
+                link_req = BuildingLinkRequest(
+                    organization_id=org_a.id,
+                    building_id=bldg_a.id,
+                    apartment_label="A1",
+                    requester_user_id=user_owner.id,
+                    status="pending",
+                )
+                stmt = CommonChargeStatement(
+                    organization_id=org_a.id,
+                    building_id=bldg_a.id,
+                    year=2026,
+                    month=12,
+                    revision_number=2,
+                )
+                iam_sess = IamSession(
+                    token_hash="f" * 64,
+                    organization_id=org_a.id,
+                    user_id=user_admin.id,
+                    active_role="building_admin",
+                    active_roles_json=["building_admin", "unit_owner"],
+                    expires_at=datetime(2027, 1, 1, 0, 0, tzinfo=timezone.utc),
+                )
+                session.add_all([owner_a, occ_a, join_code, link_req, stmt, iam_sess])
+                session.commit()
+
+                assert org_a.allow_address_discovery is True
+                assert org_b.allow_address_discovery is False
+                assert bldg_a.post_issue_correction_mode == "carryover_adjustment"
+                assert bldg_b.post_issue_correction_mode == "reissue"
+                assert stmt.revision_number == 2
+                assert iam_sess.active_roles_json == ["building_admin", "unit_owner"]
+
+                # Check constraints on ApartmentOccupancyPeriod
+                with pytest.raises(IntegrityError, match="CHECK constraint failed"), session.begin_nested():
+                    session.add(
+                        ApartmentOccupancyPeriod(
+                            organization_id=org_a.id,
+                            building_id=bldg_a.id,
+                            apartment_id=apt_a.id,
+                            status="invalid_status",
+                            valid_from=date(2026, 7, 1),
+                        )
+                    )
+                    session.flush()
+
+                with pytest.raises(IntegrityError, match="CHECK constraint failed"), session.begin_nested():
+                    session.add(
+                        ApartmentOccupancyPeriod(
+                            organization_id=org_a.id,
+                            building_id=bldg_a.id,
+                            apartment_id=apt_a.id,
+                            status="occupied",
+                            valid_from=date(2026, 7, 10),
+                            valid_to=date(2026, 7, 1),
+                        )
+                    )
+                    session.flush()
+
+                # Cross-org composite FK rejected on ApartmentOccupancyPeriod
+                with pytest.raises(IntegrityError, match="FOREIGN KEY constraint failed"), session.begin_nested():
+                    session.add(
+                        ApartmentOccupancyPeriod(
+                            organization_id=org_a.id,
+                            building_id=bldg_b.id,
+                            apartment_id=apt_b.id,
+                            status="occupied",
+                            valid_from=date(2026, 7, 1),
+                        )
+                    )
+                    session.flush()
+
+                # Check constraints on UnitJoinCode
+                with pytest.raises(IntegrityError, match="CHECK constraint failed"), session.begin_nested():
+                    session.add(
+                        UnitJoinCode(
+                            code_hash="short",
+                            organization_id=org_a.id,
+                            building_id=bldg_a.id,
+                            apartment_id=apt_a.id,
+                            expires_at=datetime(2027, 1, 1, 0, 0, tzinfo=timezone.utc),
+                        )
+                    )
+                    session.flush()
+
+                with pytest.raises(IntegrityError, match="CHECK constraint failed"), session.begin_nested():
+                    now = datetime(2026, 12, 27, 12, 0, tzinfo=timezone.utc)
+                    session.add(
+                        UnitJoinCode(
+                            code_hash="b" * 64,
+                            organization_id=org_a.id,
+                            building_id=bldg_a.id,
+                            apartment_id=apt_a.id,
+                            expires_at=datetime(2027, 1, 1, 0, 0, tzinfo=timezone.utc),
+                            used_at=now,
+                            revoked_at=now,
+                        )
+                    )
+                    session.flush()
+
+                # Check constraints on BuildingLinkRequest
+                with pytest.raises(IntegrityError, match="CHECK constraint failed"), session.begin_nested():
+                    session.add(
+                        BuildingLinkRequest(
+                            organization_id=org_a.id,
+                            building_id=bldg_a.id,
+                            apartment_label="A2",
+                            requester_user_id=user_owner.id,
+                            status="approved",
+                            decided_at=None,
+                        )
+                    )
+                    session.flush()
+
+                # Check constraint on CommonChargeStatement.revision_number
+                with pytest.raises(IntegrityError, match="CHECK constraint failed"), session.begin_nested():
+                    session.add(
+                        CommonChargeStatement(
+                            organization_id=org_a.id,
+                            building_id=bldg_a.id,
+                            year=2026,
+                            month=11,
+                            revision_number=0,
+                        )
+                    )
+                    session.flush()
+    finally:
+        engine.dispose()
+
+
+def test_0024_preserves_unclassified_lines_and_guards_snapshots(db_engine):
+    from alembic import command
+    from alembic.config import Config
+    from app.db.models import ExpenseAllocation, ExpenseBill
+
+    cfg = Config(str(db_module.BASE_DIR / "alembic.ini"))
+    cfg.set_main_option("sqlalchemy.url", str(db_engine.url))
+    previous = "0023_apartment_credits"
+    command.downgrade(cfg, previous)
+    with Session(db_engine) as session:
+        scope = _payment_scope(session, "Existing cost breakdown")
+        bill = ExpenseBill(
+            **scope, title="Heating", billing_year=2026, billing_month=12,
+            collection_mode="common_charges", amount_base=Decimal("25"),
+        )
+        session.add(bill)
+        session.flush()
+        line_id = session.execute(ExpenseAllocation.__table__.insert().values(
+            **scope, expense_bill_id=bill.id, amount_due=Decimal("25"), collection_mode="common_charges",
+        )).inserted_primary_key[0]
+        session.commit()
+
+    command.upgrade(cfg, "0024_charge_line_categories")
+    with Session(db_engine) as session:
+        line = session.get(ExpenseAllocation, line_id)
+        assert (line.amount_due, line.category_key, line.statement_revision) == (Decimal("25"), None, None)
+        line.category_key, line.statement_revision = "elevator", 1
+        session.commit()
+    with pytest.raises(RuntimeError, match="category snapshots"):
+        command.downgrade(cfg, previous)
+
+
+def test_0023_preserves_existing_credit_entries_and_guards_downgrade(db_engine, db_session, default_org):
+    from dataclasses import replace
+
+    from alembic import command
+    from alembic.config import Config
+
+    from app.domain.building import ApartmentRecord, BuildingRecord, UnitOwnerRecord
+    from app.domain.ledger import CreditEntryRecord, CreditSourceRecord, FinancialRelationshipKey
+    from app.repositories import SQLAlchemyBuildingRepository
+    from app.repositories.finance_repo import SQLAlchemyFinanceRepository
+
+    config = Config(str(db_module.BASE_DIR / "alembic.ini"))
+    config.set_main_option("sqlalchemy.url", str(db_engine.url))
+    previous = "0022_occupancy_multirole_linking"
+    command.downgrade(config, previous)
+
+    buildings = SQLAlchemyBuildingRepository(db_session)
+    finance = SQLAlchemyFinanceRepository(db_session)
+    building = buildings.create_building(BuildingRecord(organization_id=default_org.id, name="Credit migration"))
+    apartment = buildings.create_apartment(ApartmentRecord(
+        organization_id=default_org.id, building_id=building.id, name="A1",
+    ))
+    owner = buildings.create_unit_owner(UnitOwnerRecord(
+        organization_id=default_org.id, apartment_id=apartment.id,
+        owner_name="Owner", ownership_share_pct=Decimal("100"),
+    ))
+    owner_relationship = FinancialRelationshipKey(
+        organization_id=default_org.id, building_id=building.id, apartment_id=apartment.id,
+        payer_responsibility="owner", payer_role="owner", unit_owner_id=owner.id,
+        silo="building", beneficiary_type="building", beneficiary_id=building.id,
+    )
+    existing = finance.create_credit_source(CreditSourceRecord(
+        organization_id=default_org.id, relationship=owner_relationship, source_type="opening_balance",
+        original_amount=Decimal("50"), effective_date=date(2026, 1, 1),
+    ))
+    refund = finance.create_credit_entry(CreditEntryRecord(
+        organization_id=default_org.id, credit_source_id=existing.id, entry_type="refund",
+        amount=Decimal("10"), effective_date=date(2026, 1, 2),
+    ))
+    org_id = default_org.id
+    db_session.commit()
+    command.upgrade(config, "0023_apartment_credits")
+    with db_engine.connect() as connection:
+        assert connection.exec_driver_sql("PRAGMA foreign_key_check").first() is None
+        assert connection.scalar(text("SELECT credit_source_id FROM credit_entries WHERE id = :id"), {
+            "id": refund.id,
+        }) == existing.id
+    apartment_relationship = replace(
+        owner_relationship, unit_owner_id=None, payer_responsibility="tenant", payer_role="tenant",
+    )
+    finance.create_credit_source(CreditSourceRecord(
+        organization_id=org_id, relationship=apartment_relationship, source_type="overpayment",
+        original_amount=Decimal("20"), effective_date=date(2026, 1, 3),
+    ))
+    db_session.commit()
+    with pytest.raises(RuntimeError, match="apartment-level credit sources exist"):
+        command.downgrade(config, previous)
+
+
+def test_0022_upgrade_downgrade_cycle_backfill_and_guards(tmp_path):
+    from alembic import command
+    from alembic.config import Config
+
+    from app.db.models import (
+        ApartmentOccupancyPeriod,
+        Building,
+        CommonChargeStatement,
+        IamOrganization,
+        IamSession,
+        UnitOwner,
+    )
+
+    url = f"sqlite:///{(tmp_path / 'occupancy_multirole_0022_cycle.db').as_posix()}"
+    cfg = Config(str(db_module.BASE_DIR / "alembic.ini"))
+    cfg.set_main_option("sqlalchemy.url", url)
+    previous, revision = "0021_oil_purchase_single_bill", "0022_occupancy_multirole_linking"
+    command.upgrade(cfg, previous)
+    engine = db_module.create_db_engine(url)
+
+    def snapshot_tables():
+        insp = inspect(engine)
+        return (
+            set(insp.get_table_names()),
+            {c["name"] for c in insp.get_columns("buildings")},
+            {c["name"] for c in insp.get_columns("unit_owners")},
+            {c["name"] for c in insp.get_columns("common_charge_statements")},
+            {c["name"] for c in insp.get_columns("iam_organizations")},
+            {c["name"] for c in insp.get_columns("iam_sessions")},
+        )
+
+    try:
+        # 1. Empty DB 0021 -> 0022 -> 0021 exact restoration
+        before = snapshot_tables()
+        command.upgrade(cfg, revision)
+        tables_after, b_cols, o_cols, s_cols, org_cols, sess_cols = snapshot_tables()
+        assert _OCCUPANCY_LINKING_TABLES.issubset(tables_after)
+        assert {"post_issue_correction_mode", "normalized_address_key"}.issubset(b_cols)
+        assert {"contact_email", "contact_phone", "postal_address", "preferred_delivery"}.issubset(o_cols)
+        assert "revision_number" in s_cols
+        assert "allow_address_discovery" in org_cols
+        assert "active_roles_json" in sess_cols
+
+        command.downgrade(cfg, previous)
+        assert snapshot_tables() == before
+
+        # 2. Pre-0022 populated rows upgrade cleanly & backfill iam_sessions.active_roles_json
+        meta_0021 = MetaData()
+        orgs_0021 = Table("iam_organizations", meta_0021, autoload_with=engine)
+        users_0021 = Table("iam_users", meta_0021, autoload_with=engine)
+        sessions_0021 = Table("iam_sessions", meta_0021, autoload_with=engine)
+        bldgs_0021 = Table("buildings", meta_0021, autoload_with=engine)
+        apts_0021 = Table("apartments", meta_0021, autoload_with=engine)
+        owners_0021 = Table("unit_owners", meta_0021, autoload_with=engine)
+        stmts_0021 = Table("common_charge_statements", meta_0021, autoload_with=engine)
+
+        now = datetime(2026, 12, 1, 12, 0)
+        with Session(engine) as session:
+            org_id = session.execute(
+                orgs_0021.insert().values(
+                    public_uuid=str(uuid.uuid4()),
+                    name="Pre-0022 Org",
+                    subscription_tier="free",
+                    is_active=True,
+                    created_at=now,
+                    updated_at=now,
+                    subscription_status="active",
+                    property_country_code="GR",
+                    property_time_zone="Europe/Athens",
+                    allow_multi_country=False,
+                )
+            ).inserted_primary_key[0]
+            user_id = session.execute(
+                users_0021.insert().values(
+                    public_uuid=str(uuid.uuid4()),
+                    email="pre0022@example.com",
+                    webauthn_json={},
+                    locale_country_code="GR",
+                    ui_language="el",
+                    reporting_currency="EUR",
+                    tax_residence_country="GR",
+                    preferred_messaging="email",
+                    font_scale_pct=100,
+                    theme_mode="light",
+                    ui_preferences_json={},
+                    emergency_inactivity_days=90,
+                    is_active=True,
+                    created_at=now,
+                    updated_at=now,
+                    is_platform_admin=False,
+                )
+            ).inserted_primary_key[0]
+            sess_id = session.execute(
+                sessions_0021.insert().values(
+                    public_uuid=str(uuid.uuid4()),
+                    token_hash="e" * 64,
+                    organization_id=org_id,
+                    user_id=user_id,
+                    active_role="building_admin",
+                    expires_at=datetime(2027, 1, 1, 12, 0),
+                    created_at=now,
+                )
+            ).inserted_primary_key[0]
+            bldg_id = session.execute(
+                bldgs_0021.insert().values(
+                    public_uuid=str(uuid.uuid4()),
+                    organization_id=org_id,
+                    name="Pre-0022 Bldg",
+                    city="Athens",
+                    address="Test 1",
+                    country_code="GR",
+                    base_currency="EUR",
+                    billing_model="monthly_actual",
+                    rent_period_type="calendar_month",
+                    includes_utilities=True,
+                    module_overrides_json={},
+                    initial_reserve_fund=Decimal("0.0000"),
+                    is_active=True,
+                    created_at=now,
+                    updated_at=now,
+                    time_zone="Europe/Athens",
+                    jurisdiction_source="organization",
+                    jurisdiction_effective_from=date(2026, 1, 1),
+                    policy_version="gr-2026-v1",
+                )
+            ).inserted_primary_key[0]
+            apt_id = session.execute(
+                apts_0021.insert().values(
+                    public_uuid=str(uuid.uuid4()),
+                    organization_id=org_id,
+                    building_id=bldg_id,
+                    name="A1",
+                    unit_mode="long_term",
+                    occupant_count=1,
+                    property_identifiers_json={},
+                    is_active=True,
+                    created_at=now,
+                    updated_at=now,
+                )
+            ).inserted_primary_key[0]
+            owner_id = session.execute(
+                owners_0021.insert().values(
+                    public_uuid=str(uuid.uuid4()),
+                    organization_id=org_id,
+                    apartment_id=apt_id,
+                    owner_name="Pre-0022 Owner",
+                    ownership_share_pct=Decimal("100.0000"),
+                    ownership_type="full_ownership",
+                    acquisition_reason="initial",
+                    is_active=True,
+                    created_at=now,
+                    updated_at=now,
+                )
+            ).inserted_primary_key[0]
+            stmt_id = session.execute(
+                stmts_0021.insert().values(
+                    public_uuid=str(uuid.uuid4()),
+                    organization_id=org_id,
+                    building_id=bldg_id,
+                    year=2026,
+                    month=12,
+                    status="draft",
+                    total_amount=Decimal("0.0000"),
+                    currency="EUR",
+                    created_at=now,
+                    updated_at=now,
+                )
+            ).inserted_primary_key[0]
+            session.commit()
+
+        command.upgrade(cfg, revision)
+
+        with Session(engine) as session:
+            sess_row = session.get(IamSession, sess_id)
+            assert sess_row is not None
+            assert sess_row.active_roles_json == ["building_admin"]
+
+            # Populate new table -> downgrade blocked
+            occ = ApartmentOccupancyPeriod(
+                organization_id=org_id,
+                building_id=bldg_id,
+                apartment_id=apt_id,
+                status="occupied",
+                valid_from=date(2026, 1, 1),
+            )
+            session.add(occ)
+            session.commit()
+
+        with pytest.raises(RuntimeError, match="empty apartment_occupancy_periods"):
+            command.downgrade(cfg, previous)
+
+        # Clean up occupancy, test multi-role session guard
+        with Session(engine) as session:
+            session.query(ApartmentOccupancyPeriod).delete()
+            sess_row = session.get(IamSession, sess_id)
+            assert sess_row is not None
+            sess_row.active_roles_json = ["building_admin", "unit_owner"]
+            session.commit()
+
+        with pytest.raises(RuntimeError, match="multi-role iam_sessions.active_roles_json"):
+            command.downgrade(cfg, previous)
+
+        # Revert multi-role session, test statement revision guard
+        with Session(engine) as session:
+            sess_row = session.get(IamSession, sess_id)
+            assert sess_row is not None
+            sess_row.active_roles_json = ["building_admin"]
+            stmt_row = session.get(CommonChargeStatement, stmt_id)
+            assert stmt_row is not None
+            stmt_row.revision_number = 2
+            session.commit()
+
+        with pytest.raises(RuntimeError, match="revision_number = 1"):
+            command.downgrade(cfg, previous)
+
+        # Revert statement revision, test building/owner/org defaults -> clean downgrade
+        with Session(engine) as session:
+            stmt_row = session.get(CommonChargeStatement, stmt_id)
+            assert stmt_row is not None
+            stmt_row.revision_number = 1
+            bldg_row = session.get(Building, bldg_id)
+            assert bldg_row is not None
+            bldg_row.post_issue_correction_mode = "reissue"
+            owner_row = session.get(UnitOwner, owner_id)
+            assert owner_row is not None
+            owner_row.contact_email = None
+            org_row = session.get(IamOrganization, org_id)
+            assert org_row is not None
+            org_row.allow_address_discovery = False
+            session.commit()
+
+        command.downgrade(cfg, previous)
+        assert snapshot_tables() == before
+    finally:
+        engine.dispose()
+
+def test_0025_preserves_payer_terms_and_scopes_issued_shares(db_engine):
+    from alembic import command
+    from alembic.config import Config
+    from app.db.models.building import Lease, LeaseChargeRule, LeaseChargeRuleMember, LeasePayer
+    from app.db.models.ledger import CommonChargeLineShare, ExpenseAllocation, ExpenseBill
+    from app.engines._split_ledger_payers import matches_charge_category
+
+    cfg = Config(str(db_module.BASE_DIR / "alembic.ini"))
+    cfg.set_main_option("sqlalchemy.url", str(db_engine.url))
+    previous = "0024_charge_line_categories"
+    command.downgrade(cfg, previous)
+    start = date(2026, 1, 1)
+    with Session(db_engine) as session:
+        scope = _payment_scope(session, "Lease splits")
+        org, apt = scope["organization_id"], scope["apartment_id"]
+        lease = Lease(organization_id=org, apartment_id=apt, tenant_name="A", start_date=start)
+        other = Lease(organization_id=org, apartment_id=apt, tenant_name="B", start_date=start)
+        session.add_all([lease, other])
+        session.flush()
+        lease_id = lease.id
+        terms = [
+            ("rent", "fixed_amount", 120), ("all", "percentage", 100),
+            ("utilities", "percentage", 50), ("common_charges", "percentage", 50),
+        ]
+        for category, kind, value in terms:
+            session.add(LeasePayer(
+                organization_id=org, lease_id=lease_id, payer_name=category,
+                charge_category=category, split_type=kind, split_value=value, valid_from=start,
+            ))
+        outsider = LeasePayer(organization_id=org, lease_id=other.id, payer_name="Other")
+        session.add(outsider)
+        session.flush()
+        outsider_id = outsider.id
+        session.commit()
+
+    command.upgrade(cfg, "0025_lease_charge_rules")
+    with Session(db_engine) as session:
+        payers = session.scalars(select(LeasePayer).where(LeasePayer.lease_id == lease_id)
+                                 .order_by(LeasePayer.id)).all()
+        assert [(p.charge_category, p.split_type, p.split_value) for p in payers] == terms
+        assert all(p.valid_from == start and p.valid_to is None for p in payers)
+        assert [p.charge_category for p in payers if matches_charge_category(p.charge_category, "rent")] == ["rent", "all"]
+        assert [p.charge_category for p in payers if matches_charge_category(p.charge_category, "oil")] == [
+            "all", "utilities", "common_charges",
+        ]
+        assert session.scalar(select(LeaseChargeRule.id)) is None
+        rule = LeaseChargeRule(organization_id=org, lease_id=lease_id, category_key="heating",
+                               split_type="percentage", valid_from=start)
+        session.add(rule)
+        session.flush()
+        membership = dict(organization_id=org, lease_id=lease_id, rule_id=rule.id)
+        with pytest.raises(IntegrityError), session.begin_nested():
+            session.add(LeaseChargeRuleMember(**membership, lease_payer_id=outsider_id, split_value=100))
+            session.flush()
+        member = dict(**membership, lease_payer_id=payers[0].id)
+        session.add(LeaseChargeRuleMember(**member, split_value=100))
+        bill = ExpenseBill(**scope, title="Heating", billing_year=2026, billing_month=1,
+                           collection_mode="common_charges", amount_base=25)
+        session.add(bill)
+        session.flush()
+        line = ExpenseAllocation(**scope, expense_bill_id=bill.id, amount_due=25,
+                                 collection_mode="common_charges", category_key="heating", statement_revision=1)
+        session.add(line)
+        session.flush()
+        share = dict(**member, apartment_id=apt, expense_allocation_id=line.id, amount=25)
+        with pytest.raises(IntegrityError), session.begin_nested():
+            session.add(CommonChargeLineShare(**share, statement_revision=2))
+            session.flush()
+        session.add(CommonChargeLineShare(**share, statement_revision=1))
+        session.flush()
+        with pytest.raises(IntegrityError), session.begin_nested():
+            session.add(CommonChargeLineShare(**share, statement_revision=1))
+            session.flush()
+        session.commit()
+
+    with pytest.raises(RuntimeError, match="lease charge rules"):
+        command.downgrade(cfg, previous)

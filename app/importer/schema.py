@@ -15,6 +15,7 @@ META_SHEET_NAME = "_koinohrista_meta"
 
 SHEET_BUILDINGS = "Κτήρια"
 SHEET_APARTMENTS_OWNERS = "Διαμερίσματα & Ιδιοκτήτες"
+SHEET_OCCUPANCY_PERIODS = "Περίοδοι Κατοίκησης"
 SHEET_ALLOCATION_PROFILES = "Προφίλ Κατανομής"
 SHEET_LEASES = "Μισθωτήρια"
 SHEET_EXPENSE_BILLS = "Δαπάνες"
@@ -39,6 +40,7 @@ AMBIGUOUS_RENT_TARGET_MESSAGE = "Χρησιμοποιήστε τα χωριστ�
 CANONICAL_SHEETS: tuple[str, ...] = (
     SHEET_BUILDINGS,
     SHEET_APARTMENTS_OWNERS,
+    SHEET_OCCUPANCY_PERIODS,
     SHEET_ALLOCATION_PROFILES,
     SHEET_LEASES,
     SHEET_EXPENSE_BILLS,
@@ -52,6 +54,7 @@ CANONICAL_SHEETS: tuple[str, ...] = (
 SHEET_TITLES_EN: dict[str, str] = {
     SHEET_BUILDINGS: "Buildings",
     SHEET_APARTMENTS_OWNERS: "Apartments & Owners",
+    SHEET_OCCUPANCY_PERIODS: "Occupancy Periods",
     SHEET_ALLOCATION_PROFILES: "Allocation Profiles",
     SHEET_LEASES: "Leases",
     SHEET_EXPENSE_BILLS: "Expenses",
@@ -68,7 +71,7 @@ SHEET_HEADERS_EL: dict[str, tuple[str, ...]] = {
         "Μοντέλο Χρέωσης", "Δεξαμενή Πετρελαίου", "Αρχικό Αποθεματικό",
         "Μήκος Δεξαμενής (cm)", "Πλάτος Δεξαμενής (cm)", "Ύψος Δεξαμενής (cm)",
         "Ενεργό", "UUID Κτηρίου", "Συντελεστής (L/cm)",
-        "Τύπος Περιόδου Ενοικίου", "Περιλαμβάνει Κοινόχρηστα",
+        "Τύπος Περιόδου Ενοικίου", "Περιλαμβάνει Κοινόχρηστα", "Πολιτική Διόρθωσης μετά την Έκδοση",
     ),
     SHEET_APARTMENTS_OWNERS: (
         "Οδός Κτηρίου", "Διαμέρισμα", "Όροφος", "Τ.Μ.",
@@ -78,6 +81,14 @@ SHEET_HEADERS_EL: dict[str, tuple[str, ...]] = {
         "Ποσοστό Κυριότητας (%)", "Τύπος Κυριότητας", "Ισχύς Από",
         "Ισχύς Έως", "Αρ. Συμβολαίου", "Προτιμώμενο Νόμισμα",
         "IBAN Πληρωμής (Masked)", "Ενεργός Ιδιοκτήτης", "UUID Ιδιοκτήτη",
+        "Email Ιδιοκτήτη", "Τηλέφωνο Ιδιοκτήτη", "Ταχυδρομική Διεύθυνση Ιδιοκτήτη",
+        "Προτιμώμενη Αποστολή Ιδιοκτήτη",
+    ),
+    SHEET_OCCUPANCY_PERIODS: (
+        "Οδός Κτηρίου", "Διαμέρισμα", "Ισχύς Από", "Κατάσταση Κατοίκησης",
+        "Ισχύς Έως", "Όνομα Ενοίκου", "Email Ενοίκου", "Τηλέφωνο Ενοίκου",
+        "Ταχυδρομική Διεύθυνση Ενοίκου", "Προτιμώμενη Αποστολή", "Σημειώσεις",
+        "UUID Περιόδου Κατοίκησης",
     ),
     SHEET_ALLOCATION_PROFILES: (
         "Οδός Κτηρίου", "Όνομα Προφίλ", "Κωδικός Προφίλ",
@@ -103,7 +114,7 @@ SHEET_HEADERS_EL: dict[str, tuple[str, ...]] = {
         "UUID Μίσθωσης", "Κατεύθυνση Εγγραφής", "Προέλευση Δαπάνης", "Χειροκίνητη Προσαρμογή",
         "Τρόπος Είσπραξης", "Κατάσταση Δαπάνης", "Τομέας",
         "Τύπος Δικαιούχου", "UUID Δικαιούχου Ιδιοκτήτη",
-        "UUID Προφίλ", "UUID Διαμερίσματος",
+        "UUID Προφίλ", "UUID Διαμερίσματος", "Ποσά Χειροκίνητης Κατανομής",
     ),
     SHEET_PAYMENTS: (
         "Οδός Κτηρίου", "Διαμέρισμα", "Ημερομηνία Πληρωμής", "Πληρωτής",
@@ -118,7 +129,7 @@ SHEET_HEADERS_EL: dict[str, tuple[str, ...]] = {
     SHEET_CARRYOVERS: (
         "Οδός Κτηρίου", "Διαμέρισμα", "Έτος Χρέωσης", "Μήνας Χρέωσης",
         "Ένοικος", "Μεταφερόμενο Υπόλοιπο", "Ημ/νία Έκδοσης",
-        "Σημειώσεις", "UUID Μεταφοράς",
+        "Σημειώσεις", "UUID Μεταφοράς", "Ευθύνη Χρέωσης", "UUID Ιδιοκτήτη",
     ),
     SHEET_OIL_PURCHASES: (
         "Οδός Κτηρίου", "Ημ/νία Αγοράς", "Στάθμη Πριν (cm)",
@@ -146,7 +157,7 @@ SHEET_HEADERS_EN: dict[str, tuple[str, ...]] = {
         "Billing Model", "Has Oil Tank", "Initial Reserve Fund",
         "Tank Length (cm)", "Tank Width (cm)", "Tank Height (cm)",
         "Active", "Building UUID", "Liters per cm",
-        "Rent Period Type", "Includes Common Charges",
+        "Rent Period Type", "Includes Common Charges", "Post-Issue Correction Mode",
     ),
     SHEET_APARTMENTS_OWNERS: (
         "Building Address", "Apartment", "Floor", "Sq.m.",
@@ -156,6 +167,12 @@ SHEET_HEADERS_EN: dict[str, tuple[str, ...]] = {
         "Ownership Share (%)", "Ownership Type", "Valid From",
         "Valid To", "Deed Reference", "Preferred Currency",
         "Payout IBAN (Masked)", "Active Owner", "Owner UUID",
+        "Owner Email", "Owner Phone", "Owner Postal Address", "Owner Preferred Delivery",
+    ),
+    SHEET_OCCUPANCY_PERIODS: (
+        "Building Address", "Apartment", "Valid From", "Occupancy Status",
+        "Valid To", "Occupant Name", "Occupant Email", "Occupant Phone",
+        "Occupant Postal Address", "Preferred Delivery", "Notes", "Occupancy Period UUID",
     ),
     SHEET_ALLOCATION_PROFILES: (
         "Building Address", "Profile Name", "Profile Code",
@@ -180,7 +197,7 @@ SHEET_HEADERS_EN: dict[str, tuple[str, ...]] = {
         "Lease UUID", "Entry Direction", "Expense Origin", "Manual Override",
         "Collection Mode", "Expense Status", "Silo",
         "Beneficiary Type", "Beneficiary Owner UUID",
-        "Profile UUID", "Apartment UUID",
+        "Profile UUID", "Apartment UUID", "Manual Allocation Amounts",
     ),
     SHEET_PAYMENTS: (
         "Building Address", "Apartment", "Payment Date", "Payer",
@@ -195,6 +212,7 @@ SHEET_HEADERS_EN: dict[str, tuple[str, ...]] = {
     SHEET_CARRYOVERS: (
         "Building Address", "Apartment", "Billing Year", "Billing Month",
         "Tenant", "Carryover Balance", "Issued Date", "Notes", "Carryover UUID",
+        "Payer Responsibility", "Owner UUID",
     ),
     SHEET_OIL_PURCHASES: (
         "Building Address", "Purchase Date", "Level Before (cm)",
@@ -247,6 +265,8 @@ _RENT_LAYOUT = {
         ("Ενεργό", "Active"),
         ("Ισχύς Από", "Valid From"),
         ("Ισχύς Έως", "Valid To"),
+        ("Email Μισθωτή", "Tenant Email"),
+        ("Τηλέφωνο Μισθωτή", "Tenant Phone"),
     )),
     SHEET_RENT_CHARGES: ("Rent Charges", (
         ("UUID Εγγραφής", "Record UUID"),
@@ -373,6 +393,7 @@ class BuildingRow:
     billing_model: str = "monthly_actual"
     rent_period_type: str = "calendar_month"
     includes_utilities: bool = True
+    post_issue_correction_mode: str | None = None
     has_oil_tank: bool | None = None
     initial_reserve_fund: Decimal = _ZERO
     oil_tank_length_cm: Decimal | None = None
@@ -419,6 +440,28 @@ class OwnerRow:
     preferred_currency: str | None = None
     payout_iban_masked: str | None = None
     is_active: bool = True
+    public_uuid: str | None = None
+    contact_email: str | None = None
+    contact_phone: str | None = None
+    postal_address: str | None = None
+    preferred_delivery: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class OccupancyPeriodRow:
+    """Canonical apartment occupancy history independent of rental contracts."""
+
+    building_address: str
+    apartment_name: str
+    valid_from: date
+    status: str
+    valid_to: date | None = None
+    occupant_display_name: str | None = None
+    contact_email: str | None = None
+    contact_phone: str | None = None
+    postal_address: str | None = None
+    preferred_delivery: str | None = None
+    notes: str | None = None
     public_uuid: str | None = None
 
 
@@ -500,6 +543,7 @@ class ExpenseBillRow:
     beneficiary_unit_owner_uuid: str | None = None
     allocation_profile_uuid: str | None = None
     apartment_uuid: str | None = None
+    manual_amounts: dict[str, str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -589,6 +633,8 @@ class CarryoverRow:
     issued_date: date | None = None
     notes: str | None = None
     public_uuid: str | None = None
+    payer_responsibility: str = "tenant"
+    unit_owner_uuid: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -623,6 +669,8 @@ class LeasePayerRow:
     is_active: bool
     valid_from: date | None
     valid_to: date | None
+    contact_email: str | None = None
+    contact_phone: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1127,6 +1175,7 @@ class AdvanceRequestRow:
     billing_month: int
     due_date: date | None = None
     notes: str | None = None
+    expense_bill_uuid: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1226,6 +1275,7 @@ _FINANCE_LAYOUT = {
         ("Μήνας Χρέωσης", "Billing Month"),
         ("Λήξη Πληρωμής", "Due Date"),
         ("Σημειώσεις", "Notes"),
+        ("UUID Δαπάνης", "Expense UUID"),
     )),
     SHEET_ADVANCE_SETTLEMENTS: ("Advance Settlements", (
         ("UUID Εγγραφής", "Record UUID"),
@@ -1254,6 +1304,7 @@ class WorkbookBundle:
     buildings: tuple[BuildingRow, ...] = ()
     apartments: tuple[ApartmentRow, ...] = ()
     owners: tuple[OwnerRow, ...] = ()
+    occupancy_periods: tuple[OccupancyPeriodRow, ...] = ()
     allocation_shares: tuple[AllocationShareRow, ...] = ()
     leases: tuple[LeaseRow, ...] = ()
     expense_bills: tuple[ExpenseBillRow, ...] = ()
@@ -1312,6 +1363,7 @@ class WorkbookBundle:
             len(self.buildings)
             + len(self.apartments)
             + len(self.owners)
+            + len(self.occupancy_periods)
             + len(self.allocation_shares)
             + len(self.leases)
             + len(self.expense_bills)

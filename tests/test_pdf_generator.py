@@ -12,6 +12,7 @@ from types import ModuleType
 import pytest
 
 from app.domain.building import (
+    ApartmentOccupancyPeriodRecord,
     AllocationProfileRecord,
     AllocationProfileShareRecord,
     ApartmentRecord,
@@ -155,7 +156,14 @@ def _sample_statement():
             category="general",
         ),
     ]
-    stmt = build_monthly_actual_statement(bldg, apts, leases, bills, 2026, 11, profiles=profiles)
+    occupancy = [
+        ApartmentOccupancyPeriodRecord(
+            organization_id=1, building_id=bldg.id, apartment_id=lease.apartment_id,
+            valid_from=lease.start_date, occupant_display_name=lease.tenant_name,
+        )
+        for lease in leases
+    ]
+    stmt = build_monthly_actual_statement(bldg, apts, occupancy, bills, 2026, 11, profiles=profiles)
     return bldg, apts, leases, stmt
 
 
@@ -404,7 +412,10 @@ def test_first_month_new_tenant_hides_utilities_on_receipt_only() -> None:
     stmt = build_monthly_actual_statement(
         bldg,
         [apt],
-        [lease],
+        [ApartmentOccupancyPeriodRecord(
+            organization_id=1, building_id=bldg.id, apartment_id=apt.id,
+            valid_from=date(2026, 11, 1), occupant_display_name="Μαρία Ιωάννου",
+        )],
         bills,
         2026,
         11,
@@ -707,14 +718,13 @@ def test_utilities_table_dynamic_building_assessments_and_zero_percent_rules() -
             name="2ος",
         ),
     ]
-    leases = [
-        LeaseRecord(
-            id=10,
+    occupancy = [
+        ApartmentOccupancyPeriodRecord(
             organization_id=1,
+            building_id=9,
             apartment_id=1,
-            tenant_name="Δημήτρης Πέτρου",
-            start_date=date(2025, 1, 1),
-            monthly_rent=Decimal("500.00"),
+            occupant_display_name="Δημήτρης Πέτρου",
+            valid_from=date(2025, 1, 1),
         )
     ]
     # Apt 2 is closed -> owner resolution excludes bare_ownership
@@ -796,8 +806,8 @@ def test_utilities_table_dynamic_building_assessments_and_zero_percent_rules() -
             category="general",
         ),
     ]
-    stmt = build_monthly_actual_statement(bldg, apts, leases, bills, 2026, 11, profiles=profiles)
-    period_assessments = build_period_assessments(stmt, owners, [], statement_id=50)
+    stmt = build_monthly_actual_statement(bldg, apts, occupancy, bills, 2026, 11, profiles=profiles)
+    period_assessments = build_period_assessments(stmt, owners, statement_id=50)
     by_apt = stmt.by_apartment()
     pb1 = calculate_period_balance(
         previous_carryover=Decimal("10.00"),
@@ -856,27 +866,28 @@ def test_doorbells_nameplate_formatting_and_pdf_wrappers(monkeypatch: pytest.Mon
         ApartmentRecord(id=3, organization_id=1, building_id=1, name="2ος εσωτερικό"),  # closed
         ApartmentRecord(id=4, organization_id=1, building_id=1, name="4ος", is_active=False),
     ]
-    leases = [
-        LeaseRecord(
+    occupancy = [
+        ApartmentOccupancyPeriodRecord(
             id=11,
             organization_id=1,
+            building_id=1,
             apartment_id=1,
-            tenant_name="Κοσσίδας Γιώργος",  # len=16 > 15 -> space separator
-            start_date=date(2025, 1, 1),
-            extra_doorbell_name="Ιατρείο",
+            occupant_display_name="Κοσσίδας Γιώργος\nΙατρείο",
+            valid_from=date(2025, 1, 1),
         ),
-        LeaseRecord(
+        ApartmentOccupancyPeriodRecord(
             id=12,
             organization_id=1,
+            building_id=1,
             apartment_id=2,
-            tenant_name="Σόνια Π.",         # len=8 <= 15 -> newline separator
-            start_date=date(2025, 1, 1),
+            occupant_display_name="Σόνια Π.",
+            valid_from=date(2025, 1, 1),
         ),
     ]
     data = DoorbellsDocumentData(
         building=bldg,
         apartments=apts,
-        leases=leases,
+        occupancy_periods=occupancy,
         year=2026,
         month=11,
         lang="el",
@@ -897,7 +908,7 @@ def test_doorbells_nameplate_formatting_and_pdf_wrappers(monkeypatch: pytest.Mon
         DoorbellsDocumentData(
             building=bldg,
             apartments=apts,
-            leases=leases,
+            occupancy_periods=occupancy,
             year=2026,
             month=11,
             include_closed=True,

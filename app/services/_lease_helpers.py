@@ -1,24 +1,27 @@
-"""Helper mixin, exceptions, and view dataclasses for LeaseService."""
+"""Authorization, ledger corrections and payer operations for LeaseService."""
 
 from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from datetime import date, timedelta
 from decimal import Decimal
 
 from app.countries import CountryPackError, CountryRegistry
 from app.domain.rent import LeaseRentTermRecord, RentDifference
-from app.domain.building import ApartmentRecord, BuildingRecord, LeasePayerRecord, LeaseRecord
+from app.domain.building import (
+    ApartmentRecord, BuildingRecord, LeasePayerRecord, LeaseRecord,
+)
 from app.engines._billing_rules import property_local_date, resolve_property_time_zone
 from app.engines._common import EngineValidationError, quantize_money, to_decimal
-from app.engines._split_ledger_payers import matches_charge_category
-from app.engines.rent_billing_engine import allocate_rent_charge, calculate_rent_charges, rent_periods
+from app.engines.rent_billing_engine import (
+    allocate_rent_charge, calculate_rent_charges, contractual_rent_payer, rent_periods,
+)
 from app.iam.interfaces import ActorContext, SiloAccessDeniedError
 from app.iam.policy_engine import AccessMode, DataSilo, PolicyTarget
-from app.services.rent_billing_service import _contractual_payer
+from app.services.rent_billing_service import issued_rent_rules
 from app.services._property_auth import (
     authorize_silo,
     normalize_uuid_or_404,
@@ -26,81 +29,16 @@ from app.services._property_auth import (
 )
 from app.services._property_helpers import UNSET
 
+from app.services._lease_rules import (
+    LeaseConflictError, LeasePayerView,
+    LeaseValidationError, LeaseView,
+    ensure_distinct_payer_window,
+)
+
 _DAY = timedelta(days=1)
-_VALID_PAYER_ROLES: frozenset[str] = frozenset({"primary_tenant", "roommate", "guarantor", "third_party"})
-_VALID_CHARGE_CATEGORIES: frozenset[str] = frozenset({"all", "rent", "common_charges", "heating", "utilities"})
-_VALID_SPLIT_TYPES: frozenset[str] = frozenset({"percentage", "fixed_amount"})
-
-
-def ensure_distinct_payer_window(proposed: LeasePayerRecord, others: list[LeasePayerRecord]) -> None:
-    """Reject duplicate responsibilities while allowing concurrent co-payers."""
-    for other in others:
-        if not other.is_active and other.valid_to is None:
-            continue
-        same_person = (
-            proposed.user_id == other.user_id if proposed.user_id is not None and other.user_id is not None
-            else proposed.payer_name.strip().casefold() == other.payer_name.strip().casefold()
-        )
-        shared_category = (
-            matches_charge_category(proposed.charge_category, other.charge_category)
-            or matches_charge_category(other.charge_category, proposed.charge_category)
-        )
-        overlaps = (
-            (proposed.valid_from or date.min) < (other.valid_to or date.max)
-            and (other.valid_from or date.min) < (proposed.valid_to or date.max)
-        )
-        if same_person and shared_category and overlaps:
-            raise LeaseConflictError(
-                "This payer already has an overlapping responsibility for the charge category.",
-                error_key="leases.payer_overlapping",
-            )
-
-
-class LeaseError(Exception):
-    """Base application error for leases and lease payers."""
-
-    http_status: int = 400
-    error_key: str = "errors.lease_failed"
-
-    def __init__(self, message: str, *, error_key: str | None = None) -> None:
-        super().__init__(message)
-        if error_key is not None:
-            self.error_key = error_key
-
-
-class LeaseValidationError(LeaseError):
-    """Raised when lease or payer inputs violate domain invariants (HTTP 422)."""
-
-    http_status: int = 422
-    error_key: str = "errors.lease_validation_failed"
-
-
-class LeaseConflictError(LeaseError):
-    """Raised on overlapping active leases or invalid state transitions (HTTP 409)."""
-
-    http_status: int = 409
-    error_key: str = "errors.lease_conflict"
-
-
-@dataclass(frozen=True, slots=True)
-class LeasePayerView:
-    """LeasePayer projection with parent lease public UUID."""
-
-    payer: LeasePayerRecord
-    lease_uuid: str
-
-
-@dataclass(frozen=True, slots=True)
-class LeaseView:
-    """Lease projection with apartment/building UUIDs and active payers."""
-
-    lease: LeaseRecord
-    apartment_uuid: str
-    apartment_name: str
-    building_uuid: str
-    status: str
-    payers: tuple[LeasePayerView, ...] = ()
-
+_VALID_PAYER_ROLES = frozenset({"primary_tenant", "roommate", "guarantor", "third_party"})
+_VALID_CHARGE_CATEGORIES = frozenset({"all", "rent", "common_charges", "heating", "utilities"})
+_VALID_SPLIT_TYPES = frozenset({"percentage", "fixed_amount"})
 
 
 class _LeaseServiceHelpersMixin:
@@ -185,6 +123,7 @@ class _LeaseServiceHelpersMixin:
         *,
         mode: AccessMode,
         ip_address: str | None,
+        ownership_only: bool = False,
     ) -> tuple[int, int, BuildingRecord, ApartmentRecord, LeaseRecord]:
         org, user, role = resolve_org_and_user(actor=actor, iam_repo=self._iam_repo)
         assert org.id is not None and user.id is not None
@@ -198,7 +137,8 @@ class _LeaseServiceHelpersMixin:
         if bld is None or bld.id is None or not bld.is_active:
             raise SiloAccessDeniedError("Target not found.")
 
-        silo = DataSilo.TENANCY_SILO if (mode == AccessMode.READ and role in ("tenant", "co_tenant")) else DataSilo.OWNERSHIP_SILO
+        tenant_read = not ownership_only and mode == AccessMode.READ and role in ("tenant", "co_tenant")
+        silo = DataSilo.TENANCY_SILO if tenant_read else DataSilo.OWNERSHIP_SILO
         authorize_silo(
             actor=actor,
             org=org,
@@ -280,13 +220,34 @@ class _LeaseServiceHelpersMixin:
             coverage_to=min(term.coverage_to or stop, stop) if confirmed else None,
         )
 
+    @staticmethod
+    def _imported_monthly_amount(lease, terms, charge, targets):
+        """Reprice a full imported month with one frozen 100% payer."""
+        start, stop = charge.period_start, charge.period_end
+        matching = [term for term in terms if term.valid_from < stop and (term.valid_to or date.max) > start]
+        if (
+            len(targets) != 1 or targets[0].allocation_type != "percentage" or targets[0].allocation_value != 100
+            or start.day != 1 or stop != (start + timedelta(days=31)).replace(day=1)
+            or (charge.coverage_from, charge.coverage_to) != (start, stop)
+            or charge.contractual_amount != charge.amount_due or lease.start_date > start
+            or (lease.end_date is not None and lease.end_date < stop - timedelta(days=1))
+            or len(matching) != 1
+        ):
+            raise LeaseConflictError("Cannot reconstruct the issued allocation.")
+        term = matching[0]
+        cycle = term.snapshot.get("cycle")
+        if (
+            term.valid_from > start or (term.valid_to or date.max) < stop
+            or term.currency != charge.currency or term.billing_cycle != "monthly"
+            or (cycle is not None and cycle != {"unit": "month", "interval": 1, "anchor_day": 1})
+        ):
+            raise LeaseConflictError("Cannot reconstruct the issued allocation.")
+        return {targets[0].payer_id: term.monthly_amount}
+
     def _differences(self, lease, terms, charges):
         """Reprice each issued cycle with its frozen schedule, including earlier corrections."""
         org = lease.organization_id
-        payers = self._building_repo.list_lease_payers(lease.id, organization_id=org, active_only=False)
-        owners = self._building_repo.list_unit_owners_for_apartment(
-            lease.apartment_id, organization_id=org, active_only=False,
-        )
+        parties = None
         prior = defaultdict(Decimal)
         for row in self._rent.list_settlements_by_charge_ids([c.id for c in charges], organization_id=org):
             if row.settlement_type == "correction" and row.source == "lease_change":
@@ -296,8 +257,20 @@ class _LeaseServiceHelpersMixin:
             if (not targets or len({p.payer_id for p in targets}) != len(targets)
                     or sum(p.amount_responsible for p in targets) != charge.amount_due):
                 raise LeaseConflictError("Issued payer amounts need review.")
-            amounts = {}
-            if lease.end_date is None or lease.end_date >= charge.period_start:
+            if lease.end_date is not None and lease.end_date < charge.period_start:
+                amounts = {}
+            elif charge.source == "import" and not charge.calculation_snapshot:
+                amounts = self._imported_monthly_amount(lease, terms, charge, targets)
+            else:
+                amounts = {}
+                if parties is None:
+                    parties = (
+                        self._building_repo.list_lease_payers(lease.id, organization_id=org, active_only=False),
+                        self._building_repo.list_unit_owners_for_apartment(
+                            lease.apartment_id, organization_id=org, active_only=False,
+                        ),
+                    )
+                payers, owners = parties
                 snapshot = charge.calculation_snapshot
                 try:
                     settings = dict(cycle=snapshot["cycle"], issue=snapshot["issue"],
@@ -310,11 +283,16 @@ class _LeaseServiceHelpersMixin:
                         charge.period_start, charge.period_end, charge.currency,
                     ):
                         raise LeaseConflictError("Issued cycle or currency cannot change.")
-                    split = allocate_rent_charge(lease, calculation, payers, owners, rental_settings=settings)
+                    split = allocate_rent_charge(
+                        lease, calculation, payers, owners, rental_settings=settings,
+                        issued_rules=issued_rent_rules(charge, payers),
+                    )
                     for allocation in split.payers:
-                        payer = allocation.payer or _contractual_payer(lease, calculation, payers)
+                        payer = allocation.payer or contractual_rent_payer(
+                            lease, payers, calculation.coverage_from, calculation.coverage_to,
+                        )
                         amounts[payer.id] = allocation.amount_responsible
-                except (KeyError, ValueError) as exc:
+                except (ArithmeticError, KeyError, TypeError, ValueError) as exc:
                     raise LeaseConflictError("Cannot reconstruct the issued allocation.") from exc
             for target in targets:
                 old = target.amount_responsible - prior[target.id]

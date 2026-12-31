@@ -74,6 +74,8 @@ class ExpenseAllocationItemViewModel(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     public_uuid: str
+    apartment_uuid: str | None = None
+    apartment_name: str | None = None
     collection_mode: Literal["common_charges", "standalone"] = "standalone"
     lease_payer_uuid: str | None = None
     unit_owner_uuid: str | None = None
@@ -124,6 +126,8 @@ class ExpenseBillItemViewModel(BaseModel):
     allocation_profile_uuid: str | None = None
     allocation_profile_name: str | None = None
     allocation_method: str | None = None
+    oil_settlement_uuid: str | None = None
+    manual_amounts: dict[str, str] | None = None
     title: str
     payer_responsibility: str
     collection_mode: Literal["common_charges", "standalone"]
@@ -483,6 +487,22 @@ class ExpensesPresenter:
 
         visible_bill_ids = [b.id for b in visible_bills if b.id is not None]
         visible_bill_id_set = set(visible_bill_ids)
+        settlement_uuids: dict[int, str] = {}
+        if can_write_building:
+            oil_bills = {
+                b.id: b.origin_type for b in visible_bills
+                if b.id is not None and b.silo == "building" and b.status != "void"
+                and b.origin_type in {"oil_move_in", "oil_move_out"}
+            }
+            if oil_bills:
+                settlement_uuids = {
+                    row.expense_bill_id: row.public_uuid
+                    for row in self._building_repo.list_oil_tank_settlements(
+                        organization_id=org.id, building_id=building.id, expense_bill_ids=list(oil_bills)
+                    )
+                    if row.status != "void" and row.expense_bill_id is not None
+                    and oil_bills.get(row.expense_bill_id) == f"oil_{row.settlement_type}"
+                }
 
         provider_payments_by_bill: dict[int, list[ProviderPaymentRecord]] = defaultdict(list)
         if visible_bill_ids:
@@ -496,6 +516,8 @@ class ExpensesPresenter:
             for alloc in self._ledger_repo.list_expense_allocations(
                 organization_id=org.id, expense_bill_ids=visible_bill_ids
             ):
+                if normalized_role in {"unit_owner", "co_owner"} and alloc.apartment_id not in ownership_read_ids:
+                    continue
                 allocs_by_bill[alloc.expense_bill_id].append(alloc)
 
         has_submeter_bill = any(
@@ -617,9 +639,12 @@ class ExpensesPresenter:
                     "common_charges" if a.collection_mode == "common_charges" else "standalone"
                 )
                 is_cost_line = a_mode == "common_charges"
+                a_apt = apt_by_id.get(a.apartment_id)
                 alloc_vms.append(
                     ExpenseAllocationItemViewModel(
                         public_uuid=a.public_uuid,
+                        apartment_uuid=a_apt.public_uuid if a_apt is not None else None,
+                        apartment_name=a_apt.name if a_apt is not None else None,
                         collection_mode=a_mode,
                         lease_payer_uuid=(
                             payer_uuid_by_id.get(a.lease_payer_id)
@@ -656,7 +681,9 @@ class ExpensesPresenter:
                     apartment_name=apt.name if apt is not None else None,
                     allocation_profile_uuid=prof.public_uuid if prof is not None else None,
                     allocation_profile_name=prof.name if prof is not None else None,
-                    allocation_method=prof.allocation_method if prof is not None else None,
+                    allocation_method=prof.allocation_method if prof is not None else ("manual" if bill.manual_amounts else None),
+                    manual_amounts=bill.manual_amounts if item_writable else None,
+                    oil_settlement_uuid=settlement_uuids.get(bill.id),
                     title=bill.title,
                     payer_responsibility=bill.payer_responsibility,
                     collection_mode=mode_lit,

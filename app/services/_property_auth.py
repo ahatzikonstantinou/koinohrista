@@ -119,6 +119,7 @@ class ApartmentView:
     apartment: ApartmentRecord
     building_uuid: str
     is_closed: bool = True
+    can_view_ownership_fields: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -296,16 +297,17 @@ def authorize_silo(
     now: datetime,
     ip_address: str | None = None,
 ) -> PolicyDecision:
-    """Evaluate 3-Silo access, recognizing org-level admin across silos and blocking non-management writes."""
+    """Evaluate silo access and block property writes by non-management roles."""
     assert org.id is not None and user.id is not None
-    org_admin = _org_admin_roles(iam_repo, user_id=user.id, org_id=org.id, role=normalized_role, as_of=now)
-    if org_admin:
-        is_ro = all(r.is_read_only for r in org_admin)
-        if mode == AccessMode.WRITE and is_ro:
-            raise SiloAccessDeniedError("Read-only access cannot perform write operations.")
-        return PolicyDecision(silo=silo, mode=mode, effective_role="org_admin", is_read_only=is_ro)
-    if normalized_role == "org_admin":
-        raise SiloAccessDeniedError("Target not found.")
+    if silo == DataSilo.BUILDING_SILO:
+        org_admin = _org_admin_roles(iam_repo, user_id=user.id, org_id=org.id, role=normalized_role, as_of=now)
+        if org_admin:
+            is_ro = all(r.is_read_only for r in org_admin)
+            if mode == AccessMode.WRITE and is_ro:
+                raise SiloAccessDeniedError("Read-only access cannot perform write operations.")
+            return PolicyDecision(silo=silo, mode=mode, effective_role="org_admin", is_read_only=is_ro)
+        if normalized_role == "org_admin":
+            raise SiloAccessDeniedError("Target not found.")
 
     decision = policy_engine.evaluate(
         actor, silo=silo, target=target, mode=mode, as_of=now, ip_address=ip_address

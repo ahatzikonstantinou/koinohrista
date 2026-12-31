@@ -5,7 +5,9 @@ from __future__ import annotations
 from app.domain.building import (
     AllocationProfileRecord,
     AllocationProfileShareRecord,
+    ApartmentOccupancyPeriodRecord,
     ApartmentRecord,
+    BuildingLinkRequestRecord,
     BuildingRecord,
     BuildingTaskRecord,
     LeasePayerRecord,
@@ -16,6 +18,7 @@ from app.domain.building import (
     OilTankSettlementPayerRecord,
     OilTankSettlementRecord,
     ReserveFundEntryRecord,
+    UnitJoinCodeRecord,
     UnitOwnerRecord,
 )
 from app.domain.iam import (
@@ -71,7 +74,10 @@ from app.domain.rent import (
 __all__ = [
     "BuildingRecord",
     "ApartmentRecord",
+    "ApartmentOccupancyPeriodRecord",
     "UnitOwnerRecord",
+    "UnitJoinCodeRecord",
+    "BuildingLinkRequestRecord",
     "AllocationProfileRecord",
     "AllocationProfileShareRecord",
     "LeaseRecord",

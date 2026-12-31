@@ -13,7 +13,7 @@ from fractions import Fraction
 from math import lcm
 from typing import Literal
 
-from app.domain.building import LeasePayerRecord, LeaseRecord, UnitOwnerRecord
+from app.domain.building import IssuedRentSplit, LeasePayerRecord, LeaseRecord, UnitOwnerRecord
 from app.domain.ledger import PaymentRecord
 from app.engines._common import (
     EngineValidationError,
@@ -284,6 +284,30 @@ def tenant_split_amounts(
     if not weight:
         raise EngineValidationError("Unallocated tenant liability with no positive percentage weight")
     return [value + remainder * pct / weight for value, pct in zip(fixed, percentages)]
+
+
+def rent_rule_amounts(
+    total: Fraction, rule: IssuedRentSplit, *, fixed_fraction: Fraction,
+) -> list[Fraction]:
+    """Apply a complete rent rule to the portion of a charge it covers."""
+    payer_ids = [member.lease_payer_id for member in rule.members]
+    values = [Fraction(to_decimal(member.split_value)) for member in rule.members]
+    if not values or len(set(payer_ids)) != len(values) or any(value < 0 for value in values):
+        raise EngineValidationError("Invalid rent split rule members")
+    if rule.split_type == "percentage":
+        if sum(values) != 100:
+            raise EngineValidationError("Rent split percentages must total 100")
+        return [total * value / 100 for value in values]
+    if rule.split_type != "fixed_amount":
+        raise EngineValidationError("Invalid rent split rule type")
+    if rule.remainder_payer_id not in payer_ids:
+        raise EngineValidationError("Rent fixed amounts require a remainder payer")
+    amounts = [value * fixed_fraction for value in values]
+    remainder = total - sum(amounts)
+    if remainder < 0:
+        raise EngineValidationError("Rent fixed amounts exceed the charge for their coverage")
+    amounts[payer_ids.index(rule.remainder_payer_id)] += remainder
+    return amounts
 
 
 def reconcile_fractional_shares(

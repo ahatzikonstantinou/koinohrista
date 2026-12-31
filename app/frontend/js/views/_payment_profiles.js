@@ -9,9 +9,9 @@ const label = (key, values) => t(`${PROFILE_KEY}.${key}`, values);
  * Shared capability-aware entry point used by lease and unit views.
  * The reason stays visible when the actor can see a destination but cannot edit it.
  */
-export function buildPaymentProfileAction({ targetUuid, canEdit = true, reason = null, onOpen }) {
+export function buildPaymentProfileAction({ targetUuid, canEdit = true, reason = null, text = label("title"), onOpen }) {
   const button = createEl("button", {
-    type: "button", className: "btn btn-secondary", text: label("title"),
+    type: "button", className: "btn btn-secondary", text,
     disabled: !canEdit, "aria-disabled": String(!canEdit),
     onClick: (event) => onOpen?.(targetUuid, event.currentTarget),
   });
@@ -82,17 +82,16 @@ export function createPaymentProfilesDialog({ hostContainer, onSaved = null }) {
   });
 
   function render(target, signal, selection = {}) {
-    const isBuilding = !target.allowed_domains.includes("rent");
     const prefillIban = selection.prefillIban || null;
-    const domain = select(target.allowed_domains);
-    domain.value = selection.domain || target.allowed_domains[0];
+    const requestOptions = { signal, rentOnly: selection.rentOnly };
     const currency = createEl("input", {
-      value: isBuilding ? target.currency : (selection.currency || target.currency),
+      type: "text",
+      value: selection.currency || target.currency,
       maxlength: "3", pattern: "[A-Z]{3}", required: true,
-      readOnly: isBuilding, disabled: isBuilding,
       spellcheck: false, autocapitalize: "characters",
     });
     const current = createEl("ul", { className: "stack", "aria-live": "polite" });
+    const partialCoverage = createEl("p", { className: "text-sm text-secondary", hidden: true, text: label("partial_coverage") });
     const errorEl = createEl("p", { className: "alert alert-danger", role: "alert", hidden: true });
     const instructions = (prefillIban || target.iban_masked)
       ? null
@@ -101,9 +100,12 @@ export function createPaymentProfilesDialog({ hostContainer, onSaved = null }) {
       className: "alert alert-info", role: "status", hidden: target.can_edit,
       text: label("read_only_reason"),
     });
-    const name = createEl("input", { maxlength: "200", required: true, autocomplete: "off" });
+    const name = createEl("input", { type: "text", maxlength: "200", required: true, autocomplete: "off" });
     const iban = createEl("input", {
-      maxlength: "80", required: true, autocomplete: "off", spellcheck: false, autocapitalize: "characters",
+      type: "text", name: "destination-iban", maxlength: "80", required: true,
+      pattern: "[A-Za-z]{2}[0-9][0-9][A-Za-z0-9 ]+",
+      title: label("error_iban_match"), autocomplete: "off", spellcheck: false, autocapitalize: "characters",
+      value: prefillIban || "",
       readOnly: Boolean(prefillIban), disabled: Boolean(prefillIban),
     });
     const verified = createEl("input", { type: "checkbox", required: true });
@@ -131,13 +133,12 @@ export function createPaymentProfilesDialog({ hostContainer, onSaved = null }) {
       field("bank_method", method), checkbox("verified", verified), irisFields,
     ]);
     const actions = createEl("div", { className: "dialog-footer cluster" }, [revoke, save, closeBtn]);
-    const scopeRow = isBuilding
-      ? null
-      : createEl("div", { className: "form-grid" }, [field("domain", domain), field("currency", currency)]);
     const form = createEl("form", { className: "stack", autocomplete: "off" }, [
       errorEl, instructions, capabilityHint,
-      scopeRow,
-      isBuilding ? null : current,
+      target.iban_masked ? createEl("p", { text: label("linked_account", { iban: target.iban_masked }) }) : null,
+      field("currency", currency),
+      createEl("p", { className: "text-sm text-secondary", text: label("all_obligations") }),
+      current, partialCoverage,
       bankFields, credentialField, actions,
     ].filter(Boolean));
     setChildren(body, [form]);
@@ -154,28 +155,20 @@ export function createPaymentProfilesDialog({ hostContainer, onSaved = null }) {
     }
 
     function updateSelection() {
-      const domainProfiles = isBuilding
-        ? target.profiles.filter((item) => item.payment_domain === "common_charges")
-        : target.profiles.filter((item) => item.payment_domain === domain.value);
-      const effectiveProfiles = isBuilding && domainProfiles.length === 0 ? target.profiles : domainProfiles;
-      const selectedCur = isBuilding ? target.currency : currency.value;
-      const methods = effectiveProfiles.filter((item) => item.currency === selectedCur);
+      const selectedCur = currency.value;
+      const methods = target.profiles.filter((item) => item.currency === selectedCur);
       const bank = methods.find((item) => item.method !== "iris_static");
       const iris = methods.find((item) => item.method === "iris_static");
       const euro = selectedCur === "EUR";
-      if (!isBuilding) {
-        setChildren(current, domainProfiles.length ? domainProfiles.map((item) => createEl("li", {
-          text: label("approved_method", {
-            method: label(item.method), beneficiary: item.beneficiary_name, currency: item.currency,
-            date: new Intl.DateTimeFormat(getLanguage(), { dateStyle: "medium" }).format(new Date(item.approved_at)),
-          }),
-        })) : [createEl("li", { text: label("empty") })]);
-      }
+      partialCoverage.hidden = methods.every((item) => item.covers_all);
+      setChildren(current, methods.length ? methods.map((item) => createEl("li", {
+        text: label("approved_method", {
+          method: label(item.method), beneficiary: item.beneficiary_name, currency: item.currency,
+          date: new Intl.DateTimeFormat(getLanguage(), { dateStyle: "medium" }).format(new Date(item.approved_at)),
+        }),
+      })) : [createEl("li", { text: label("empty") })]);
       name.value = target.beneficiary_name || bank?.beneficiary_name || iris?.beneficiary_name || "";
       name.readOnly = Boolean(target.beneficiary_name);
-      iban.value = prefillIban || "";
-      credential.value = "";
-      verified.checked = false;
       method.value = euro && bank?.method === "epc_sct" ? "epc_sct" : "bank_transfer";
       method.options[1].disabled = !euro;
       const canAddIris = target.iris_available && euro;
@@ -193,7 +186,6 @@ export function createPaymentProfilesDialog({ hostContainer, onSaved = null }) {
       errorEl.hidden = true;
     }
 
-    domain.addEventListener("change", updateSelection);
     currency.addEventListener("change", () => {
       currency.value = currency.value.trim().toUpperCase();
       updateSelection();
@@ -203,17 +195,15 @@ export function createPaymentProfilesDialog({ hostContainer, onSaved = null }) {
 
     async function submit(revoking) {
       const button = revoking ? revoke : save;
-      const selectedDomain = isBuilding ? "common_charges" : domain.value;
-      const selectedCurrency = isBuilding ? target.currency : currency.value;
+      const selectedCurrency = currency.value;
       const file = irisMode.value === "replace" ? irisFile.files[0] : null;
       const payload = {
-        payment_domain: selectedDomain, currency: selectedCurrency, approval: null,
-        ...(isBuilding ? { apply_to_all_domains: true } : {}),
+        currency: selectedCurrency, approval: null,
         [target.requires_totp ? "totp_code" : "current_password"]: credential.value,
       };
       if (!revoking) {
         payload.approval = {
-          beneficiary_name: name.value.trim(), iban: prefillIban || iban.value, verified: verified.checked,
+          beneficiary_name: name.value.trim(), iban: prefillIban || iban.value.trim(), verified: verified.checked,
           bank_method: method.value, iris_mode: irisMode.value, iris_verified: irisVerified.checked,
         };
       }
@@ -223,7 +213,7 @@ export function createPaymentProfilesDialog({ hostContainer, onSaved = null }) {
       try {
         // Re-read the destination immediately before step-up and approval. A changed
         // IBAN must never receive a profile based on the stale form state.
-        const freshTarget = await fetchPaymentProfiles(target.target_uuid, { signal });
+        const freshTarget = await fetchPaymentProfiles(target.target_uuid, requestOptions);
         if (signal.aborted) return;
         if (!freshTarget.can_edit || freshTarget.iban_masked !== target.iban_masked) {
           errorEl.textContent = label("destination_changed");
@@ -239,10 +229,10 @@ export function createPaymentProfilesDialog({ hostContainer, onSaved = null }) {
           payload.approval.iris_png = await imageBase64(file);
         }
         if (signal.aborted) return;
-        const updated = await savePaymentProfiles(target.target_uuid, payload, { signal });
+        const updated = await savePaymentProfiles(target.target_uuid, payload, requestOptions);
         if (signal.aborted) return;
-        render(updated, signal, { domain: selectedDomain, currency: selectedCurrency, prefillIban });
-        dialog.querySelector("#payment-profile-domain")?.focus();
+        render(updated, signal, { ...selection, currency: selectedCurrency });
+        closeBtn.focus();
         showToast(label(revoking ? "revoked" : "saved"), { variant: "success" });
         await onSaved?.(updated);
       } catch (error) {
@@ -266,15 +256,15 @@ export function createPaymentProfilesDialog({ hostContainer, onSaved = null }) {
   }
 
   return {
-    async open(targetUuid, trigger, { prefillIban = null } = {}) {
+    async open(targetUuid, trigger, { prefillIban = null, rentOnly = false } = {}) {
       controller?.abort();
       controller = new AbortController();
       const { signal } = controller;
       setChildren(body, [createEl("p", { role: "status", text: label("loading") })]);
       openDialog(dialog, { returnFocusTo: trigger });
       try {
-        const target = await fetchPaymentProfiles(targetUuid, { signal });
-        if (!signal.aborted) render(target, signal, { prefillIban });
+        const target = await fetchPaymentProfiles(targetUuid, { signal, rentOnly });
+        if (!signal.aborted) render(target, signal, { prefillIban, rentOnly });
       } catch (error) {
         if (!signal.aborted) setChildren(body, [createEl("p", { role: "alert", text: errorMessage(error) })]);
       }

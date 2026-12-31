@@ -23,7 +23,8 @@ from app.engines.escrow_deposit_engine import (
 )
 from app.iam.interfaces import ActorContext
 from app.repositories.interfaces import FinanceLedgerRepositoryPort
-from app.services._lease_helpers import LeaseConflictError, LeaseValidationError, LeaseView
+from app.services._lease_rules import LeaseConflictError, LeaseValidationError, LeaseView
+from app.services._lease_filing import evaluate_filing
 from app.services._property_auth import normalize_uuid_or_404
 from app.services.lease_service import LeaseService
 from app.services.payment_service import PaymentLedgerPort
@@ -171,7 +172,9 @@ class RentSettlementService:
         charges = self._rent.list_rent_charges(lease.organization_id, lease_id=lease.id)
         by_charge = {charge.id: charge for charge in charges}
         charge_ids = list(by_charge)
-        reductions: dict[int, Decimal] = defaultdict(Decimal)
+        reductions: dict[int, Decimal] = defaultdict(
+            Decimal, self._rent.list_applied_rent_credit(charge_ids, **scope),
+        )
         previously_offset = set()
         for row in self._rent.list_settlements_by_charge_ids(charge_ids, **scope):
             reductions[row.rent_charge_payer_id] += row.amount
@@ -332,7 +335,7 @@ class RentSettlementService:
     def confirm(
         self, actor: ActorContext, lease_uuid: str, *, termination_date: date, preview_fingerprint: str,
         deductions: Sequence[SettlementDeduction] = (), allow_rent_offset: bool = False,
-        notes: str | None = None, ip_address: str | None = None,
+        notes: str | None = None, ip_address: str | None = None, filing_reminder: bool | None = None,
     ) -> RentSettlementConfirmation:
         # Acquire the payment lock first so verification and correction see the same rent balance.
         with self._ledger.payment_transaction(normalize_uuid_or_404(actor.organization_uuid)), self._leases._write_target(
@@ -354,6 +357,14 @@ class RentSettlementService:
                     confirmed_preview=preview.lease_change, ip_address=ip_address,
                 )
                 settlements, movements = self._apply(lease, user, plan, self._leases._now())
+                if filing_reminder is not None:
+                    filing = evaluate_filing(
+                        building, lease, "residential", "termination",
+                        {"end_date": None}, {"end_date": termination_date.isoformat()},
+                    )
+                    self._leases._record_filing_change(
+                        org, user, lease, filing, termination_date, reminder=filing_reminder, ip_address=ip_address,
+                    )
                 exp_json, mo_json = _serialize_oil_closeout(preview.open_oil_expenses, preview.oil_move_out)
                 audit = {
                     "request_fingerprint": request, "preview_fingerprint": preview.fingerprint,

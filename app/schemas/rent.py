@@ -341,19 +341,37 @@ class RentReviewsOut(RentSchema):
     reviews: tuple[RentReviewOut, ...]
 
 
+class RentTabChargeOut(RentAmountsOut):
+    public_uuid: UUID
+    currency: str
+    coverage_from: date
+    coverage_to: date
+
+
 class RentTabLeaseItemOut(RentSchema):
     lease_uuid: UUID
-    charges: tuple[RentChargeOut, ...]
+    apartment_uuid: UUID
+    apartment_name: str
+    tenant_name: str
+    charges: tuple[RentTabChargeOut, ...]
+    earlier_charges: tuple[RentTabChargeOut, ...]
     targets: tuple[RentPaymentTargetOut, ...]
     totals: tuple[RentCurrencyTotalsOut, ...]
     payable_currencies: tuple[str, ...]
     reviews: tuple[RentReviewOut, ...]
 
 
+class RentTabProfileDestinationOut(RentSchema):
+    owner_uuid: UUID
+    owner_name: str
+    apartment_uuid: UUID
+
+
 class RentTabOverviewOut(RentSchema):
     as_of: date
     items: tuple[RentTabLeaseItemOut, ...]
     reviews_unavailable: bool = False
+    profile_destinations: tuple[RentTabProfileDestinationOut, ...] = ()
 
 
 def _first_day(value: date) -> date:

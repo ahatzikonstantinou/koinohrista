@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from dataclasses import replace
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -12,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from app.db.models import IamOrganization
 from app.domain.building import (
+    ApartmentOccupancyPeriodRecord,
     AllocationProfileRecord,
     AllocationProfileShareRecord,
     ApartmentRecord,
@@ -23,6 +25,8 @@ from app.domain.building import (
 )
 from app.domain.iam import IamUserRecord, IamUserRoleRecord
 from app.domain.ledger import (
+    AdvanceRequestRecord,
+    AdvanceSettlementRecord,
     ExpenseAllocationRecord,
     ExpenseBillRecord,
     FinancialRelationshipKey,
@@ -50,6 +54,7 @@ from app.repositories import (
 )
 from app.repositories.finance_repo import SQLAlchemyFinanceRepository
 from app.services.advance_service import (
+    AdvanceOwnerConfirmation,
     AdvanceConflictError,
     AdvanceService,
     AdvanceValidationError,
@@ -141,11 +146,15 @@ def _make_env(session: Session, *, currency: str = "EUR") -> dict[str, object]:
     )
     assert apt_a.id is not None and apt_b.id is not None and apt_c.id is not None
 
-    # Create owners & active leases for A, B, C
+    # Occupancy drives the allocation and lease payers receive the standalone shares.
     leases: dict[str, LeaseRecord] = {}
     payers: dict[str, LeasePayerRecord] = {}
     for code, apt in (("A", apt_a), ("B", apt_b), ("C", apt_c)):
         assert apt.id is not None
+        b_repo.create_occupancy_period(ApartmentOccupancyPeriodRecord(
+            organization_id=org.id, building_id=bld.id, apartment_id=apt.id,
+            status="occupied", valid_from=date(2025, 1, 1),
+        ))
         b_repo.create_unit_owner(
             UnitOwnerRecord(
                 apartment_id=apt.id,
@@ -396,6 +405,57 @@ def test_engine_settlement_edge_cases_and_validation() -> None:
 # ---------------------------------------------------------------------------
 # 3. Full Service Lifecycle Tests (Manual §5: 1.000 / 800 / 950)
 # ---------------------------------------------------------------------------
+
+
+def test_advance_issue_checks_occupancy_and_confirms_owners_without_eligible_tenant(db_session: Session) -> None:
+    env = _make_env(db_session)
+    repo, svc, org_id = env["b_repo"], env["svc"], env["org"].id
+    apts, payers = env["apts"], env["payers"]
+    repo.update_lease_payer(replace(payers["A"], valid_to=date(2026, 12, 31)), organization_id=org_id)
+    periods = repo.list_occupancy_periods_for_building(env["bld"].id, organization_id=org_id)
+    period = next(p for p in periods if p.apartment_id == apts["B"].id)
+    repo.update_occupancy_period(replace(period, status="owner_occupied"), organization_id=org_id)
+    bill = env["l_repo"].create_expense_bill(ExpenseBillRecord(
+        organization_id=org_id, building_id=env["bld"].id, title="Repair", billing_year=2027,
+        billing_month=1, amount_base=Decimal("1000.00"), collection_mode="standalone",
+        allocation_profile_id=env["profile"].id,
+    ))
+    req = svc.create_draft(env["admin"], building_uuid=env["bld"].public_uuid,
+                           title="Advance", total_requested="800", expense_bill_uuid=bill.public_uuid).request
+    args = {"request_uuid": req.public_uuid, "issue_date": date(2026, 12, 31)}
+    with pytest.raises(AdvanceOwnerConfirmation) as missing:
+        svc.issue(env["admin"], **args)
+    assert [a.public_uuid for a in missing.value.apartments] == [apts["A"].public_uuid]
+    assert not svc.get_advance_request(env["admin"], request_uuid=req.public_uuid).commitments
+    confirmed = frozenset({apts["A"].public_uuid})
+    issued = svc.issue(env["admin"], **args, confirmed_owner_apartments=confirmed)
+    roles = {c.relationship.apartment_id: c.relationship.payer_responsibility for c in issued.commitments}
+    assert roles == {apts["A"].id: "owner", apts["B"].id: "owner", apts["C"].id: "tenant"}
+    assert sum(c.requested_amount for c in issued.commitments) == Decimal("800")
+
+
+def test_imported_advance_retains_collected_total_without_commitments(db_session: Session) -> None:
+    env = _make_env(db_session)
+    org_id, building_id = env["org"].id, env["bld"].id
+    bill = env["l_repo"].create_expense_bill(ExpenseBillRecord(
+        organization_id=org_id, building_id=building_id, title="Repair", billing_year=2025,
+        billing_month=10, amount_base=Decimal("480"), collection_mode="standalone",
+        allocation_profile_id=env["profile"].id, status="issued", issued_at=FIXED_NOW,
+    ))
+    request = env["f_repo"].create_advance_request(AdvanceRequestRecord(
+        organization_id=org_id, building_id=building_id, title="Historic advance",
+        total_requested=Decimal("500"), expense_bill_id=bill.id,
+        status="settled", settled_at=FIXED_NOW,
+    ))
+    env["f_repo"].create_advance_settlement(AdvanceSettlementRecord(
+        organization_id=org_id, building_id=building_id, advance_request_id=request.id,
+        expense_bill_id=bill.id, actual_total_amount=Decimal("480"),
+        collected_total_amount=Decimal("470"), settled_at=FIXED_NOW, currency="EUR",
+    ))
+    [view] = env["svc"].list_advance_requests(env["admin"], building_uuid=env["bld"].public_uuid)
+    assert not view.commitments
+    assert view.total_collected == Decimal("470")
+    assert view.total_remaining_requested == 0
 
 
 def test_advance_full_lifecycle_manual_section_5(db_session: Session) -> None:

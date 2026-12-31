@@ -49,6 +49,8 @@ from app.exporter._worksheet_writer import (
 from app.importer.schema import (
     FINANCE_LEDGER_SHEETS,
     META_SHEET_NAME,
+    SHEET_OCCUPANCY_PERIODS,
+    OccupancyPeriodRow,
     OIL_LEDGER_SHEETS,
     RENT_LEDGER_SHEETS,
     TYPED_LEDGER_SHEETS,
@@ -122,6 +124,7 @@ class ExcelExporter:
         building_rows: list[BuildingRow] = []
         apartment_rows: list[ApartmentRow] = []
         owner_rows: list[OwnerRow] = []
+        occupancy_rows: list[OccupancyPeriodRow] = []
         share_rows: list[AllocationShareRow] = []
         lease_rows: list[LeaseRow] = []
         bill_rows: list[ExpenseBillRow] = []
@@ -174,6 +177,7 @@ class ExcelExporter:
                     country_code=bld.country_code, base_currency=bld.base_currency,
                     billing_model=bld.billing_model, rent_period_type=bld.rent_period_type,
                     includes_utilities=bld.includes_utilities, has_oil_tank=bld.has_oil_tank,
+                    post_issue_correction_mode=bld.post_issue_correction_mode,
                     initial_reserve_fund=bld.initial_reserve_fund,
                     oil_tank_length_cm=bld.oil_tank_length_cm, oil_tank_width_cm=bld.oil_tank_width_cm,
                     oil_tank_height_cm=bld.oil_tank_height_cm, oil_cm_to_liters=bld.oil_cm_to_liters,
@@ -185,6 +189,21 @@ class ExcelExporter:
 
             apts_by_id = {a.id: a for a in apartments if a.id is not None}
             all_apartments.update(apts_by_id)
+            if SHEET_OCCUPANCY_PERIODS in effective_set:
+                occupancy_rows.extend(
+                    OccupancyPeriodRow(
+                        building_address=b_key, apartment_name=apts_by_id[period.apartment_id].name,
+                        valid_from=period.valid_from, valid_to=period.valid_to, status=period.status,
+                        occupant_display_name=period.occupant_display_name, contact_email=period.contact_email,
+                        contact_phone=period.contact_phone, postal_address=period.postal_address,
+                        preferred_delivery=period.preferred_delivery, notes=period.notes,
+                        public_uuid=period.public_uuid,
+                    )
+                    for period in building_repo.list_occupancy_periods_for_building(
+                        bld.id, organization_id=organization_id,
+                    )
+                    if period.apartment_id in apts_by_id
+                )
             leases_by_id: dict[int, LeaseRecord] = {}
             owners_by_id: dict[int, UnitOwnerRecord] = {}
             payers_by_id: dict[int, LeasePayerRecord] = {}
@@ -221,6 +240,8 @@ class ExcelExporter:
                                 owner.payout_iban_encrypted, effective_crypto
                             ),
                             is_active=owner.is_active, public_uuid=owner.public_uuid,
+                            contact_email=owner.contact_email, contact_phone=owner.contact_phone,
+                            postal_address=owner.postal_address, preferred_delivery=owner.preferred_delivery,
                         )
                     )
 
@@ -314,7 +335,10 @@ class ExcelExporter:
 
             bills_list = ledger_repo.list_expense_bills(bld.id, organization_id=organization_id)
             bill_uuids_by_id = {b.id: b.public_uuid for b in bills_list if b.id is not None}
+            visible_apartment_uuids = {apt.public_uuid for apt in apts_by_id.values()}
             for bill in bills_list:
+                if bill.manual_amounts and (silo == "TENANCY_SILO" or bill.manual_amounts.keys() - visible_apartment_uuids):
+                    continue
                 if bill.apartment_id is not None and bill.apartment_id not in apts_by_id:
                     continue
                 if silo in ("BUILDING_SILO", "TENANCY_SILO") and bill.silo == "ownership":
@@ -341,6 +365,7 @@ class ExcelExporter:
                         entry_direction=bill.entry_direction if silo == "ALL" else "charge",
                         origin_type=bill.origin_type if silo == "ALL" else "manual",
                         manual_override=bill.manual_override if silo == "ALL" else False,
+                        manual_amounts=bill.manual_amounts,
                         collection_mode=bill.collection_mode,
                         status=bill.status,
                         silo=bill.silo,
@@ -391,6 +416,7 @@ class ExcelExporter:
                     payers_by_id[pmt.lease_payer_id].payer_name if pmt.lease_payer_id in payers_by_id
                     else owners_by_id[pmt.unit_owner_id].owner_name if pmt.unit_owner_id in owners_by_id
                     else leases_by_id[pmt.lease_id].tenant_name if pmt.lease_id in leases_by_id
+                    else pmt.actual_payer.display_name if pmt.payment_domain == "common_charges" and pmt.actual_payer
                     else None
                 )
                 allocs = (
@@ -523,6 +549,11 @@ class ExcelExporter:
                             carryover_balance=assess.balance_due,
                             issued_date=stmt.issued_at.date() if stmt.issued_at else None,
                             notes=stmt.notes, public_uuid=assess.public_uuid,
+                            payer_responsibility=assess.payer_responsibility,
+                            unit_owner_uuid=(
+                                owners_by_id[assess.unit_owner_id].public_uuid
+                                if assess.unit_owner_id in owners_by_id else None
+                            ),
                         )
                     )
 
@@ -544,6 +575,7 @@ class ExcelExporter:
             buildings=tuple(building_rows),
             apartments=tuple(apartment_rows),
             owners=tuple(owner_rows),
+            occupancy_periods=tuple(occupancy_rows),
             allocation_shares=tuple(share_rows),
             leases=tuple(lease_rows),
             expense_bills=tuple(bill_rows),
@@ -557,7 +589,9 @@ class ExcelExporter:
         if export_oil:
             raw_bundle = replace(raw_bundle, **ledger_repo.load_oil_workbook_rows(organization_id, raw_bundle))
             if not export_rent and raw_bundle.oil_ledger_row_count:
-                raw_bundle = replace(raw_bundle, lease_payers=lease_payer_rows(rent_leases, rent_payers))
+                raw_bundle = replace(raw_bundle, lease_payers=lease_payer_rows(
+                    rent_leases, rent_payers, include_contacts=silo in {"ALL", "OWNERSHIP_SILO"},
+                ))
         if export_finance and not export_rent and silo == "TENANCY_SILO" and raw_bundle.credit_sources and all_payers:
             raw_bundle = replace(raw_bundle, lease_payers=lease_payer_rows(all_leases, all_payers))
         return filter_bundle_by_scope(raw_bundle, scope)

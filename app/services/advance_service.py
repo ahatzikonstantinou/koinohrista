@@ -38,12 +38,17 @@ from app.domain.ledger import (
     PaymentAllocationRecord,
     PaymentRecord,
 )
-from app.engines._common import EngineValidationError, quantize_money, to_decimal
-from app.engines._split_ledger_payers import resolve_multi_unit_payer_shares, select_period_lease
+from app.engines._common import (
+    EngineValidationError, allocate_with_largest_remainder, currency_minor_units, quantize_money, to_decimal,
+)
+from app.engines._split_ledger_payers import (
+    matches_charge_category, resolve_multi_unit_payer_shares, select_period_lease,
+)
 from app.engines.advance_engine import (
     ActualShareInput,
     AdvanceCommitmentInput,
     AdvanceSettlementPlan,
+    is_future_advance_bill,
     plan_advance_cancellation,
     plan_advance_settlement,
     require_advance_transition,
@@ -86,6 +91,16 @@ class AdvanceValidationError(AdvanceError):
 
     http_status: int = 422
     error_key: str = "errors.advance_validation_failed"
+
+
+class AdvanceOwnerConfirmation(AdvanceValidationError):
+    """Occupied apartments with no eligible tenant payers need explicit approval."""
+
+    error_key = "finance_v2.advance_confirm_owners"
+
+    def __init__(self, apartments: list[ApartmentRecord]) -> None:
+        super().__init__("Confirm the operational owners for these occupied apartments.")
+        self.apartments = apartments
 
 
 class AdvanceConflictError(AdvanceError):
@@ -296,9 +311,16 @@ class AdvanceService:
         total_collected = quantize_money(
             sum((c.collected_amount for c in commitments), zero), currency=req.currency
         )
+        if not commitments and req.status == "settled":
+            # Imported historical settlements may contain only the reconciled totals.
+            settlements = self._finance_repo.list_advance_settlements(
+                organization_id=org_id, advance_request_ids=(req.id,)
+            )
+            if settlements:
+                total_collected = settlements[0].collected_total_amount
         remaining = quantize_money(
             max(zero, req.total_requested - total_collected), currency=req.currency
-        )
+        ) if req.status in {"draft", "issued"} else zero
         return AdvanceRequestView(
             request=req,
             commitments=commitments,
@@ -339,6 +361,8 @@ class AdvanceService:
         on_date: date,
         allocation_profile_id: int | None,
         amount_by_apartment: Mapping[int | str, Decimal | int | str] | None,
+        charge_category: str = "specific_bill",
+        confirmed_owner_apartments: frozenset[str] = frozenset(),
         fallback_closed_to_owner: bool = True,
     ) -> list[tuple[FinancialRelationshipKey, Decimal, str]]:
         """Resolve per-payer (FinancialRelationshipKey, share_amount, payer_name) summing to total_amount."""
@@ -350,8 +374,14 @@ class AdvanceService:
         apt_by_id: dict[int, ApartmentRecord] = {a.id: a for a in apartments if a.id is not None}
         apt_by_uuid: dict[str, ApartmentRecord] = {a.public_uuid: a for a in apartments if a.id is not None}
 
-        leases_cache: dict[int, list[LeaseRecord]] = {}
         buckets: list[tuple[str, dict[int, Decimal]]] = []
+        occupancy_periods = self._building_repo.list_occupancy_periods_for_building(
+            building.id, organization_id=org_id
+        )
+        occupied = {
+            period.apartment_id for period in occupancy_periods
+            if period.status == "occupied" and period.is_active_on(on_date)
+        }
 
         if amount_by_apartment is not None:
             if not amount_by_apartment:
@@ -402,16 +432,8 @@ class AdvanceService:
                     "Submeter profiles require explicit apartment amounts."
                 )
             active_apts = [a for a in apartments if a.is_active and a.id is not None]
-            all_leases: list[LeaseRecord] = []
-            for apt in active_apts:
-                assert apt.id is not None
-                apt_leases = list(
-                    self._building_repo.list_leases_for_apartment(apt.id, organization_id=org_id)
-                )
-                leases_cache[apt.id] = apt_leases
-                all_leases.extend(apt_leases)
             occupancies = resolve_apartment_occupancy(
-                active_apts, all_leases, on_date.year, on_date.month
+                active_apts, occupancy_periods, on_date.year, on_date.month
             )
             try:
                 alloc_res = allocate_expense(
@@ -451,30 +473,43 @@ class AdvanceService:
         payers_by_lease: dict[int, list[LeasePayerRecord]] = {}
         payer_role_by_lp_id: dict[int, str] = {}
 
+        tenant_apts = {aid for resp, mapping in buckets if resp != "owner" for aid in mapping}
+        needs_confirmation = []
         for apt_id in needed_apt_ids:
-            apt_leases = leases_cache.get(apt_id)
-            if apt_leases is None:
-                apt_leases = list(
-                    self._building_repo.list_leases_for_apartment(apt_id, organization_id=org_id)
-                )
-                leases_cache[apt_id] = apt_leases
-            lease = select_period_lease(apt_leases, apt_id, on_date)
+            lease = None
+            needs_tenant = apt_id in tenant_apts and apt_id in occupied
+            if needs_tenant:
+                apt_leases = self._building_repo.list_leases_for_apartment(apt_id, organization_id=org_id)
+                lease = select_period_lease(apt_leases, apt_id, on_date)
             if lease is not None:
                 leases_by_apt[apt_id] = lease
                 if lease.id is not None:
                     lps = self._building_repo.list_lease_payers(
                         lease.id, organization_id=org_id, active_only=False
                     )
+                    if not any(
+                        lp.id is not None and (lp.is_active or lp.valid_to is not None)
+                        and lp.is_valid_on(on_date)
+                        and matches_charge_category(lp.charge_category, charge_category)
+                        for lp in lps
+                    ):
+                        leases_by_apt.pop(apt_id)
                     payers_by_lease[lease.id] = lps
                     for lp in lps:
                         if lp.id is not None:
                             payer_role_by_lp_id[lp.id] = lp.payer_role or "primary_tenant"
+            if needs_tenant and apt_id not in leases_by_apt:
+                apartment = apt_by_id[apt_id]
+                if apartment.public_uuid not in confirmed_owner_apartments:
+                    needs_confirmation.append(apartment)
             owners.extend(
                 self._building_repo.list_unit_owners_for_apartment(
                     apt_id, organization_id=org_id, active_only=False, on_date=on_date
                 )
             )
 
+        if needs_confirmation:
+            raise AdvanceOwnerConfirmation(needs_confirmation)
         resolved: list[tuple[FinancialRelationshipKey, Decimal, str]] = []
         for resp, mapping in buckets:
             if not mapping:
@@ -489,7 +524,7 @@ class AdvanceService:
                     leases_by_apartment=leases_by_apt,
                     lease_payers_by_lease=payers_by_lease,
                     fallback_closed_to_owner=fallback_closed_to_owner,
-                    charge_category="specific_bill",
+                    charge_category=charge_category,
                 )
             except EngineValidationError as exc:
                 raise AdvanceValidationError(str(exc)) from exc
@@ -535,6 +570,57 @@ class AdvanceService:
 
     # --- CRUD & Draft ---
 
+    def _future_bill(
+        self, *, org_id: int, building_id: int, currency: str, bill_uuid: str,
+        existing_bill_id: int | None = None,
+    ) -> ExpenseBillRecord:
+        bill = self._ledger_repo.get_expense_bill_by_uuid(
+            normalize_uuid_or_404(bill_uuid), organization_id=org_id
+        )
+        if bill is None or bill.id is None or bill.building_id != building_id or bill.silo != "building":
+            raise SiloAccessDeniedError("Target not found.")
+        bill = self._ledger_repo.lock_expense_bill(bill.id, organization_id=org_id)
+        if bill is None or bill.id is None or bill.building_id != building_id or bill.silo != "building":
+            raise SiloAccessDeniedError("Target not found.")
+        if (
+            not is_future_advance_bill(bill, currency=currency)
+            or self._ledger_repo.list_expense_allocations(organization_id=org_id, expense_bill_id=bill.id)
+        ):
+            raise AdvanceValidationError("Select an unallocated future standalone expense.",
+                                         error_key="finance_v2.advance_invalid_expense")
+        if bill.allocation_profile_id is not None:
+            profiles = self._building_repo.list_allocation_profiles_for_building(building_id, organization_id=org_id)
+            if not any(p.id == bill.allocation_profile_id and p.allocation_method != "submeter" for p in profiles):
+                raise AdvanceValidationError("Select an expense without a submeter profile.",
+                                             error_key="finance_v2.advance_invalid_expense")
+        if bill.id != existing_bill_id and self._ledger_repo.expense_has_advance(bill.id, organization_id=org_id):
+            raise AdvanceConflictError("Expense already linked to an advance.",
+                                       error_key="finance_v2.advance_linked_expense")
+        return bill
+
+    def _linked_amounts(
+        self, req: AdvanceRequestRecord, total: Decimal,
+        override: Mapping[int | str, Decimal | int | str] | None,
+    ) -> Mapping[int | str, Decimal | int | str] | None:
+        if req.expense_bill_id is None:
+            return override
+        if override is not None:
+            raise AdvanceValidationError("Use the selected expense distribution.")
+        bill = self._ledger_repo.get_expense_bill_by_id(req.expense_bill_id, organization_id=req.organization_id)
+        if bill is None or bill.building_id != req.building_id or bill.silo != "building":
+            raise SiloAccessDeniedError("Target not found.")
+        if bill.manual_amounts is not None:
+            return self._scale_manual_amounts(bill, total)
+        return {bill.apartment_id: total} if bill.apartment_id is not None else None
+
+    @staticmethod
+    def _scale_manual_amounts(bill: ExpenseBillRecord, total: Decimal) -> dict[str, Decimal]:
+        assert bill.manual_amounts is not None
+        # Stable ordering makes rounding ties identical after a workbook round trip.
+        return allocate_with_largest_remainder(
+            total, dict(sorted(bill.manual_amounts.items())), decimals=currency_minor_units(bill.base_currency),
+        )
+
     def create_draft(
         self,
         actor: ActorContext,
@@ -542,6 +628,7 @@ class AdvanceService:
         building_uuid: str,
         title: str,
         total_requested: Decimal | int | str | float,
+        expense_bill_uuid: str | None = None,
         purpose_type: str = "oil_purchase",
         payer_responsibility: str = "tenant",
         allocation_profile_uuid: str | None = None,
@@ -579,6 +666,7 @@ class AdvanceService:
         cleaned_key = _clean_optional_str(idempotency_key, max_len=255, field_name="idempotency_key")
 
         with self._finance_repo.finance_transaction(org_id):
+            existing = None
             if cleaned_key is not None:
                 existing = next(
                     (
@@ -588,25 +676,34 @@ class AdvanceService:
                     ),
                     None,
                 )
-                if existing is not None:
-                    if (
-                        existing.building_id == bld.id
-                        and existing.title == cleaned_title
-                        and existing.purpose_type == purpose_type
-                        and existing.payer_responsibility == payer_responsibility
-                        and existing.total_requested == amount
-                        and existing.allocation_profile_id == profile_id
-                    ):
-                        return self._build_view(org_id, existing)
-                    raise AdvanceConflictError(
-                        "Idempotency key already used with different advance request parameters."
-                    )
+            bill_id = None
+            if expense_bill_uuid is not None:
+                bill = self._future_bill(
+                    org_id=org_id, building_id=bld.id, currency=currency, bill_uuid=expense_bill_uuid,
+                    existing_bill_id=existing.expense_bill_id if existing else None,
+                )
+                bill_id, profile_id = bill.id, bill.allocation_profile_id
+                payer_responsibility = bill.payer_responsibility
+                purpose_type = "other"
+            if existing is not None:
+                if (
+                    existing.building_id == bld.id and existing.expense_bill_id == bill_id
+                    and existing.title == cleaned_title and existing.purpose_type == purpose_type
+                    and existing.payer_responsibility == payer_responsibility
+                    and existing.total_requested == amount and existing.allocation_profile_id == profile_id
+                    and existing.due_date == due_date and existing.notes == cleaned_notes
+                ):
+                    return self._build_view(org_id, existing)
+                raise AdvanceConflictError(
+                    "Idempotency key already used with different advance request parameters."
+                )
 
             created = self._finance_repo.create_advance_request(
                 AdvanceRequestRecord(
                     organization_id=org_id,
                     building_id=bld.id,
                     title=cleaned_title,
+                    expense_bill_id=bill_id,
                     purpose_type=purpose_type,
                     payer_responsibility=payer_responsibility,
                     allocation_profile_id=profile_id,
@@ -629,6 +726,7 @@ class AdvanceService:
                 new_val={
                     "building_uuid": bld.public_uuid,
                     "title": created.title,
+                    "expense_bill_uuid": expense_bill_uuid,
                     "purpose_type": created.purpose_type,
                     "total_requested": str(created.total_requested),
                     "currency": created.currency,
@@ -642,6 +740,7 @@ class AdvanceService:
         *,
         request_uuid: str,
         title: str | object = UNSET,
+        expense_bill_uuid: str | object = UNSET,
         total_requested: Decimal | int | str | float | object = UNSET,
         purpose_type: str | object = UNSET,
         payer_responsibility: str | object = UNSET,
@@ -697,6 +796,18 @@ class AdvanceService:
                 )
             )
             new_due = locked.due_date if due_date is UNSET else due_date  # type: ignore[assignment]
+            bill_id = locked.expense_bill_id
+            if expense_bill_uuid is not UNSET:
+                bill = self._future_bill(
+                    org_id=org_id, building_id=bld.id, currency=locked.currency,
+                    bill_uuid=str(expense_bill_uuid), existing_bill_id=bill_id,
+                )
+                bill_id, new_profile_id = bill.id, bill.allocation_profile_id
+                new_resp, new_purpose = bill.payer_responsibility, "other"
+            elif bill_id is not None and (new_profile_id, new_resp, new_purpose) != (
+                locked.allocation_profile_id, locked.payer_responsibility, locked.purpose_type
+            ):
+                raise AdvanceValidationError("Use the selected expense distribution.")
             new_notes = (
                 locked.notes
                 if notes is UNSET
@@ -707,6 +818,7 @@ class AdvanceService:
                 replace(
                     locked,
                     title=new_title,
+                    expense_bill_id=bill_id,
                     purpose_type=new_purpose,
                     payer_responsibility=new_resp,
                     total_requested=new_total,
@@ -728,6 +840,29 @@ class AdvanceService:
                 new_val={"title": updated.title, "total_requested": str(updated.total_requested)},
             )
             return self._build_view(org_id, updated)
+
+    def delete_request(self, actor: ActorContext, *, request_uuid: str, ip_address: str | None = None) -> None:
+        org_id, user_id = self._resolve_actor_ids(actor)
+        req, _ = self._load_authorized_request(
+            actor, org_id, request_uuid, AccessMode.WRITE, now=self._now(), ip_address=ip_address
+        )
+        assert req.id is not None
+        with self._finance_repo.finance_transaction(org_id):
+            locked = self._finance_repo.lock_advance_request(req.id, organization_id=org_id)
+            if locked is None:
+                raise SiloAccessDeniedError("Target not found.")
+            if (
+                locked.status not in {"draft", "cancelled"} or locked.issued_at or locked.oil_purchase_id
+                or self._finance_repo.list_advance_commitments(organization_id=org_id, advance_request_id=req.id)
+                or self._finance_repo.list_advance_settlements(organization_id=org_id, advance_request_ids=(req.id,))
+            ):
+                raise AdvanceConflictError("This advance has linked records.",
+                                           error_key="finance_v2.advance_delete_blocked")
+            if not self._finance_repo.delete_advance_request(locked.public_uuid, organization_id=org_id):
+                raise SiloAccessDeniedError("Target not found.")
+            self._audit(org_id=org_id, user_id=user_id, action="advance_request.deleted",
+                        entity_type="advance_request", entity_uuid=locked.public_uuid, ip=ip_address,
+                        old_val={"title": locked.title, "total_requested": str(locked.total_requested)})
 
     def get_advance_request(
         self,
@@ -777,6 +912,7 @@ class AdvanceService:
         issue_date: date | None = None,
         amount_by_apartment: Mapping[int | str, Decimal | int | str] | None = None,
         fallback_closed_to_owner: bool = True,
+        confirmed_owner_apartments: frozenset[str] = frozenset(),
         ip_address: str | None = None,
     ) -> AdvanceRequestView:
         """Transition a ``draft`` advance request to ``issued`` and persist per-payer commitments."""
@@ -805,7 +941,9 @@ class AdvanceService:
                 payer_responsibility=locked.payer_responsibility,
                 on_date=on_date,
                 allocation_profile_id=locked.allocation_profile_id,
-                amount_by_apartment=amount_by_apartment,
+                amount_by_apartment=self._linked_amounts(locked, locked.total_requested, amount_by_apartment),
+                charge_category="oil" if locked.purpose_type == "oil_purchase" else "specific_bill",
+                confirmed_owner_apartments=confirmed_owner_apartments,
                 fallback_closed_to_owner=fallback_closed_to_owner,
             )
             zero = _zero(locked.currency)
@@ -838,6 +976,7 @@ class AdvanceService:
                     "status": "issued",
                     "commitments_count": len(resolved),
                     "total_requested": str(updated.total_requested),
+                    "confirmed_owner_apartments": sorted(confirmed_owner_apartments),
                 },
             )
             return self._build_view(org_id, updated)
@@ -1000,7 +1139,7 @@ class AdvanceService:
         expense_bill_uuid: str | None,
         oil_purchase_uuid: str | None,
         actual_total_amount: Decimal | int | str | float | None,
-        current_request_id: int,
+        request: AdvanceRequestRecord,
     ) -> tuple[ExpenseBillRecord | None, OilPurchaseRecord | None, Decimal]:
         if expense_bill_uuid is None and oil_purchase_uuid is None:
             raise AdvanceValidationError(
@@ -1010,11 +1149,20 @@ class AdvanceService:
         bill: ExpenseBillRecord | None = None
         oil: OilPurchaseRecord | None = None
 
+        if request.expense_bill_id is not None:
+            target = self._ledger_repo.get_expense_bill_by_id(request.expense_bill_id, organization_id=org_id)
+            if target is None or target.building_id != building_id or target.silo != "building":
+                raise SiloAccessDeniedError("Target not found.")
+            if expense_bill_uuid and normalize_uuid_or_404(expense_bill_uuid) != target.public_uuid:
+                raise AdvanceConflictError("Settle the selected expense only.",
+                                           error_key="finance_v2.advance_linked_expense")
+            expense_bill_uuid = target.public_uuid
+
         if expense_bill_uuid is not None:
             bill = self._ledger_repo.get_expense_bill_by_uuid(
                 normalize_uuid_or_404(expense_bill_uuid), organization_id=org_id
             )
-            if bill is None or bill.id is None or bill.building_id != building_id:
+            if bill is None or bill.id is None or bill.building_id != building_id or bill.silo != "building":
                 raise SiloAccessDeniedError("Target not found.")
             if bill.status == "void":
                 raise AdvanceValidationError("Cannot settle an advance against a void expense bill.")
@@ -1043,11 +1191,16 @@ class AdvanceService:
             )
             if oil is None or oil.id is None or oil.building_id != building_id:
                 raise SiloAccessDeniedError("Target not found.")
+            if oil.expense_bill_id is not None:
+                raise AdvanceConflictError("Oil purchase has already been billed.")
+            if actual_total_amount is not None and to_decimal(actual_total_amount) != oil.total_cost:
+                raise AdvanceValidationError("Actual amount must match the oil purchase.")
+            actual_total_amount = oil.total_cost
 
         for other in self._finance_repo.list_advance_requests(
             organization_id=org_id, building_id=building_id
         ):
-            if other.id == current_request_id:
+            if other.id == request.id:
                 continue
             if bill is not None and other.expense_bill_id == bill.id:
                 raise AdvanceConflictError("Expense bill is already linked to another advance request.")
@@ -1067,6 +1220,10 @@ class AdvanceService:
                 oil.total_cost, currency=currency, field_name="actual_total_amount"
             )
 
+        if bill is not None and bill.status == "draft" and bill.manual_amounts is not None:
+            if any(amount == 0 for amount in self._scale_manual_amounts(bill, total).values()):
+                raise AdvanceValidationError("Actual cost is too small to allocate to all selected apartments.",
+                                             error_key="finance_v2.advance_manual_total_too_small")
         return bill, oil, total
 
     def _build_settlement_plan(
@@ -1079,6 +1236,7 @@ class AdvanceService:
         settlement_date: date,
         actual_shares_by_apartment: Mapping[int | str, Decimal | int | str] | None,
         fallback_closed_to_owner: bool,
+        confirmed_owner_apartments: frozenset[str] = frozenset(),
     ) -> tuple[AdvanceSettlementPlan, list[AdvanceCommitmentRecord]]:
         assert req.id is not None
         commitments = self._finance_repo.list_advance_commitments(
@@ -1101,7 +1259,9 @@ class AdvanceService:
             payer_responsibility=req.payer_responsibility,
             on_date=settlement_date,
             allocation_profile_id=req.allocation_profile_id,
-            amount_by_apartment=actual_shares_by_apartment,
+            amount_by_apartment=self._linked_amounts(req, actual_total, actual_shares_by_apartment),
+            charge_category="oil" if req.purpose_type == "oil_purchase" else "specific_bill",
+            confirmed_owner_apartments=confirmed_owner_apartments,
             fallback_closed_to_owner=fallback_closed_to_owner,
         )
         actual_inputs = [
@@ -1134,6 +1294,7 @@ class AdvanceService:
         actual_shares_by_apartment: Mapping[int | str, Decimal | int | str] | None = None,
         settlement_date: date | None = None,
         fallback_closed_to_owner: bool = True,
+        confirmed_owner_apartments: frozenset[str] = frozenset(),
         ip_address: str | None = None,
     ) -> AdvanceSettlementPlan:
         """Read-only preview of settlement deltas without mutating state."""
@@ -1154,7 +1315,7 @@ class AdvanceService:
             expense_bill_uuid=expense_bill_uuid,
             oil_purchase_uuid=oil_purchase_uuid,
             actual_total_amount=actual_total_amount,
-            current_request_id=req.id,
+            request=req,
         )
         plan, _ = self._build_settlement_plan(
             org_id=org_id,
@@ -1164,6 +1325,7 @@ class AdvanceService:
             settlement_date=settlement_date or now.date(),
             actual_shares_by_apartment=actual_shares_by_apartment,
             fallback_closed_to_owner=fallback_closed_to_owner,
+            confirmed_owner_apartments=confirmed_owner_apartments,
         )
         return plan
 
@@ -1179,6 +1341,7 @@ class AdvanceService:
         settlement_date: date | None = None,
         receivable_due_date: date | None = None,
         fallback_closed_to_owner: bool = True,
+        confirmed_owner_apartments: frozenset[str] = frozenset(),
         notes: str | None = None,
         idempotency_key: str | None = None,
         ip_address: str | None = None,
@@ -1216,7 +1379,7 @@ class AdvanceService:
                 expense_bill_uuid=expense_bill_uuid,
                 oil_purchase_uuid=oil_purchase_uuid,
                 actual_total_amount=actual_total_amount,
-                current_request_id=locked.id,
+                request=locked,
             )
             plan, existing_commitments = self._build_settlement_plan(
                 org_id=org_id,
@@ -1226,8 +1389,24 @@ class AdvanceService:
                 settlement_date=eff_date,
                 actual_shares_by_apartment=actual_shares_by_apartment,
                 fallback_closed_to_owner=fallback_closed_to_owner,
+                confirmed_owner_apartments=confirmed_owner_apartments,
             )
 
+            if bill is not None and bill.status == "draft":
+                # Finalize the original estimate exactly once. Only the net
+                # receivables below are posted to the standalone ledger.
+                finalized = replace(
+                    bill, status="issued", issued_at=now, bill_date=eff_date,
+                    amount_base=actual_total, amount_original=actual_total,
+                    due_date=receivable_due_date or bill.due_date,
+                    origin_type="oil_purchase" if oil is not None else bill.origin_type,
+                    manual_amounts={
+                        uuid: format(amount, "f") for uuid, amount in self._scale_manual_amounts(bill, actual_total).items()
+                    } if bill.manual_amounts is not None else None,
+                )
+                bill = self._ledger_repo.update_expense_bill(finalized, organization_id=org_id)
+                if bill is None:
+                    raise SiloAccessDeniedError("Target not found.")
             receivable_bill: ExpenseBillRecord | None = bill
             if plan.total_receivables > _zero(locked.currency) and receivable_bill is None:
                 receivable_bill = self._ledger_repo.create_expense_bill(
@@ -1369,6 +1548,7 @@ class AdvanceService:
                     locked,
                     status="settled",
                     settled_at=now,
+                    purpose_type="oil_purchase" if oil is not None else locked.purpose_type,
                     expense_bill_id=settlement_bill_id,
                     oil_purchase_id=settlement_oil_id,
                 ),
@@ -1390,6 +1570,7 @@ class AdvanceService:
                     "total_collected": str(plan.total_collected),
                     "total_credits": str(plan.total_credits),
                     "total_receivables": str(plan.total_receivables),
+                    "confirmed_owner_apartments": sorted(confirmed_owner_apartments),
                 },
             )
             return AdvanceSettlementView(

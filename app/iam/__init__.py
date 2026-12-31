@@ -6,6 +6,9 @@ from typing import TYPE_CHECKING, Any
 
 from app.iam.break_glass import ALLOWED_DELEGATION_TRANSITIONS, BreakGlassService
 from app.iam.interfaces import (
+    MANAGEMENT_ROLE_PRIORITY,
+    MANAGEMENT_ROLES,
+    PORTAL_ROLES,
     ActorContext,
     AuthenticationError,
     BaseAuthProvider,
@@ -15,6 +18,7 @@ from app.iam.interfaces import (
     IssuedMagicLink,
     IssuedSession,
     SiloAccessDeniedError,
+    validate_active_roles_combination,
 )
 from app.iam.local_provider import LocalBuiltInAuthProvider
 from app.iam.magic_links import MagicLinkService
@@ -68,7 +72,10 @@ __all__ = [
     "IssuedSession",
     "LocalBuiltInAuthProvider",
     "MAGIC_LINK_HEADER_NAME",
+    "MANAGEMENT_ROLE_PRIORITY",
+    "MANAGEMENT_ROLES",
     "MagicLinkService",
+    "PORTAL_ROLES",
     "PolicyDecision",
     "PolicyTarget",
     "SESSION_COOKIE_NAME",
@@ -87,6 +94,7 @@ __all__ = [
     "require_insurance_silo_access",
     "require_silo_access",
     "resolve_insurance_silo",
+    "validate_active_roles_combination",
 ]
 
 _DEPENDENCY_EXPORTS = frozenset(

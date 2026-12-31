@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from datetime import date, datetime
 from typing import Any
 
-from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy import delete, func, or_, select, union_all, update
 from sqlalchemy.orm import Session, selectinload
 
 from app.db.models.building import (
@@ -31,7 +31,9 @@ from app.db.models.building import (
 from app.domain.building import (
     AllocationProfileRecord,
     AllocationProfileShareRecord,
+    ApartmentOccupancyPeriodRecord,
     ApartmentRecord,
+    BuildingLinkRequestRecord,
     BuildingRecord,
     BuildingTaskRecord,
     LeasePayerRecord,
@@ -45,6 +47,7 @@ from app.domain.building import (
     ReserveFundEntryRecord,
     SubmeterParticipantRecord,
     SubmeterRecord,
+    UnitJoinCodeRecord,
     UnitOwnerRecord,
 )
 from app.repositories._building_mappers import (
@@ -80,6 +83,26 @@ from app.repositories._building_mappers import (
     to_unit_owner_record,
 )
 
+from app.repositories._building_occupancy_linking import (
+    consume_unit_join_code_impl,
+    create_building_link_request_impl,
+    create_occupancy_period_impl,
+    create_unit_join_code_impl,
+    delete_occupancy_period_impl,
+    find_discoverable_buildings_by_address_key_impl,
+    get_building_link_request_by_uuid_impl,
+    get_occupancy_period_by_uuid_impl,
+    get_unit_join_code_by_hash_impl,
+    get_unit_join_code_by_uuid_impl,
+    list_building_link_requests_by_requester_impl,
+    list_building_link_requests_impl,
+    list_occupancy_periods_for_apartment_impl,
+    list_occupancy_periods_for_building_impl,
+    list_unit_join_codes_for_apartment_impl,
+    revoke_unit_join_code_impl,
+    update_building_link_request_impl,
+    update_occupancy_period_impl,
+)
 from app.repositories.base import BaseRepository, apply_fields
 
 
@@ -782,7 +805,28 @@ class SQLAlchemyBuildingRepository(BaseRepository[Building]):
             LeasePayer, record, LEASE_PAYER_FIELDS, to_lease_payer_record, organization_id=organization_id
         )
 
+    def referenced_lease_payer_ids(self, payers: Sequence[LeasePayerRecord]) -> set[int]:
+        linked = {payer.id for payer in payers if payer.id is not None and payer.user_id is not None}
+        ids = {payer.id for payer in payers if payer.id is not None} - linked
+        if not ids:
+            return linked
+        table = LeasePayer.__table__
+        columns = {
+            foreign_key.parent
+            for related in table.metadata.tables.values()
+            for foreign_key in related.foreign_keys
+            if foreign_key.column is table.c.id
+        }
+        statements = [select(column).where(column.in_(ids)) for column in columns]
+        return linked | set(self.session.scalars(union_all(*statements)))
+
     def delete_lease_payer(self, public_uuid: str, *, organization_id: int | None = None) -> bool:
+        query = select(LeasePayer).where(LeasePayer.public_uuid == public_uuid)
+        if organization_id is not None:
+            query = query.where(LeasePayer.organization_id == organization_id)
+        payer = self.session.scalar(query.with_for_update())
+        if payer is None or self.referenced_lease_payer_ids([to_lease_payer_record(payer)]):
+            return False
         return self._delete_by_uuid(LeasePayer, public_uuid, organization_id=organization_id)
 
     # --- Oil Tank Balances & Oil Purchases ---
@@ -885,6 +929,19 @@ class SQLAlchemyBuildingRepository(BaseRepository[Building]):
             public_uuid=public_uuid,
             organization_id=organization_id,
         )
+
+    def get_oil_purchase_by_expense_bill_id(
+        self,
+        expense_bill_id: int,
+        *,
+        organization_id: int,
+    ) -> OilPurchaseRecord | None:
+        stmt = select(OilPurchase).where(
+            OilPurchase.expense_bill_id == expense_bill_id,
+            OilPurchase.organization_id == organization_id,
+        )
+        orm = self.session.scalars(stmt).first()
+        return to_oil_purchase_record(orm) if orm is not None else None
 
     def list_oil_purchases(
         self,
@@ -1351,3 +1408,225 @@ class SQLAlchemyBuildingRepository(BaseRepository[Building]):
 
     def delete_building_task(self, public_uuid: str, *, organization_id: int | None = None) -> bool:
         return self._delete_by_uuid(BuildingTask, public_uuid, organization_id=organization_id)
+
+    # --- Opt-in Address Discovery, Occupancy Periods, Unit Join Codes & Link Requests ---
+
+    def find_discoverable_buildings_by_address_key(
+        self,
+        normalized_address_key: str,
+        *,
+        country_code: str | None = None,
+        exclude_organization_id: int | None = None,
+    ) -> list[BuildingRecord]:
+        return find_discoverable_buildings_by_address_key_impl(
+            self.session,
+            normalized_address_key,
+            country_code=country_code,
+            exclude_organization_id=exclude_organization_id,
+        )
+
+    def create_occupancy_period(
+        self,
+        record: ApartmentOccupancyPeriodRecord,
+    ) -> ApartmentOccupancyPeriodRecord:
+        return create_occupancy_period_impl(self.session, record)
+
+    def get_occupancy_period_by_uuid(
+        self,
+        public_uuid: str,
+        *,
+        organization_id: int,
+        building_id: int | None = None,
+        apartment_id: int | None = None,
+    ) -> ApartmentOccupancyPeriodRecord | None:
+        return get_occupancy_period_by_uuid_impl(
+            self.session,
+            public_uuid,
+            organization_id=organization_id,
+            building_id=building_id,
+            apartment_id=apartment_id,
+        )
+
+    def list_occupancy_periods_for_apartment(
+        self,
+        apartment_id: int,
+        *,
+        organization_id: int,
+        building_id: int | None = None,
+        on_date: date | None = None,
+    ) -> list[ApartmentOccupancyPeriodRecord]:
+        return list_occupancy_periods_for_apartment_impl(
+            self.session,
+            apartment_id,
+            organization_id=organization_id,
+            building_id=building_id,
+            on_date=on_date,
+        )
+
+    def list_occupancy_periods_for_building(
+        self,
+        building_id: int,
+        *,
+        organization_id: int,
+        on_date: date | None = None,
+    ) -> list[ApartmentOccupancyPeriodRecord]:
+        return list_occupancy_periods_for_building_impl(
+            self.session,
+            building_id,
+            organization_id=organization_id,
+            on_date=on_date,
+        )
+
+    def update_occupancy_period(
+        self,
+        record: ApartmentOccupancyPeriodRecord,
+        *,
+        organization_id: int,
+    ) -> ApartmentOccupancyPeriodRecord | None:
+        return update_occupancy_period_impl(self.session, record, organization_id=organization_id)
+
+    def delete_occupancy_period(
+        self,
+        public_uuid: str,
+        *,
+        organization_id: int,
+    ) -> bool:
+        return delete_occupancy_period_impl(self.session, public_uuid, organization_id=organization_id)
+
+    def create_unit_join_code(
+        self,
+        record: UnitJoinCodeRecord,
+    ) -> UnitJoinCodeRecord:
+        return create_unit_join_code_impl(self.session, record)
+
+    def get_unit_join_code_by_uuid(
+        self,
+        public_uuid: str,
+        *,
+        organization_id: int,
+        building_id: int | None = None,
+    ) -> UnitJoinCodeRecord | None:
+        return get_unit_join_code_by_uuid_impl(
+            self.session,
+            public_uuid,
+            organization_id=organization_id,
+            building_id=building_id,
+        )
+
+    def get_unit_join_code_by_hash(
+        self,
+        code_hash: str,
+        *,
+        organization_id: int | None = None,
+    ) -> UnitJoinCodeRecord | None:
+        return get_unit_join_code_by_hash_impl(
+            self.session,
+            code_hash,
+            organization_id=organization_id,
+        )
+
+    def list_unit_join_codes_for_apartment(
+        self,
+        apartment_id: int,
+        *,
+        organization_id: int,
+        building_id: int | None = None,
+        active_only: bool = False,
+        as_of: datetime | None = None,
+    ) -> list[UnitJoinCodeRecord]:
+        return list_unit_join_codes_for_apartment_impl(
+            self.session,
+            apartment_id,
+            organization_id=organization_id,
+            building_id=building_id,
+            active_only=active_only,
+            as_of=as_of,
+        )
+
+    def consume_unit_join_code(
+        self,
+        public_uuid: str,
+        *,
+        used_by_user_id: int,
+        used_at: datetime | None = None,
+        organization_id: int | None = None,
+    ) -> UnitJoinCodeRecord | None:
+        return consume_unit_join_code_impl(
+            self.session,
+            public_uuid,
+            used_by_user_id=used_by_user_id,
+            used_at=used_at,
+            organization_id=organization_id,
+        )
+
+    def revoke_unit_join_code(
+        self,
+        public_uuid: str,
+        *,
+        organization_id: int,
+        revoked_at: datetime | None = None,
+    ) -> UnitJoinCodeRecord | None:
+        return revoke_unit_join_code_impl(
+            self.session,
+            public_uuid,
+            organization_id=organization_id,
+            revoked_at=revoked_at,
+        )
+
+    def create_building_link_request(
+        self,
+        record: BuildingLinkRequestRecord,
+    ) -> BuildingLinkRequestRecord:
+        return create_building_link_request_impl(self.session, record)
+
+    def get_building_link_request_by_uuid(
+        self,
+        public_uuid: str,
+        *,
+        organization_id: int | None = None,
+        building_id: int | None = None,
+    ) -> BuildingLinkRequestRecord | None:
+        return get_building_link_request_by_uuid_impl(
+            self.session,
+            public_uuid,
+            organization_id=organization_id,
+            building_id=building_id,
+        )
+
+    def list_building_link_requests(
+        self,
+        building_id: int,
+        *,
+        organization_id: int,
+        status: str | None = None,
+    ) -> list[BuildingLinkRequestRecord]:
+        return list_building_link_requests_impl(
+            self.session,
+            building_id,
+            organization_id=organization_id,
+            status=status,
+        )
+
+    def list_building_link_requests_by_requester(
+        self,
+        requester_user_id: int,
+        *,
+        status: str | None = None,
+    ) -> list[BuildingLinkRequestRecord]:
+        return list_building_link_requests_by_requester_impl(
+            self.session,
+            requester_user_id,
+            status=status,
+        )
+
+    def update_building_link_request(
+        self,
+        record: BuildingLinkRequestRecord,
+        *,
+        organization_id: int | None = None,
+    ) -> BuildingLinkRequestRecord | None:
+        return update_building_link_request_impl(
+            self.session,
+            record,
+            organization_id=organization_id,
+        )

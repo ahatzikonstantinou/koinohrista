@@ -28,7 +28,6 @@ from app.engines.inventory_settlement_engine import (
     PlannedReserveFundMovement,
     TenantOilValuationLayer,
 )
-from app.services._oil_helpers import select_default_oil_profile
 
 
 OIL_SETTLEMENT_DESYNC_WARNING = "manual_override_desynced"
@@ -148,13 +147,11 @@ def resolve_apartment_heating_share_pct(
     *,
     apartments: Sequence[ApartmentRecord],
     apartment_id: int,
-    profiles: Sequence[AllocationProfileRecord],
-    profile: AllocationProfileRecord | None = None,
+    profile: AllocationProfileRecord,
     settlement_date: date,
 ) -> Decimal | None:
     """Resolve an apartment's nominal heating share percentage from an allocation profile."""
-    chosen = profile or select_default_oil_profile(profiles)
-    if chosen is None or not apartments:
+    if not apartments:
         return None
     open_occupancies = {
         apt.id: ApartmentOccupancy(
@@ -162,10 +159,10 @@ def resolve_apartment_heating_share_pct(
             apartment_name=apt.name,
             display_name=apt.name,
             status="Α",
+            occupancy_status="occupied",
             reference_date=settlement_date,
-            active_lease=None,
-            tenant_name=None,
-            monthly_rent=Decimal("0.00"),
+            occupancy_period=None,
+            occupant_display_name=None,
             is_owner_occupied=False,
             is_first_month=False,
         )
@@ -173,7 +170,7 @@ def resolve_apartment_heating_share_pct(
         if apt.id is not None
     }
     try:
-        res = allocate_expense(Decimal("100.00"), apartments, open_occupancies, profile=chosen)
+        res = allocate_expense(Decimal("100.00"), apartments, open_occupancies, profile=profile)
     except EngineValidationError:
         return None
     line = res.by_apartment().get(apartment_id)

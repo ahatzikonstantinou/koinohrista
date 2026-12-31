@@ -141,6 +141,28 @@ def test_payer_scope_limits_history_payment_targets_and_totals(history):
     assert empty.charges == empty.targets == empty.totals == ()
 
 
+def test_rent_tab_projects_current_and_earlier_open_charges(history, db_session):
+    presenter, lease, _, _ = history
+    apartment = SQLAlchemyBuildingRepository(db_session).get_apartment_by_id(
+        lease.apartment_id, organization_id=lease.organization_id,
+    )
+    view = presenter.overview(
+        organization_id=lease.organization_id, leases=[lease], apartments={apartment.id: apartment},
+        reviews_by_lease={}, can_decide_by_lease={lease.id: True}, as_of=NOW.date(),
+        can_pay=True, window=RentWindow(window_start=FEB, window_end=MAR),
+    )
+    item, = view.items
+    earlier, = item.earlier_charges
+    current, = item.charges
+    total, = item.totals
+    assert str(item.apartment_uuid) == apartment.public_uuid
+    assert (earlier.coverage_from, earlier.outstanding) == (JAN, 60)
+    assert (current.coverage_from, current.verified_paid, current.pending_payment, current.outstanding) == (FEB, 60, 15, 20)
+    assert (total.earlier_outstanding, total.outstanding) == (60, 20)
+    assert {target.target_uuid for target in item.targets} == {earlier.public_uuid, current.public_uuid}
+    assert "payers" not in current.model_dump()
+
+
 @pytest.mark.parametrize("model, payload", [
     (RentGenerateRequest, {"dry_run": "true"}),
     (RentGenerateRequest, {"window_start": "2026-03-01", "window_end": "2026-03-01"}),

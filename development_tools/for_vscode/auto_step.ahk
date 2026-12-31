@@ -97,13 +97,15 @@ else {
     Sleep(450)
 
     ; Open Model Selector via /model slash command
-    SendText("/model")
+    ; SendText("/model") in Codex plugin sometimes skips letters e.g. "/modl", so use SendEvent instead
+    SetKeyDelay(50, 20)
+    SendEvent("/model")
     Sleep(500)
     Send("{Enter}")
     Sleep(1000)
 
     ; Filter directly by model name (ignores previous chat selection)
-    SendText(modelName)
+    SendEvent(modelName)
     Sleep(300)
     Send("{Enter}")
     Sleep(1000)

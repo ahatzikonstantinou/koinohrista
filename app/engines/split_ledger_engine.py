@@ -248,13 +248,10 @@ def _validate_statement_for_assessments(
             continue
 
         for ea in recs:
-            key = (ea.apartment_id, ea.payer_responsibility)
-            has_obligor = (
-                ea.lease_payer_id is not None
-                if ea.payer_responsibility == "tenant"
-                else ea.unit_owner_id is not None
-            )
-            if not has_obligor:
+            if ea.payer_responsibility != "owner":
+                continue
+            key = (ea.apartment_id, "owner")
+            if ea.unit_owner_id is None:
                 frozen_by_apt_resp[key] = None
             elif key not in frozen_by_apt_resp:
                 frozen_by_apt_resp[key] = [ea]
@@ -290,9 +287,12 @@ def _build_cost_breakdown_lines(
         bill = bill_line.bill
         if bill_line.expense_allocations:
             for ea in bill_line.expense_allocations:
-                match_assess = by_obligor.get(
-                    (ea.apartment_id, ea.payer_responsibility, ea.lease_payer_id, ea.unit_owner_id)
-                )
+                if ea.payer_responsibility == "tenant":
+                    match_assess = by_obligor.get((ea.apartment_id, "tenant", None, None))
+                else:
+                    match_assess = by_obligor.get(
+                        (ea.apartment_id, "owner", None, ea.unit_owner_id)
+                    )
                 assess_id = (
                     match_assess.id
                     if match_assess is not None and match_assess.id is not None
@@ -302,6 +302,8 @@ def _build_cost_breakdown_lines(
                     replace(
                         ea,
                         building_id=stmt.building_id,
+                        lease_id=None if ea.payer_responsibility == "tenant" else ea.lease_id,
+                        lease_payer_id=None if ea.payer_responsibility == "tenant" else ea.lease_payer_id,
                         collection_mode="common_charges",
                         beneficiary_type="building",
                         beneficiary_unit_owner_id=None,
@@ -359,21 +361,19 @@ def _build_cost_breakdown_lines(
 
 def build_period_assessments(
     statement_result: MonthlyActualStatementResult,
-    unit_owners: Sequence[UnitOwnerRecord],
-    lease_payers: Sequence[LeasePayerRecord],
+    unit_owners: Sequence[UnitOwnerRecord] = (),
     *,
     statement_id: int | None = None,
     on_date: date | None = None,
 ) -> PeriodAssessmentsResult:
     """Create consolidated period ``CommonChargeAssessmentRecord`` rows (no per-bill FIFO).
 
-    Produces at most one assessment per responsible payer per apartment for the period:
+    Produces at most one tenant assessment per apartment (never split by roommates /
+    ``lease_payers`` per §10.2; ``lease_id=None`` and ``lease_payer_id=None``), and
+    splits ``total_owner_charge`` across active operational ``UnitOwnerRecord`` rows
+    (``full_ownership`` + ``usufruct``, excluding ``bare_ownership``) or frozen
+    per-owner ``expense_allocations``.
     - Rejects standalone/ownership/void bills and any cost-breakdown rows carrying direct payments.
-    - When all contributing bills for an apartment's responsibility carry frozen per-obligor
-      ``expense_allocations``, aggregates those exact obligor shares into one assessment.
-    - Otherwise splits ``total_tenant_charge`` across active ``LeasePayerRecord`` rows and
-      ``total_owner_charge`` across active operational ``UnitOwnerRecord`` rows
-      (``full_ownership`` + ``usufruct``, excluding ``bare_ownership``).
     - Emits non-receivable ``cost_breakdown_lines`` (``collection_mode='common_charges'``,
       ``amount_paid=0``, ``status='unpaid'``) for bills that have an ``id``.
     """
@@ -414,76 +414,23 @@ def build_period_assessments(
     for apt_stmt in statement_result.apartment_statements:
         tenant_due_q = quantize_money(apt_stmt.total_tenant_charge, decimals=decimals)
         if tenant_due_q > zero:
-            frozen_tenant = frozen_by_apt_resp.get((apt_stmt.apartment_id, "tenant"))
-            if frozen_tenant:
-                frozen_sum = sum(
-                    (quantize_money(ea.amount_due, decimals=decimals) for ea in frozen_tenant),
-                    zero,
-                )
-            else:
-                frozen_sum = None
-            if frozen_tenant and frozen_sum == tenant_due_q:
-                grouped_tenant: dict[tuple[int | None, int | None], Decimal] = {}
-                for ea in frozen_tenant:
-                    amt = quantize_money(ea.amount_due, decimals=decimals)
-                    if amt <= zero:
-                        continue
-                    gkey = (ea.lease_id, ea.lease_payer_id)
-                    grouped_tenant[gkey] = grouped_tenant.get(gkey, zero) + amt
-                for (lease_id, lease_payer_id), amt in grouped_tenant.items():
-                    _append_unique(
-                        CommonChargeAssessmentRecord(
-                            organization_id=stmt.organization_id,
-                            statement_id=resolved_statement_id,
-                            apartment_id=apt_stmt.apartment_id,
-                            amount_due=amt,
-                            lease_id=lease_id,
-                            lease_payer_id=lease_payer_id,
-                            unit_owner_id=None,
-                            payer_responsibility="tenant",
-                            currency=currency,
-                            amount_paid=zero,
-                            status="unpaid",
-                            due_date=stmt.due_date,
-                        )
-                    )
-                    total_tenant += amt
-            else:
-                active_lease = apt_stmt.occupancy.active_lease
-                if active_lease is None:
-                    raise EngineValidationError(
-                        f"Apartment {apt_stmt.apartment_id} has tenant charge "
-                        f"{apt_stmt.total_tenant_charge} but no active lease"
-                    )
-                tenant_shares = split_tenant_liability(
-                    apt_stmt.total_tenant_charge,
-                    active_lease,
-                    lease_payers,
-                    charge_category="common_charges",
+            _append_unique(
+                CommonChargeAssessmentRecord(
+                    organization_id=stmt.organization_id,
+                    statement_id=resolved_statement_id,
+                    apartment_id=apt_stmt.apartment_id,
+                    amount_due=tenant_due_q,
+                    lease_id=None,
+                    lease_payer_id=None,
+                    unit_owner_id=None,
+                    payer_responsibility="tenant",
                     currency=currency,
-                    base_due_date=stmt.due_date,
-                    on_date=effective_on_date,
+                    amount_paid=zero,
+                    status="unpaid",
+                    due_date=stmt.due_date,
                 )
-                for share in tenant_shares:
-                    if share.amount_due <= zero:
-                        continue
-                    _append_unique(
-                        CommonChargeAssessmentRecord(
-                            organization_id=stmt.organization_id,
-                            statement_id=resolved_statement_id,
-                            apartment_id=apt_stmt.apartment_id,
-                            amount_due=share.amount_due,
-                            lease_id=share.lease_id,
-                            lease_payer_id=share.lease_payer_id,
-                            unit_owner_id=None,
-                            payer_responsibility="tenant",
-                            currency=currency,
-                            amount_paid=zero,
-                            status="unpaid",
-                            due_date=share.due_date,
-                        )
-                    )
-                    total_tenant += share.amount_due
+            )
+            total_tenant += tenant_due_q
 
         owner_due_q = quantize_money(apt_stmt.total_owner_charge, decimals=decimals)
         if owner_due_q > zero:

@@ -3,7 +3,7 @@
 Enforces ``OWNERSHIP_SILO`` write authorization (``unit_owner``, ``co_owner``,
 ``property_manager``, ``org_admin``) and ``TENANCY_SILO`` read isolation with
 Zero Enumeration, active-lease date overlap protection, lease lifecycle
-transitions (create, update, renew, terminate), ``LeasePayer`` CRUD, and
+transitions (create, update, terminate), ``LeasePayer`` CRUD, and
 append-only ``IamAuditLog`` entries.
 Zero SQLAlchemy, zero FastAPI, and zero Starlette imports.
 """
@@ -34,13 +34,15 @@ from app.services._property_auth import (
 )
 from app.services._property_helpers import UNSET
 
-from app.services._lease_helpers import (
+from app.services._lease_helpers import _LeaseServiceHelpersMixin
+from app.services._lease_filing import LeaseFilingMixin, evaluate_filing
+from app.services._lease_tenants import plan_tenant_change, save_tenant_change, tenant_records
+from app.services._lease_rules import (
     LeaseConflictError,
     LeaseError,
     LeasePayerView,
     LeaseValidationError,
     LeaseView,
-    _LeaseServiceHelpersMixin,
     ensure_distinct_payer_window,
 )
 
@@ -55,7 +57,7 @@ class _LeaseLedger(RentRepositoryPort, Protocol):
     def revise_rent_term(self, record: LeaseRentTermRecord) -> None: ...
 
 
-class LeaseService(_LeaseServiceHelpersMixin):
+class LeaseService(_LeaseServiceHelpersMixin, LeaseFilingMixin):
     """Hexagonal CRUD & lifecycle service for leases and lease payers."""
 
     def __init__(
@@ -200,6 +202,7 @@ class LeaseService(_LeaseServiceHelpersMixin):
         currency: str = "EUR",
         notes: str | None = None,
         payers: Sequence[Mapping[str, Any]] = (),
+        tenants: Sequence[Mapping[str, Any]] | None = None,
         coverage_from: date | None = UNSET,
         require_history_decision: bool = False,
         contract_category: str = "residential",
@@ -208,6 +211,7 @@ class LeaseService(_LeaseServiceHelpersMixin):
         proration_strategy: str | None = None,
         clause_code: str | None = None,
         ip_address: str | None = None,
+        filing_reminder: bool | None = None,
     ) -> LeaseView:
         org, user, role = resolve_org_and_user(actor=actor, iam_repo=self._iam_repo)
         assert org.id is not None and user.id is not None
@@ -266,6 +270,10 @@ class LeaseService(_LeaseServiceHelpersMixin):
             split_type=item.get("split_type", "percentage"), split_value=item.get("split_value", 100),
             grace_days=item.get("grace_days", 0), valid_to=item.get("valid_to"),
         ) for item in payers]
+        if tenants is not None:
+            if payers or any(item.get("public_uuid") for item in tenants):
+                raise LeaseValidationError("Invalid initial tenant composition.")
+            records = tenant_records(lease, tenants, start_date, self._payer_record)
         for index, payer in enumerate(records):
             ensure_distinct_payer_window(payer, records[:index])
         if records:
@@ -288,6 +296,14 @@ class LeaseService(_LeaseServiceHelpersMixin):
                          "currency": cur, "term_uuid": term.public_uuid,
                          "coverage_from": term.coverage_from.isoformat() if term.coverage_from else None},
             )
+            if filing_reminder is not None:
+                filing = evaluate_filing(
+                    bld, saved, contract_category, "new_lease",
+                    {"start_date": None}, {"start_date": start_date.isoformat()},
+                )
+                self._record_filing_change(
+                    org.id, user.id, saved, filing, start_date, reminder=filing_reminder, ip_address=ip_address,
+                )
             return self._build_lease_view(saved, apartment=apt, building=bld, org_id=org.id)
 
     def update_lease(
@@ -295,22 +311,15 @@ class LeaseService(_LeaseServiceHelpersMixin):
         monthly_rent=UNSET, deposit_amount=UNSET, currency=UNSET, notes=UNSET,
         effective_from: date | None = None, billing_cycle=None, due_day=None,
         proration_strategy=None, clause_code=UNSET, dry_run=False, confirmed_preview=None, ip_address=None,
+        tenants=None, tenant_change_from=None, tenant_declaration_number=None,
+        change_intent=None, filing_reminder=False,
     ) -> LeaseView | LeaseChangePreview:
         return self._change(
             actor, lease_uuid, "update", end_date, effective_from, notes, dry_run, confirmed_preview, ip_address,
             start_date=start_date, deposit_amount=deposit_amount, monthly_rent=monthly_rent, currency=currency,
             billing_cycle=billing_cycle, due_day=due_day, proration_strategy=proration_strategy, clause_code=clause_code,
-        )
-
-    def renew_lease(
-        self, actor: ActorContext, lease_uuid: str, *, new_end_date: date, new_monthly_rent=None,
-        effective_from: date | None = None, billing_cycle=None, due_day=None, proration_strategy=None,
-        clause_code=UNSET, notes=None, dry_run=False, confirmed_preview=None, ip_address=None,
-    ) -> LeaseView | LeaseChangePreview:
-        return self._change(
-            actor, lease_uuid, "renew", new_end_date, effective_from, notes if notes is not None else UNSET,
-            dry_run, confirmed_preview, ip_address, monthly_rent=new_monthly_rent,
-            billing_cycle=billing_cycle, due_day=due_day, proration_strategy=proration_strategy, clause_code=clause_code,
+            tenants=tenants, tenant_change_from=tenant_change_from, tenant_declaration_number=tenant_declaration_number,
+            change_intent=change_intent, filing_reminder=filing_reminder,
         )
 
     def terminate_lease(
@@ -324,7 +333,9 @@ class LeaseService(_LeaseServiceHelpersMixin):
 
     def _change(
         self, actor, lease_uuid, action, end_date, effective_from, notes, dry_run, confirmed_preview, ip_address,
-        *, start_date=UNSET, deposit_amount=UNSET, monthly_rent=UNSET, currency=UNSET, **options,
+        *, start_date=UNSET, deposit_amount=UNSET, monthly_rent=UNSET, currency=UNSET,
+        tenants=None, tenant_change_from=None, tenant_declaration_number=None,
+        change_intent=None, filing_reminder=False, **options,
     ):
         with self._write_target(actor, lease_uuid, ip_address, dry_run=dry_run) as (org, user, bld, apt, lease):
             end = lease.end_date if end_date is UNSET else end_date
@@ -333,8 +344,10 @@ class LeaseService(_LeaseServiceHelpersMixin):
                 raise LeaseConflictError("The start date anchors the rent history.")
             if (action != "update" and end is None) or (end is not None and (end < lease.start_date or end == date.max)):
                 raise LeaseValidationError("Invalid contract end date.")
-            if action == "renew" and lease.end_date and end <= lease.end_date:
-                raise LeaseValidationError("Renewal must extend the contract.")
+            if change_intent == "extension" and (
+                end is None or (lease.end_date and end <= lease.end_date)
+            ):
+                raise LeaseValidationError("The new end date must extend the lease.")
             if terminating and lease.end_date and end > lease.end_date:
                 raise LeaseValidationError("Termination cannot extend the contract.")
             if end != lease.end_date and not terminating:
@@ -346,8 +359,6 @@ class LeaseService(_LeaseServiceHelpersMixin):
                 effective = end
             elif effective_from is not None:
                 effective = effective_from
-            elif action == "renew" and lease.end_date:
-                effective = lease.end_date + _DAY
             else:
                 effective = day
             if not lease.start_date <= effective <= (end or date.max):
@@ -355,6 +366,10 @@ class LeaseService(_LeaseServiceHelpersMixin):
 
             proposed = replace(lease, end_date=end, is_active=not terminating,
                                notes=lease.notes if notes is UNSET else self._clean_opt(notes))
+            tenant_change = None
+            if tenants is not None:
+                declaration = self._clean_opt(tenant_declaration_number)
+                tenant_change = plan_tenant_change(self, proposed, tenants, day, tenant_change_from)
             terms = self._rent.list_rent_terms(org, lease_id=lease.id)
             current = next((t for t in terms if t.valid_from <= effective < (t.valid_to or date.max)), None)
             if current is None:
@@ -400,16 +415,45 @@ class LeaseService(_LeaseServiceHelpersMixin):
                            if c.period_end > affected]
             differences = list(self._differences(proposed, terms, charges)) if charges else []
             agreed = addition or revision or current
+            filing = None
+            if change_intent:
+                before = {
+                    "monthly_rent": format(current.monthly_amount.normalize(), "f"), "currency": current.currency,
+                    "end_date": lease.end_date.isoformat() if lease.end_date else None,
+                    "proration_strategy": current.proration_strategy, "due_day": str(current.due_day),
+                    "deposit_amount": format(lease.deposit_amount.normalize(), "f"),
+                }
+                after = {
+                    "monthly_rent": format(agreed.monthly_amount.normalize(), "f"), "currency": agreed.currency,
+                    "end_date": end.isoformat() if end else None,
+                    "proration_strategy": agreed.proration_strategy, "due_day": str(agreed.due_day),
+                    "deposit_amount": format(proposed.deposit_amount.normalize(), "f"),
+                }
+                if tenant_change is not None:
+                    before.update(tenant_change.before)
+                    after.update(tenant_change.after)
+                filing = evaluate_filing(
+                    bld, lease, agreed.snapshot.get("contract_category", "residential"),
+                    change_intent, before, after,
+                )
+                if change_intent == "extension" and filing and filing.after.keys() != {"end_date"}:
+                    raise LeaseValidationError("An extension only changes the end date.")
             preview = LeaseChangePreview(
                 lease.public_uuid, action, effective, end, tuple(c.public_uuid for c in charges),
                 agreed.monthly_amount, agreed.currency, agreed.due_day, agreed.proration_strategy,
-                agreed.clause_code, tuple(d for _, d in differences),
+                agreed.clause_code, tuple(d for _, d in differences), filing,
             )
             if dry_run:
                 return preview
-            if (charges or confirmed_preview is not None) and preview != confirmed_preview:
+            if (charges or filing or confirmed_preview is not None) and preview != confirmed_preview:
                 raise LeaseConflictError("Review and confirm the current rent correction preview.")
+            if filing_reminder and (filing is None or filing.action == "none"):
+                raise LeaseValidationError("This change has no filing reminder.")
 
+            if tenant_change is not None:
+                save_tenant_change(self, lease, tenant_change, tenant_change_from)
+                if not tenant_change_from or tenant_change_from <= day:
+                    proposed = replace(proposed, tenant_name=tenant_change.primary_name)
             if revision:
                 self._rent.revise_rent_term(revision)
             if addition:
@@ -434,9 +478,18 @@ class LeaseService(_LeaseServiceHelpersMixin):
                     if payer.is_active or (payer.valid_to and payer.valid_to > end + _DAY):
                         self._close_payer(payer, min(payer.valid_to or date.max, end + _DAY))
                 audit.update(is_active=False, auto_revoked_magic_links_count=self._revoke_links(saved, user, ip_address))
+            if tenant_change is not None:
+                audit.update(
+                    tenant_change_from=str(tenant_change_from or lease.start_date),
+                    tenant_declaration_number=declaration,
+                )
             self._audit(
                 org_id=org, user_id=user, action=f"lease.{action}", entity_type="lease", entity_uuid=saved.public_uuid,
                 ip=ip_address, old_val={"monthly_rent": str(lease.monthly_rent), "end_date": str(lease.end_date)},
                 new_val=audit,
             )
+            if filing:
+                self._record_filing_change(
+                    org, user, saved, filing, effective, reminder=filing_reminder, ip_address=ip_address,
+                )
             return self._build_lease_view(saved, apartment=apt, building=bld, org_id=org)

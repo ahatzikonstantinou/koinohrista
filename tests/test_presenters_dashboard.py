@@ -14,6 +14,7 @@ from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 from app.domain.building import (
+    ApartmentOccupancyPeriodRecord,
     ApartmentRecord,
     BuildingRecord,
     LeasePayerRecord,
@@ -209,6 +210,11 @@ def _build_full_scenario(db_session: Session, org_id: int, org_uuid: str):
     assert own1_a1.id and own1_a3.id and co_own_a.id and co_own_b.id
 
     # Leases & Payers
+    for apartment in (apt1, apt2):
+        b_repo.create_occupancy_period(ApartmentOccupancyPeriodRecord(
+            organization_id=org_id, building_id=apartment.building_id, apartment_id=apartment.id,
+            valid_from=date(2026, 1, 1),
+        ))
     lease1 = b_repo.create_lease(
         LeaseRecord(
             organization_id=org_id, apartment_id=apt1.id, tenant_name="Tenant 1",

@@ -1,6 +1,6 @@
 import { fetchPayments, fetchRentTabOverview } from "../core/api.js";
 import { formatLocalizedDate, formatLocalizedMonth, t } from "../core/i18n.js";
-import { createEl } from "../core/ui_primitives.js";
+import { createEl, makeFieldHelp } from "../core/ui_primitives.js";
 import { createTableWithViewToggle } from "../core/view_mode_toggle.js";
 import { formatCurrency } from "../utils.js";
 import { renderLeaseReviews } from "./_lease_reviews.js";
@@ -23,110 +23,110 @@ export function formatRentCoverage(from, to, lang) {
 }
 
 export async function fetchRentTab({
-  state, apartmentUuid, leases, currency, signal, profileTargetUuid = null,
-  canEditProfile = false, profileReason = null,
+  state, apartmentUuid, signal,
 }) {
   const { buildingUuid, year, month } = state;
   const windowStart = monthBoundary(year, month, 1);
   const windowEnd = monthBoundary(year, month + 1, 1);
   const dateTo = monthBoundary(year, month + 1, 0);
 
-  const [overview, cash] = await Promise.allSettled([
-    fetchRentTabOverview(
-      { buildingUuid, apartmentUuid: apartmentUuid || null, windowStart, windowEnd }, { signal },
-    ),
-    fetchPayments({
-      buildingUuid, apartmentUuid: apartmentUuid || null, year, month, scope: "range",
-      dateFrom: windowStart, dateTo, verificationStatus: "verified",
-    }, { signal }),
-  ]);
-  if (overview.status === "rejected") throw overview.reason;
+  const receipts = fetchPayments({
+    buildingUuid, apartmentUuid: apartmentUuid || null, year, month, scope: "range",
+    dateFrom: windowStart, dateTo, verificationStatus: "verified", paymentDomain: "rent",
+  }, { signal }).then(({ items = [] }) => {
+    const cashTotals = new Map();
+    for (const payment of items) {
+      const code = payment.currency_original;
+      cashTotals.set(code, (cashTotals.get(code) || 0) + Number(payment.amount_original));
+    }
+    return { cashTotals, cashPending: false };
+  }, () => ({ cashPending: false, cashUnavailable: true }));
+  const overview = await fetchRentTabOverview(
+    { buildingUuid, apartmentUuid: apartmentUuid || null, windowStart, windowEnd }, { signal },
+  );
 
-  const leaseByUuid = new Map(leases.map((lease) => [lease.public_uuid, lease]));
   const totals = new Map();
   const rows = [];
-  const payableLeases = [];
+  const earlierRows = [];
   const reviewEntries = [];
-  for (const item of overview.value.items || []) {
-    const lease = leaseByUuid.get(item.lease_uuid);
-    if (!lease) continue;
-    if ((item.payable_currencies || []).includes(currency)) payableLeases.push(lease);
+  for (const item of overview.items) {
+    const lease = {
+      public_uuid: item.lease_uuid, apartment_uuid: item.apartment_uuid,
+      apartment_name: item.apartment_name, tenant_name: item.tenant_name,
+    };
+    const payableCharges = new Set(item.targets.map((target) => target.target_uuid));
     for (const total of item.totals || []) {
       const sum = totals.get(total.currency) || {};
       for (const field of KPI_FIELDS) sum[field] = (sum[field] || 0) + Number(total[field]);
       totals.set(total.currency, sum);
     }
-    for (const charge of item.charges || []) rows.push({ lease, charge });
+    for (const charge of item.charges) rows.push({ lease, charge, payable: payableCharges.has(charge.public_uuid) });
+    for (const charge of item.earlier_charges) earlierRows.push({ lease, charge, payable: payableCharges.has(charge.public_uuid) });
     for (const review of item.reviews || []) reviewEntries.push({ lease, review });
   }
 
-  const cashTotals = new Map();
-  if (cash.status === "fulfilled") {
-    for (const payment of cash.value.items) {
-      if (payment.payment_domain !== "rent" || payment.verification_status !== "verified") continue;
-      const currency = payment.currency_original;
-      cashTotals.set(currency, (cashTotals.get(currency) || 0) + Number(payment.amount_original));
-    }
-  }
   return {
-    year, month, totals, rows, cashTotals, cashUnavailable: cash.status === "rejected",
-    payment: {
-      buildingUuid, year, month, windowEnd, currency, payableLeases,
-      profileTargetUuid, canEditProfile, profileReason,
-    },
+    year, month, totals, rows, earlierRows, receipts, cashTotals: new Map(), cashPending: true,
+    payment: { buildingUuid, year, month, windowEnd },
+    profileDestinations: overview.profile_destinations,
     reviews: reviewEntries,
-    reviewsUnavailable: Boolean(overview.value.reviews_unavailable),
+    reviewsUnavailable: Boolean(overview.reviews_unavailable),
   };
 }
 
-function renderChargeTable(rows, lang) {
+function renderChargeTable(rows, lang, onPayment, onPaymentProfiles) {
+  const showActions = rows.some(({ payable, profiles }) => (onPayment && payable) || profiles.length);
   const columns = ["leases.apartment_label", "leases.tenant_label", "rent_ledger.period",
-    ...CHARGE_FIELDS.map((field) => `rent_ledger.${field}`)];
+    ...CHARGE_FIELDS.map((field) => `rent_ledger.${field}`), ...(showActions ? ["leases.actions_label"] : [])];
   return createEl("div", { className: "data-table-wrap" }, [
     createEl("table", { className: "data-table" }, [
       createEl("thead", {}, [
         createEl("tr", {}, columns.map((key) => createEl("th", { scope: "col", text: t(key) }))),
       ]),
-      createEl("tbody", {}, rows.map(({ lease, charge }) => {
+      createEl("tbody", {}, rows.map(({ lease, charge, payable, profiles }) => {
         const values = [
           lease.apartment_name, lease.tenant_name || "—",
           formatRentCoverage(charge.coverage_from, charge.coverage_to, lang),
           ...CHARGE_FIELDS.map((field) => formatCurrency(charge[field], charge.currency, lang)),
         ];
-        return createEl("tr", {}, values.map((value, index) => createEl("td", {
+        const cells = values.map((value, index) => createEl("td", {
           "data-label": t(columns[index]), className: index >= 3 ? "num" : "", text: value,
-        })));
+        }));
+        if (showActions) cells.push(createEl("td", { "data-label": t(columns.at(-1)) }, [
+          onPayment && payable ? createEl("button", {
+            type: "button", className: "btn btn-secondary btn-sm", "aria-controls": "rent-payment",
+            text: t("actions.record_collection"),
+            onClick: (event) => onPayment({ lease, currency: charge.currency,
+              chargeUuid: charge.public_uuid, returnFocusTo: event.currentTarget }),
+          }) : null,
+          ...profiles.map((profile) => buildPaymentProfileAction({
+            targetUuid: profile.owner_uuid,
+            text: t("payment_profiles.for_owner", { owner: profile.owner_name }),
+            onOpen: onPaymentProfiles,
+          })),
+        ]));
+        return createEl("tr", {}, cells);
       })),
     ]),
   ]);
 }
 
-function renderCash({ cashUnavailable, cashTotals }, lang) {
-  const amounts = [...cashTotals].sort(([a], [b]) => a.localeCompare(b));
-  return createEl("section", { className: "card stack" }, [
-    createEl("h2", { text: t("rent_ledger.cash_received") }),
-    cashUnavailable || !amounts.length
-      ? createEl("p", {
-          className: "text-secondary",
-          text: cashUnavailable ? t("rent_ledger.cash_unavailable") : t("rent_ledger.no_cash"),
-        })
-      : createEl("ul", { className: "cluster" }, amounts.map(([currency, value]) =>
-          createEl("li", { className: "badge badge-neutral num", text: formatCurrency(value, currency, lang) }),
-        )),
+function renderMetric(code, field, value, busy = false) {
+  const title = t(`rent_ledger.${field}`);
+  const [helpButton, helpPopover] = makeFieldHelp(
+    `rent-metric-${code}-${field}`, title, t(`rent_ledger.help.${field}`),
+  );
+  return createEl("div", { className: "summary-metric" }, [
+    createEl("dt", { className: "rent-metric-label text-sm text-secondary" }, [title, helpButton]),
+    createEl("dd", {}, [createEl("span", { className: "num", "aria-busy": String(busy), text: value }), helpPopover]),
   ]);
 }
 
-export function renderRentTab(data, {
-  currency, onCurrencyChange, onReviewChanged, onPayment, onPaymentProfiles, lang,
-}) {
-  const { year, month, totals, rows } = data;
+export function renderRentSummary(data, { currency, baseCurrency, onCurrencyChange, lang }) {
+  const { year, month, totals } = data;
   const currencies = [...new Set([...totals.keys(), ...data.cashTotals.keys()])].sort();
+  if (!currencies.length && baseCurrency) currencies.push(baseCurrency);
   const shownCurrencies = currency ? [currency] : currencies;
-  const visibleRows = currency ? rows.filter(({ charge }) => charge.currency === currency) : rows;
-  const cashData = currency
-    ? { ...data, cashTotals: new Map([...data.cashTotals].filter(([code]) => code === currency)) }
-    : data;
-
   return [
     createEl("div", { className: "cluster" }, [
       createEl("h2", { text: t("rent_ledger.period_heading", { month: formatLocalizedMonth(month, lang), year }) }),
@@ -139,49 +139,63 @@ export function renderRentTab(data, {
         ...currencies.map((code) => createEl("option", { value: code, selected: code === currency, text: code })),
       ]) : null,
     ]),
-    ...shownCurrencies.filter((code) => totals.has(code)).map((code) =>
+    ...shownCurrencies.map((code) =>
       createEl("section", { className: "card stack" }, [
         createEl("h3", { text: code }),
-        createEl("dl", { className: "cluster" }, KPI_FIELDS.map((field) =>
-          createEl("div", { className: "stack" }, [
-            createEl("dt", { className: "text-sm text-secondary", text: t(`rent_ledger.${field}`) }),
-            createEl("dd", { className: "num", text: formatCurrency(totals.get(code)[field], code, lang) }),
-          ]),
-        )),
+        createEl("dl", { className: "summary-metrics" }, [
+          ...(totals.has(code) ? KPI_FIELDS.map((field) =>
+            renderMetric(code, field, formatCurrency(totals.get(code)[field], code, lang)),
+          ) : []),
+          renderMetric(code, "cash_received",
+            data.cashPending ? t("rent_ledger.cash_loading") : data.cashUnavailable ? t("rent_ledger.cash_unavailable")
+              : formatCurrency(data.cashTotals.get(code) || 0, code, lang),
+            Boolean(data.cashPending),
+          ),
+        ]),
       ]),
     ),
-    createEl("section", { className: "card stack" }, [
-      createEl("h3", { text: t("rent_ledger.charges") }),
-      data.payment.profileTargetUuid && onPaymentProfiles
-        ? createEl("div", { className: "cluster" }, [buildPaymentProfileAction({
-            targetUuid: data.payment.profileTargetUuid,
-            canEdit: Boolean(data.payment.canEditProfile),
-            reason: data.payment.profileReason || t("payment_profiles.read_only_reason"),
-            onOpen: (targetUuid, trigger) => onPaymentProfiles(targetUuid, trigger),
-          })])
-        : null,
-      onPayment && (!currency || currency === data.payment.currency) && data.payment.payableLeases.length
-        ? createEl("div", { className: "cluster" }, data.payment.payableLeases.map((lease) =>
-          createEl("button", {
-            type: "button", className: "btn btn-secondary", "aria-controls": "rent-payment",
-            text: t("rent_payment.open_for_lease", {
-              lease: [lease.apartment_name, lease.tenant_name, formatLocalizedDate(lease.start_date, lang)]
-                .filter(Boolean).join(" · "),
-            }),
-            onClick: (event) => onPayment({ ...data.payment, lease, returnFocusTo: event.currentTarget }),
-          }),
-        )) : null,
-      visibleRows.length
-        ? createTableWithViewToggle({
+  ];
+}
+
+export function renderRentTab(data, options) {
+  const { currency, onReviewChanged, onPayment, onPaymentProfiles, lang } = options;
+  const { rows, earlierRows } = data;
+  const profilesByApartment = new Map();
+  if (onPaymentProfiles) {
+    for (const profile of data.profileDestinations) {
+      const profiles = profilesByApartment.get(profile.apartment_uuid) || [];
+      profiles.push(profile);
+      profilesByApartment.set(profile.apartment_uuid, profiles);
+    }
+  }
+  const visible = (source) => source.filter(({ charge }) => !currency || charge.currency === currency).map((row) => {
+    const apartmentUuid = row.lease.apartment_uuid;
+    const profiles = profilesByApartment.get(apartmentUuid) || [];
+    profilesByApartment.delete(apartmentUuid);
+    return { ...row, profiles };
+  });
+  const visibleRows = visible(rows);
+  const visibleEarlier = visible(earlierRows);
+  const recordPayment = onPayment && ((options) => onPayment({ ...data.payment, ...options }));
+  const chargesHeading = createEl("h3", { text: t("rent_ledger.charges") });
+  return [
+    createEl("div", { className: "stack", "data-rent-summary": "" }, renderRentSummary(data, options)),
+    createEl("section", { className: "card stack-sm lease-list-section" }, [
+      ...(visibleRows.length
+        ? [createTableWithViewToggle({
           tableKey: "leases_rent_charges",
-          tableEl: renderChargeTable(visibleRows, lang),
+          leftContent: chargesHeading,
+          tableEl: renderChargeTable(visibleRows, lang, recordPayment, onPaymentProfiles),
           guideId: "leases-rent-density-toggle",
-        })
-        : createEl("p", {
+        })]
+        : [chargesHeading, createEl("p", {
           className: "text-secondary", text: t("rent_ledger.no_charges"),
-        }),
+        })]),
+      visibleEarlier.length ? createEl("details", { className: "disclosure" }, [
+        createEl("summary", { text: t("rent_ledger.earlier_outstanding") }),
+        renderChargeTable(visibleEarlier, lang, recordPayment, onPaymentProfiles),
+      ]) : null,
     ]),
-    renderCash(cashData, lang),
     renderLeaseReviews(data.reviews, {
       lang, unavailable: data.reviewsUnavailable, onChanged: async (request) => {
         await request;

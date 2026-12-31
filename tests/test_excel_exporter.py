@@ -135,6 +135,30 @@ def test_theme_presets_json_roundtrip_and_strict_hex_validation() -> None:
         ExcelTheme.from_dict({"unknown_field": "#112233"})
 
 
+@pytest.mark.parametrize("language", ["el", "en"])
+def test_manual_expense_amounts_survive_workbook_export(language: str) -> None:
+    first = "11111111-1111-4111-8111-111111111111"
+    second = "22222222-2222-4222-8222-222222222222"
+    amounts = {first: "60.00", second: "90.00"}
+    bundle = WorkbookBundle(
+        buildings=(BuildingRow(name="Building", address="Street 1"),),
+        apartments=(
+            ApartmentRow(building_address="Street 1", name="A1", public_uuid=first),
+            ApartmentRow(building_address="Street 1", name="A2", public_uuid=second),
+        ),
+        expense_bills=(ExpenseBillRow(
+            building_address="Street 1", title="Shared repair", billing_year=2026, billing_month=12,
+            amount_base=Decimal("150.00"), collection_mode="standalone", status="draft",
+            include_in_monthly_sheet=False, manual_amounts=amounts,
+        ),),
+    )
+    workbook = ExcelExporter().export_bundle_to_xlsx(bundle, lang=language)
+    parsed = CanonicalExcelAdapter().parse_file(workbook, filename="manual.xlsx")
+    assert not parsed.has_errors, parsed.warnings
+    bill, = parsed.bundle.expense_bills
+    assert bill.manual_amounts == amounts
+
+
 def test_bundle_export_styling_validations_and_security_sanitization() -> None:
     bundle = WorkbookBundle(
         buildings=(
@@ -284,6 +308,7 @@ def test_bundle_export_styling_validations_and_security_sanitization() -> None:
         assert validated_columns == {
             "Μοντέλο Χρέωσης", "Δεξαμενή Πετρελαίου", "Ενεργό",
             "Τύπος Περιόδου Ενοικίου", "Περιλαμβάνει Κοινόχρηστα",
+            "Πολιτική Διόρθωσης μετά την Έκδοση",
         }
         assert b_ws["A1"].fill.fgColor.rgb.endswith("1B365D")
         assert b_ws["A2"].fill.fgColor.rgb.endswith("F4F7FA")

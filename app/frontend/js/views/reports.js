@@ -218,6 +218,7 @@ function rentSection(data) {
   return ledgerSection("section_rent_cycles", data.rent_cycles, [
     monthColumn, currencyColumn,
     moneyColumn("col_assessed", "assessed"), moneyColumn("col_applied", "payments_applied"),
+    moneyColumn("col_credits_applied", "credits_applied"),
     moneyColumn("col_historical", "historical"), moneyColumn("col_deposit_offset", "deposit_offset"),
     moneyColumn("col_correction", "correction"), moneyColumn("col_balance", "outstanding"),
     moneyColumn("col_credit_balance", "credit_balance"),

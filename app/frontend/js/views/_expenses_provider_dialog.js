@@ -11,7 +11,7 @@ import {
   reverseProviderPayment,
 } from "../core/api.js";
 import { formatLocalizedDate, getLanguage, t } from "../core/i18n.js";
-import { createEl, renderSkeleton, setChildren, showToast } from "../core/ui_primitives.js";
+import { createEl, openDialog, renderSkeleton, setChildren, showToast } from "../core/ui_primitives.js";
 import { formatCurrency, formatDecimalDisplay, parseDecimalInput } from "../utils.js";
 
 function fundingSourceLabel(source) {
@@ -28,33 +28,33 @@ export async function openProviderPaymentsDialog({ dialogHost, item, onSaved }) 
   const lang = getLanguage();
   const today = new Date().toISOString().slice(0, 10);
   const dialog = createEl("dialog", {
-    className: "modal",
+    className: "dialog",
     "aria-label": t("finance_v2.aria_provider_payment_dialog"),
   });
-  const body = createEl("div", { className: "stack" });
-  const close = () => {
-    if (dialog.open) dialog.close();
-    dialog.remove();
-  };
-  dialog.addEventListener("close", () => dialog.remove());
-  dialog.addEventListener("cancel", () => dialog.remove());
+  const header = createEl("div", { className: "dialog-header" }, [
+    createEl("h2", { className: "dialog-title", text: `${t("finance_v2.provider_payments_title")} — ${item.title}` }),
+    createEl("button", {
+      type: "button", className: "btn btn-ghost btn-icon", "data-dialog-close": true,
+      "aria-label": t("actions.close"), text: "×",
+    }),
+  ]);
+  const body = createEl("div", { className: "dialog-body stack" });
   setChildren(dialogHost, [dialog]);
-  setChildren(dialog, [body]);
+  setChildren(dialog, [header, body]);
   renderSkeleton(body, 3, "card");
-  dialog.showModal();
+  openDialog(dialog, { onClose: () => dialog.remove() });
 
   const renderSummary = (summary) => {
     const currency = summary.currency || item.base_currency || "EUR";
     const remaining = Number(summary.outstanding_amount || 0);
-    const header = createEl("div", { className: "cluster-between" }, [
-      createEl("h2", { className: "section-title", text: `${t("finance_v2.provider_payments_title")} — ${item.title}` }),
-      createEl("button", { type: "button", className: "btn btn-ghost btn-sm", text: t("actions.close"), onClick: close }),
-    ]);
-    const kpis = createEl("div", { className: "cluster" }, [
-      createEl("span", { className: "badge badge-neutral", text: `${t("finance_v2.provider_payable_label")}: ${formatCurrency(summary.bill_amount, currency, lang)}` }),
-      createEl("span", { className: "badge badge-success", text: `${t("finance_v2.provider_paid_label")}: ${formatCurrency(summary.paid_amount, currency, lang)}` }),
-      createEl("span", { className: remaining > 0 ? "badge badge-warning" : "badge badge-success", text: `${t("finance_v2.provider_remaining_label")}: ${formatCurrency(summary.outstanding_amount, currency, lang)}` }),
-    ]);
+    const kpis = createEl("dl", { className: "summary-metrics" }, [
+      ["finance_v2.provider_payable_label", summary.bill_amount],
+      ["finance_v2.provider_paid_label", summary.paid_amount],
+      ["finance_v2.provider_remaining_label", summary.outstanding_amount],
+    ].map(([label, amount]) => createEl("div", { className: "summary-metric" }, [
+      createEl("dt", { className: "text-sm text-secondary", text: t(label) }),
+      createEl("dd", { className: "num", text: formatCurrency(amount, currency, lang) }),
+    ])));
 
     const errorBox = createEl("div", { className: "alert alert-danger", role: "alert", hidden: true });
     const dateInput = createEl("input", { type: "date", className: "input", value: today, required: true, "data-field": "payment_date" });
@@ -63,7 +63,7 @@ export async function openProviderPaymentsDialog({ dialogHost, item, onSaved }) 
       inputmode: "decimal",
       className: "input",
       autocomplete: "off",
-      value: remaining > 0 ? formatDecimalDisplay(summary.outstanding_amount, 2, lang) : "",
+      value: remaining > 0 ? formatDecimalDisplay(summary.outstanding_amount, lang, { decimals: 2, useGrouping: false }) : "",
       required: true,
       "data-field": "amount",
     });
@@ -76,8 +76,8 @@ export async function openProviderPaymentsDialog({ dialogHost, item, onSaved }) 
       createEl("option", { value: "other", text: t("finance_v2.source_other") }),
     ]);
     const payerInput = createEl("input", { type: "text", className: "input", maxlength: "200", "data-field": "payer_name" });
-    const payerRow = createEl("label", { className: "stack", hidden: true }, [
-      createEl("span", { className: "text-sm", text: t("expenses.col_payer") }),
+    const payerRow = createEl("label", { className: "field", hidden: true }, [
+      createEl("span", { className: "field-label", text: t("expenses.col_payer") }),
       payerInput,
     ]);
     sourceSelect.addEventListener("change", () => {
@@ -88,7 +88,7 @@ export async function openProviderPaymentsDialog({ dialogHost, item, onSaved }) 
 
     const form = remaining > 0 && item.can_write
       ? createEl("form", {
-          className: "card stack",
+          className: "stack",
           "data-form": "provider-payment",
           onSubmit: async (ev) => {
             ev.preventDefault();
@@ -120,31 +120,31 @@ export async function openProviderPaymentsDialog({ dialogHost, item, onSaved }) 
         }, [
           createEl("h3", { className: "text-base", text: t("finance_v2.record_provider_payment") }),
           errorBox,
-          createEl("div", { className: "grid-2" }, [
-            createEl("label", { className: "stack" }, [
-              createEl("span", { className: "text-sm", text: t("expenses.field_provider_paid_date") }),
+          createEl("div", { className: "form-grid-2" }, [
+            createEl("label", { className: "field" }, [
+              createEl("span", { className: "field-label", text: t("expenses.field_provider_paid_date") }),
               dateInput,
             ]),
-            createEl("label", { className: "stack" }, [
-              createEl("span", { className: "text-sm", text: t("expenses.field_amount") }),
+            createEl("label", { className: "field" }, [
+              createEl("span", { className: "field-label", text: t("expenses.field_amount") }),
               amountInput,
             ]),
           ]),
-          createEl("label", { className: "stack" }, [
-            createEl("span", { className: "text-sm", text: t("finance_v2.provider_payment_source") }),
+          createEl("label", { className: "field" }, [
+            createEl("span", { className: "field-label", text: t("finance_v2.provider_payment_source") }),
             sourceSelect,
           ]),
           payerRow,
-          createEl("label", { className: "stack" }, [
-            createEl("span", { className: "text-sm", text: t("reserve_fund.notes_label") }),
+          createEl("label", { className: "field" }, [
+            createEl("span", { className: "field-label", text: t("reserve_fund.notes_label") }),
             notesInput,
           ]),
-          createEl("div", { className: "cluster" }, [
-            createEl("button", { type: "submit", className: "btn btn-primary btn-sm", text: t("actions.save") }),
-            createEl("button", { type: "button", className: "btn btn-secondary btn-sm", text: t("actions.cancel"), onClick: close }),
+          createEl("div", { className: "dialog-footer" }, [
+            createEl("button", { type: "button", className: "btn btn-secondary", text: t("actions.cancel"), "data-dialog-close": true }),
+            createEl("button", { type: "submit", className: "btn btn-primary", text: t("actions.save") }),
           ]),
         ])
-      : createEl("div", {});
+      : null;
 
     const headers = [
       t("expenses.col_date"), t("expenses.col_amount"),
@@ -191,9 +191,9 @@ export async function openProviderPaymentsDialog({ dialogHost, item, onSaved }) 
             createEl("tbody", {}, paymentRows),
           ]),
         ])
-      : createEl("p", { className: "text-sm text-muted", text: t("expenses.empty_state") });
+      : null;
 
-    setChildren(body, [header, kpis, form, history]);
+    setChildren(body, [kpis, history, form]);
   };
 
   try {
@@ -202,7 +202,6 @@ export async function openProviderPaymentsDialog({ dialogHost, item, onSaved }) 
   } catch (err) {
     setChildren(body, [
       createEl("div", { className: "alert alert-danger", text: err instanceof ApiError ? err.userMessage : t("errors.unknown_error") }),
-      createEl("button", { type: "button", className: "btn btn-secondary btn-sm", text: t("actions.close"), onClick: close }),
     ]);
   }
 }

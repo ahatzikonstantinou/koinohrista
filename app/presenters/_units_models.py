@@ -17,7 +17,20 @@ UnitSortMode = Literal["default", "overdue_first", "balance_desc", "name"]
 SettlementStatus = Literal["unpaid", "partially_paid", "paid"]
 RentStatus = Literal["not_applicable", "unpaid", "partially_paid", "paid"]
 OccupancyStatus = Literal["Α", "Κ"]
+OccupancyKind = Literal["occupied", "vacant", "owner_occupied"]
 QuickActionTargetType = Literal["common_charge_assessment", "specific_bill", "rent", "mixed"]
+
+
+class UnitContactViewModel(BaseModel):
+    """Contact details exposed per role/silo without requiring an IAM user account."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    display_name: str | None = None
+    contact_email: str | None = None
+    contact_phone: str | None = None
+    postal_address: str | None = None
+    preferred_delivery: str = "print"
 
 _ZERO = Decimal("0.00")
 
@@ -49,6 +62,7 @@ class UnitRentCycleViewModel(BaseModel):
     charge_uuid: str
     lease_uuid: str
     lease_payer_uuid: str
+    payer_name: str | None = None
     period_start: date
     period_end: date
     due_date: date | None = None
@@ -96,12 +110,17 @@ class UnitSummaryItem(BaseModel):
 
     apartment_uuid: str
     apartment_name: str
+    has_linked_owner: bool = True
     floor: str | None = None
     sqm: Decimal | None = None
     unit_mode: str = "long_term"
     occupancy_status: OccupancyStatus
+    occupancy_kind: OccupancyKind = "vacant"
+    occupancy_valid_from: date | None = None
     is_occupied: bool
     is_first_month: bool = False
+    show_manager_tabs: bool = False
+    show_owner_tabs: bool = False
     display_payer_name: str | None = None
     lease_uuid: str | None = None
     show_financials: bool = True
@@ -147,6 +166,8 @@ class UnitsListViewModel(BaseModel):
     occupied_apartment_count: int = 0
     overdue_units_count: int = 0
     show_financials: bool = True
+    can_collect_common_charges: bool = False
+    can_collect_rent: bool = False
     country_code: str = "GR"
     base_currency: str = "EUR"
     reporting_currency: str = "EUR"
@@ -281,6 +302,10 @@ class UnitOwnerSummaryItem(BaseModel):
     valid_from: date | None = None
     valid_to: date | None = None
     preferred_currency: str | None = None
+    contact_email: str | None = None
+    contact_phone: str | None = None
+    postal_address: str | None = None
+    preferred_delivery: str = "print"
     can_manage_payment_profile: bool = False
 
 
@@ -304,6 +329,17 @@ class UnitRentSummaryViewModel(BaseModel):
     is_read_only: bool = False
     can_record_payment: bool = False
     cycles: tuple[UnitRentCycleViewModel, ...] = ()
+
+
+class UnitActiveLeaseViewModel(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    lease_uuid: str
+    tenant_name: str
+    start_date: date
+    end_date: date | None
+    monthly_rent: Decimal
+    currency: str
 
 
 class QuickRentTarget(BaseModel):
@@ -352,7 +388,7 @@ class UnitCardViewModel(BaseModel):
     floor: str | None = None
     sqm: Decimal | None = None
     unit_mode: str = "long_term"
-    occupant_count: int = 1
+    occupant_count: int | None = None
     property_identifiers: dict[str, Any] = Field(default_factory=dict)
     active_role: str
     effective_role: str
@@ -361,8 +397,22 @@ class UnitCardViewModel(BaseModel):
     month: int
     reference_date: date
     occupancy_status: OccupancyStatus
+    occupancy_kind: OccupancyKind = "vacant"
+    occupancy_valid_from: date | None = None
     is_occupied: bool
     is_first_month: bool = False
+    occupant_contact: UnitContactViewModel | None = None
+    owner_contacts: tuple[UnitContactViewModel, ...] = ()
+    show_manager_tabs: bool = False
+    show_owner_tabs: bool = False
+    can_manage_occupancy: bool = False
+    can_view_ownership_fields: bool = False
+    can_edit_ownership_fields: bool = False
+    can_offset_tenant_expense: bool = False
+    can_view_oil_settlements: bool = False
+    can_view_rent: bool = False
+    can_collect_common_charges: bool = False
+    can_collect_rent: bool = False
     display_payer_name: str | None = None
     show_financials: bool = True
     country_code: str = "GR"
@@ -374,6 +424,7 @@ class UnitCardViewModel(BaseModel):
     actor_is_bare_owner: bool = False
     bare_ownership_excluded: bool = False
     owners: tuple[UnitOwnerSummaryItem, ...] = ()
+    active_lease: UnitActiveLeaseViewModel | None = None
     rent_summary: UnitRentSummaryViewModel | None = None
     rent_cycles: tuple[UnitRentCycleViewModel, ...] = ()
     category_breakdown: tuple[UnitCategoryBreakdownItem, ...] = ()

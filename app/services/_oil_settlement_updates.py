@@ -17,11 +17,11 @@ from app.domain.building import (
 from app.engines._common import EngineValidationError, quantize_money, to_decimal
 from app.iam.interfaces import ActorContext, SiloAccessDeniedError
 from app.iam.policy_engine import AccessMode
+from app.services._oil_bill_helpers import inspect_linked_oil_payments
 from app.services._oil_helpers import (
     OilConflictError,
     OilValidationError,
     clean_optional_text,
-    inspect_linked_oil_payments,
 )
 from app.services._oil_settlement_debts import (
     revert_move_out_side_effects,
@@ -61,6 +61,11 @@ class _OilSettlementUpdatesMixin:
             existing = self._building_repo.get_oil_tank_settlement_by_uuid(normalize_uuid_or_404(settlement_uuid), organization_id=org_id)
             if existing is None or existing.building_id != bld.id or existing.id is None:
                 raise SiloAccessDeniedError("Target not found.")
+            if existing.settlement_type == "move_out" and any(
+                value is not UNSET and value is not None
+                for value in (allocation_profile_uuid, share_pct, default_share_pct, move_in_date)
+            ):
+                raise OilValidationError("Move-Out uses recorded oil purchase and Move-In participation.")
             apt = self._building_repo.get_apartment_by_id(existing.apartment_id, organization_id=org_id)
             lease = self._building_repo.get_lease_by_id(existing.lease_id, organization_id=org_id)
             if apt is None or lease is None:
@@ -198,7 +203,11 @@ class _OilSettlementUpdatesMixin:
         eff_method = existing.valuation_method if valuation_method is UNSET or valuation_method is None else valuation_method
         if eff_method == "fifo":
             eff_method = "fifo_layers"
-        eff_share = existing.share_pct if share_pct is UNSET else share_pct
+        eff_share = None
+        if existing.settlement_type == "move_in":
+            eff_share = existing.share_pct if share_pct is UNSET and allocation_profile_uuid is UNSET else share_pct
+            if eff_share is UNSET:
+                eff_share = None
         eff_unit_price = (existing.effective_unit_price if eff_method == "manual" else None) if unit_price is UNSET else unit_price
         eff_due_date = (old_bill.due_date if old_bill is not None else None) if due_date is UNSET else due_date
         eff_allow_offset = (existing.offset_amount > _ZERO or not any(sp.offset_details for sp in existing.payers)) if allow_offset is UNSET else bool(allow_offset)

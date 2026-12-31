@@ -11,12 +11,13 @@ from decimal import Decimal
 from typing import Literal
 
 from app.domain.building import (
-    ApartmentRecord, BuildingRecord, LeasePayerRecord, LeaseRecord, UnitOwnerRecord,
+    ApartmentRecord, BuildingRecord, UnitOwnerRecord,
 )
 from app.domain.iam import IamUserRecord
 from app.domain.ledger import (
     CommonChargeAssessmentRecord, CommonChargeStatementRecord,
-    ExpenseAllocationRecord, ExpenseBillRecord, PaymentAllocationRecord, PaymentRecord,
+    ExpenseAllocationRecord, ExpenseBillRecord,
+    PaymentAllocationRecord, PaymentRecord,
 )
 from app.engines._common import EngineValidationError, currency_minor_units, quantize_money, zero_if_dust
 from app.engines.allocation_engine import resolve_apartment_occupancy
@@ -24,6 +25,7 @@ from app.engines.billing_cycle_engine import build_monthly_actual_statement
 from app.engines.split_ledger_engine import build_period_assessments
 from app.repositories.interfaces import BuildingRepositoryPort, LedgerRepositoryPort
 from app.services import _common_charges_helpers as _h
+from app.services._common_charges_credits import derive_assessment_status
 from app.services._common_charges_helpers import (
     AdjustmentDeltaLine, BuildingCalculationInputs, CommonChargesValidationError,
     ManualAdjustmentResult, PayerKey, RecalculateAdjustmentResult,
@@ -37,26 +39,20 @@ def load_monthly_calculation_inputs(
     *, org_id: int, building: BuildingRecord, user: IamUserRecord,
     year: int, month: int, building_repo: BuildingRepositoryPort, ledger_repo: LedgerRepositoryPort,
 ) -> BuildingCalculationInputs:
-    """Load building entities and issued ``common_charges`` bills (excluding drafts/void/standalone)."""
+    """Load building entities, occupancy periods, and issued ``common_charges`` bills (no ``leases``)."""
     assert building.id is not None
     effective_config = _h.resolve_effective_config(building, user)
     apartments = tuple(building_repo.list_apartments_for_building(building.id, organization_id=org_id, active_only=True))
     if not apartments:
         raise CommonChargesValidationError("Building has no active apartments.")
 
-    leases_list: list[LeaseRecord] = []
+    occupancy_periods = tuple(
+        building_repo.list_occupancy_periods_for_building(building.id, organization_id=org_id)
+    )
     owners_list: list[UnitOwnerRecord] = []
-    all_payers_list: list[LeasePayerRecord] = []
-    seen_lease_ids: set[int] = set()
     for apt in apartments:
-        if apt.id is None:
-            continue
-        owners_list.extend(building_repo.list_unit_owners_for_apartment(apt.id, organization_id=org_id, active_only=False))
-        for lease in building_repo.list_leases_for_apartment(apt.id, organization_id=org_id):
-            leases_list.append(lease)
-            if lease.id is not None and lease.id not in seen_lease_ids:
-                seen_lease_ids.add(lease.id)
-                all_payers_list.extend(building_repo.list_lease_payers(lease.id, organization_id=org_id, active_only=False))
+        if apt.id is not None:
+            owners_list.extend(building_repo.list_unit_owners_for_apartment(apt.id, organization_id=org_id, active_only=False))
 
     profiles = tuple(building_repo.list_allocation_profiles_for_building(building.id, organization_id=org_id))
     bills = tuple(
@@ -67,11 +63,9 @@ def load_monthly_calculation_inputs(
         if b.status == "issued" and b.silo == "building" and b.beneficiary_type == "building" and b.verification_status != "rejected"
     )
     return BuildingCalculationInputs(
-        effective_config=effective_config, apartments=apartments, leases=tuple(leases_list),
-        profiles=profiles, unit_owners=tuple(owners_list), lease_payers=tuple(all_payers_list), bills=bills,
+        effective_config=effective_config, apartments=apartments, occupancy_periods=occupancy_periods,
+        profiles=profiles, unit_owners=tuple(owners_list), bills=bills,
         apt_uuid_by_id={a.id: a.public_uuid for a in apartments if a.id is not None},
-        lease_uuid_by_id={ls.id: ls.public_uuid for ls in leases_list if ls.id is not None},
-        payer_uuid_by_id={p.id: p.public_uuid for p in all_payers_list if p.id is not None},
         owner_uuid_by_id={o.id: o.public_uuid for o in owners_list if o.id is not None},
     )
 
@@ -79,6 +73,7 @@ def load_monthly_calculation_inputs(
 def persist_cost_breakdown_lines(
     *, org_id: int, building_id: int,
     cost_breakdown_lines: tuple[ExpenseAllocationRecord, ...],
+    categories_by_bill: dict[int, str], statement_revision: int | None,
     reconciled_assessments: list[CommonChargeAssessmentRecord],
     ledger_repo: LedgerRepositoryPort,
 ) -> tuple[ExpenseAllocationRecord, ...]:
@@ -100,7 +95,8 @@ def persist_cost_breakdown_lines(
         linked = replace(
             ea, building_id=building_id, collection_mode="common_charges",
             beneficiary_type="building", beneficiary_unit_owner_id=None,
-            amount_paid=zero, status="unpaid",
+            category_key=categories_by_bill[ea.expense_bill_id] if statement_revision is not None else None,
+            statement_revision=statement_revision, amount_paid=zero, status="unpaid",
             common_charge_assessment_id=match.id if match is not None else None,
         )
         grouped.setdefault(linked.expense_bill_id, []).append(linked)
@@ -139,17 +135,6 @@ def create_correction_bill(
 def payer_key_for_assessment(assess: CommonChargeAssessmentRecord) -> PayerKey:
     """Return canonical responsible-payer key for an assessment."""
     return (assess.apartment_id, assess.payer_responsibility, assess.lease_payer_id, assess.unit_owner_id)
-
-
-def derive_assessment_status(amount_due: Decimal, amount_paid: Decimal, *, currency: str = "EUR") -> str:
-    """Derive ``unpaid | partially_paid | paid`` status from due and paid amounts."""
-    decimals = currency_minor_units(currency)
-    zero = quantize_money(_ZERO_MONEY, decimals=decimals)
-    due_q = quantize_money(amount_due, decimals=decimals)
-    paid_q = quantize_money(amount_paid, decimals=decimals)
-    if due_q == zero or paid_q >= due_q:
-        return "paid"
-    return "partially_paid" if paid_q > zero else "unpaid"
 
 
 def find_matching_assessment(
@@ -244,12 +229,12 @@ def execute_recalculate_adjustment(
     zero = quantize_money(_ZERO_MONEY, decimals=decimals)
     try:
         new_stmt_res = build_monthly_actual_statement(
-            building, inputs.apartments, inputs.leases, inputs.bills, source_year, source_month,
+            building, inputs.apartments, inputs.occupancy_periods, inputs.bills, source_year, source_month,
             profiles=inputs.profiles, country_config=inputs.effective_config,
             statement_status=source_stmt.status, reference_date=None,
         )
         new_assess_res = build_period_assessments(
-            new_stmt_res, inputs.unit_owners, inputs.lease_payers,
+            new_stmt_res, inputs.unit_owners,
             statement_id=source_stmt.id, on_date=date(source_year, source_month, 1),
         )
     except EngineValidationError as exc:
@@ -310,7 +295,7 @@ def execute_recalculate_adjustment(
         lines.append(
             AdjustmentDeltaLine(
                 apartment_uuid=inputs.apt_uuid_by_id.get(apt_id, ""), payer_responsibility=resp,
-                lease_payer_uuid=inputs.payer_uuid_by_id.get(lp_id) if lp_id is not None else None,
+                lease_payer_uuid=None,
                 unit_owner_uuid=inputs.owner_uuid_by_id.get(owner_id) if owner_id is not None else None,
                 old_amount=old_amt, new_amount=new_amt, delta=delta,
                 transfer_kind=kind, created_record_uuid=created_uuid,
@@ -337,20 +322,12 @@ def execute_manual_adjustment(
     unit_owner_id: int | None = None
     period_start = date(year, month, 1)
     if resp == "tenant":
-        leases = building_repo.list_leases_for_apartment(apartment.id, organization_id=org_id)
-        occ = resolve_apartment_occupancy([apartment], leases, year, month)[apartment.id]
-        if occ.active_lease is None or occ.active_lease.id is None:
+        occ_periods = building_repo.list_occupancy_periods_for_apartment(apartment.id, organization_id=org_id)
+        occ = resolve_apartment_occupancy([apartment], occ_periods, year, month)[apartment.id]
+        if occ.is_closed:
             raise CommonChargesValidationError(
-                f"Apartment {apartment.name} has no active lease for {year:04d}-{month:02d}; cannot apply tenant adjustment."
+                f"Apartment {apartment.name} is vacant/closed for {year:04d}-{month:02d}; cannot apply tenant adjustment."
             )
-        lease_id = occ.active_lease.id
-        active_payers = [
-            p for p in building_repo.list_lease_payers(lease_id, organization_id=org_id, active_only=False)
-            if (p.is_active or p.valid_to is not None) and p.is_valid_on(period_start)
-            and p.charge_category in ("all", "common_charges", "utilities")
-        ]
-        if len(active_payers) == 1:
-            lease_payer_id = active_payers[0].id
     else:
         owners = [
             o for o in building_repo.list_unit_owners_for_apartment(

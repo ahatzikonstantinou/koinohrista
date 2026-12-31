@@ -297,6 +297,19 @@ def plan_receipt_allocations(
         collector_key = next(iter(collectors))
 
         obligors = {_obligor_scope(t.relationship) for t in active_targets}
+        if selected_amounts is not None and len(obligors) > 1:
+            apartment_obligors = {
+                _obligor_scope(target.relationship)
+                for target in active_targets
+                if target.target_type == "common_charge_assessment"
+                and target.relationship.payer_responsibility == "tenant"
+                and target.relationship.lease_payer_id is None
+            }
+            person_obligors = obligors - apartment_obligors
+            if len(person_obligors) == 1 and len({obligor[:4] for obligor in obligors}) == 1:
+                # The same tenant may pay the apartment's common charges in a
+                # selected receipt while their rent and standalone shares keep their payer.
+                obligors = person_obligors
         if len(obligors) != 1:
             raise EngineValidationError("All targets in a receipt must belong to one obligor and apartment.")
         obligor_scope = next(iter(obligors))

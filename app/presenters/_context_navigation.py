@@ -5,6 +5,7 @@ Part of the UIContext package split: no SQLAlchemy / FastAPI imports.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime
 
 from app.countries import EffectiveConfig
@@ -104,10 +105,8 @@ _ADMIN_NAV_SPECS: tuple[_NavSpec, ...] = (
     ("tasks", "#tasks", "BUILDING_SILO", None, False, False),
     ("units", "#units", "BUILDING_SILO", None, False, True),
     ("leases", "#leases", "TENANCY_SILO", None, False, False),
-    ("expenses", "#expenses", "BUILDING_SILO", None, False, True),
     ("ingestion", "#ingestion", "BUILDING_SILO", None, False, False),
     ("common_charges", "#common-charges", "BUILDING_SILO", "common_charges", False, True),
-    ("payments", "#payments", "BUILDING_SILO", None, False, False),
     ("reports", "#reports", "BUILDING_SILO", None, True, False),
     ("import_export", "#import-export", "BUILDING_SILO", None, False, False),
     ("settings", "#settings", "BUILDING_SILO", None, False, False),
@@ -119,8 +118,6 @@ _OWNER_NAV_SPECS: tuple[_NavSpec, ...] = (
     ("tasks", "#tasks", "BUILDING_SILO", None, True, False),
     ("units", "#units", "OWNERSHIP_SILO", None, False, True),
     ("leases", "#leases", "TENANCY_SILO", None, False, True),
-    ("payments", "#payments", "OWNERSHIP_SILO", None, False, True),
-    ("expenses", "#expenses", "OWNERSHIP_SILO", None, False, False),
     ("ingestion", "#ingestion", "OWNERSHIP_SILO", None, False, False),
     ("common_charges", "#common-charges", "BUILDING_SILO", "common_charges", True, False),
     ("reports", "#reports", "OWNERSHIP_SILO", None, True, False),
@@ -133,6 +130,23 @@ _TENANT_NAV_SPECS: tuple[_NavSpec, ...] = (
     ("common_charges", "#common-charges", "TENANCY_SILO", "common_charges", True, True),
 )
 
+_NAV_ITEM_ORDER: tuple[str, ...] = (
+    "portal_home",
+    "field_tasks",
+    "agent_showcase",
+    "dashboard",
+    "building",
+    "tasks",
+    "units",
+    "leases",
+    "ingestion",
+    "common_charges",
+    "reports",
+    "import_export",
+    "settings",
+)
+_NAV_ORDER_INDEX: dict[str, int] = {item_id: idx for idx, item_id in enumerate(_NAV_ITEM_ORDER)}
+
 _NAV_SPECS_BY_ROLE: dict[str, tuple[_NavSpec, ...]] = {
     "org_admin": _ADMIN_NAV_SPECS,
     "building_admin": _ADMIN_NAV_SPECS,
@@ -143,8 +157,6 @@ _NAV_SPECS_BY_ROLE: dict[str, tuple[_NavSpec, ...]] = {
         ("building", "#building", "BUILDING_SILO", None, True, False),
         ("units", "#units", "OWNERSHIP_SILO", None, False, True),
         ("leases", "#leases", "TENANCY_SILO", None, True, True),
-        ("payments", "#payments", "OWNERSHIP_SILO", None, False, True),
-        ("expenses", "#expenses", "OWNERSHIP_SILO", None, False, False),
         ("ingestion", "#ingestion", "OWNERSHIP_SILO", None, False, False),
         ("common_charges", "#common-charges", "BUILDING_SILO", "common_charges", True, False),
         ("import_export", "#import-export", "OWNERSHIP_SILO", None, False, False),
@@ -160,7 +172,6 @@ _NAV_SPECS_BY_ROLE: dict[str, tuple[_NavSpec, ...]] = {
         ("dashboard", "#dashboard", "BUILDING_SILO", None, True, True),
         ("building", "#building", "BUILDING_SILO", None, True, False),
         ("units", "#units", "OWNERSHIP_SILO", None, True, True),
-        ("payments", "#payments", "OWNERSHIP_SILO", None, True, True),
         ("common_charges", "#common-charges", "BUILDING_SILO", "common_charges", True, False),
     ),
     "field_staff": (("field_tasks", "/portal/field", "BUILDING_SILO", None, False, True),),
@@ -171,41 +182,75 @@ _NAV_SPECS_BY_ROLE: dict[str, tuple[_NavSpec, ...]] = {
 }
 
 
+def _normalize_roles(role: str | None = None, roles: Sequence[str] | None = None) -> tuple[str, ...]:
+    raw_items: Sequence[str] = roles if roles is not None else ((role,) if role else ())
+    normalized: list[str] = []
+    for item in raw_items:
+        key = item.strip().lower()
+        if key and key not in normalized:
+            normalized.append(key)
+    return tuple(normalized)
+
+
 def resolve_enabled_modules(
     *,
-    role: str,
+    role: str | None = None,
+    roles: Sequence[str] | None = None,
     effective_config: EffectiveConfig,
 ) -> tuple[str, ...]:
-    normalized_role = role.strip().lower()
+    normalized_roles = set(_normalize_roles(role=role, roles=roles))
     return tuple(
         ui_module
         for ui_module, pack_module, allowed_roles in _MODULE_ROLE_ELIGIBILITY
-        if normalized_role in allowed_roles and effective_config.is_module_enabled(pack_module)
+        if (normalized_roles & allowed_roles) and effective_config.is_module_enabled(pack_module)
     )
 
 
 def build_navigation_items(
     *,
-    role: str,
+    role: str | None = None,
+    roles: Sequence[str] | None = None,
     enabled_modules: tuple[str, ...],
 ) -> tuple[NavItemViewModel, ...]:
-    normalized_role = role.strip().lower()
+    normalized_roles = _normalize_roles(role=role, roles=roles)
     module_set = set(enabled_modules)
-    specs = _NAV_SPECS_BY_ROLE.get(normalized_role, _TENANT_NAV_SPECS)
-    return tuple(
-        NavItemViewModel(
-            id=item_id,
-            label_key=f"nav.{item_id}",
-            route=route,
-            silo=silo,
-            guide_id=f"nav-{item_id.replace('_', '-')}",
-            is_read_only=is_read_only,
-            mobile_primary=mobile_primary,
-        )
-        for item_id, route, silo, required_module, is_read_only, mobile_primary in specs
-        if (required_module is None or required_module in module_set)
-        and not (normalized_role == "building_admin" and item_id == "leases")
+    merged: dict[str, NavItemViewModel] = {}
+
+    for norm_role in normalized_roles:
+        specs = _NAV_SPECS_BY_ROLE.get(norm_role, _TENANT_NAV_SPECS)
+        for item_id, route, silo, required_module, is_read_only, mobile_primary in specs:
+            if required_module is not None and required_module not in module_set:
+                continue
+            if norm_role == "building_admin" and item_id == "leases":
+                continue
+            candidate = NavItemViewModel(
+                id=item_id,
+                label_key=f"nav.{item_id}",
+                route=route,
+                silo=silo,
+                guide_id=f"nav-{item_id.replace('_', '-')}",
+                is_read_only=is_read_only,
+                mobile_primary=mobile_primary,
+            )
+            existing = merged.get(item_id)
+            if existing is None:
+                merged[item_id] = candidate
+            else:
+                merged[item_id] = NavItemViewModel(
+                    id=item_id,
+                    label_key=existing.label_key,
+                    route=existing.route,
+                    silo=candidate.silo if (existing.is_read_only and not candidate.is_read_only) else existing.silo,
+                    guide_id=existing.guide_id,
+                    is_read_only=(existing.is_read_only and candidate.is_read_only),
+                    mobile_primary=(existing.mobile_primary or candidate.mobile_primary),
+                )
+
+    ordered = sorted(
+        merged.values(),
+        key=lambda item: (_NAV_ORDER_INDEX.get(item.id, len(_NAV_ITEM_ORDER)), item.id),
     )
+    return tuple(ordered)
 
 
 def authorize_building(
@@ -218,7 +263,7 @@ def authorize_building(
     building: BuildingRecord,
     as_of: datetime,
 ) -> None:
-    if actor.active_role == "org_admin" and actor.user_uuid:
+    if actor.has_role("org_admin") and actor.user_uuid:
         user = iam_repo.get_user_by_uuid(actor.user_uuid)
         if user is not None and user.id is not None:
             roles = iam_repo.list_active_user_roles(
@@ -294,13 +339,15 @@ def list_visible_buildings(
     as_of: datetime,
 ) -> list[BuildingRecord]:
     """Active org buildings the actor may open (org-scope roles see all of them)."""
-    if actor.is_magic_link or actor.active_role not in MANAGEMENT_ROLES:
+    if actor.is_magic_link or not any(
+        r in MANAGEMENT_ROLES or r == "emergency_delegate" for r in actor.active_roles
+    ):
         return []
     org_wide = (
         user is not None
         and user.id is not None
         and any(
-            r.role == actor.active_role and r.scope_type == "organization"
+            r.role in actor.active_roles and r.scope_type == "organization"
             for r in iam_repo.list_active_user_roles(user.id, organization_id=org_id, as_of=as_of)
         )
     )
@@ -336,24 +383,25 @@ def can_create_building(
 ) -> bool:
     if actor.is_magic_link or user is None or user.id is None:
         return False
-    normalized_role = actor.active_role.strip().lower()
-    if normalized_role not in {"org_admin", "building_admin", "unit_owner"}:
+    normalized_roles = {r.strip().lower() for r in actor.active_roles}
+    if not (normalized_roles & {"org_admin", "building_admin", "unit_owner"}):
         return False
     roles = iam_repo.list_active_user_roles(user.id, organization_id=org_id, as_of=as_of)
-    if normalized_role == "org_admin":
-        return any(
-            r.role in {"org_admin", "building_admin"} and r.scope_type == "organization" and not r.is_read_only
-            for r in roles
-        )
-    if normalized_role == "building_admin":
-        return any(
-            r.role == "building_admin" and r.scope_type == "organization" and not r.is_read_only
-            for r in roles
-        )
-    has_org_owner = any(
-        r.role == "unit_owner" and r.scope_type == "organization" and not r.is_read_only
+    if "org_admin" in normalized_roles and any(
+        r.role in {"org_admin", "building_admin"} and r.scope_type == "organization" and not r.is_read_only
         for r in roles
-    )
-    if not has_org_owner:
-        return False
-    return not building_repo.list_buildings(organization_id=org_id, active_only=False)
+    ):
+        return True
+    if "building_admin" in normalized_roles and any(
+        r.role == "building_admin" and r.scope_type == "organization" and not r.is_read_only
+        for r in roles
+    ):
+        return True
+    if "unit_owner" in normalized_roles:
+        has_org_owner = any(
+            r.role == "unit_owner" and r.scope_type == "organization" and not r.is_read_only
+            for r in roles
+        )
+        if has_org_owner and not building_repo.list_buildings(organization_id=org_id, active_only=False):
+            return True
+    return False

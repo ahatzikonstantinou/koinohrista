@@ -2,9 +2,9 @@
  * Koinohrista v2 — Heating Oil Purchases & Tank Balances Tables (Vanilla ES6+).
  * Extracted from `_building_oil_tab.js` to keep view modules <= 450 lines.
  */
-import { ApiError, deleteOilBalance, deleteOilPurchase, withButtonLock } from "../core/api.js";
-import { t } from "../core/i18n.js";
-import { createEl, showToast } from "../core/ui_primitives.js";
+import { ApiError, deleteOilBalance, deleteOilPurchase, fetchOilSettlements, withButtonLock } from "../core/api.js";
+import { formatLocalizedDate, t } from "../core/i18n.js";
+import { createEl, renderSkeleton, setChildren, showToast } from "../core/ui_primitives.js";
 import { formatCurrency, formatDecimalDisplay } from "../utils.js";
 
 const MEASUREMENT_TYPE_I18N = {
@@ -17,7 +17,68 @@ const MEASUREMENT_TYPE_I18N = {
   purchase_after: "oil_crud.type_purchase_after",
 };
 
-function renderMeasurementTypeCell(balance, onNavigateToPurchase) {
+export function buildOilSettlementHistory({ buildingUuid, apartments, apartmentUuid = null, lang, onEdit }) {
+  const body = createEl("div", { className: "stack" });
+  const heading = t("oil_settlement.list_title");
+  const section = createEl("section", { className: "stack" }, [createEl("h2", { text: heading }), body]);
+  const names = new Map(apartments.map((apartment) => [apartment.public_uuid, apartment.name]));
+
+  async function load() {
+    renderSkeleton(body, 3, "line");
+    try {
+      const entries = await fetchOilSettlements(buildingUuid, { apartmentUuid });
+      if (!section.isConnected) return;
+      if (!entries.length) {
+        setChildren(body, [createEl("p", { className: "card text-secondary", text: t("oil_settlement.history_empty") })]);
+        return;
+      }
+      const headers = [
+        t("expenses.col_date"), t("leases.apartment_label"), t("payments.col_payer"),
+        t("oil_crud.measurement_type_col"), t("expenses.col_amount"), t("expenses.col_status"),
+      ];
+      if (onEdit) headers.push(t("expenses.col_actions"));
+      const rows = [...entries].sort((a, b) => b.settlement_date.localeCompare(a.settlement_date));
+      setChildren(body, [createEl("div", { className: "card table-wrap" }, [
+        createEl("table", { className: "table table-responsive-cards", "aria-label": heading }, [
+          createEl("thead", {}, [createEl("tr", {}, headers.map((text) => createEl("th", { scope: "col", text })))]),
+          createEl("tbody", {}, rows.map((row) => {
+            const values = [
+              formatLocalizedDate(row.settlement_date, lang),
+              names.get(row.apartment_uuid) || "—",
+              row.payers.map((payer) => payer.payer_name).filter(Boolean).join(", ") || "—",
+              t(row.settlement_type === "move_in" ? "oil_settlement.badge_move_in" : "oil_settlement.badge_move_out"),
+              formatCurrency(row.net_amount, row.currency, lang),
+              t(`oil_settlement.status_${row.status}`),
+            ];
+            return createEl("tr", {}, [
+              ...values.map((text, index) => createEl("td", {
+                "data-label": headers[index], className: index === 4 ? "numeric" : "", text,
+              })),
+              onEdit ? createEl("td", { "data-label": headers[6] }, [
+                row.status !== "void" ? createEl("button", {
+                  type: "button", className: "btn btn-secondary btn-sm", text: t("actions.edit"),
+                  onClick: () => onEdit(row, names.get(row.apartment_uuid)),
+                }) : null,
+              ]) : null,
+            ]);
+          })),
+        ]),
+      ])]);
+    } catch (error) {
+      if (!section.isConnected) return;
+      setChildren(body, [createEl("div", { className: "alert alert-danger", role: "alert" }, [
+        createEl("p", { text: error instanceof ApiError ? error.userMessage : t("errors.unknown_error") }),
+        createEl("button", {
+          type: "button", className: "btn btn-secondary btn-sm", text: t("actions.retry"), onClick: load,
+        }),
+      ])]);
+    }
+  }
+  void load();
+  return section;
+}
+
+function renderMeasurementTypeCell(balance, onNavigateToPurchase, currency, lang) {
   const measurementType = balance.measurement_type;
   const key = MEASUREMENT_TYPE_I18N[measurementType] || "oil_crud.type_periodic";
   const isPurchase = measurementType === "purchase_before" || measurementType === "purchase_after";
@@ -36,7 +97,15 @@ function renderMeasurementTypeCell(balance, onNavigateToPurchase) {
       }, [badge]),
     ]);
   }
-  return createEl("td", { "data-label": t("oil_crud.measurement_type_col") }, [badge]);
+  const moving = measurementType === "move_in" || measurementType === "move_out";
+  return createEl("td", { "data-label": t("oil_crud.measurement_type_col") }, [
+    badge,
+    moving ? createEl("div", { className: "text-sm text-secondary", text: t("oil_crud.move_measurement") }) : null,
+    moving && balance.estimated_value != null ? createEl("div", {
+      className: "text-sm num",
+      text: [t("oil_crud.estimated_value"), formatCurrency(balance.estimated_value, currency, lang)].join(" · "),
+    }) : null,
+  ]);
 }
 
 function renderPurchaseBalanceCell(balanceRef, lang, labelKey, onNavigateToBalance) {
@@ -176,7 +245,7 @@ export function buildBalancesTable(
   balanceModal,
   buildingUuid,
   onRefresh,
-  { hasLinkedRecords = false, onNavigateToPurchase = null } = {},
+  { hasLinkedRecords = false, onNavigateToPurchase = null, currency = "EUR" } = {},
 ) {
   const showActionsCol = canEdit || Boolean(onNavigateToPurchase);
   const addBalanceBtn = canEdit
@@ -211,11 +280,10 @@ export function buildBalancesTable(
           className: "btn btn-ghost btn-sm",
           disabled: !isLinkedPurchase,
           title: isLinkedPurchase ? t("oil_crud.go_to_purchase_title") : t("oil_crud.no_linked_purchase_title"),
-          text: t("oil_crud.linked_purchase_btn"),
           onClick: () => {
             if (isLinkedPurchase) onNavigateToPurchase(b.source_purchase_uuid);
           },
-        }),
+        }, [t("oil_crud.linked_purchase_btn"), createEl("span", { "aria-hidden": "true", text: "\u2192" })]),
       );
     }
     if (canEdit) {
@@ -246,8 +314,8 @@ export function buildBalancesTable(
       );
     }
     return createEl("tr", { "data-balance-uuid": b.public_uuid }, [
-      createEl("td", { "data-label": t("oil_crud.measurement_date"), text: String(b.measured_at).slice(0, 10) }),
-      renderMeasurementTypeCell(b, onNavigateToPurchase),
+      createEl("td", { "data-label": t("oil_crud.measurement_date"), text: formatLocalizedDate(b.measured_at.slice(0, 10), lang) }),
+      renderMeasurementTypeCell(b, onNavigateToPurchase, currency, lang),
       createEl("td", {
         className: "num",
         "data-label": t("oil_crud.height_cm_label"),

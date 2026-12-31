@@ -15,6 +15,7 @@ from app.db.models import IamOrganization
 from app.domain.building import (
     AllocationProfileRecord,
     AllocationProfileShareRecord,
+    ApartmentOccupancyPeriodRecord,
     ApartmentRecord,
     BuildingRecord,
     LeasePayerRecord,
@@ -35,6 +36,7 @@ from app.repositories import (
     SQLAlchemyIAMRepository,
     SQLAlchemyLedgerRepository,
 )
+from app.repositories.finance_repo import SQLAlchemyFinanceRepository
 from app.services import (
     CommonChargesConflictError,
     CommonChargesNotFoundError,
@@ -123,6 +125,7 @@ def _seed_two_unit_building(
     building_repo: SQLAlchemyBuildingRepository,
     *,
     org_id: int,
+    post_issue_correction_mode: str = "reissue",
 ) -> tuple[
     BuildingRecord,
     ApartmentRecord,
@@ -132,9 +135,12 @@ def _seed_two_unit_building(
     LeasePayerRecord,
     UnitOwnerRecord,
 ]:
-    """Seed 1 building with 2 equal-mill (500/500) apartments: Α1 (open/tenant) and Β1 (closed/owner)."""
+    """Seed 1 building with 2 equal-mill (500/500) apartments: Α1 (occupied) and Β1 (vacant/owner)."""
     bld = building_repo.create_building(
-        BuildingRecord(organization_id=org_id, name="Ευδόξου 26", country_code="GR", base_currency="EUR")
+        BuildingRecord(
+            organization_id=org_id, name="Ευδόξου 26", country_code="GR", base_currency="EUR",
+            post_issue_correction_mode=post_issue_correction_mode,
+        )
     )
     assert bld.id is not None
     apt1 = building_repo.create_apartment(
@@ -161,6 +167,16 @@ def _seed_two_unit_building(
                 AllocationProfileShareRecord(apartment_id=apt1.id, share_value=Decimal("500.0000")),
                 AllocationProfileShareRecord(apartment_id=apt2.id, share_value=Decimal("500.0000")),
             ),
+        )
+    )
+    building_repo.create_occupancy_period(
+        ApartmentOccupancyPeriodRecord(
+            organization_id=org_id,
+            building_id=bld.id,
+            apartment_id=apt1.id,
+            status="occupied",
+            valid_from=date(2026, 1, 1),
+            occupant_display_name="Μαρία Παπαδοπούλου",
         )
     )
     lease1 = building_repo.create_lease(
@@ -193,7 +209,12 @@ def _seed_two_unit_building(
 
 def test_common_charges_service_ast_purity_and_size() -> None:
     """CommonChargesService modules must have zero SQLAlchemy/FastAPI/Starlette imports and stay < 450 lines."""
-    for filename in ("common_charges_service.py", "_common_charges_helpers.py", "_common_charges_adjustments.py"):
+    for filename in (
+        "common_charges_service.py",
+        "_common_charges_helpers.py",
+        "_common_charges_adjustments.py",
+        "_common_charges_credits.py",
+    ):
         path = SERVICES_DIR / filename
         lines = path.read_text(encoding="utf-8").splitlines()
         assert len(lines) < 450, f"{filename} has {len(lines)} lines (limit 450)"
@@ -289,10 +310,11 @@ def test_calculate_and_issue_statement_with_future_recurring_and_409_guard(
     assert len(calc1.assessments) == 2
 
     # With 500/500 mills and closed-unit 30% rule on B1:
-    # Closed B1 pays 30% * 0.5 = 15% = 15.00 (owner2); Open A1 pays remaining 85.00 (payer1)
+    # Closed B1 pays 30% * 0.5 = 15% = 15.00 (owner2); Open A1 pays remaining 85.00 (apartment-level tenant)
     by_apt = {a.apartment_uuid: a for a in calc1.assessments}
     assert by_apt[apt1.public_uuid].assessment.amount_due == Decimal("85.00")
-    assert by_apt[apt1.public_uuid].lease_payer_uuid == payer1.public_uuid
+    assert by_apt[apt1.public_uuid].lease_uuid is None
+    assert by_apt[apt1.public_uuid].lease_payer_uuid is None
     assert by_apt[apt2.public_uuid].assessment.amount_due == Decimal("15.00")
     assert by_apt[apt2.public_uuid].unit_owner_uuid == owner2.public_uuid
 
@@ -315,9 +337,11 @@ def test_calculate_and_issue_statement_with_future_recurring_and_409_guard(
     assert by_apt2[apt1.public_uuid].assessment.amount_due == Decimal("170.00")
     assert by_apt2[apt2.public_uuid].assessment.amount_due == Decimal("30.00")
 
-    # Issue statement: draft -> issued
+    # Issue statement: draft -> issued (v1)
     issued = cc_svc.issue_statement(admin, statement_uuid=calc2.statement.public_uuid, notes="Έκδοση Ιανουαρίου")
     assert issued.statement.status == "issued"
+    assert issued.statement.revision_number == 1
+    assert issued.post_issue_correction_mode == "reissue"
     assert issued.statement.issued_at == FIXED_NOW
 
     # Cost-breakdown ExpenseAllocations must be linked to persisted CommonChargeAssessments with zero direct payment
@@ -327,6 +351,7 @@ def test_calculate_and_issue_statement_with_future_recurring_and_409_guard(
     )
     assert len(linked_cost_lines) == 4  # 2 issued bills x 2 apartments
     for line in linked_cost_lines:
+        assert (line.category_key, line.statement_revision) == ("general", 1)
         assert line.collection_mode == "common_charges"
         assert line.beneficiary_type == "building"
         assert line.amount_paid == Decimal("0.0000")
@@ -712,7 +737,289 @@ def test_partial_payment_8_of_20_and_prior_period_balance_preserved(
     assert jan_cost_lines[0].amount_paid == Decimal("0.0000")
     assert jan_cost_lines[0].status == "unpaid"
 
-    open_for_payer = ledger_repo.list_assessments_for_payer(
-        lease_payer_id=payer1.id, unpaid_only=True, organization_id=default_org.id
+    jan_open = ledger_repo.list_assessments_for_statement(jan_issued.statement.id, organization_id=default_org.id)
+    feb_open = ledger_repo.list_assessments_for_statement(feb_issued.statement.id, organization_id=default_org.id)
+    open_a1_uuids = {
+        a.public_uuid
+        for a in (*jan_open, *feb_open)
+        if a.apartment_id == apt1.id and a.status in ("unpaid", "partially_paid")
+    }
+    assert open_a1_uuids == {jan_a1.public_uuid, feb_a1.public_uuid}
+
+
+def test_reissue_statement_reconciles_payments_and_creates_overpayment_credits(
+    db_session: Session, default_org: IamOrganization, tmp_path: Path
+) -> None:
+    """reissue_statement increments revision_number, preserves payments, and emits overpayment credits on surplus."""
+    _, exp_svc, ledger_repo, b_repo, iam_repo, pwd_svc = _make_services(db_session, data_dir=tmp_path)
+    finance_repo = SQLAlchemyFinanceRepository(db_session)
+    cc_svc = CommonChargesService(
+        ledger_repo=ledger_repo,
+        building_repo=b_repo,
+        iam_repo=iam_repo,
+        finance_repo=finance_repo,
+        now_fn=lambda: FIXED_NOW,
     )
-    assert {a.public_uuid for a in open_for_payer} == {jan_a1.public_uuid, feb_a1.public_uuid}
+    bld, apt1, apt2, prof_gen, lease1, payer1, _ = _seed_two_unit_building(b_repo, org_id=default_org.id)
+    assert bld.id is not None and apt1.id is not None and apt2.id is not None
+    assert lease1.id is not None and payer1.id is not None
+    _, admin = _create_actor(iam_repo, pwd_svc, org=default_org, email="reissue@cc.gr", role="org_admin")
+
+    # v1: 100.00 -> A1=85.00, B1=15.00
+    bill1 = exp_svc.create_expense(
+        admin, building_uuid=bld.public_uuid, allocation_profile_uuid=prof_gen.public_uuid,
+        title="Καθαρισμός", billing_year=2027, billing_month=3, amount_base=Decimal("100.00"),
+        bill_date=date(2027, 3, 1),
+    )
+    calc = cc_svc.calculate_statement(admin, building_uuid=bld.public_uuid, year=2027, month=3)
+    v1 = cc_svc.issue_statement(admin, statement_uuid=calc.statement.public_uuid)
+    assert v1.statement.status == "issued"
+    assert v1.statement.revision_number == 1
+    a1_v1 = next(a.assessment for a in v1.assessments if a.apartment_uuid == apt1.public_uuid)
+    assert a1_v1.id is not None and a1_v1.amount_due == Decimal("85.00")
+
+    # Tenant on A1 pays 85.00 in full
+    pmt = ledger_repo.create_payment(
+        PaymentRecord(
+            organization_id=default_org.id, building_id=bld.id, apartment_id=apt1.id,
+            lease_id=lease1.id, lease_payer_id=payer1.id,
+            payer_type="tenant", payment_domain="common_charges", beneficiary_type="building",
+            payment_date=date(2027, 3, 10), payment_method="bank_transfer",
+            currency_original="EUR", amount_original=Decimal("85.00"),
+            base_currency="EUR", amount_base=Decimal("85.00"), verification_status="verified",
+        )
+    )
+    assert pmt.id is not None
+    ledger_repo.create_payment_allocation(
+        PaymentAllocationRecord(
+            organization_id=default_org.id, payment_id=pmt.id, payment_domain="common_charges",
+            target_type="common_charge_assessment", common_charge_assessment_id=a1_v1.id,
+            lease_payer_id=payer1.id,
+            billing_year=2027, billing_month=3, allocated_amount=Decimal("85.00"),
+        )
+    )
+    ledger_repo.update_assessment_settlement(
+        a1_v1.public_uuid, amount_paid=Decimal("85.00"), status="paid", organization_id=default_org.id
+    )
+    ledger_repo.update_statement_status(v1.statement.public_uuid, "partially_paid", organization_id=default_org.id)
+
+    # v2: Add 100.00 bill (total 200.00 -> A1=170.00, B1=30.00); A1's 85.00 stays as partial payment
+    bill2 = exp_svc.create_expense(
+        admin, building_uuid=bld.public_uuid, allocation_profile_uuid=prof_gen.public_uuid,
+        title="Ρεύμα", billing_year=2027, billing_month=3, amount_base=Decimal("100.00"),
+        bill_date=date(2027, 3, 12),
+    )
+    v2 = cc_svc.reissue_statement(admin, statement_uuid=v1.statement.public_uuid, notes="Προσθήκη ΔΕΗ")
+    assert v2.statement.revision_number == 2
+    lines = ledger_repo.list_expense_allocations(
+        organization_id=default_org.id, common_charge_assessment_ids=[a.assessment.id for a in v2.assessments],
+    )
+    assert {(line.category_key, line.statement_revision) for line in lines} == {("general", 2)}
+    assert v2.statement.status == "partially_paid"
+    by_apt_v2 = {a.apartment_uuid: a.assessment for a in v2.assessments}
+    assert by_apt_v2[apt1.public_uuid].amount_due == Decimal("170.0000")
+    assert by_apt_v2[apt1.public_uuid].amount_paid == Decimal("85.0000")
+    assert by_apt_v2[apt1.public_uuid].status == "partially_paid"
+    assert by_apt_v2[apt2.public_uuid].amount_due == Decimal("30.0000")
+    assert by_apt_v2[apt2.public_uuid].status == "unpaid"
+
+    # v3: Void bill2 and reduce bill1 to 60.00 (A1=51.00, B1=9.00) -> 34.00 overpayment credit for A1
+    ledger_repo.update_expense_bill(replace(bill2.bill, status="void"), organization_id=default_org.id)
+    ledger_repo.update_expense_bill(
+        replace(bill1.bill, amount_base=Decimal("60.00"), amount_original=Decimal("60.00")),
+        organization_id=default_org.id,
+    )
+    v3 = cc_svc.reissue_statement(admin, statement_uuid=v1.statement.public_uuid, notes="Διόρθωση ποσού")
+    assert v3.statement.revision_number == 3
+    by_apt_v3 = {a.apartment_uuid: a.assessment for a in v3.assessments}
+    assert by_apt_v3[apt1.public_uuid].amount_due == Decimal("51.0000")
+    assert by_apt_v3[apt1.public_uuid].amount_paid == Decimal("51.0000")
+    assert by_apt_v3[apt1.public_uuid].status == "paid"
+    credits_v3 = [
+        c for c in finance_repo.list_credit_sources(organization_id=default_org.id)
+        if c.source_type == "overpayment" and c.relationship.apartment_id == apt1.id
+    ]
+    assert len(credits_v3) == 1
+    assert credits_v3[0].original_amount == Decimal("34.0000")
+
+    # v4: Reduce bill1 further to 40.00 (A1=34.00, B1=6.00) -> incremental 17.00 credit (no double-counting!)
+    ledger_repo.update_expense_bill(
+        replace(bill1.bill, amount_base=Decimal("40.00"), amount_original=Decimal("40.00")),
+        organization_id=default_org.id,
+    )
+    v4 = cc_svc.reissue_statement(admin, statement_uuid=v1.statement.public_uuid, notes="Δεύτερη διόρθωση")
+    assert v4.statement.revision_number == 4
+    by_apt_v4 = {a.apartment_uuid: a.assessment for a in v4.assessments}
+    assert by_apt_v4[apt1.public_uuid].amount_due == Decimal("34.0000")
+    assert by_apt_v4[apt1.public_uuid].amount_paid == Decimal("34.0000")
+    assert by_apt_v4[apt1.public_uuid].status == "paid"
+    credits_v4 = [
+        c for c in finance_repo.list_credit_sources(organization_id=default_org.id)
+        if c.source_type == "overpayment" and c.relationship.apartment_id == apt1.id
+    ]
+    assert len(credits_v4) == 2
+    assert sum((c.original_amount for c in credits_v4), Decimal("0")) == Decimal("51.0000")
+
+    # Payment allocation preserved intact
+    allocs = ledger_repo.list_allocations_for_payment(pmt.id, organization_id=default_org.id)
+    assert len(allocs) == 1 and allocs[0].allocated_amount == Decimal("85.0000")
+
+    reissue_logs = [
+        log for log in iam_repo.list_audit_logs(default_org.id)
+        if log.action == "common_charges_statement_reissued"
+    ]
+    assert len(reissue_logs) == 3
+    assert sorted(log.new_value_json["revision_number"] for log in reissue_logs) == [2, 3, 4]
+
+
+def test_reissue_blocked_for_carryover_adjustment_mode_and_draft_status(
+    db_session: Session, default_org: IamOrganization, tmp_path: Path
+) -> None:
+    """Buildings with carryover_adjustment reject reissue (409) and require recalculate_adjustment."""
+    cc_svc, exp_svc, _, b_repo, iam_repo, pwd_svc = _make_services(db_session, data_dir=tmp_path)
+    bld, _, _, prof_gen, _, _, _ = _seed_two_unit_building(
+        b_repo, org_id=default_org.id, post_issue_correction_mode="carryover_adjustment"
+    )
+    _, admin = _create_actor(iam_repo, pwd_svc, org=default_org, email="carry@cc.gr", role="org_admin")
+
+    exp_svc.create_expense(
+        admin, building_uuid=bld.public_uuid, allocation_profile_uuid=prof_gen.public_uuid,
+        title="Καθαρισμός", billing_year=2027, billing_month=4, amount_base=Decimal("100.00"),
+        bill_date=date(2027, 4, 1),
+    )
+    draft = cc_svc.calculate_statement(admin, building_uuid=bld.public_uuid, year=2027, month=4)
+    assert draft.post_issue_correction_mode == "carryover_adjustment"
+
+    # Reissuing a draft raises 409
+    with pytest.raises(CommonChargesConflictError, match="Only issued statements"):
+        cc_svc.reissue_statement(admin, statement_uuid=draft.statement.public_uuid)
+
+    # Issuing works, then reissuing is blocked by carryover_adjustment policy
+    issued = cc_svc.issue_statement(admin, statement_uuid=draft.statement.public_uuid)
+    assert issued.statement.revision_number == 1
+    assert issued.post_issue_correction_mode == "carryover_adjustment"
+    with pytest.raises(CommonChargesConflictError, match="carryover_adjustment"):
+        cc_svc.reissue_statement(admin, statement_uuid=issued.statement.public_uuid)
+
+
+def test_common_charges_router_reissue_route_and_schema_projection(
+    db_session: Session, default_org: IamOrganization, tmp_path: Path
+) -> None:
+    """Router registers POST /statements/{statement_uuid}/reissue and projects revision_number & correction mode."""
+    from app.routers.common_charges import _statement_view_to_out, router as cc_router
+
+    route_paths = {(r.path, tuple(sorted(r.methods or ()))) for r in cc_router.routes}
+    assert ("/api/v2/common-charges/statements/{statement_uuid}/reissue", ("POST",)) in route_paths
+
+    cc_svc, exp_svc, _, b_repo, iam_repo, pwd_svc = _make_services(db_session, data_dir=tmp_path)
+    bld, _, _, prof_gen, _, _, _ = _seed_two_unit_building(b_repo, org_id=default_org.id)
+    _, admin = _create_actor(iam_repo, pwd_svc, org=default_org, email="schema@cc.gr", role="org_admin")
+    exp_svc.create_expense(
+        admin, building_uuid=bld.public_uuid, allocation_profile_uuid=prof_gen.public_uuid,
+        title="Καθαρισμός", billing_year=2027, billing_month=5, amount_base=Decimal("100.00"),
+        bill_date=date(2027, 5, 1),
+    )
+    calc = cc_svc.calculate_statement(admin, building_uuid=bld.public_uuid, year=2027, month=5)
+    v1 = cc_svc.issue_statement(admin, statement_uuid=calc.statement.public_uuid)
+    v2 = cc_svc.reissue_statement(admin, statement_uuid=v1.statement.public_uuid)
+    out = _statement_view_to_out(v2)
+    assert out.revision_number == 2
+    assert out.post_issue_correction_mode == "reissue"
+    assert out.status == "issued"
+
+
+def test_issued_notice_and_quick_collection_use_building_assessments(
+    db_session: Session, default_org: IamOrganization, tmp_path: Path
+) -> None:
+    from fastapi import HTTPException
+
+    from app.iam.policy_engine import SiloPolicyEngine
+    from app.pdf_generator import render_utilities_table_html
+    from app.presenters.common_charges_presenter import CommonChargesPresenter
+    from app.repositories.rent_repo import SQLAlchemyRentRepository
+    from app.routers._data_io_pdf import load_utilities_table_document
+    from app.routers._ui_payments import QuickPaymentRequest, execute_quick_payment
+    from app.routers.data_io import get_common_charge_notice_pdf
+
+    cc_svc, exp_svc, ledger_repo, b_repo, iam_repo, pwd_svc = _make_services(db_session, data_dir=tmp_path)
+    bld, tenant_apt, owner_apt, profile, _, _, owner = _seed_two_unit_building(b_repo, org_id=default_org.id)
+    _, manager = _create_actor(
+        iam_repo, pwd_svc, org=default_org, email="manager@notice.gr",
+        role="building_admin", scope_type="building", scope_id=bld.id,
+    )
+    _, read_only = _create_actor(
+        iam_repo, pwd_svc, org=default_org, email="read-only@notice.gr",
+        role="building_admin", scope_type="building", scope_id=bld.id, is_read_only=True,
+    )
+    policy = SiloPolicyEngine(iam_repo=iam_repo, building_repo=b_repo)
+    presenter = CommonChargesPresenter(
+        iam_repo=iam_repo, building_repo=b_repo, ledger_repo=ledger_repo, policy_engine=policy,
+    )
+    exp_svc.create_expense(
+        manager, building_uuid=bld.public_uuid, allocation_profile_uuid=profile.public_uuid,
+        title="Καθαρισμός", billing_year=2026, billing_month=12, amount_base=Decimal("100.00"),
+        bill_date=date(2026, 12, 1),
+    )
+    preview = presenter.present(manager, building_uuid=bld.public_uuid, year=2026, month=12, as_of=FIXED_NOW)
+    assert preview.statement_status == "draft"
+    assert all(row.notice_pdf_url is None for row in preview.assessments)
+    assert {row.occupancy_code for row in preview.apartments} == {"Α", "Κ"}
+
+    draft = cc_svc.calculate_statement(manager, building_uuid=bld.public_uuid, year=2026, month=12)
+    tenant_charge = next(a.assessment for a in draft.assessments if a.apartment_uuid == tenant_apt.public_uuid)
+    owner_charge = next(a.assessment for a in draft.assessments if a.apartment_uuid == owner_apt.public_uuid)
+    pdf_args = dict(
+        building_uuid=bld.public_uuid, assessment_uuid=tenant_charge.public_uuid,
+        iam_repo=iam_repo, building_repo=b_repo, ledger_repo=ledger_repo, policy_engine=policy,
+        year=2026, month=12, lang="el", format="html",
+    )
+    payment_args = dict(
+        actor=manager, iam_repo=iam_repo, building_repo=b_repo, ledger_repo=ledger_repo,
+        policy_engine=policy, rent_repo=SQLAlchemyRentRepository(db_session), as_of=FIXED_NOW,
+    )
+    tenant_payment = QuickPaymentRequest(
+        apartment_uuid=tenant_apt.public_uuid, amount=Decimal("8.00"), payment_method="cash",
+        target_type="common_charge_assessment", target_uuid=tenant_charge.public_uuid, payer_type="tenant",
+        year=2026, month=12,
+    )
+    with pytest.raises(HTTPException) as draft_notice:
+        get_common_charge_notice_pdf(actor=manager, **pdf_args)
+    assert draft_notice.value.status_code == 404
+    with pytest.raises(SiloAccessDeniedError):
+        execute_quick_payment(payload=tenant_payment, **payment_args)
+
+    issued = cc_svc.issue_statement(manager, statement_uuid=draft.statement.public_uuid)
+    vm = presenter.present(manager, building_uuid=bld.public_uuid, year=2026, month=12, as_of=FIXED_NOW)
+    assert vm.revision_number == 1
+    assert vm.post_issue_correction_mode == "reissue"
+    assert any(row.notice_pdf_url for row in vm.assessments)
+    notice = get_common_charge_notice_pdf(actor=manager, **pdf_args)
+    assert "Μαρία Παπαδοπούλου" in notice.body.decode()
+    utilities_table = load_utilities_table_document(
+        building_uuid=bld.public_uuid, org_id=default_org.id, building_repo=b_repo,
+        ledger_repo=ledger_repo, year=2026, month=12, lang="el",
+    )
+    assert "Μαρία Παπαδοπούλου" in render_utilities_table_html(utilities_table)
+    with pytest.raises(HTTPException) as forbidden_notice:
+        get_common_charge_notice_pdf(actor=read_only, **pdf_args)
+    assert forbidden_notice.value.status_code == 404
+
+    partial = execute_quick_payment(payload=tenant_payment, **payment_args)
+    receipt = ledger_repo.get_payment_by_uuid(partial.payment_uuid, organization_id=default_org.id)
+    assert receipt is not None
+    assert receipt.lease_id is None and receipt.lease_payer_id is None
+    owner_payment = QuickPaymentRequest(
+        apartment_uuid=owner_apt.public_uuid, amount=owner_charge.amount_due, payment_method="other",
+        target_type="common_charge_assessment", target_uuid=owner_charge.public_uuid, payer_type="owner",
+        unit_owner_uuid=owner.public_uuid, year=2026, month=12,
+    )
+    full = execute_quick_payment(payload=owner_payment, idempotency_key="test-settle-in-full", **payment_args)
+    retry = execute_quick_payment(payload=owner_payment, idempotency_key="test-settle-in-full", **payment_args)
+    assert full.payment_uuid == retry.payment_uuid
+    assert retry.idempotent_replay
+    settled = ledger_repo.get_assessment_by_uuid(owner_charge.public_uuid, organization_id=default_org.id)
+    assert settled is not None and settled.balance_due == 0
+
+    reissued = cc_svc.reissue_statement(manager, statement_uuid=issued.statement.public_uuid)
+    assert reissued.statement.revision_number == 2
+    assert sum(a.assessment.amount_paid for a in reissued.assessments) == owner_charge.amount_due + Decimal("8.00")

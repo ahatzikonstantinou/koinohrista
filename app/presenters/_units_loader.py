@@ -14,6 +14,7 @@ from decimal import Decimal
 from app.countries import EffectiveConfig
 from app.domain.building import (
     AllocationProfileRecord,
+    ApartmentOccupancyPeriodRecord,
     ApartmentRecord,
     BuildingRecord,
     LeasePayerRecord,
@@ -71,6 +72,7 @@ class BuildingLedgerBundle:
     scope: BuildingSiloScope
     all_apartments: Sequence[ApartmentRecord]
     all_leases: Sequence[LeaseRecord]
+    occupancy_periods: Sequence[ApartmentOccupancyPeriodRecord]
     profiles: Sequence[AllocationProfileRecord]
     owners_by_apt: dict[int, list[UnitOwnerRecord]]
     owners_by_id: dict[int, UnitOwnerRecord]
@@ -108,7 +110,7 @@ def resolve_unit_ownership_apt_ids(
     """Return apartment IDs for which the actor holds ``OWNERSHIP_SILO`` read access."""
     if scope.effective_role in ("unit_owner", "co_owner", "property_manager", "agent"):
         return scope.visible_apartment_ids
-    if scope.effective_role == "accountant" and "OWNERSHIP_SILO" in scope.allowed_silos:
+    if "OWNERSHIP_SILO" in scope.allowed_silos:
         candidates = (target_apartment,) if target_apartment is not None else scope.visible_apartments
         allowed_ids: list[int] = []
         for apt in candidates:
@@ -275,12 +277,14 @@ def load_building_ledger_bundle(
             ):
                 credit_entries_by_source[entry.credit_source_id].append(entry)
 
+    occupancy_periods = building_repo.list_occupancy_periods_for_building(building.id, organization_id=org_id)
     return BuildingLedgerBundle(
         building=building,
         effective_config=effective_config,
         scope=scope,
         all_apartments=all_apartments,
         all_leases=all_leases,
+        occupancy_periods=occupancy_periods,
         profiles=profiles,
         owners_by_apt=owners_by_apt,
         owners_by_id=owners_by_id,
@@ -348,7 +352,9 @@ def _load_unit_rent_shares(
         return {}
     paid: dict[int, Decimal] = defaultdict(Decimal)
     pending: dict[int, Decimal] = defaultdict(Decimal)
-    settled: dict[int, Decimal] = defaultdict(Decimal)
+    settled: dict[int, Decimal] = defaultdict(
+        Decimal, rent_repo.list_applied_rent_credit(charge_ids, organization_id=org_id),
+    )
     for payment, allocation in rent_repo.list_payments_by_charge_ids(charge_ids, organization_id=org_id):
         share_id = allocation.rent_charge_payer_id
         if share_id is None:

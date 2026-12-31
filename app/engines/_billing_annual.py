@@ -14,9 +14,9 @@ from typing import Literal
 from app.countries.registry import EffectiveConfig
 from app.domain.building import (
     AllocationProfileRecord,
+    ApartmentOccupancyPeriodRecord,
     ApartmentRecord,
     BuildingRecord,
-    LeaseRecord,
 )
 from app.domain.ledger import ExpenseBillRecord
 from app.engines._billing_rules import (
@@ -113,7 +113,7 @@ def reconcile_annual_budget_advance(
     advances: Sequence[BudgetAdvanceEntry] | Mapping[int, Decimal | int | str | float],
     *,
     actual_bills: Sequence[ExpenseBillRecord] = (),
-    leases: Sequence[LeaseRecord] = (),
+    occupancy_periods: Sequence[ApartmentOccupancyPeriodRecord] = (),
     profiles: Mapping[int, AllocationProfileRecord] | Sequence[AllocationProfileRecord] | None = None,
     actual_charges_by_apartment: Mapping[int, Decimal | int | str | float] | None = None,
     country_config: EffectiveConfig | None = None,
@@ -204,9 +204,9 @@ def reconcile_annual_budget_advance(
             period_key = (bill.billing_year, bill.billing_month)
             if period_key not in occ_cache:
                 occ_cache[period_key] = resolve_apartment_occupancy(
-                    apartments, leases, bill.billing_year, bill.billing_month
+                    apartments, occupancy_periods, bill.billing_year, bill.billing_month
                 )
-            alloc, _ = allocate_single_bill(
+            alloc, _, _ = allocate_single_bill(
                 bill,
                 apartments,
                 occ_cache[period_key],

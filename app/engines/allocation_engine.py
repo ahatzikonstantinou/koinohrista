@@ -18,7 +18,11 @@ from datetime import date
 from decimal import Decimal
 from typing import Literal
 
-from app.domain.building import AllocationProfileRecord, ApartmentRecord, LeaseRecord
+from app.domain.building import (
+    AllocationProfileRecord,
+    ApartmentOccupancyPeriodRecord,
+    ApartmentRecord,
+)
 from app.engines._common import (
     EngineValidationError,
     allocate_with_largest_remainder,
@@ -65,10 +69,10 @@ class ApartmentOccupancy:
     apartment_name: str
     display_name: str
     status: str  # "Α" (open) or "Κ" (closed)
+    occupancy_status: Literal["occupied", "vacant", "owner_occupied"]
     reference_date: date
-    active_lease: LeaseRecord | None
-    tenant_name: str | None
-    monthly_rent: Decimal
+    occupancy_period: ApartmentOccupancyPeriodRecord | None
+    occupant_display_name: str | None
     is_owner_occupied: bool
     is_first_month: bool
 
@@ -172,28 +176,28 @@ def _validate_period(year: int, month: int) -> date:
 
 def resolve_apartment_occupancy(
     apartments: Sequence[ApartmentRecord],
-    leases: Sequence[LeaseRecord],
+    occupancy_periods: Sequence[ApartmentOccupancyPeriodRecord],
     year: int,
     month: int,
     *,
     closed_label: str = DEFAULT_CLOSED_LABEL,
 ) -> dict[int, ApartmentOccupancy]:
-    """Determine open (`Α`) / closed (`Κ`) status and active lease per apartment (§2.1.3).
+    """Determine open (`Α`) / closed (`Κ`) status per apartment from building-silo occupancy periods (§10.1).
 
     Uses reference date ``D_ref = date(year, month, 1)``.
-    For each apartment, picks the active lease matching
-    ``start_date <= D_ref`` and ``(end_date is None or end_date >= D_ref)``.
-    If multiple active leases match, picks the one with the latest ``start_date``
-    (breaking ties by highest lease ``id`` then later input position).
+    For each apartment, picks the occupancy period matching
+    ``valid_from <= D_ref`` and ``(valid_to is None or valid_to >= D_ref)``.
+    If multiple periods match, picks the one with the latest ``valid_from``
+    (breaking ties by highest period ``id`` then later input position).
+    ``occupied`` and ``owner_occupied`` resolve to ``OCCUPANCY_OPEN`` (`Α`);
+    ``vacant`` or the absence of an active period resolves to ``OCCUPANCY_CLOSED`` (`Κ`).
     """
     ref_date = _validate_period(year, month)
 
-    leases_by_apt: dict[int, list[tuple[int, LeaseRecord]]] = {}
-    for idx, lease in enumerate(leases):
-        if not lease.is_active:
-            continue
-        if lease.start_date <= ref_date and (lease.end_date is None or lease.end_date >= ref_date):
-            leases_by_apt.setdefault(lease.apartment_id, []).append((idx, lease))
+    periods_by_apt: dict[int, list[tuple[int, ApartmentOccupancyPeriodRecord]]] = {}
+    for idx, period in enumerate(occupancy_periods):
+        if period.is_active_on(ref_date):
+            periods_by_apt.setdefault(period.apartment_id, []).append((idx, period))
 
     result: dict[int, ApartmentOccupancy] = {}
     for apt in apartments:
@@ -204,28 +208,37 @@ def resolve_apartment_occupancy(
         if apt.id in result:
             raise EngineValidationError(f"Duplicate apartment id {apt.id} in apartments sequence")
 
-        candidates = leases_by_apt.get(apt.id, [])
-        if candidates:
-            _, active_lease = max(
+        candidates = periods_by_apt.get(apt.id, [])
+        active_period = (
+            max(
                 candidates,
-                key=lambda item: (item[1].start_date, item[1].id or 0, item[0]),
-            )
+                key=lambda item: (item[1].valid_from, item[1].id or 0, item[0]),
+            )[1]
+            if candidates
+            else None
+        )
+
+        if active_period is not None and active_period.status in ("occupied", "owner_occupied"):
+            is_owner_occ = active_period.status == "owner_occupied"
             is_first_month = (
-                active_lease.start_date.year == year
-                and active_lease.start_date.month == month
-                and active_lease.end_date is None
-                and not active_lease.is_owner_occupied
+                active_period.valid_from.year == year
+                and active_period.valid_from.month == month
+                and active_period.valid_to is None
+                and not is_owner_occ
+            )
+            occ_status: Literal["occupied", "vacant", "owner_occupied"] = (
+                "owner_occupied" if is_owner_occ else "occupied"
             )
             result[apt.id] = ApartmentOccupancy(
                 apartment_id=apt.id,
                 apartment_name=apt.name,
                 display_name=apt.name,
                 status=OCCUPANCY_OPEN,
+                occupancy_status=occ_status,
                 reference_date=ref_date,
-                active_lease=active_lease,
-                tenant_name=active_lease.tenant_name,
-                monthly_rent=quantize_money(active_lease.monthly_rent),
-                is_owner_occupied=active_lease.is_owner_occupied,
+                occupancy_period=active_period,
+                occupant_display_name=active_period.occupant_display_name,
+                is_owner_occupied=is_owner_occ,
                 is_first_month=is_first_month,
             )
         else:
@@ -235,10 +248,10 @@ def resolve_apartment_occupancy(
                 apartment_name=apt.name,
                 display_name=display,
                 status=OCCUPANCY_CLOSED,
+                occupancy_status="vacant",
                 reference_date=ref_date,
-                active_lease=None,
-                tenant_name=None,
-                monthly_rent=_ZERO_MONEY,
+                occupancy_period=active_period,
+                occupant_display_name=None,
                 is_owner_occupied=False,
                 is_first_month=False,
             )

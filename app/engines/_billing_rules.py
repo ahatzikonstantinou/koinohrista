@@ -146,8 +146,8 @@ def validate_expense_bill(
 ) -> ExpenseBillValidationResult:
     """Validate an expense bill including future-expense ``bill_date`` and ``reminder_start_date`` rules.
 
-    - Future period ``(billing_year, billing_month) > (ref.year, ref.month)`` permits ``bill_date is None``;
-      current or past periods require ``bill_date is not None``.
+    - Undated drafts are scheduled expenses, even in the current or a past period.
+      Other current or past bills require a date.
     - ``due_date`` (when present) must not precede ``bill_date`` (when present).
     - ``reminder_start_date`` (when present) must be ``<= period_end``, ``<= due_date`` (if set),
       and ``>= bill_date`` (if set).
@@ -203,7 +203,7 @@ def validate_expense_bill(
         raise EngineValidationError(f"amount_original must be non-negative, got {bill.amount_original}")
 
     is_future_period = (bill.billing_year, bill.billing_month) > (ref.year, ref.month)
-    if not is_future_period and bill.bill_date is None:
+    if not is_future_period and bill.status != "draft" and bill.bill_date is None:
         raise EngineValidationError(
             f"bill_date is required for current/past period {bill.billing_year:04d}-{bill.billing_month:02d}"
         )
@@ -227,7 +227,7 @@ def validate_expense_bill(
                 f"reminder_start_date ({bill.reminder_start_date}) cannot precede bill_date ({bill.bill_date})"
             )
 
-    is_future = is_future_period or (bill.bill_date is not None and bill.bill_date > ref)
+    is_future = is_future_period or bill.bill_date is None or bill.bill_date > ref
     is_reminder_active = bill.reminder_start_date is not None and bill.reminder_start_date <= ref
     classification: Literal["common_charges", "standalone"] = (
         "common_charges" if bill.collection_mode == "common_charges" else "standalone"
@@ -339,7 +339,7 @@ def allocate_single_bill(
     *,
     default_method: str,
     default_closed_pct: Decimal,
-) -> tuple[ExpenseAllocationResult, Literal["general", "heating"]]:
+) -> tuple[ExpenseAllocationResult, Literal["general", "heating"], str]:
     if bill.apartment_id is not None:
         if bill.apartment_id not in apt_ids:
             raise EngineValidationError(
@@ -350,7 +350,6 @@ def allocate_single_bill(
             if bill.allocation_profile_id is not None
             else None
         )
-        _, display_group, _ = classify_bill_group(bill, resolved_profile)
         raw_alloc = allocate_expense(
             bill.amount_base,
             apartments,
@@ -367,7 +366,6 @@ def allocate_single_bill(
             default_method=default_method,
             default_closed_pct=default_closed_pct,
         )
-        _, display_group, _ = classify_bill_group(bill, resolved_profile)
         apply_closed = None if bill.payer_responsibility != "owner" else False
         raw_alloc = allocate_expense(
             bill.amount_base,
@@ -404,4 +402,5 @@ def allocate_single_bill(
             lines=reassigned_lines,
         )
 
-    return raw_alloc, display_group
+    _, display_group, category_key = classify_bill_group(bill, resolved_profile)
+    return raw_alloc, display_group, category_key

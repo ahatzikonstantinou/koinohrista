@@ -11,6 +11,7 @@ import pytest
 
 from app.countries.registry import CountryRegistry
 from app.domain.building import (
+    ApartmentOccupancyPeriodRecord,
     AllocationProfileRecord,
     AllocationProfileShareRecord,
     ApartmentRecord,
@@ -72,32 +73,19 @@ def _make_building(
     )
 
 
-def _make_sample_apartments_and_leases() -> tuple[list[ApartmentRecord], list[LeaseRecord]]:
+def _make_sample_occupancy() -> tuple[list[ApartmentRecord], list[ApartmentOccupancyPeriodRecord]]:
     apartments = [
         ApartmentRecord(id=1, organization_id=1, building_id=1, name="Ισόγειο"),
         ApartmentRecord(id=2, organization_id=1, building_id=1, name="1ος"),
         ApartmentRecord(id=3, organization_id=1, building_id=1, name="2ος"),
     ]
-    leases = [
-        LeaseRecord(
-            id=10,
-            organization_id=1,
-            apartment_id=1,
-            tenant_name="Ένοικος Α",
-            start_date=date(2025, 1, 1),
-            monthly_rent=Decimal("450"),
-        ),
-        LeaseRecord(
-            id=11,
-            organization_id=1,
-            apartment_id=2,
-            tenant_name="Ένοικος Β",
-            start_date=date(2025, 1, 1),
-            monthly_rent=Decimal("500"),
-        ),
-        # Apartment 3 is closed (Κ)
+    occupancy = [
+        ApartmentOccupancyPeriodRecord(
+            organization_id=1, building_id=1, apartment_id=apt_id, valid_from=date(2025, 1, 1),
+        )
+        for apt_id in (1, 2)
     ]
-    return apartments, leases
+    return apartments, occupancy
 
 
 # ---------------------------------------------------------------------------
@@ -117,11 +105,11 @@ def test_has_oil_tank_guard_raises_http_400_for_disabled_building_and_config() -
         convert_tank_cm_to_liters(Decimal("40"), config=disabled_config)
     assert exc_c.value.http_status == 400
 
-    apartments, leases = _make_sample_apartments_and_leases()
+    apartments, occupancy = _make_sample_occupancy()
     with pytest.raises(ModuleDisabledError) as exc_p:
         preview_oil_purchase_allocation(
             apartments,
-            leases,
+            occupancy,
             year=2025,
             month=11,
             liters=Decimal("1000"),
@@ -183,7 +171,7 @@ def test_bidirectional_oil_purchase_calculation_all_three_directions() -> None:
 
 
 def test_what_if_oil_purchase_preview_with_30_70_and_manual_overrides() -> None:
-    apartments, leases = _make_sample_apartments_and_leases()
+    apartments, occupancy = _make_sample_occupancy()
     building = _make_building(has_oil_tank=True)
     profile = AllocationProfileRecord(
         id=1,
@@ -204,7 +192,7 @@ def test_what_if_oil_purchase_preview_with_30_70_and_manual_overrides() -> None:
     # Apt 1 adjusted = 20 + 35 * (20/50) = 34%, Apt 2 adjusted = 30 + 35 * (30/50) = 51%, Apt 3 = 15%
     preview = preview_oil_purchase_allocation(
         apartments,
-        leases,
+        occupancy,
         year=2025,
         month=11,
         liters=Decimal("1000"),
@@ -225,7 +213,7 @@ def test_what_if_oil_purchase_preview_with_30_70_and_manual_overrides() -> None:
     # Manual share overrides
     manual_preview = preview_oil_purchase_allocation(
         apartments,
-        leases,
+        occupancy,
         year=2025,
         month=11,
         liters=Decimal("500"),
@@ -242,13 +230,13 @@ def test_what_if_oil_purchase_preview_with_30_70_and_manual_overrides() -> None:
 
 
 def test_what_if_oil_purchase_preview_requires_profile_or_manual_overrides() -> None:
-    apartments, leases = _make_sample_apartments_and_leases()
+    apartments, occupancy = _make_sample_occupancy()
     building = _make_building(has_oil_tank=True)
 
     with pytest.raises(EngineValidationError, match="allocation profile or explicit manual share overrides"):
         preview_oil_purchase_allocation(
             apartments,
-            leases,
+            occupancy,
             year=2025,
             month=11,
             liters=Decimal("1000"),
@@ -824,6 +812,14 @@ def test_move_out_layered_valuation_n_to_n_minus_1_with_move_in_fallback_and_deb
     # Exact reconciliation invariants
     assert sum((layer.layer_tank_value for layer in val.layers), Decimal("0.00")) == val.tank_total_value
     assert sum((layer.tenant_amount for layer in val.layers), Decimal("0.00")) == val.gross_amount
+
+    with pytest.raises(EngineValidationError, match="Missing historical oil purchase allocation"):
+        valuate_oil_layers_for_tenant(
+            Decimal("700"), purchases, apartment_id=3, settlement_type="move_out",
+            lease_id=30, lease_start_date=date(2025, 12, 1),
+            move_in_share_pct=Decimal("50"), settlement_date=date(2026, 3, 1),
+            purchase_allocations=allocations[:1], building=building,
+        )
 
 
 def test_layered_valuation_handles_uncovered_pre_purchase_liters_and_zero_liters() -> None:

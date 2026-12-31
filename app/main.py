@@ -123,6 +123,8 @@ class _HardenedStaticFiles(StaticFiles):
         response = await super().get_response(path, scope)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("Referrer-Policy", "no-referrer")
+        if path.endswith((".js", ".css")):
+            response.headers.setdefault("Cache-Control", "no-cache")
         return response
 
 

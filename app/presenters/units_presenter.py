@@ -14,9 +14,10 @@ from typing import Any
 
 from app.domain.building import ApartmentRecord, BuildingRecord, LeasePayerRecord, LeaseRecord, UnitOwnerRecord
 from app.engines import EngineValidationError, quantize_money, resolve_apartment_occupancy
+from app.engines._split_ledger_payers import select_period_lease
 from app.engines.allocation_engine import ApartmentOccupancy
 from app.iam.interfaces import ActorContext, SiloAccessDeniedError
-from app.iam.policy_engine import SiloPolicyEngine
+from app.iam.policy_engine import AccessMode, DataSilo, PolicyTarget, SiloPolicyEngine
 from app.presenters._helpers import (
     BuildingSiloScope,
     normalize_utc_datetime,
@@ -36,6 +37,7 @@ from app.presenters._units_loader import (
     resolve_unit_ownership_apt_ids,
 )
 from app.presenters._units_models import (
+    OccupancyKind,
     OccupancyStatus,
     QuickActionTargetType,
     RentStatus,
@@ -43,9 +45,11 @@ from app.presenters._units_models import (
     SpecificBillDueItem,
     SpecificBillPayerSettlementItem,
     StatementExpenseBreakdownLine,
+    UnitActiveLeaseViewModel,
     UnitCardViewModel,
     UnitCapabilitiesViewModel,
     UnitCategoryBreakdownItem,
+    UnitContactViewModel,
     UnitOwnerSummaryItem,
     UnitPayerBalanceSummary,
     UnitQuickActionViewModel,
@@ -160,6 +164,14 @@ class UnitsPresenter:
                 actor=actor, scope=scope, policy_engine=self._policy_engine, as_of=now
             )
         )
+        can_collect_common = (
+            not actor.is_magic_link and scope.building_silo_write
+            and actor.has_any_role(("org_admin", "building_admin"))
+        )
+        can_collect_rent = (
+            not actor.is_magic_link and not scope.is_read_only and bool(ownership_apt_ids)
+            and actor.has_any_role(("org_admin", "unit_owner", "co_owner"))
+        )
 
         ui_prefs, user_locale_input = resolve_user_locale_inputs(actor=actor, user=user)
         effective_config = resolve_building_effective_config(
@@ -177,8 +189,13 @@ class UnitsPresenter:
         leases_by_apt, all_occ_leases = load_visible_leases(
             building_repo=self._building_repo, scope=scope, org_id=org.id
         )
+        occupancy_periods = (
+            self._building_repo.list_occupancy_periods_for_building(building.id, organization_id=org.id)
+            if scope.visible_apartments
+            else []
+        )
         occ_map = (
-            resolve_apartment_occupancy(scope.visible_apartments, all_occ_leases, target_year, target_month)
+            resolve_apartment_occupancy(scope.visible_apartments, occupancy_periods, target_year, target_month)
             if scope.visible_apartments
             else {}
         )
@@ -191,16 +208,29 @@ class UnitsPresenter:
                 assert apt.id is not None
                 occ = occ_map[apt.id]
                 is_ro = True if scope.effective_role == "agent" else (apt.id not in scope.writable_apartment_ids)
+                show_mgr, show_own = self._evaluate_unit_tab_flags(
+                    actor=actor, apt=apt, has_unit_ownership=(apt.id in ownership_apt_ids), as_of=now
+                )
                 items.append(
                     UnitSummaryItem(
                         apartment_uuid=apt.public_uuid,
                         apartment_name=apt.name,
+                        has_linked_owner=any(
+                            owner.user_id is not None
+                            for owner in self._building_repo.list_unit_owners_for_apartment(
+                                apt.id, organization_id=org.id, active_only=True, on_date=ref_date,
+                            )
+                        ),
                         floor=apt.floor,
                         sqm=apt.sqm,
                         unit_mode=apt.unit_mode,
                         occupancy_status="Α" if occ.is_open else "Κ",
+                        occupancy_kind=occ.occupancy_status,
+                        occupancy_valid_from=occ.occupancy_period.valid_from if occ.occupancy_period else None,
                         is_occupied=occ.is_open,
                         is_first_month=occ.is_first_month,
+                        show_manager_tabs=show_mgr,
+                        show_owner_tabs=show_own,
                         show_financials=False,
                         is_read_only=is_ro,
                         route=route,
@@ -233,6 +263,9 @@ class UnitsPresenter:
             for apt in scope.visible_apartments:
                 assert apt.id is not None
                 has_unit_ownership = apt.id in ownership_apt_ids
+                show_mgr, show_own = self._evaluate_unit_tab_flags(
+                    actor=actor, apt=apt, has_unit_ownership=has_unit_ownership, as_of=now
+                )
                 active_owners = [
                     o for o in bundle.owners_by_apt.get(apt.id, ()) if is_owner_active_on(o, owner_ref_date)
                 ]
@@ -243,6 +276,20 @@ class UnitsPresenter:
                     has_unit_ownership=has_unit_ownership,
                     ledger_repo=self._ledger_repo,
                     include_breakdown=False,
+                    can_pay_common_charges=(
+                        None if actor.is_magic_link or scope.effective_role == "tenant"
+                        else can_collect_common and self._can_write_unit_tab(
+                            actor, DataSilo.BUILDING_SILO, PolicyTarget(apartment_uuid=apt.public_uuid), now,
+                        )
+                    ),
+                    can_pay_rent=(
+                        can_collect_rent and has_unit_ownership
+                        and not self._is_unit_read_only(apt=apt, scope=scope)
+                        and not self._is_bare_owner(user, active_owners)
+                        and self._can_write_unit_tab(
+                            actor, DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=apt.public_uuid), now,
+                        )
+                    ),
                 )
                 items.append(
                     self._build_summary_item(
@@ -250,8 +297,11 @@ class UnitsPresenter:
                         occ=occ_map[apt.id],
                         snap=snap,
                         active_owners=active_owners,
+                        apt_leases=leases_by_apt.get(apt.id, ()),
                         bundle=bundle,
                         has_unit_ownership=has_unit_ownership,
+                        show_manager_tabs=show_mgr,
+                        show_owner_tabs=show_own,
                     )
                 )
 
@@ -287,6 +337,8 @@ class UnitsPresenter:
             occupied_apartment_count=occupied_count,
             overdue_units_count=overdue_units_count,
             show_financials=show_financials,
+            can_collect_common_charges=can_collect_common,
+            can_collect_rent=can_collect_rent,
             country_code=effective_config.country_code,
             base_currency=currency,
             reporting_currency=effective_config.reporting_currency,
@@ -360,8 +412,53 @@ class UnitsPresenter:
             if scope.effective_role == "tenant"
             else self._building_repo.list_leases_for_apartment(apt.id, organization_id=org.id)
         )
-        occ = resolve_apartment_occupancy([apt], apt_leases, target_year, target_month)[apt.id]
-        prop_ids = dict(apt.property_identifiers) if (has_unit_ownership or scope.effective_role == "agent") else {}
+        apt_occ_periods = self._building_repo.list_occupancy_periods_for_apartment(
+            apt.id, organization_id=org.id, building_id=building.id
+        )
+        occ = resolve_apartment_occupancy([apt], apt_occ_periods, target_year, target_month)[apt.id]
+        show_mgr, show_own = self._evaluate_unit_tab_flags(
+            actor=actor, apt=apt, has_unit_ownership=has_unit_ownership, as_of=now
+        )
+        can_manage_occupancy = show_mgr and self._can_write_unit_tab(
+            actor, DataSilo.BUILDING_SILO, PolicyTarget(building_uuid=building.public_uuid), now,
+        )
+        can_collect_common = (
+            not actor.is_magic_link and actor.has_any_role(("org_admin", "building_admin"))
+            and self._can_write_unit_tab(actor, DataSilo.BUILDING_SILO, PolicyTarget(apartment_uuid=apt.public_uuid), now)
+        )
+        can_view_rent = scope.effective_role == "tenant" or show_own
+        owner_roles = tuple(role for role in actor.active_roles if role in {"unit_owner", "co_owner"})
+        ownership_target = PolicyTarget(building_uuid=building.public_uuid, apartment_uuid=apt.public_uuid)
+        is_organization_admin = actor.has_role("org_admin") and scope.effective_role == "org_admin"
+        owner_actor = actor.model_copy(update={"active_roles": owner_roles}) if owner_roles else None
+        can_view_ownership_fields = not actor.is_magic_link and (
+            is_organization_admin
+            or (
+                owner_actor is not None
+                and self._can_read_ownership_fields(owner_actor, ownership_target, now)
+            )
+        )
+        can_edit_ownership_fields = not actor.is_magic_link and (
+            (is_organization_admin and scope.building_silo_write)
+            or (
+                owner_actor is not None
+                and self._can_write_unit_tab(owner_actor, DataSilo.OWNERSHIP_SILO, ownership_target, now)
+            )
+        )
+        can_offset_tenant_expense = show_own and self._can_write_unit_tab(
+            actor, DataSilo.OWNERSHIP_SILO, PolicyTarget(apartment_uuid=apt.public_uuid), now,
+        )
+        occupant_contact = (
+            UnitContactViewModel(
+                display_name=occ.occupancy_period.occupant_display_name,
+                contact_email=occ.occupancy_period.contact_email,
+                contact_phone=occ.occupancy_period.contact_phone,
+                postal_address=occ.occupancy_period.postal_address,
+                preferred_delivery=occ.occupancy_period.preferred_delivery,
+            )
+            if (occ.occupancy_period is not None and show_mgr)
+            else None
+        )
 
         base_card_kwargs: dict[str, Any] = {
             "organization_uuid": org.public_uuid,
@@ -372,8 +469,10 @@ class UnitsPresenter:
             "floor": apt.floor,
             "sqm": apt.sqm,
             "unit_mode": apt.unit_mode,
-            "occupant_count": apt.occupant_count,
-            "property_identifiers": prop_ids,
+            "occupant_count": apt.occupant_count if can_view_ownership_fields else None,
+            "property_identifiers": (
+                dict(apt.property_identifiers) if can_view_ownership_fields or scope.effective_role == "agent" else {}
+            ),
             "active_role": actor.active_role,
             "effective_role": scope.effective_role,
             "is_magic_link": actor.is_magic_link,
@@ -381,8 +480,22 @@ class UnitsPresenter:
             "month": target_month,
             "reference_date": ref_date,
             "occupancy_status": "Α" if occ.is_open else "Κ",
+            "occupancy_kind": occ.occupancy_status,
+            "occupancy_valid_from": occ.occupancy_period.valid_from if occ.occupancy_period else None,
             "is_occupied": occ.is_open,
             "is_first_month": occ.is_first_month,
+            "occupant_contact": occupant_contact,
+            "show_manager_tabs": show_mgr,
+            "show_owner_tabs": show_own,
+            "can_manage_occupancy": can_manage_occupancy,
+            "can_view_ownership_fields": can_view_ownership_fields,
+            "can_edit_ownership_fields": can_edit_ownership_fields,
+            "can_collect_common_charges": can_collect_common,
+            "can_view_oil_settlements": (
+                show_mgr and not actor.is_magic_link and actor.active_role == "building_admin"
+                and effective_config.is_module_enabled("has_oil_tank")
+            ),
+            "can_view_rent": can_view_rent,
             "show_financials": show_financials,
             "country_code": effective_config.country_code,
             "base_currency": currency,
@@ -432,11 +545,12 @@ class UnitsPresenter:
         owner_ref_date = period_end if period_end < ref_date else ref_date
         active_owners = [o for o in bundle.owners_by_apt.get(apt.id, ()) if is_owner_active_on(o, owner_ref_date)]
         bare_excluded = any(o.ownership_type == "bare_ownership" for o in active_owners)
-        actor_is_bare = False
-        if user is not None and user.id is not None and has_unit_ownership:
-            my_owners = [o for o in active_owners if o.user_id == user.id]
-            if my_owners and all(o.ownership_type == "bare_ownership" for o in my_owners):
-                actor_is_bare = True
+        actor_is_bare = has_unit_ownership and self._is_bare_owner(user, active_owners)
+        can_collect_rent = (
+            can_view_rent and has_unit_ownership and not actor.is_magic_link and not actor_is_bare
+            and actor.has_any_role(("org_admin", "unit_owner", "co_owner"))
+            and self._can_write_unit_tab(actor, DataSilo.OWNERSHIP_SILO, ownership_target, now)
+        )
 
         owner_items = (
             tuple(
@@ -449,11 +563,15 @@ class UnitsPresenter:
                     valid_from=o.valid_from,
                     valid_to=o.valid_to,
                     preferred_currency=o.preferred_currency,
+                    contact_email=o.contact_email,
+                    contact_phone=o.contact_phone,
+                    postal_address=o.postal_address,
+                    preferred_delivery=o.preferred_delivery,
                     can_manage_payment_profile=(
                         not actor.is_magic_link and not base_card_kwargs["is_read_only"] and o.is_active
                         and (
-                            actor.active_role in {"org_admin", "property_manager"}
-                            or (actor.active_role in {"unit_owner", "co_owner"} and user is not None
+                            actor.has_any_role(("org_admin", "property_manager"))
+                            or (actor.has_any_role(("unit_owner", "co_owner")) and user is not None
                                 and o.user_id == user.id)
                         )
                     ),
@@ -461,6 +579,20 @@ class UnitsPresenter:
                 for o in active_owners
             )
             if has_unit_ownership
+            else ()
+        )
+        owner_contacts = (
+            tuple(
+                UnitContactViewModel(
+                    display_name=o.owner_name,
+                    contact_email=o.contact_email,
+                    contact_phone=o.contact_phone,
+                    postal_address=o.postal_address,
+                    preferred_delivery=o.preferred_delivery,
+                )
+                for o in active_owners
+            )
+            if (show_mgr or has_unit_ownership)
             else ()
         )
 
@@ -471,27 +603,46 @@ class UnitsPresenter:
             has_unit_ownership=has_unit_ownership,
             ledger_repo=self._ledger_repo,
             include_breakdown=True,
-            can_pay_rent=(
-                not base_card_kwargs["is_read_only"] and not actor.is_magic_link
-                and (scope.effective_role == "tenant" or (has_unit_ownership and not actor_is_bare))
+            can_pay_common_charges=(
+                None if actor.is_magic_link or scope.effective_role == "tenant" else can_collect_common
+            ),
+            can_pay_rent=can_collect_rent or (
+                scope.effective_role == "tenant" and not base_card_kwargs["is_read_only"] and not actor.is_magic_link
             ),
         )
         display_payer = self._resolve_display_payer_name(
             occ=occ,
             active_owners=active_owners,
+            apt_leases=apt_leases,
             payers_by_lease=bundle.payers_by_lease,
             my_payer_ids=bundle.my_payer_ids,
             building=building,
             scope=scope,
         )
+        active_lease = None
+        if show_own:
+            lease_date = max(period_start, min(ref_date, period_end))
+            try:
+                active_lease = select_period_lease(apt_leases, apt.id, lease_date)
+            except EngineValidationError:
+                # Ambiguous leases can still be reviewed in the leases workspace.
+                pass
         return UnitCardViewModel(
             **base_card_kwargs,
             display_payer_name=display_payer,
             actor_is_bare_owner=actor_is_bare,
+            can_collect_rent=can_collect_rent,
+            can_offset_tenant_expense=can_offset_tenant_expense and not actor_is_bare,
             bare_ownership_excluded=bare_excluded,
+            owner_contacts=owner_contacts,
             owners=owner_items,
-            rent_summary=snap.rent_summary,
-            rent_cycles=snap.rent_summary.cycles if snap.rent_summary is not None else (),
+            active_lease=UnitActiveLeaseViewModel(
+                lease_uuid=active_lease.public_uuid, tenant_name=active_lease.tenant_name,
+                start_date=active_lease.start_date, end_date=active_lease.end_date,
+                monthly_rent=active_lease.monthly_rent, currency=active_lease.currency,
+            ) if active_lease is not None else None,
+            rent_summary=snap.period_rent_summary if can_view_rent else None,
+            rent_cycles=snap.rent_summary.cycles if can_view_rent and snap.rent_summary is not None else (),
             category_breakdown=self._category_breakdown(snap=snap, currency=currency),
             capabilities=self._capabilities(scope=scope, has_unit_ownership=has_unit_ownership, snap=snap),
             quick_rent_targets=snap.quick_rent_targets,
@@ -509,6 +660,13 @@ class UnitsPresenter:
             quick_action=snap.quick_action,
         )
 
+    @staticmethod
+    def _is_bare_owner(user, owners: list[UnitOwnerRecord]) -> bool:
+        if user is None or user.id is None:
+            return False
+        mine = [owner for owner in owners if owner.user_id == user.id]
+        return bool(mine) and all(owner.ownership_type == "bare_ownership" for owner in mine)
+
     def _build_summary_item(
         self,
         *,
@@ -516,17 +674,22 @@ class UnitsPresenter:
         occ: ApartmentOccupancy,
         snap: UnitFinancialSnapshot,
         active_owners: list[UnitOwnerRecord],
+        apt_leases: list[LeaseRecord] | tuple[LeaseRecord, ...] = (),
         bundle: BuildingLedgerBundle,
         has_unit_ownership: bool,
+        show_manager_tabs: bool = False,
+        show_owner_tabs: bool = False,
     ) -> UnitSummaryItem:
+        active_lease = next((ls for ls in apt_leases if ls.is_active), None)
         can_expose_lease = bundle.scope.effective_role == "tenant" or has_unit_ownership
-        lease_uuid = occ.active_lease.public_uuid if (can_expose_lease and occ.active_lease is not None) else None
+        lease_uuid = active_lease.public_uuid if (can_expose_lease and active_lease is not None) else None
         status: SettlementStatus = (
             "paid" if snap.total_balance_due <= _ZERO else ("partially_paid" if snap.any_paid_on_unpaid else "unpaid")
         )
         display_payer = self._resolve_display_payer_name(
             occ=occ,
             active_owners=active_owners,
+            apt_leases=apt_leases,
             payers_by_lease=bundle.payers_by_lease,
             my_payer_ids=bundle.my_payer_ids,
             building=bundle.building,
@@ -537,12 +700,20 @@ class UnitsPresenter:
         return UnitSummaryItem(
             apartment_uuid=apt.public_uuid,
             apartment_name=apt.name,
+            has_linked_owner=any(
+                owner.user_id is not None and is_owner_active_on(owner, bundle.ref_date)
+                for owner in bundle.owners_by_apt.get(apt.id, ())
+            ),
             floor=apt.floor,
             sqm=apt.sqm,
             unit_mode=apt.unit_mode,
             occupancy_status="Α" if occ.is_open else "Κ",
+            occupancy_kind=occ.occupancy_status,
+            occupancy_valid_from=occ.occupancy_period.valid_from if occ.occupancy_period else None,
             is_occupied=occ.is_open,
             is_first_month=occ.is_first_month,
+            show_manager_tabs=show_manager_tabs,
+            show_owner_tabs=show_owner_tabs,
             display_payer_name=display_payer,
             lease_uuid=lease_uuid,
             show_financials=True,
@@ -587,7 +758,7 @@ class UnitsPresenter:
             pending_review_amount=rent.pending_review_amount if rent else _ZERO,
             balance_due=snap.rent_due or _ZERO,
             item_count=len(rent.cycles) if rent else 0,
-            can_record_payment=bool(rent and rent.can_record_payment),
+            can_record_payment=bool(rent and any(cycle.can_record_payment for cycle in rent.cycles)),
             currency=rent.currency if rent else currency,
         )
         return (
@@ -620,11 +791,66 @@ class UnitsPresenter:
             can_view_ownership=has_unit_ownership,
         )
 
+    def _evaluate_unit_tab_flags(
+        self,
+        *,
+        actor: ActorContext,
+        apt: ApartmentRecord,
+        has_unit_ownership: bool,
+        as_of: datetime,
+    ) -> tuple[bool, bool]:
+        if actor.is_magic_link:
+            return False, False
+        show_manager_tabs = False
+        if actor.has_any_role(("org_admin", "building_admin", "accountant", "field_staff")):
+            try:
+                self._policy_engine.evaluate(
+                    actor,
+                    DataSilo.BUILDING_SILO,
+                    PolicyTarget(apartment_uuid=apt.public_uuid),
+                    AccessMode.READ,
+                    as_of=as_of,
+                )
+                show_manager_tabs = True
+            except SiloAccessDeniedError:
+                show_manager_tabs = False
+        show_owner_tabs = False
+        if has_unit_ownership or actor.has_any_role(("unit_owner", "co_owner", "property_manager")):
+            try:
+                self._policy_engine.evaluate(
+                    actor,
+                    DataSilo.OWNERSHIP_SILO,
+                    PolicyTarget(apartment_uuid=apt.public_uuid),
+                    AccessMode.READ,
+                    as_of=as_of,
+                )
+                show_owner_tabs = True
+            except SiloAccessDeniedError:
+                show_owner_tabs = False
+        return show_manager_tabs, show_owner_tabs
+
+    def _can_write_unit_tab(
+        self, actor: ActorContext, silo: DataSilo, target: PolicyTarget, as_of: datetime,
+    ) -> bool:
+        try:
+            self._policy_engine.evaluate(actor, silo, target, AccessMode.WRITE, as_of=as_of)
+        except SiloAccessDeniedError:
+            return False
+        return True
+
+    def _can_read_ownership_fields(self, actor: ActorContext, target: PolicyTarget, as_of: datetime) -> bool:
+        try:
+            self._policy_engine.evaluate(actor, DataSilo.OWNERSHIP_SILO, target, AccessMode.READ, as_of=as_of)
+        except SiloAccessDeniedError:
+            return False
+        return True
+
     @staticmethod
     def _resolve_display_payer_name(
         *,
         occ: ApartmentOccupancy,
         active_owners: list[UnitOwnerRecord],
+        apt_leases: list[LeaseRecord] | tuple[LeaseRecord, ...] = (),
         payers_by_lease: dict[int, list[LeasePayerRecord]],
         my_payer_ids: frozenset[int],
         building: BuildingRecord,
@@ -632,18 +858,19 @@ class UnitsPresenter:
     ) -> str | None:
         if scope.effective_role in _NON_FINANCIAL_ROLES:
             return None
-        if scope.effective_role == "tenant" and occ.active_lease is not None and occ.active_lease.id is not None:
+        active_lease = next((ls for ls in apt_leases if ls.is_active), None)
+        if scope.effective_role == "tenant" and active_lease is not None and active_lease.id is not None:
             if my_payer_ids:
                 lps = [
                     p.payer_name
-                    for p in payers_by_lease.get(occ.active_lease.id, ())
+                    for p in payers_by_lease.get(active_lease.id, ())
                     if p.is_active and p.id in my_payer_ids
                 ]
                 if lps:
                     return ", ".join(lps)
-            return occ.tenant_name
-        if occ.is_open and occ.tenant_name:
-            return occ.tenant_name
+            return occ.occupant_display_name or active_lease.tenant_name
+        if occ.is_open and occ.occupant_display_name:
+            return occ.occupant_display_name
         op_names = [o.owner_name for o in active_owners if o.ownership_type != "bare_ownership" and o.owner_name]
         if op_names:
             return ", ".join(dict.fromkeys(op_names))

@@ -72,6 +72,7 @@ from app.routers._data_io_helpers import (
     workbook_scope_options,
 )
 from app.routers._data_io_pdf import (
+    load_common_charge_notice_document,
     load_doorbells_document,
     load_lease_notice_document,
     load_lease_receipt_document,
@@ -498,6 +499,41 @@ def get_lease_receipt_pdf(
         doc_data=doc_data,
         filename=f"receipt_{doc_data.year}_{doc_data.month:02d}.pdf",
     )
+
+
+@router.get("/buildings/{building_uuid}/common-charge-notices/{assessment_uuid}")
+def get_common_charge_notice_pdf(
+    building_uuid: str,
+    assessment_uuid: str,
+    actor: Annotated[ActorContext, Depends(get_current_actor)],
+    iam_repo: Annotated[IAMRepositoryPort, Depends(get_iam_repository)],
+    building_repo: Annotated[BuildingRepositoryPort, Depends(get_building_repository)],
+    ledger_repo: Annotated[LedgerRepositoryPort, Depends(get_ledger_repository)],
+    policy_engine: Annotated[SiloPolicyEngine, Depends(get_silo_policy_engine)],
+    year: int = Query(ge=1900, le=2200),
+    month: int = Query(ge=1, le=12),
+    lang: str = Query(default="el"),
+    format: Literal["pdf", "html"] = Query(default="pdf"),
+) -> Response:
+    """Render a building-silo notice with the persisted issued assessment."""
+    org_id = resolve_org_id_or_404(iam_repo, actor)
+    try:
+        doc_data = load_common_charge_notice_document(
+            building_uuid=building_uuid, assessment_uuid=assessment_uuid,
+            year=year, month=month, org_id=org_id, actor=actor, iam_repo=iam_repo,
+            building_repo=building_repo, ledger_repo=ledger_repo, policy_engine=policy_engine, lang=lang,
+        )
+    except SiloAccessDeniedError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found") from exc
+    response = render_pdf_or_html(
+        fmt=format,
+        html_renderer=render_notice_html,
+        pdf_renderer=render_notice_pdf,
+        doc_data=doc_data,
+        filename=f"notice_{year}_{month:02d}.pdf",
+    )
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
 
 
 @router.get("/leases/{lease_uuid}/pdf/notice")

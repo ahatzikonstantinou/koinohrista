@@ -283,6 +283,17 @@ class RentDifference:
 
 
 @dataclass(frozen=True, slots=True)
+class LeaseFilingPreview:
+    intent: str
+    before: dict[str, str | None]
+    after: dict[str, str | None]
+    action: str
+    authority: str | None
+    policy_version: str | None
+    source: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class LeaseChangePreview:
     lease_uuid: str
     action: str
@@ -295,6 +306,7 @@ class LeaseChangePreview:
     proration_strategy: str
     clause_code: str | None
     corrections: tuple[RentDifference, ...]
+    filing: LeaseFilingPreview | None = None
 
 
 @dataclass(frozen=True, slots=True)

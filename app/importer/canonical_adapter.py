@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, get_args, get_origin, get_type_hints
 from uuid import UUID
 
+from app.domain.building import OCCUPANCY_PERIOD_STATUSES, POST_ISSUE_CORRECTION_MODES, PREFERRED_DELIVERY_METHODS
 from app.importer._canonical_rent import parse_ledger_row, validate_rent_references
 from app.importer._cell_parsers import (
     clean_cell_value,
@@ -21,6 +22,7 @@ from app.importer._cell_parsers import (
     parse_date_cell,
     parse_decimal_cell,
 )
+from app.importer._smart_extractors import derive_occupancy_from_leases
 
 from app.importer.readers import ImporterError, RawSheet, RawWorkbook, read_spreadsheet
 from app.importer.schema import (
@@ -43,6 +45,7 @@ from app.importer.schema import (
     SHEET_HEADERS_EL,
     SHEET_LEASES,
     SHEET_METER_READINGS,
+    SHEET_OCCUPANCY_PERIODS,
     SHEET_OIL_MEASUREMENTS,
     SHEET_OIL_PURCHASES,
     SHEET_OIL_SETTLEMENTS,
@@ -57,6 +60,7 @@ from app.importer.schema import (
     ExpenseBillRow,
     ImportWarning,
     LeaseRow,
+    OccupancyPeriodRow,
     OilPurchaseRow,
     OilTankBalanceRow,
     OwnerRow,
@@ -313,8 +317,8 @@ def _iter_cursors(sheet: RawSheet, warnings: list[ImportWarning]):
         yield _RowCursor(sheet.name, r_num, row, idx_map, warnings)
 
 
-def _parse_finance_row(cursor: _RowCursor, row_type: type):
-    """Parse one §9 finance ledger row DTO with strict UUID, type, and required-field checks."""
+def _parse_typed_row(cursor: _RowCursor, row_type: type):
+    """Parse one workbook row DTO with strict UUID, type, and required-field checks."""
     headers = _CANONICAL_HEADERS[cursor.sheet]
     hints = get_type_hints(row_type)
     values: dict[str, Any] = {}
@@ -400,6 +404,9 @@ class CanonicalExcelAdapter:
         apartments, owners = self._parse_apartments_and_owners(
             present.get(SHEET_APARTMENTS_OWNERS), warnings, previews
         )
+        occupancy_periods = self._parse_occupancy_periods(
+            present.get(SHEET_OCCUPANCY_PERIODS), warnings, previews
+        )
         allocation_shares = self._parse_allocation_profiles(
             present.get(SHEET_ALLOCATION_PROFILES), warnings, previews
         )
@@ -451,11 +458,14 @@ class CanonicalExcelAdapter:
                 ))
             parsed_fin: list[tuple[_RowCursor, Any]] = []
             for cursor in _iter_cursors(sheet, warnings):
-                row = _parse_finance_row(cursor, row_type)
+                row = _parse_typed_row(cursor, row_type)
                 if row is not None:
                     parsed_fin.append((cursor, row))
             finance_rows[sheet_name] = parsed_fin
             ledger_collections[entity] = tuple(row for _, row in parsed_fin)
+
+        if not occupancy_periods and leases:
+            occupancy_periods = list(derive_occupancy_from_leases(leases))
 
         bundle = WorkbookBundle(
             schema_version=meta.get("schema_version", SCHEMA_VERSION),
@@ -464,6 +474,7 @@ class CanonicalExcelAdapter:
             buildings=tuple(buildings),
             apartments=tuple(apartments),
             owners=tuple(owners),
+            occupancy_periods=tuple(occupancy_periods),
             allocation_shares=tuple(allocation_shares),
             leases=tuple(leases),
             expense_bills=tuple(expense_bills),
@@ -521,6 +532,10 @@ class CanonicalExcelAdapter:
             if not name and not addr:
                 continue
             resolved_name = name or addr or ""
+            correction_col = "Πολιτική Διόρθωσης μετά την Έκδοση"
+            correction_mode = c.text(correction_col)
+            if correction_mode is not None and correction_mode not in POST_ISSUE_CORRECTION_MODES:
+                c.warn("invalid_value", "Μη έγκυρη πολιτική διόρθωσης μετά την έκδοση.", col=correction_col)
             rows.append(
                 BuildingRow(
                     name=resolved_name,
@@ -531,6 +546,7 @@ class CanonicalExcelAdapter:
                     billing_model=c.text("Μοντέλο Χρέωσης") or "monthly_actual",
                     rent_period_type=c.text("Τύπος Περιόδου Ενοικίου") or "calendar_month",
                     includes_utilities=bool(c.flag("Περιλαμβάνει Κοινόχρηστα", True)),
+                    post_issue_correction_mode=correction_mode,
                     has_oil_tank=c.flag("Δεξαμενή Πετρελαίου", None),
                     initial_reserve_fund=c.dec("Αρχικό Αποθεματικό", _ZERO) or _ZERO,
                     oil_tank_length_cm=c.dec("Μήκος Δεξαμενής (cm)"),
@@ -582,6 +598,10 @@ class CanonicalExcelAdapter:
             owner_name = c.text("Ιδιοκτήτης")
             if owner_name:
                 share_pct = c.dec("Ποσοστό Κυριότητας (%)", _HUNDRED)
+                delivery_col = "Προτιμώμενη Αποστολή Ιδιοκτήτη"
+                delivery = c.text(delivery_col)
+                if delivery is not None and delivery not in PREFERRED_DELIVERY_METHODS:
+                    c.warn("invalid_value", "Μη έγκυρη μέθοδος αποστολής.", col=delivery_col)
                 owners.append(
                     OwnerRow(
                         building_address=b_addr,
@@ -597,9 +617,33 @@ class CanonicalExcelAdapter:
                         payout_iban_masked=c.text("IBAN Πληρωμής (Masked)"),
                         is_active=bool(c.flag("Ενεργός Ιδιοκτήτης", True)),
                         public_uuid=c.text("UUID Ιδιοκτήτη"),
+                        contact_email=c.text("Email Ιδιοκτήτη"),
+                        contact_phone=c.text("Τηλέφωνο Ιδιοκτήτη"),
+                        postal_address=c.text("Ταχυδρομική Διεύθυνση Ιδιοκτήτη"),
+                        preferred_delivery=delivery,
                     )
                 )
         return apartments, owners
+
+    def _parse_occupancy_periods(
+        self, sheet: RawSheet | None, warnings: list[ImportWarning], previews: list[SheetMappingPreview]
+    ) -> list[OccupancyPeriodRow]:
+        if sheet is None:
+            return []
+        previews.append(_build_sheet_preview(sheet, "occupancy_periods"))
+        rows = []
+        for c in _iter_cursors(sheet, warnings):
+            row = _parse_typed_row(c, OccupancyPeriodRow)
+            if row is None:
+                continue
+            if row.status not in OCCUPANCY_PERIOD_STATUSES:
+                c.warn("invalid_value", "Μη έγκυρη κατάσταση κατοίκησης.", col="Κατάσταση Κατοίκησης")
+            if row.valid_to is not None and row.valid_to < row.valid_from:
+                c.warn("invalid_date_range", "Η λήξη προηγείται της έναρξης.", col="Ισχύς Έως")
+            if row.preferred_delivery is not None and row.preferred_delivery not in PREFERRED_DELIVERY_METHODS:
+                c.warn("invalid_value", "Μη έγκυρη μέθοδος αποστολής.", col="Προτιμώμενη Αποστολή")
+            rows.append(row)
+        return rows
 
     def _parse_allocation_profiles(
         self, sheet: RawSheet | None, warnings: list[ImportWarning], previews: list[SheetMappingPreview]
@@ -752,6 +796,8 @@ class CanonicalExcelAdapter:
                     entry_direction=c.text("Κατεύθυνση Εγγραφής") or "charge",
                     origin_type=c.text("Προέλευση Δαπάνης") or "manual",
                     manual_override=bool(c.flag("Χειροκίνητη Προσαρμογή", False)),
+                    manual_amounts=c.json_dict("Ποσά Χειροκίνητης Κατανομής")
+                    if c.text("Ποσά Χειροκίνητης Κατανομής") is not None else None,
                     collection_mode=coll_mode,
                     status=c.text("Κατάσταση Δαπάνης") or "issued",
                     silo=c.text("Τομέας") or "building",
@@ -845,6 +891,9 @@ class CanonicalExcelAdapter:
             if not b_addr or not apt_name or b_year is None or b_month is None or balance is None:
                 c.warn("missing_required_key", "Λείπει υποχρεωτικό πεδίο μεταφοράς υπολοίπου.")
                 continue
+            responsibility = c.text("Ευθύνη Χρέωσης") or "tenant"
+            if responsibility not in ("tenant", "owner"):
+                c.warn("invalid_value", "Μη έγκυρη ευθύνη χρέωσης.", col="Ευθύνη Χρέωσης")
             rows.append(
                 CarryoverRow(
                     building_address=b_addr,
@@ -856,6 +905,8 @@ class CanonicalExcelAdapter:
                     issued_date=c.dt_date("Ημ/νία Έκδοσης"),
                     notes=c.text("Σημειώσεις"),
                     public_uuid=c.text("UUID Μεταφοράς"),
+                    payer_responsibility=responsibility,
+                    unit_owner_uuid=c.text("UUID Ιδιοκτήτη"),
                 )
             )
         return rows
@@ -1042,6 +1093,10 @@ class CanonicalExcelAdapter:
                     _add(target_sheet, idx, "Οδός Κτηρίου", "unresolved_building_ref", f"Η εγγραφή πετρελαίου αναφέρεται σε άγνωστο κτήριο '{ot.building_address}'.")
 
         if has_apartments_sheet and known_apartments:
+            for idx, period in enumerate(bundle.occupancy_periods, start=2):
+                if (period.building_address, period.apartment_name) not in known_apartments:
+                    _add(SHEET_OCCUPANCY_PERIODS, idx, "Διαμέρισμα", "unresolved_apartment_ref",
+                         "Η περίοδος κατοίκησης αναφέρεται σε άγνωστο διαμέρισμα.")
             for idx, sh in enumerate(bundle.allocation_shares, start=2):
                 if (sh.building_address, sh.apartment_name) not in known_apartments:
                     _add(SHEET_ALLOCATION_PROFILES, idx, "Διαμέρισμα", "unresolved_apartment_ref", f"Το μερίδιο προφίλ '{sh.profile_name}' αναφέρεται σε άγνωστο διαμέρισμα '{sh.apartment_name}'.")

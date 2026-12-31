@@ -61,6 +61,8 @@ def resolve_optional_org_id(
 def select_organization_switch_role(
     role_names: Iterable[str],
     current_role: str,
+    *,
+    current_roles: Iterable[str] | None = None,
 ) -> str | None:
     """Prefer org_admin, otherwise preserve a current role granted in the target organization."""
     available_roles = set(role_names)
@@ -68,7 +70,37 @@ def select_organization_switch_role(
         return "org_admin"
     if current_role in available_roles:
         return current_role
+    if current_roles is not None:
+        for role in current_roles:
+            if role in available_roles:
+                return role
     return None
+
+
+def select_smart_default_roles(
+    role_names: Iterable[str],
+    *,
+    management_roles: frozenset[str],
+    management_priority: tuple[str, ...],
+) -> tuple[str, ...]:
+    """Select all granted management roles (in canonical priority) or else the first portal role."""
+    ordered_unique: list[str] = []
+    for raw in role_names:
+        role = raw.strip()
+        if role and role not in ordered_unique:
+            ordered_unique.append(role)
+    if not ordered_unique:
+        return ()
+
+    mgmt_set = {role for role in ordered_unique if role in management_roles}
+    if mgmt_set:
+        prioritized = [role for role in management_priority if role in mgmt_set]
+        for role in ordered_unique:
+            if role in mgmt_set and role not in prioritized:
+                prioritized.append(role)
+        return tuple(prioritized)
+
+    return (ordered_unique[0],)
 
 
 def default_locale_pack() -> dict[str, Any]:

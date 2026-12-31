@@ -159,7 +159,6 @@ function createTaskModalController({ dialogHost, buildingUuid, onSaved }) {
         descInput,
       ]),
     ]);
-    applyTableCardsMode(root, getStoredViewMode("tasks") === "bento_cards");
   }
 
   formEl.addEventListener("submit", async (event) => {

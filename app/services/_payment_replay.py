@@ -36,6 +36,7 @@ def compute_request_fingerprint(
     use_default_date: bool = False,
     selected_amounts: Mapping[str, Decimal] | None = None,
     credit_amount: Decimal = _ZERO,
+    actual_payer_name: str | None = None,
 ) -> str:
     """Compute canonical SHA-256 fingerprint for ``Idempotency-Key`` payload mismatch checks."""
     norm_currency = currency.strip().upper()
@@ -66,6 +67,8 @@ def compute_request_fingerprint(
         "reference_code": reference_code,
         "notes": notes,
     }
+    if actual_payer_name:
+        canonical["actual_payer_name"] = actual_payer_name
     return hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 

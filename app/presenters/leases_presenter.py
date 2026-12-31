@@ -29,11 +29,10 @@ from app.engines._common import quantize_money
 from app.iam.interfaces import ActorContext, SiloAccessDeniedError
 from app.iam.policy_engine import SiloPolicyEngine
 from app.presenters._helpers import (
-    BuildingSiloScope,
     normalize_utc_datetime,
     resolve_building_effective_config,
     resolve_building_in_org,
-    resolve_building_silo_scope,
+    resolve_lease_scope,
     resolve_org_and_user,
     resolve_user_locale_inputs,
 )
@@ -45,9 +44,6 @@ LeaseStatus = Literal["active", "upcoming", "expired", "terminated"]
 
 _ZERO = Decimal("0.00")
 _OIL_ORIGIN_TYPES: frozenset[str] = frozenset({"oil_purchase", "oil_move_in", "oil_move_out"})
-_BLOCKED_ROLES: frozenset[str] = frozenset(
-    {"building_admin", "field_staff", "agent", "tenant", "co_tenant", "magic_link"}
-)
 _WRITE_ROLES: frozenset[str] = frozenset({"org_admin", "unit_owner", "co_owner", "property_manager"})
 
 __all__ = [
@@ -131,6 +127,9 @@ class LeasePayerItem(BaseModel):
     public_uuid: str
     lease_uuid: str
     payer_name: str
+    contact_email: str | None = None
+    contact_phone: str | None = None
+    has_linked_records: bool = False
     payer_role: str
     charge_category: str
     split_type: str
@@ -175,7 +174,6 @@ class LeaseWriteCapabilities(BaseModel):
 
     can_create: bool = False
     can_update: bool = False
-    can_renew: bool = False
     can_terminate: bool = False
     can_manage_payers: bool = False
     can_manage_terms: bool = False
@@ -206,6 +204,7 @@ class LeaseItemViewModel(BaseModel):
     active_term: LeaseRentTermItem | None = None
     rent_terms: tuple[LeaseRentTermItem, ...] = ()
     payers: tuple[LeasePayerItem, ...] = ()
+    issued_rent_coverage_to: date | None = None
     oil_settlements: tuple[LeaseOilSettlementItem, ...] = ()
     open_oil_expenses: tuple[LeaseOilExpenseItem, ...] = ()
     open_oil_totals_by_currency: dict[str, Decimal] = Field(default_factory=dict)
@@ -233,6 +232,8 @@ class LeasesViewModel(BaseModel):
     active_role: str
     effective_role: str
     base_currency: str = "EUR"
+    country_code: str = "GR"
+    filing_actions: dict[str, str] = Field(default_factory=dict)
     property_today: date
     allowed_strategies: dict[str, LeaseStrategyOption] = Field(default_factory=dict)
     can_write: bool = False
@@ -273,10 +274,6 @@ class LeasesPresenter:
         org, user = resolve_org_and_user(iam_repo=self._iam_repo, actor=actor)
         assert org.id is not None
 
-        normalized_role = actor.active_role.strip().lower()
-        if actor.is_magic_link or normalized_role in (_BLOCKED_ROLES - {"building_admin"}):
-            raise SiloAccessDeniedError("Target not found.")
-
         building = resolve_building_in_org(
             building_repo=self._building_repo,
             org_id=org.id,
@@ -285,21 +282,14 @@ class LeasesPresenter:
         assert building.id is not None
         ref_date = property_local_date(now, resolve_property_time_zone({"time_zone": building.time_zone}))
 
-        scope = resolve_building_silo_scope(
+        scope = resolve_lease_scope(
             actor=actor,
             org_id=org.id,
-            user=user,
             building=building,
-            iam_repo=self._iam_repo,
             building_repo=self._building_repo,
             policy_engine=self._policy_engine,
             as_of=now,
         )
-        if scope.effective_role in _BLOCKED_ROLES:
-            raise SiloAccessDeniedError("Target not found.")
-        if scope.effective_role != "org_admin" and "OWNERSHIP_SILO" not in scope.allowed_silos:
-            raise SiloAccessDeniedError("Target not found.")
-
         _, user_locale_input = resolve_user_locale_inputs(actor=actor, user=user)
         effective_config = resolve_building_effective_config(
             building=building, user_locale_input=user_locale_input
@@ -318,13 +308,10 @@ class LeasesPresenter:
         else:
             filter_apt_ids = frozenset(apt_by_id.keys())
 
-        raw_leases = self._collect_leases(
-            scope=scope,
-            org_id=org.id,
-            filter_apt_ids=filter_apt_ids,
-        )
+        raw_leases = [lease for lease in scope.accessible_leases if lease.apartment_id in filter_apt_ids]
         lease_ids = tuple(ls.id for ls in raw_leases if ls.id is not None)
         rent_terms = self._rent_repo.list_rent_terms(org.id, lease_ids=lease_ids)
+        issued_coverage = self._rent_repo.latest_rent_coverage_by_lease(org.id, lease_ids) if can_write_role else {}
         terms_by_lease: dict[int, list[LeaseRentTermRecord]] = {}
         for term in rent_terms:
             terms_by_lease.setdefault(term.lease_id, []).append(term)
@@ -406,6 +393,8 @@ class LeasesPresenter:
                 allowed_strategies=strategies,
                 oil_settlements=oil_settlement_items,
                 open_oil_expenses=open_oil_items,
+                linked_payer_ids=self._building_repo.referenced_lease_payer_ids(payers) if can_write_role else set(),
+                issued_rent_coverage_to=issued_coverage.get(lease.id),
             )
             if lease.is_active:
                 active_leases.append(item)
@@ -413,6 +402,7 @@ class LeasesPresenter:
                 past_leases.append(item)
 
         overall_can_write = can_write_role and bool(scope.writable_apartment_ids)
+        filing_profile = CountryRegistry.load(effective_config.country_code).lease_filing
         return LeasesViewModel(
             organization_uuid=org.public_uuid,
             building_uuid=building.public_uuid,
@@ -420,6 +410,11 @@ class LeasesPresenter:
             active_role=actor.active_role,
             effective_role=scope.effective_role,
             base_currency=effective_config.base_currency,
+            country_code=building.country_code,
+            filing_actions={
+                rule["intent"]: rule["action"] for rule in filing_profile["rules"]
+                if rule["intent"] in {"new_lease", "termination"} and len(rule) == 2
+            } if filing_profile else {},
             property_today=ref_date,
             allowed_strategies=strategies,
             can_write=overall_can_write,
@@ -427,21 +422,6 @@ class LeasesPresenter:
             active_leases=tuple(active_leases),
             past_leases=tuple(past_leases),
         )
-
-    def _collect_leases(
-        self,
-        *,
-        scope: BuildingSiloScope,
-        org_id: int,
-        filter_apt_ids: frozenset[int],
-    ) -> list[LeaseRecord]:
-        if scope.effective_role == "org_admin":
-            leases: list[LeaseRecord] = []
-            for apt in scope.visible_apartments:
-                if apt.id is not None and apt.id in filter_apt_ids:
-                    leases.extend(self._building_repo.list_leases_for_apartment(apt.id, organization_id=org_id))
-            return leases
-        return [ls for ls in scope.accessible_leases if ls.apartment_id in filter_apt_ids]
 
     @staticmethod
     def _resolve_status(lease: LeaseRecord, *, ref_date: date) -> LeaseStatus:
@@ -597,12 +577,17 @@ class LeasesPresenter:
         allowed_strategies: dict[str, LeaseStrategyOption],
         oil_settlements: tuple[LeaseOilSettlementItem, ...] = (),
         open_oil_expenses: tuple[LeaseOilExpenseItem, ...] = (),
+        linked_payer_ids: set[int] | None = None,
+        issued_rent_coverage_to: date | None = None,
     ) -> LeaseItemViewModel:
         payer_items = tuple(
             LeasePayerItem(
                 public_uuid=p.public_uuid,
                 lease_uuid=lease.public_uuid,
                 payer_name=p.payer_name,
+                contact_email=p.contact_email,
+                contact_phone=p.contact_phone,
+                has_linked_records=linked_payer_ids is not None and p.id in linked_payer_ids,
                 payer_role=p.payer_role,
                 charge_category=p.charge_category,
                 split_type=p.split_type,
@@ -630,7 +615,6 @@ class LeasesPresenter:
         capabilities = LeaseWriteCapabilities(
             can_create=can_write,
             can_update=can_write and lease.is_active,
-            can_renew=can_write and lease.is_active,
             can_terminate=can_write and lease.is_active,
             can_manage_payers=can_write,
             can_manage_terms=can_write and lease.is_active,
@@ -658,6 +642,7 @@ class LeasesPresenter:
             notes=lease.notes,
             can_write=can_write,
             payers=payer_items,
+            issued_rent_coverage_to=issued_rent_coverage_to if can_write else None,
             write_capabilities=capabilities,
             allowed_strategies=allowed_strategies,
             active_term=active_term,

@@ -45,7 +45,6 @@ from app.repositories.ledger_repo import SQLAlchemyLedgerRepository
 from app.repositories.rent_repo import SQLAlchemyRentRepository
 from app.schemas.leases import (
     LeaseCreateRequest,
-    LeaseRenewRequest,
     LeaseTerminateRequest,
 )
 
@@ -62,6 +61,7 @@ def test_lease_lifecycle_schemas_validate_term_fields_and_intervals() -> None:
         billing_cycle="monthly",
         due_day=31,
         proration_strategy="actual_days",
+        tenants=[{"full_name": "Tenant", "percentage": "100"}],
     )
     assert request.due_day == 31
     with pytest.raises(ValueError, match="end_date"):
@@ -70,9 +70,8 @@ def test_lease_lifecycle_schemas_validate_term_fields_and_intervals() -> None:
             start_date=date(2026, 2, 1),
             end_date=date(2026, 1, 31),
             monthly_rent=Decimal("700"),
+            tenants=[{"full_name": "Tenant", "percentage": "100"}],
         )
-    with pytest.raises(ValueError, match="effective_from"):
-        LeaseRenewRequest(new_end_date=date(2026, 6, 1), effective_from=date(2026, 6, 2))
     with pytest.raises(ValueError, match="effective_from"):
         LeaseTerminateRequest(termination_date=date(2026, 6, 1), effective_from=date(2026, 6, 2))
 
@@ -234,6 +233,7 @@ def test_building_presenter_empty_db_oil_conditional_and_silo(
             city="Athens",
             address="Eudoxou 26",
             country_code="GR",
+            post_issue_correction_mode="carryover_adjustment",
             module_overrides={"has_oil_tank": True, "postal_code": "11743"},
             initial_reserve_fund=Decimal("500.00"),
             oil_tank_length_cm=Decimal("200"),
@@ -297,6 +297,9 @@ def test_building_presenter_empty_db_oil_conditional_and_silo(
             measured_at=datetime(2026, 2, 15, 10, 0, tzinfo=timezone.utc),
             level_cm=Decimal("50.00"),
             liters=Decimal("1000.00"),
+            measurement_type="move_in",
+            apartment_id=a2.id,
+            estimated_value=Decimal("1250.00"),
         )
     )
 
@@ -307,6 +310,7 @@ def test_building_presenter_empty_db_oil_conditional_and_silo(
     assert vm_oil.postal_code == "11743"
     assert vm_oil.oil_tank_capacity_liters == Decimal("3000.00")
     assert vm_oil.can_edit_building is True
+    assert vm_oil.post_issue_correction_mode == "carryover_adjustment"
     assert vm_oil.can_edit_oil is True
     assert "submeter" in vm_oil.supported_allocation_methods
     assert "metered" not in vm_oil.supported_allocation_methods
@@ -330,6 +334,8 @@ def test_building_presenter_empty_db_oil_conditional_and_silo(
     assert vm_oil.oil is not None
     assert len(vm_oil.oil.purchases) == 1
     assert len(vm_oil.oil.balances) == 1
+    assert vm_oil.oil.balances[0].apartment_name == a2.name
+    assert vm_oil.oil.balances[0].estimated_value == Decimal("1250.00")
     assert vm_oil.oil.summary.period_purchases_liters == Decimal("500.00")
 
     # Unit owner scoped to A1 sees only A1 shares & participants and cannot edit building
@@ -342,6 +348,8 @@ def test_building_presenter_empty_db_oil_conditional_and_silo(
     vm_owner = bld_presenter.present(owner_actor, building_uuid=b_oil.public_uuid, year=2026, month=2)
     assert vm_owner.can_edit_building is False
     assert vm_owner.can_edit_oil is False
+    assert vm_owner.oil.balances[0].apartment_name is None
+    assert vm_owner.oil.balances[0].estimated_value is None
     owner_general = next(p for p in vm_owner.allocation_profiles if p.name == "General")
     owner_gas = next(p for p in vm_owner.allocation_profiles if p.name == "Natural Gas")
     assert [s.apartment_uuid for s in owner_general.shares] == [a1.public_uuid]
@@ -446,7 +454,7 @@ def test_leases_presenter_silo_isolation_and_payers(
         IamUserRoleRecord(organization_id=org_id, user_id=bld_admin.id, scope_type="building", scope_id=bld.id, role="building_admin")
     )
     iam_repo.grant_user_role(
-        IamUserRoleRecord(organization_id=org_id, user_id=org_admin.id, scope_type="organization", role="building_admin")
+        IamUserRoleRecord(organization_id=org_id, user_id=org_admin.id, scope_type="organization", role="org_admin")
     )
 
     # unit_owner sees ONLY A1 leases (active + past) and payer grace_days
@@ -506,7 +514,7 @@ def test_building_presenter_live_reserve_fund_and_leases_oil_settlements(
     assert org_admin.id is not None
     iam_repo.grant_user_role(
         IamUserRoleRecord(
-            organization_id=org_id, user_id=org_admin.id, scope_type="organization", role="building_admin"
+            organization_id=org_id, user_id=org_admin.id, scope_type="organization", role="org_admin"
         )
     )
     admin_actor = ActorContext(

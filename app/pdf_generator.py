@@ -48,6 +48,7 @@ from app._pdf_i18n import (
     sanitize_css,
 )
 from app.domain.building import (
+    ApartmentOccupancyPeriodRecord,
     ApartmentRecord,
     BuildingRecord,
     LeasePayerRecord,
@@ -134,6 +135,8 @@ class NoticeDocumentData:
     oil_settlements: Sequence[OilSettlementItem] = ()
     oil_tank_charge: OilTankChargeItem | None = None
     credit_applied_amount: Decimal = _ZERO
+    occupant_name: str | None = None
+    is_closed: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,7 +163,7 @@ class DoorbellsDocumentData:
 
     building: BuildingRecord
     apartments: Sequence[ApartmentRecord]
-    leases: Sequence[LeaseRecord]
+    occupancy_periods: Sequence[ApartmentOccupancyPeriodRecord]
     year: int
     month: int
     lang: str = "el"
@@ -306,6 +309,8 @@ def build_notice_context(data: NoticeDocumentData) -> dict[str, Any]:
         oil_settlements=data.oil_settlements,
         oil_tank_charge=data.oil_tank_charge,
         credit_applied_amount=data.credit_applied_amount,
+        occupant_name=data.occupant_name,
+        is_closed=data.is_closed,
     )
     ctx["title"] = data.custom_title or ctx["labels"]["notice_heading"]
     ctx["doc_title"] = data.custom_title or ctx["labels"]["notice_doc_title"]
@@ -367,7 +372,7 @@ def build_doorbells_context(data: DoorbellsDocumentData) -> dict[str, Any]:
     month_label = greek_utils.month_name_nominative(data.month) if base == "el" else EN_MONTHS[data.month]
     entries = build_doorbell_labels(
         apartments=data.apartments,
-        leases=data.leases,
+        occupancy_periods=data.occupancy_periods,
         year=data.year,
         month=data.month,
         include_inactive_apartments=data.include_inactive_apartments,

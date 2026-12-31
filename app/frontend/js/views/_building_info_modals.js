@@ -3,10 +3,14 @@
  * Keeps `data-guide-id` strictly outside `<dialog>` modals.
  */
 
-import { ApiError, createBuilding, previewBuildingJurisdiction, updateBuilding, withButtonLock } from "../core/api.js";
+import {
+  ApiError, createBuilding, discoverBuildingAddress, previewBuildingJurisdiction,
+  redeemUnitJoinCode, requestBuildingLink, switchOrganization, withButtonLock,
+} from "../core/api.js";
 import { getLanguage, t } from "../core/i18n.js";
 import { closeDialog, createEl, openDialog, setChildren, setupDialog, showToast } from "../core/ui_primitives.js";
 import { formatDecimalDisplay, parseDecimalInput } from "../utils.js";
+import { mountUnitForm, unitFormField } from "./_unit_occupancy_modal.js";
 
 export { createIbanStepUpDialog } from "./_building_iban_modal.js";
 export { createReserveFundEntryDialog } from "./_building_reserve_modal.js";
@@ -142,6 +146,66 @@ export function dispatchBuildingContextRefresh(buildingUuid = null) {
   );
 }
 
+export function buildJoinByCodeButton(dialogHost, organizationUuid) {
+  return createEl("button", {
+    type: "button", className: "btn btn-secondary", text: t("unit_roles.join_by_code"),
+    onClick: (event) => {
+      const modal = mountUnitForm(dialogHost, t("unit_roles.join_by_code"), event.currentTarget);
+      const code = createEl("input", { required: true, maxlength: 128, autocomplete: "off", spellcheck: "false" });
+      modal.body.append(unitFormField(t("unit_roles.code"), code));
+      modal.submit.textContent = t("unit_roles.join_by_code");
+      let joined;
+      modal.bindSave(async () => {
+        joined ??= await redeemUnitJoinCode(code.value.trim());
+        code.readOnly = true;
+        if (joined.organization_uuid !== organizationUuid) await switchOrganization(joined.organization_uuid);
+        showToast(t("unit_roles.joined"), { variant: "success" });
+        closeDialog(modal.dialog, "saved");
+        dispatchBuildingContextRefresh(joined.building_uuid);
+      });
+    },
+  });
+}
+
+export async function createBuildingWithDiscovery(payload, dialogHost, trigger) {
+  if (payload.address) {
+    const { match_found, request_token } = await discoverBuildingAddress({
+      address: payload.address, city: payload.city, postal_code: payload.postal_code,
+      country_code: payload.expected_jurisdiction.country_code,
+    });
+    if (!dialogHost.isConnected) return {};
+    if (match_found && request_token) {
+      const choice = await new Promise((resolve) => {
+        const modal = mountUnitForm(dialogHost, t("unit_roles.discovery_title"), trigger,
+          () => resolve(modal.dialog.returnValue));
+        const apartment = createEl("input", { required: true, maxlength: 120 });
+        const independent = createEl("button", {
+          type: "button", className: "btn btn-secondary", text: t("unit_roles.continue_creation"),
+          onClick: () => closeDialog(modal.dialog, "independent"),
+        });
+        modal.body.append(
+          createEl("p", { text: t("unit_roles.discovery_notice") }),
+          unitFormField(t("unit_roles.apartment_label"), apartment),
+          independent,
+        );
+        modal.submit.textContent = t("unit_roles.request_link");
+        modal.bindSave(async () => {
+          independent.disabled = true;
+          try {
+            await requestBuildingLink({ request_token, apartment_label: apartment.value.trim() });
+            showToast(t("unit_roles.request_sent"), { variant: "success" });
+            closeDialog(modal.dialog, "requested");
+          } finally {
+            independent.disabled = false;
+          }
+        });
+      });
+      if (choice !== "independent") return { requested: choice === "requested" };
+    }
+  }
+  return { created: await createBuilding(payload) };
+}
+
 export function buildBuildingFormFields({ initial = null, readOnly = false, prefix = "bld" } = {}) {
   const lang = getLanguage();
   const hasOilInitial = Boolean(initial?.has_oil_tank);
@@ -177,6 +241,10 @@ export function buildBuildingFormFields({ initial = null, readOnly = false, pref
     value: initial?.postal_code || "",
   });
   const jurisdiction = buildJurisdictionFields({ initial, prefix, cityInput, postalInput });
+  const correctionMode = createEl("select", { id: `${prefix}-correction`, disabled: readOnly },
+    ["reissue", "carryover_adjustment"].map((mode) =>
+      createEl("option", { value: mode, text: t(`unit_roles.correction_${mode}`) })));
+  correctionMode.value = initial?.post_issue_correction_mode ?? "reissue";
   const hasOilCheckbox = createEl("input", {
     type: "checkbox",
     id: `${prefix}-has-oil`,
@@ -208,6 +276,7 @@ export function buildBuildingFormFields({ initial = null, readOnly = false, pref
       nameInput,
     ]),
     jurisdiction.element,
+    unitFormField(t("unit_roles.correction_mode"), correctionMode),
     createEl("div", { className: "field" }, [
       createEl("label", { for: `${prefix}-address`, text: t("building.address_label") }),
       addressInput,
@@ -256,6 +325,7 @@ export function buildBuildingFormFields({ initial = null, readOnly = false, pref
         city: cityInput.value.trim() || null,
         postal_code: postalInput.value.trim() || null,
         ...resolved.payload,
+        post_issue_correction_mode: correctionMode.value,
         has_oil_tank: hasOil,
         oil_tank_length_cm: lenRes.val,
         oil_tank_width_cm: widRes.val,
@@ -322,7 +392,11 @@ export function createNewBuildingDialog({ dialogHost }) {
         return;
       }
       try {
-        const created = await createBuilding(payload);
+        const { created, requested } = await createBuildingWithDiscovery(payload, dialogHost, saveBtn);
+        if (!created) {
+          if (requested) closeDialog(dialogEl, "requested");
+          return;
+        }
         showToast(t("building.created_toast"), { variant: "success" });
         closeDialog(dialogEl, "saved");
         dispatchBuildingContextRefresh(created.public_uuid);

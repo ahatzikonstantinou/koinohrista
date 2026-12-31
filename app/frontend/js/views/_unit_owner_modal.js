@@ -92,6 +92,7 @@ export function createOwnerCrudDialog({ hostContainer, onSaved }) {
       ? t(isCoOwner ? "owners_crud.edit_title" : "owners_crud.edit_owner_title")
       : t(isCoOwner ? "owners_crud.add_title" : "owners_crud.add_owner_title");
     deleteBtn.hidden = !isEdit;
+    saveBtn.hidden = false;
     errorEl.hidden = true;
 
     const nameInput = createEl("input", {
@@ -113,7 +114,17 @@ export function createOwnerCrudDialog({ hostContainer, onSaved }) {
       ),
     );
     const pctInput = makeDecimalInput("owner-crud-pct", owner?.ownership_pct ?? owner?.ownership_share_pct ?? 100, { decimals: 2 });
-    const emailInput = createEl("input", { type: "email", id: "owner-crud-email", maxlength: "254", autocomplete: "off", value: owner?.email || "" });
+    const emailInput = createEl("input", {
+      type: "email", id: "owner-crud-email", maxlength: "254", autocomplete: "off", value: owner?.email || "",
+      className: ctx.focusEmail ? "owner-link-email" : "",
+      "aria-describedby": ctx.focusEmail ? "owner-crud-email-hint" : null,
+    });
+    const emailField = makeField("owner-crud-email", t("owners_crud.email_label"), emailInput);
+    if (ctx.focusEmail) {
+      emailField.append(createEl("p", {
+        id: "owner-crud-email-hint", className: "text-sm text-secondary", text: t("owners_crud.link_email_hint"),
+      }));
+    }
     const phoneInput = createEl("input", { type: "tel", id: "owner-crud-phone", maxlength: "64", autocomplete: "off", value: owner?.phone || "" });
     const fromInput = createEl("input", { type: "date", id: "owner-crud-from", required: true, value: owner?.valid_from || "" });
     const toInput = createEl("input", { type: "date", id: "owner-crud-to", value: owner?.valid_to || "" });
@@ -149,7 +160,7 @@ export function createOwnerCrudDialog({ hostContainer, onSaved }) {
         makeField("owner-crud-pct", t("owners_crud.ownership_pct_label"), pctInput),
       ]),
       createEl("div", { className: "form-grid-2" }, [
-        makeField("owner-crud-email", t("owners_crud.email_label"), emailInput),
+        emailField,
         makeField("owner-crud-phone", t("owners_crud.phone_label"), phoneInput),
       ]),
       createEl("div", { className: "form-grid-2" }, [
@@ -301,6 +312,53 @@ export function createOwnerCrudDialog({ hostContainer, onSaved }) {
       } catch {
         // Keep summary prefill if detail fetch fails
       }
+    },
+    async openLink({ buildingUuid, apartmentUuid, referenceDate }, returnFocusTo = null) {
+      const linkContext = { buildingUuid, apartmentUuid, focusEmail: true, owner: null, collect: null };
+      ctx = linkContext;
+      titleEl.textContent = t("owners_crud.link_title");
+      saveBtn.hidden = deleteBtn.hidden = true;
+      setChildren(bodyHost, [createEl("p", { role: "status", text: t("owners_crud.link_loading") })]);
+      openDialog(dialogEl, { closeOnBackdrop: true, returnFocusTo });
+      try {
+        const owners = await fetchApartmentOwners(buildingUuid, apartmentUuid);
+        if (!dialogEl.open || ctx !== linkContext) return;
+        const currentOwners = owners.filter((owner) =>
+          (!owner.valid_from || owner.valid_from <= referenceDate) &&
+          (!owner.valid_to || owner.valid_to >= referenceDate),
+        );
+        const unlinked = currentOwners.filter((owner) => !owner.email);
+        const openForm = (owner) => {
+          ctx = { ...linkContext, owner, isCoOwner: currentOwners.length > 1 };
+          renderForm();
+          bodyHost.querySelector("#owner-crud-email")?.focus();
+        };
+        if (!currentOwners.length) {
+          openForm(null);
+        } else if (unlinked.length === 1) {
+          openForm(unlinked[0]);
+        } else if (unlinked.length) {
+          setChildren(bodyHost, [
+            createEl("p", { text: t("owners_crud.link_choose_owner") }),
+            ...unlinked.map((owner) => createEl("button", {
+              type: "button", className: "btn btn-secondary", text: owner.full_name,
+              onClick: () => openForm(owner),
+            })),
+          ]);
+          bodyHost.querySelector("button")?.focus();
+        } else {
+          setChildren(bodyHost, [createEl("p", { role: "status", text: t("owners_crud.link_already_set") })]);
+        }
+      } catch (err) {
+        if (!dialogEl.open || ctx !== linkContext) return;
+        setChildren(bodyHost, [createEl("p", {
+          role: "alert", className: "alert alert-danger",
+          text: err instanceof ApiError ? err.userMessage : t("errors.unknown_error"),
+        })]);
+      }
+    },
+    close() {
+      closeDialog(dialogEl, "close");
     },
     destroy() {
       teardown();

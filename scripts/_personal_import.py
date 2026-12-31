@@ -121,6 +121,7 @@ def _snapshot_database_state(session: Session, organization_id: int) -> dict[str
         "payments": [],
         "oil_purchases": [],
         "oil_tank_balances": [],
+        "oil_tank_settlements": [],
         "statements": [],
         "assessments": [],
     }
@@ -440,8 +441,10 @@ def _snapshot_database_state(session: Session, organization_id: int) -> dict[str
                 }
             )
 
+        balances = b_repo.list_oil_tank_balances(b.id, organization_id=organization_id)
+        balance_uuids = {ob.id: ob.public_uuid for ob in balances}
         for ob in sorted(
-            b_repo.list_oil_tank_balances(b.id, organization_id=organization_id),
+            balances,
             key=lambda x: (x.measured_at.isoformat(), x.measurement_type, str(x.liters)),
         ):
             snap["oil_tank_balances"].append(
@@ -455,6 +458,13 @@ def _snapshot_database_state(session: Session, organization_id: int) -> dict[str
                     "apartment": apts_by_id.get(ob.apartment_id) if ob.apartment_id else None,
                 }
             )
+
+        for st in b_repo.list_oil_tank_settlements(building_id=b.id, organization_id=organization_id):
+            snap["oil_tank_settlements"].append((
+                st.public_uuid, balance_uuids[st.oil_tank_balance_id], apts_by_id[st.apartment_id],
+                leases[st.lease_id].public_uuid, st.settlement_date, st.status, st.share_pct, st.net_amount,
+                tuple((p.public_uuid, p.payer_name, p.net_amount) for p in st.payers),
+            ))
 
         for stmt in sorted(
             l_repo.list_statements_for_building(b.id, organization_id=organization_id),

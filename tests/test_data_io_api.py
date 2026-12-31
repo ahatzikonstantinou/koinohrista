@@ -18,6 +18,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
 from app.domain.building import (
+    ApartmentOccupancyPeriodRecord,
     AllocationProfileRecord,
     AllocationProfileShareRecord,
     ApartmentRecord,
@@ -47,6 +48,8 @@ from app.importer.schema import (
     BuildingRow,
     CANONICAL_SHEETS,
     META_SHEET_NAME,
+    SHEET_PAYMENTS,
+    SHEET_TITLES_EN,
     OwnerRow,
     RENT_LEDGER_SHEETS,
     SHEET_APARTMENTS_OWNERS,
@@ -264,6 +267,10 @@ def _seed_api_world(db_session: Session, default_org, second_org, monkeypatch: p
         )
     )
 
+    b_repo.create_occupancy_period(ApartmentOccupancyPeriodRecord(
+        organization_id=org1_id, building_id=apt1.building_id, apartment_id=apt1.id,
+        valid_from=date(2025, 1, 1), occupant_display_name="Γιάννης Παπαδόπουλος\nΙατρείο",
+    ))
     lease1 = b_repo.create_lease(
         LeaseRecord(
             organization_id=org1_id,
@@ -648,7 +655,8 @@ def test_workbook_options_match_scoped_downloads_and_import_permissions(client, 
             try:
                 assert META_SHEET_NAME in workbook.sheetnames
                 assert [name for name in workbook.sheetnames if name != META_SHEET_NAME] == [
-                    labels[f"entity_{key}"] for key in sections
+                    (SHEET_PAYMENTS if lang == "el" else SHEET_TITLES_EN[SHEET_PAYMENTS])
+                    if key == "payments" else labels[f"entity_{key}"] for key in sections
                 ]
             finally:
                 workbook.close()
@@ -1339,6 +1347,87 @@ def test_pdf_endpoints_building_and_lease_silo_downloads(
     assert "Καθαρισμός Κλιμακοστασίου" in captured_html[0]
     assert "Ιατρείο" in captured_html[1]
     assert "600,00" in captured_html[2]
+
+
+def test_common_charge_collection_and_notice_use_the_apartment_assessment(
+    client, db_session, default_org, receipt_world, monkeypatch,
+):
+    world = receipt_world
+    org_id = default_org.id
+    building, apartment, payer = (world[key] for key in ("b1", "apt1", "payer1"))
+    ledger = SQLAlchemyLedgerRepository(db_session)
+    statement = ledger.get_or_create_statement(building.id, 2026, 12, organization_id=org_id)
+    ledger.update_statement_status(
+        statement.public_uuid, "issued", organization_id=org_id,
+        total_amount=Decimal("80.00"), issued_at=datetime(2026, 12, 1, tzinfo=timezone.utc),
+    )
+    assessment = ledger.create_assessment(
+        CommonChargeAssessmentRecord(org_id, statement.id, apartment.id, Decimal("80.00"))
+    )
+    db_session.commit()
+
+    owner_headers = _bearer(world["owner1_tok"])
+    manager_headers = _bearer(world["bld_admin_tok"])
+    building_path = f"/api/v2/buildings/{building.public_uuid}"
+    period = {"year": 2026, "month": 12}
+    individual_notice = (
+        f"{building_path}/apartments/{apartment.public_uuid}"
+        f"/common-charge-notices/{statement.public_uuid}/payers/{payer.public_uuid}"
+    )
+    assert client.get(individual_notice, headers=owner_headers, params=period | {"revision": 1}).status_code == 404
+
+    management = (
+        f"/api/v2/common-charges/buildings/{building.public_uuid}"
+        f"/apartments/{apartment.public_uuid}/share-management"
+    )
+    for operation in ("preview", "confirm", "delegate"):
+        assert client.post(f"{management}/{operation}", headers=owner_headers, json=period).status_code == 404
+    assert client.get(
+        f"/api/v2/common-charge-collection-delegations/{assessment.public_uuid}", headers=manager_headers,
+    ).status_code == 404
+    assert client.post(
+        f"/api/v2/payments/delegated/{assessment.public_uuid}", headers=manager_headers,
+        json={"amount": "20.00", "payment_method": "cash"},
+    ).status_code == 404
+
+    receipt = client.post(
+        "/api/v2/payments", headers=manager_headers | {"Idempotency-Key": "common-charge-cash"},
+        json=period | {
+            "building_uuid": building.public_uuid,
+            "apartment_uuid": apartment.public_uuid,
+            "amount_base": "20.00",
+            "payment_date": "2026-12-01",
+            "payment_method": "cash",
+            "target_type": "common_charge_assessment",
+            "target_uuid": assessment.public_uuid,
+        },
+    )
+    assert receipt.status_code == 201, receipt.text
+    assert receipt.json()["verification_status"] == "verified"
+    updated = ledger.get_assessment_by_uuid(assessment.public_uuid, organization_id=org_id)
+    assert updated.amount_paid == Decimal("20.00")
+    assert updated.status == "partially_paid"
+
+    notice = client.get(
+        f"{building_path}/common-charge-notices/{assessment.public_uuid}",
+        headers=manager_headers, params=period | {"format": "html", "lang": "en"},
+    )
+    assert notice.status_code == 200, notice.text
+    assert "60.00" in notice.text
+
+    rendered = []
+
+    def convert_pdf(html):
+        rendered.append(html)
+        return b"%PDF-1.4"
+
+    monkeypatch.setattr("app.pdf_generator.html_to_pdf_bytes", convert_pdf)
+    pdf = client.get(
+        f"{building_path}/common-charge-notices/{assessment.public_uuid}",
+        headers=manager_headers, params=period | {"lang": "en"},
+    )
+    assert pdf.status_code == 200 and pdf.headers["content-type"] == "application/pdf"
+    assert rendered == [notice.text]
 
 
 def test_rent_receipt_only_uses_verified_cash_for_the_exact_lease_and_payer(

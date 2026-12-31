@@ -61,7 +61,8 @@ def test_iam_repository_conforms_to_port_and_method_signatures(db_session: Sessi
         for name, value in IAMRepositoryPort.__dict__.items()
         if not name.startswith("_") and callable(value)
     }
-    assert len(protocol_methods) == 47
+    assert len(protocol_methods) == 48
+    assert "update_session_active_roles" in protocol_methods
     assert "update_session_organization_and_role" in protocol_methods
     assert {"append_audit_log", "list_audit_logs"}.issubset(protocol_methods)
     assert not any(
@@ -941,3 +942,125 @@ def test_v2_0005_org_user_extensions_bulk_revokes_and_templates(
     assert repo.delete_document_template(default_org.id, "notice", scope_type="building", scope_id=1) is False
     assert len(repo.list_document_templates(default_org.id)) == 1
     assert ml_lease_1.public_uuid != ml_org_scope.public_uuid
+
+
+def test_v2_0022_organization_discovery_flag_and_multirole_sessions(
+    db_session: Session,
+    default_org: IamOrganization,
+    second_org: IamOrganization,
+) -> None:
+    repo = SQLAlchemyIAMRepository(db_session)
+
+    # 1. allow_address_discovery default False & update round-trip
+    org_default = repo.create_organization(IamOrganizationRecord(name="White-Label Mgmt"))
+    org_opt_in = repo.create_organization(
+        IamOrganizationRecord(name="Opt-In Self Managed", allow_address_discovery=True)
+    )
+    db_session.commit()
+    assert org_default.allow_address_discovery is False
+    assert org_opt_in.allow_address_discovery is True
+
+    toggled = repo.update_organization(replace(org_default, allow_address_discovery=True))
+    db_session.commit()
+    assert toggled is not None and toggled.allow_address_discovery is True
+    assert repo.get_organization_by_uuid(org_default.public_uuid) == toggled
+
+    # 2. Multi-role session creation, update_session_active_roles, single-role sync & org switch
+    user = repo.create_user(IamUserRecord(email="multirole@example.com"))
+    db_session.flush()
+    assert user.id is not None
+
+    now = datetime(2026, 12, 27, 10, 0, tzinfo=timezone.utc)
+    session_rec = repo.create_session(
+        IamSessionRecord(
+            token_hash="7" * 64,
+            organization_id=default_org.id,
+            user_id=user.id,
+            active_role="building_admin",
+            active_roles=("building_admin", "unit_owner", "building_admin"),
+            expires_at=now + timedelta(hours=12),
+        )
+    )
+    db_session.commit()
+
+    assert session_rec.active_role == "building_admin"
+    assert session_rec.active_roles == ("building_admin", "unit_owner")
+    assert repo.get_session_by_token_hash("7" * 64) == session_rec
+
+    updated_multi = repo.update_session_active_roles(
+        session_rec.public_uuid,
+        ["  unit_owner ", "building_admin", "accountant", "unit_owner"],
+        organization_id=default_org.id,
+        at=now + timedelta(minutes=5),
+    )
+    db_session.commit()
+    assert updated_multi is not None
+    assert updated_multi.active_role == "unit_owner"
+    assert updated_multi.active_roles == ("unit_owner", "building_admin", "accountant")
+    assert repo.get_session_by_uuid(session_rec.public_uuid, organization_id=default_org.id) == updated_multi
+
+    # Cross-org isolation & validation on update_session_active_roles
+    assert (
+        repo.update_session_active_roles(
+            session_rec.public_uuid,
+            ["building_admin"],
+            organization_id=second_org.id,
+            at=now + timedelta(minutes=6),
+        )
+        is None
+    )
+    with pytest.raises(ValueError):
+        repo.update_session_active_roles(
+            session_rec.public_uuid, [], organization_id=default_org.id, at=now
+        )
+    with pytest.raises(ValueError):
+        repo.update_session_active_roles(
+            session_rec.public_uuid, ["building_admin", "  "], organization_id=default_org.id, at=now
+        )
+
+    # Single-role update syncs active_roles to single tuple
+    single = repo.update_session_active_role(
+        session_rec.public_uuid,
+        "tenant",
+        organization_id=default_org.id,
+        at=now + timedelta(minutes=10),
+    )
+    assert single is not None
+    assert single.active_role == "tenant"
+    assert single.active_roles == ("tenant",)
+
+    # Org switch with multi-role tuple
+    switched = repo.update_session_organization_and_role(
+        session_rec.public_uuid,
+        second_org.id,
+        "org_admin",
+        active_roles=("org_admin", "unit_owner"),
+        organization_id=default_org.id,
+        at=now + timedelta(minutes=15),
+    )
+    db_session.commit()
+    assert switched is not None
+    assert switched.organization_id == second_org.id
+    assert switched.active_role == "org_admin"
+    assert switched.active_roles == ("org_admin", "unit_owner")
+
+    # Revoked or expired session rejects update_session_active_roles
+    assert (
+        repo.update_session_active_roles(
+            session_rec.public_uuid,
+            ["unit_owner"],
+            organization_id=second_org.id,
+            at=now + timedelta(hours=13),
+        )
+        is None
+    )
+    repo.revoke_session(session_rec.public_uuid, organization_id=second_org.id, revoked_at=now + timedelta(minutes=20))
+    assert (
+        repo.update_session_active_roles(
+            session_rec.public_uuid,
+            ["unit_owner"],
+            organization_id=second_org.id,
+            at=now + timedelta(minutes=25),
+        )
+        is None
+    )

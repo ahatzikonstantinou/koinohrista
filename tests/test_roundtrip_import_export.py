@@ -20,6 +20,7 @@ from app.db.models import (
 from app.domain.building import (
     AllocationProfileRecord,
     AllocationProfileShareRecord,
+    ApartmentOccupancyPeriodRecord,
     ApartmentRecord,
     BuildingRecord,
     LeasePayerRecord,
@@ -51,6 +52,7 @@ from app.importer import (
     ImportScope,
     ImportSecurityError,
     LeaseRow,
+    OccupancyPeriodRow,
     PreviewTokenError,
     StalePreviewTokenError,
     WorkbookBundle,
@@ -213,6 +215,10 @@ def _seed_rich_building(
         )
     )
 
+    b_repo.create_occupancy_period(ApartmentOccupancyPeriodRecord(
+        organization_id=org_id, building_id=bld.id, apartment_id=apt1.id,
+        status="occupied", valid_from=date(2025, 1, 1),
+    ))
     lease1 = b_repo.create_lease(
         LeaseRecord(
             organization_id=org_id,
@@ -961,6 +967,11 @@ def test_oil_workbook_restores_links_and_replays(db_session, default_org, second
             assert getattr(restored.bundle, field) == getattr(expected.bundle, field), field
 
     outgoing = db_session.scalar(select(OilTankSettlement).where(OilTankSettlement.settlement_type == "move_out"))
+    oil_bills = db_session.scalars(
+        select(OilPurchase.expense_bill_id).where(OilPurchase.organization_id == default_org.id)
+    ).all()
+    linked_oil_bills = [bid for bid in oil_bills if bid is not None]
+    assert len(linked_oil_bills) == 1
     assert outgoing.manual_override
     assert len(outgoing.payers) == 2
     assert {detail["target_type"] for payer in outgoing.payers for detail in payer.offset_details} == {
@@ -998,6 +1009,15 @@ def test_oil_workbook_rejects_bad_scope_and_rolls_back(db_session, default_org, 
         replace(allocations[0], apartment_uuid=other["apt1"].public_uuid), *allocations[1:],
     ))
     assert not service.preview(out_of_scope, admin).can_commit
+    if len(allocations) >= 2 and allocations[0].expense_bill_uuid is not None:
+        mismatched_bills = replace(bundle, oil_purchase_allocations=(
+            allocations[0],
+            replace(allocations[1], expense_bill_uuid=str(uuid4())),
+            *allocations[2:],
+        ))
+        assert not service.preview(mismatched_bills, admin).can_commit
+        with pytest.raises(ImportValidationError):
+            service.commit(mismatched_bills, admin, skip_preview_token=True)
     entries = bundle.reserve_fund_entries
     invalid = replace(bundle, reserve_fund_entries=(replace(entries[0], amount=Decimal("-1")), *entries[1:]))
     with pytest.raises(ImportValidationError):
@@ -1121,6 +1141,8 @@ def _workbook_admin(session, org, role="org_admin"):
 def test_rent_workbook_roundtrip_into_empty_database_and_replay(db_session, default_org, rent_workbook, monkeypatch):
     actor = _workbook_admin(db_session, default_org)
     bundle = _parse_rent_workbook(rent_workbook)
+    payer, *others = bundle.lease_payers
+    bundle = replace(bundle, lease_payers=(replace(payer, contact_email="tenant@example.test"), *others))
     service = WorkbookImportService(db_session)
     for pass_number in (1, 2):
         preview = service.preview(bundle, actor)
@@ -1158,6 +1180,9 @@ def test_rent_import_rejects_missing_uuid_and_respects_silos(db_session, default
     other_actor = _workbook_admin(db_session, second_org)
     service = WorkbookImportService(db_session)
     assert not service.preview(bundle, building_admin).can_commit
+    blocked = service.preview(bundle, building_admin, scope=ImportScope(import_strategy="replace_scope"))
+    assert not blocked.can_commit
+    assert any(issue.code == "ledger_replace_requires_org_admin" for issue in blocked.warnings)
     with pytest.raises(ImportAuthorizationError, match=ZERO_ENUMERATION_ERROR_MSG):
         service.commit(bundle, building_admin, skip_preview_token=True)
 
@@ -1181,6 +1206,44 @@ def test_rent_import_rejects_missing_uuid_and_respects_silos(db_session, default
     assert not service.preview(WorkbookBundle(), actor, scope=replacement).can_commit
     with pytest.raises(ImportValidationError):
         service.commit(WorkbookBundle(), actor, scope=replacement, skip_preview_token=True)
+
+
+def test_replace_all_reimports_rent_history_and_removes_omitted_buildings(
+    db_session, default_org, second_org, rent_workbook,
+):
+    bundle = _parse_rent_workbook(rent_workbook)
+    admin = _workbook_admin(db_session, default_org)
+    actor = admin.model_copy(update={"active_roles": ("building_admin", "org_admin")})
+    service = WorkbookImportService(db_session)
+    service.commit(bundle, actor, skip_preview_token=True)
+    other_admin = _workbook_admin(db_session, second_org)
+    extra = WorkbookBundle(buildings=(BuildingRow(name="Extra", address="Extra 1"),))
+    for recipient in (admin, other_admin):
+        service.commit(extra, recipient, skip_preview_token=True)
+
+    scope = ImportScope(import_strategy="replace_scope")
+    preview = service.preview(bundle, actor, scope=scope)
+    assert preview.can_commit, preview.warnings
+    movement = db_session.scalars(select(DepositMovement)).first()
+    movement.reason = "Changed after preview"
+    db_session.commit()
+    with pytest.raises(StalePreviewTokenError):
+        service.commit(bundle, actor, scope=scope, preview_token=preview.preview_token)
+    assert db_session.scalar(select(Building.id).where(
+        Building.organization_id == default_org.id, Building.name == "Extra",
+    )) is not None
+    preview = service.preview(bundle, actor, scope=scope)
+    result = service.commit(bundle, actor, scope=scope, preview_token=preview.preview_token)
+    assert result.payments_created == len(bundle.rent_payments)
+    assert db_session.scalars(select(Building.name).where(
+        Building.organization_id == default_org.id,
+    )).all() == [row.name for row in bundle.buildings]
+    assert db_session.scalar(select(Building.name).where(Building.organization_id == second_org.id)) == "Extra"
+    restored = _parse_rent_workbook(_export_rent_workbook(db_session, default_org.id))
+    for field, _ in RENT_LEDGER_SHEETS.values():
+        assert sorted(getattr(restored, field), key=lambda row: row.public_uuid) == sorted(
+            getattr(bundle, field), key=lambda row: row.public_uuid,
+        ), field
 
 
 def test_invalid_deposit_balance_rolls_back_rent_and_property_rows(db_session, default_org, rent_workbook):
@@ -1363,7 +1426,7 @@ def test_finance_ledger_import_submeters_advances_credits_and_guards(db_session,
     assert db_session.scalar(select(func.count()).select_from(CreditSource)) == 1
     assert db_session.scalar(select(func.count()).select_from(CreditEntry)) == 1
 
-    # Destructive replace_scope is blocked when §9 history exists
+    # An empty workbook cannot clear the organization's finance history.
     with pytest.raises(ImportValidationError):
         service.commit(
             WorkbookBundle(), actor,
@@ -1434,6 +1497,71 @@ def test_finance_ledger_import_submeters_advances_credits_and_guards(db_session,
     )
     with pytest.raises(StalePreviewTokenError):
         service.commit(WorkbookBundle(), actor, preview_token=p_stale.preview_token)
+
+
+def test_advance_expense_import_rejects_duplicate_or_invalid_targets(db_session, default_org):
+    from app.db.models.ledger import AdvanceRequest
+    from app.importer.schema import AdvanceRequestRow, AdvanceSettlementRow
+
+    seeded = _seed_rich_building(db_session, org_id=default_org.id, crypto=_make_crypto())
+    actor = _workbook_admin(db_session, default_org)
+    bld, apt = seeded["building"], seeded["apt1"]
+    bill = ExpenseBillRow(
+        building_address=bld.address, apartment_name=apt.name, public_uuid=str(uuid4()),
+        billing_year=2026, billing_month=3, amount_base=Decimal("100"), title="Roof",
+        collection_mode="standalone", status="draft",
+    )
+    req = AdvanceRequestRow(
+        public_uuid=str(uuid4()), building_uuid=bld.public_uuid, allocation_profile_uuid=None,
+        title="Roof advance", status="issued", currency="EUR", total_amount=Decimal("80"),
+        billing_year=2026, billing_month=2, expense_bill_uuid=bill.public_uuid,
+    )
+    svc = WorkbookImportService(db_session)
+    bundle = WorkbookBundle(expense_bills=(bill,), advance_requests=(req,))
+    duplicate = replace(req, public_uuid=str(uuid4()))
+    for bad in (
+        replace(bundle, advance_requests=(req, duplicate)),
+        replace(bundle, expense_bills=(replace(bill, bill_date=date(2026, 3, 5)),)),
+        replace(bundle, expense_bills=(replace(bill, collection_mode="common_charges"),)),
+        replace(bundle, advance_requests=(replace(req, status="cancelled"),)),
+    ):
+        with pytest.raises(ImportValidationError):
+            svc.commit(bad, actor, skip_preview_token=True)
+    assert not db_session.scalar(select(AdvanceRequest.id))
+    svc.commit(bundle, actor, skip_preview_token=True)
+    settlement = AdvanceSettlementRow(
+        public_uuid=str(uuid4()), advance_request_uuid=req.public_uuid, expense_bill_uuid=None,
+        oil_purchase_uuid=seeded["oil_p"].public_uuid, currency="EUR", actual_amount=Decimal("100"),
+        collected_amount=Decimal("80"), settled_date=date(2026, 3, 5),
+    )
+    for conflict in (
+        WorkbookBundle(advance_requests=(duplicate,)),
+        WorkbookBundle(advance_settlements=(settlement,)),
+    ):
+        with pytest.raises(ImportValidationError):
+            svc.commit(conflict, actor, skip_preview_token=True)
+    assert db_session.scalars(select(AdvanceRequest.status)).all() == ["issued"]
+
+    oil = seeded["oil_p"]
+    closed = replace(
+        bill, status="issued", bill_date=oil.purchase_date, amount_base=oil.total_cost,
+        origin_type="oil_purchase",
+    )
+    settled = WorkbookBundle(
+        expense_bills=(closed,),
+        advance_requests=(replace(req, status="settled"),),
+        advance_settlements=(replace(
+            settlement, expense_bill_uuid=bill.public_uuid, actual_amount=oil.total_cost,
+        ),),
+    )
+    for _ in range(2):
+        svc.commit(settled, actor, skip_preview_token=True)
+    restored = db_session.scalar(select(AdvanceRequest))
+    assert restored.status == "settled"
+    assert restored.expense_bill.public_uuid == bill.public_uuid
+    assert restored.oil_purchase_id == oil.id
+    assert restored.settlement.expense_bill_id == restored.expense_bill_id
+    assert restored.settlement.oil_purchase_id == oil.id
 
 
 def test_finance_ledger_export_parse_fresh_db_roundtrip_el_en_and_replay(tmp_path) -> None:
@@ -1549,6 +1677,18 @@ def test_finance_ledger_export_parse_fresh_db_roundtrip_el_en_and_replay(tmp_pat
                 amount_due=Decimal("120.0000"), amount_paid=Decimal("0.0000"), status="unpaid",
             ))
 
+            future = lr.create_expense_bill(ExpenseBillRecord(
+                organization_id=org_id, building_id=bld.id, apartment_id=apt.id,
+                title="Roof", billing_year=2026, billing_month=3, amount_base=Decimal("100"),
+                collection_mode="standalone", status="draft", payer_responsibility="owner",
+            ))
+            future_uuid = future.public_uuid
+            fr.create_advance_request(AdvanceRequestRecord(
+                organization_id=org_id, building_id=bld.id, title="Roof advance",
+                status="draft", currency="EUR", total_requested=Decimal("80"),
+                expense_bill_id=future.id, payer_responsibility="owner", purpose_type="other",
+                due_date=date(2026, 2, 1), created_by_user_id=admin.id,
+            ))
             # Advance request + settlement linked to one OilPurchase
             oil_p = br.create_oil_purchase(OilPurchaseRecord(
                 organization_id=org_id, building_id=bld.id, purchase_date=date(2026, 1, 10),
@@ -1738,6 +1878,7 @@ def test_finance_ledger_export_parse_fresh_db_roundtrip_el_en_and_replay(tmp_pat
                 )
             ).bundle
             assert not bld_scoped.inter_silo_settlements
+            assert all(row.expense_bill_uuid is None for row in bld_scoped.advance_requests)
             assert all(cs.silo == "building" for cs in bld_scoped.credit_sources)
             ten_scoped = CanonicalExcelAdapter().parse_file(
                 exporter.export_organization_to_xlsx(
@@ -1753,10 +1894,29 @@ def test_finance_ledger_export_parse_fresh_db_roundtrip_el_en_and_replay(tmp_pat
             expected_cs_kwd_uuid = cs_kwd.public_uuid
             expected_linked_entry_uuids = {ce_b2o.public_uuid, ce_o2b.public_uuid}
             expected_bundle = CanonicalExcelAdapter().parse_file(exports["en"]).bundle
+            advances_only = CanonicalExcelAdapter().parse_file(
+                exporter.export_organization_to_xlsx(
+                    br, lr, org_id, finance_repo=fr,
+                    scope=ExportScope(year=2026, month=2, sections=frozenset({"advance_requests"})),
+                )
+            ).bundle
+            assert not advances_only.expense_bills
+            assert [r.expense_bill_uuid for r in advances_only.advance_requests] == [future_uuid]
+
+            old_book = openpyxl.load_workbook(io.BytesIO(exports["el"]))
+            requests = old_book["Προκαταβολές"]
+            requests.delete_cols(requests.max_column)
+            old_bytes = io.BytesIO()
+            old_book.save(old_bytes)
+            old_book.close()
+            old = CanonicalExcelAdapter().parse_file(old_bytes.getvalue())
+            assert not old.has_errors
+            assert [r.expense_bill_uuid for r in old.bundle.advance_requests] == [None, None]
 
         for lang, xlsx_bytes in exports.items():
             parsed = CanonicalExcelAdapter().parse_file(xlsx_bytes, filename=f"fin_{lang}.xlsx")
             assert not parsed.has_errors, parsed.warnings
+            assert {r.expense_bill_uuid for r in parsed.bundle.advance_requests} == {future_uuid, None}
             with Session(dst_engines[lang]) as d:
                 org = IamOrganization(name=f"Finance Dst {lang}")
                 d.add(org)
@@ -1772,7 +1932,11 @@ def test_finance_ledger_export_parse_fresh_db_roundtrip_el_en_and_replay(tmp_pat
                 assert d.scalar(select(func.count()).select_from(SubmeterParticipant)) == 1
                 assert d.scalar(select(func.count()).select_from(MeterReadingSnapshot)) == 2
                 assert d.scalar(select(func.count()).select_from(OilPurchase)) == 1
-                assert d.scalar(select(func.count()).select_from(AdvanceRequest)) == 1
+                assert d.scalar(select(func.count()).select_from(AdvanceRequest)) == 2
+                restored = d.scalar(select(AdvanceRequest).where(AdvanceRequest.status == "draft"))
+                assert restored.expense_bill.public_uuid == future_uuid
+                assert restored.payer_responsibility == "owner"
+                assert restored.purpose_type == "other"
                 assert d.scalar(select(func.count()).select_from(AdvanceSettlement)) == 1
                 assert d.scalar(select(func.count()).select_from(ExpenseAllocation)) == 1
                 assert d.scalar(select(func.count()).select_from(CreditSource)) == 3
@@ -1958,3 +2122,272 @@ def test_oil_purchase_linked_levels_roundtrip() -> None:
         src_eng.dispose()
         for eng in dst_engines.values():
             eng.dispose()
+
+
+def test_common_charge_import_fifo_lump_sum_and_surplus_carry_forward(
+    db_session: Session,
+    default_org: IamOrganization,
+) -> None:
+    """Lump-sum common-charge payments settle earlier unpaid periods FIFO and carry surplus forward."""
+    from app.db.models.ledger import CommonChargeAssessment, CommonChargeStatement, PaymentAllocation
+    from app.importer.schema import OwnerRow, PaymentRow
+
+    actor = _workbook_admin(db_session, default_org)
+    bundle = WorkbookBundle(
+        buildings=(BuildingRow(name="FIFO Building", address="FIFO St 1"),),
+        apartments=(ApartmentRow(building_address="FIFO St 1", name="A1"),),
+        owners=(
+            OwnerRow(
+                building_address="FIFO St 1",
+                apartment_name="A1",
+                owner_name="Owner One",
+            ),
+        ),
+        allocation_shares=(
+            AllocationShareRow(
+                building_address="FIFO St 1",
+                profile_name="General",
+                profile_code="general",
+                allocation_method="per_mill",
+                closed_unit_owner_pct=Decimal("100.0000"),
+                is_default=True,
+                apartment_name="A1",
+                share_value=Decimal("1000.0000"),
+            ),
+        ),
+        occupancy_periods=(OccupancyPeriodRow(
+            building_address="FIFO St 1", apartment_name="A1", valid_from=date(2026, 1, 1),
+            status="occupied", occupant_display_name="Tenant Alpha",
+        ),),
+        expense_bills=(
+            ExpenseBillRow(
+                building_address="FIFO St 1",
+                title="Electricity Jan",
+                billing_year=2026,
+                billing_month=1,
+                amount_original=Decimal("20.00"),
+                amount_base=Decimal("20.00"),
+                collection_mode="common_charges",
+            ),
+            ExpenseBillRow(
+                building_address="FIFO St 1",
+                title="Electricity Feb",
+                billing_year=2026,
+                billing_month=2,
+                amount_original=Decimal("30.00"),
+                amount_base=Decimal("30.00"),
+                collection_mode="common_charges",
+            ),
+            ExpenseBillRow(
+                building_address="FIFO St 1",
+                title="Electricity Mar",
+                billing_year=2026,
+                billing_month=3,
+                amount_original=Decimal("40.00"),
+                amount_base=Decimal("40.00"),
+                collection_mode="common_charges",
+            ),
+            ExpenseBillRow(
+                building_address="FIFO St 1",
+                title="Electricity Apr",
+                billing_year=2026,
+                billing_month=4,
+                amount_original=Decimal("15.00"),
+                amount_base=Decimal("15.00"),
+                collection_mode="common_charges",
+            ),
+        ),
+        payments=(
+            # Lump-sum 110 EUR in March covers Jan (20) + Feb (30) + Mar (40)
+            # and carries 20 EUR surplus forward to cover Apr (15), leaving 5 EUR overpayment on Mar.
+            PaymentRow(
+                building_address="FIFO St 1",
+                apartment_name="A1",
+                payment_date=date(2026, 3, 15),
+                amount_original=Decimal("110.00"),
+                amount_base=Decimal("110.00"),
+                payer_name="Tenant Alpha",
+                payer_type="tenant",
+                target_type="common_charge_assessment",
+                billing_year=2026,
+                billing_month=3,
+                public_uuid=str(uuid4()),
+            ),
+        ),
+    )
+
+    svc = WorkbookImportService(db_session)
+    preview = svc.preview(bundle, actor)
+    assert preview.can_commit, preview.warnings
+    svc.commit(bundle, actor, preview_token=preview.preview_token)
+
+    rows = db_session.execute(
+        select(
+            CommonChargeStatement.month,
+            CommonChargeAssessment.amount_due,
+            CommonChargeAssessment.amount_paid,
+            CommonChargeAssessment.status,
+        )
+        .join(CommonChargeAssessment, CommonChargeAssessment.statement_id == CommonChargeStatement.id)
+        .where(CommonChargeStatement.organization_id == default_org.id)
+        .order_by(CommonChargeStatement.month)
+    ).all()
+    assert [(m, due, paid, st) for m, due, paid, st in rows] == [
+        (1, Decimal("20.0000"), Decimal("20.0000"), "paid"),
+        (2, Decimal("30.0000"), Decimal("30.0000"), "paid"),
+        (3, Decimal("40.0000"), Decimal("45.0000"), "paid"),
+        (4, Decimal("15.0000"), Decimal("15.0000"), "paid"),
+    ]
+    alloc_total = sum(
+        db_session.scalars(
+            select(PaymentAllocation.allocated_amount).where(
+                PaymentAllocation.organization_id == default_org.id
+            )
+        ).all(),
+        Decimal("0.0000"),
+    )
+    assert alloc_total == Decimal("110.0000")
+
+
+@pytest.mark.parametrize("lang", ["el", "en"])
+def test_occupancy_and_common_charges_roundtrip(db_session, default_org, lang):
+    from app.importer.schema import CarryoverRow, LeasePayerRow, OwnerRow, PaymentRow, SHEET_OCCUPANCY_PERIODS
+
+    address = "Occupancy Street 1"
+    lease_uuid = str(uuid4())
+    period = OccupancyPeriodRow(
+        building_address=address, apartment_name="A1", status="occupied",
+        valid_from=date(2026, 1, 1), valid_to=date(2026, 1, 31),
+        occupant_display_name="Ένοικος", contact_email="occupant@example.com",
+        contact_phone="+30 2100000001", postal_address="Οδός Κατοίκου 1",
+        preferred_delivery="email", notes="=Ιστορική περίοδος", public_uuid=str(uuid4()),
+    )
+    vacant = replace(
+        period, status="vacant", valid_from=date(2026, 2, 1), valid_to=None,
+        occupant_display_name=None, contact_email=None, contact_phone=None, postal_address=None,
+        preferred_delivery="print", notes=None, public_uuid=str(uuid4()),
+    )
+    owner = OwnerRow(
+        building_address=address, apartment_name="A1", owner_name="Ιδιοκτήτης",
+        contact_email="owner@example.com", contact_phone="+30 2100000002",
+        postal_address="Οδός Ιδιοκτήτη 2", preferred_delivery="messaging", public_uuid=str(uuid4()),
+    )
+    bundle = WorkbookBundle(
+        buildings=(BuildingRow(name="Occupancy", address=address, post_issue_correction_mode="carryover_adjustment"),),
+        apartments=(ApartmentRow(building_address=address, name="A1"),),
+        owners=(owner,),
+        occupancy_periods=(period, vacant),
+        allocation_shares=(AllocationShareRow(
+            building_address=address, apartment_name="A1", profile_name="General", profile_code="general",
+            allocation_method="per_mill", share_value=Decimal("1000"), closed_unit_owner_pct=Decimal("30"),
+            is_default=True,
+        ),),
+        leases=(LeaseRow(
+            building_address=address, apartment_name="A1", tenant_name="Ένοικος", start_date=date(2026, 1, 1),
+            monthly_rent=Decimal("400"), public_uuid=lease_uuid,
+        ),),
+        lease_payers=tuple(
+            LeasePayerRow(public_uuid=str(uuid4()), lease_uuid=lease_uuid, payer_name=name,
+                          payer_role="roommate", charge_category="all", split_type="percentage",
+                          split_value=Decimal("50"), grace_days=0, currency="EUR", is_active=True,
+                          valid_from=None, valid_to=None)
+            for name in ("Συγκάτοικος Α", "Συγκάτοικος Β")
+        ),
+        expense_bills=tuple(
+            ExpenseBillRow(
+                building_address=address, title=f"Bill {month}", billing_year=2026, billing_month=month,
+                amount_original=Decimal("100"), amount_base=Decimal("100"), collection_mode="common_charges",
+            )
+            for month in (1, 2)
+        ),
+        carryovers=(CarryoverRow(
+            building_address=address, apartment_name="A1", billing_year=2025, billing_month=12,
+            tenant_name=owner.owner_name, carryover_balance=Decimal("10"),
+            payer_responsibility="owner", unit_owner_uuid=owner.public_uuid,
+        ),),
+        payments=(PaymentRow(
+            building_address=address, apartment_name="A1", payment_date=date(2026, 1, 20),
+            payer_name="Συγκάτοικος Β", payer_type="tenant", target_type="common_charge_assessment",
+            billing_year=2026, billing_month=1, amount_original=Decimal("25"), amount_base=Decimal("25"),
+        ),),
+    )
+
+    def import_bundle(session, actor, data):
+        service = WorkbookImportService(session)
+        preview = service.preview(data, actor)
+        assert preview.can_commit, preview.warnings
+        service.commit(data, actor, preview_token=preview.preview_token)
+
+    def verify_assessments(session, org_id):
+        from app.db.models.ledger import CommonChargeStatement
+
+        rows = session.execute(
+            select(CommonChargeStatement.month, CommonChargeAssessment.payer_responsibility,
+                   CommonChargeAssessment.amount_due, CommonChargeAssessment.amount_paid,
+                   CommonChargeAssessment.lease_id, CommonChargeAssessment.lease_payer_id)
+            .join(CommonChargeAssessment, CommonChargeAssessment.statement_id == CommonChargeStatement.id)
+            .order_by(CommonChargeStatement.year, CommonChargeStatement.month)
+        ).all()
+        assert rows == [(12, "owner", Decimal("10"), Decimal("0"), None, None),
+                        (1, "tenant", Decimal("100"), Decimal("25"), None, None),
+                        (2, "owner", Decimal("100"), Decimal("0"), None, None)]
+        assert session.scalar(select(func.count()).select_from(LeasePayer)) == 2
+        ledger = SQLAlchemyLedgerRepository(session)
+        building = SQLAlchemyBuildingRepository(session).list_buildings(organization_id=org_id)[0]
+        payment = ledger.list_payments(building.id, organization_id=org_id)[0]
+        assert payment.lease_payer_id is None
+        assert payment.actual_payer.display_name == bundle.payments[0].payer_name
+
+    actor = _workbook_admin(db_session, default_org)
+    import_bundle(db_session, actor, bundle)
+    verify_assessments(db_session, default_org.id)
+
+    exporter = ExcelExporter()
+    building_repo = SQLAlchemyBuildingRepository(db_session)
+    ledger_repo = SQLAlchemyLedgerRepository(db_session)
+    rent_repo = SQLAlchemyRentRepository(db_session)
+    workbook = exporter.export_organization_to_xlsx(
+        building_repo, ledger_repo, default_org.id, lang=lang, rent_repo=rent_repo,
+    )
+    parsed = CanonicalExcelAdapter().parse_file(workbook)
+    assert not parsed.has_errors, parsed.warnings
+    assert parsed.bundle.occupancy_periods == (period, vacant)
+    assert parsed.bundle.owners == (owner,)
+    assert parsed.bundle.buildings[0].post_issue_correction_mode == "carryover_adjustment"
+
+    for silo in ("OWNERSHIP_SILO", "TENANCY_SILO"):
+        assert SHEET_OCCUPANCY_PERIODS not in ExportScope(silo=silo).effective_sheets()
+    scoped = exporter.build_bundle_from_repositories(
+        building_repo, ledger_repo, default_org.id,
+        scope=ExportScope(silo="BUILDING_SILO", sections=frozenset({"occupancy_periods"})),
+    )
+    assert scoped.occupancy_periods == (period, vacant)
+
+    engine = create_db_engine("sqlite:///:memory:")
+    try:
+        Base.metadata.create_all(engine)
+        with Session(engine) as destination:
+            org = IamOrganization(name=f"Occupancy restore {lang}")
+            destination.add(org)
+            destination.flush()
+            dest_actor = _workbook_admin(destination, org)
+            for _ in range(2):
+                import_bundle(destination, dest_actor, parsed.bundle)
+                verify_assessments(destination, org.id)
+            restored = exporter.build_bundle_from_repositories(
+                SQLAlchemyBuildingRepository(destination), SQLAlchemyLedgerRepository(destination), org.id,
+            )
+            assert restored.occupancy_periods == (period, vacant)
+            assert restored.owners == (owner,)
+            assert restored.buildings[0].post_issue_correction_mode == "carryover_adjustment"
+
+            overlap = replace(vacant, valid_from=date(2026, 1, 31))
+            with pytest.raises(ImportValidationError):
+                WorkbookImportService(destination).commit(
+                    WorkbookBundle(occupancy_periods=(overlap,)), dest_actor, skip_preview_token=True,
+                )
+            repo = SQLAlchemyBuildingRepository(destination)
+            persisted = repo.get_occupancy_period_by_uuid(vacant.public_uuid, organization_id=org.id)
+            assert persisted.valid_from == vacant.valid_from
+    finally:
+        engine.dispose()

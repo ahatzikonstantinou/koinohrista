@@ -19,26 +19,40 @@ metadata:
    - **Κάθετη Ομαδοποίηση (Vertical Slices):** Προτίμησε ομαδοποίηση ανά λειτουργική ροή (π.χ. DB/Service → API/UI/i18n → Consolidated Tests & `ARCHITECTURE.md`) αντί για υπερβολικά κατακερματισμένα οριζόντια βήματα.
    - **Ενσωμάτωση Spec (Zero Doc-Hunting):** Γράψε τους ακριβείς μαθηματικούς τύπους, ονόματα πεδίων, endpoints και ενότητες του `ARCHITECTURE.md` απευθείας μέσα στο βήμα, ώστε το `/step` να μην χρειάζεται να ψάχνει στα `01_*.md`–`06_*.md`.
 
-3. **Επιλογή Effort & Μοντέλου (Απόφαση Agent βάσει Διαθέσιμου Roster & Benchmarks):**
-   Αξιολόγησε την **πραγματική λογική πολυπλοκότητα** (όχι το πλήθος γραμμών ή τυπικών CRUD endpoints) και επέλεξε το χαμηλότερο επαρκές ζεύγος **Μοντέλο + Effort**:
 
-   | Επίπεδο Δυσκολίας | Προτεινόμενο Μοντέλο & Effort | Intelligence | Ταχύτητα | Κόστος (1M) | Κριτήρια Επιλογής |
-   | :--- | :--- | :---: | :---: | :---: | :--- |
-   | **1. Low** *(Boilerplate)* | **Gemini 4 Hydrogen (`Low`)** | ~38 | ~180 tok/s | $1.50 / $7.50 | Μηχανικές αλλαγές & δηλωτικά αρχεία: i18n (`el.json`/`en.json`), CSS (`tokens.css`/`workspace.css`), `schemas/*.py`, `api.js` wrappers, route cleanups, `ARCHITECTURE.md` & contract tests. |
-   | **2. Medium** *(Default)* | **Gemini 4 Hydrogen (`Medium`)** | 41 | ~164 tok/s | $1.50 / $7.50 | **Προεπιλογή για το 70–80% των `/step`:** Standard CRUD services & `def` routers, Presenters, Vanilla ES6+ views/modals (`<500` γρ.), SQLAlchemy queries & unit/API tests. |
-   | **3. Medium-High** *(Security / Math)* | **Gemini 4 Hydrogen (`High`)** | 51 | ~168 tok/s | $1.50 / $7.50 | **Μόνο** για κρίσιμους κανόνες: IAM / 3-Silo RBAC / 2FA & `FieldCryptoService`, μεμονωμένους `Decimal` αλγορίθμους (`1000‰`, Mod 97) & SSRF/OCR sanitization pipelines. |
-   | **4. High** *(Complex Refactor)* | **Gemini 4 Hydrogen (`Xhigh`)** | 54 | ~169 tok/s | $1.50 / $7.50 | Πολύπλοκο multi-file refactoring ή δύσκολα integration tests με listeners/mocks, χωρίς αλλαγή σχήματος ΒΔ. |
-   | **5. High** *(Migrations / State)* | **Gemini 4 Neon (`Medium`)** | 55 | ~99 tok/s | $3.00 / $15.00 | **Μόνο** σε 3 περιπτώσεις: (α) **Alembic migrations** (`render_as_batch=True`, constraints, FKs), (β) **State machines** (`BreakGlass`, `Handover`, `OwnershipTransfer`), (γ) νέα **πολυπαραγοντική μηχανή** (`app/engines/` με multi-currency/FIFO/escrow). |
-   | **6. Very High** *(Architecture)* | **Gemini 4 Neon (`High` / `Xhigh`)** | 60–62 | ~100 tok/s | $3.00 / $15.00 | Αποκλειστικά για **`/discuss`**, **`/create-plan`** και επίμονα concurrency/race-condition bugs. |
-   | — | **Gemini 4 Carbon** | — | Πολύ αργό | Πολύ ακριβό | **Ποτέ** σε `/step`. Μόνο ως κλιμάκωση αν αποτύχει το `Neon (Xhigh)` ή για πλήρες **Security/Architecture Audit**. |
-   | — | **Claude Sonnet 5.5 (`High`)** | — | — | Περιορισμένο | **Ποτέ** από προεπιλογή· μόνο ως 2η γνώμη σε κολλημένα bugs. |
+3. **Αξιολόγηση Τεχνικής Δυσκολίας (Provider-Agnostic):**
+   Αξιολόγησε την **πραγματική λογική πολυπλοκότητα** κάθε βήματος, όχι το πλήθος γραμμών ή τυπικών CRUD endpoints.
 
-   - **Quota Guardrails:**
-     1. **Ξεκίνα από το `Hydrogen (Medium)`:** Ρίξε σε `Low` αν είναι μηχανικό/δηλωτικό· ανέβασε σε `High` μόνο αν υπάρχει ρίσκο ασφαλείας, κρυπτογραφίας ή `Decimal` υπολογισμών.
-     2. **Ποτέ `Neon (Low)`:** Το `Hydrogen (High)` είναι εξυπνότερο (51 vs 44), ταχύτερο και κοστίζει τα μισά tokens.
+   | Επίπεδο Δυσκολίας | Είδος Απαίτησης | Κριτήρια Κατάταξης |
+   | :--- | :--- | :--- |
+   | **1. Low** | Boilerplate | Μηχανικές αλλαγές & δηλωτικά αρχεία: i18n (`el.json`/`en.json`), CSS (`tokens.css`/`workspace.css`), `schemas/*.py`, `api.js` wrappers, route cleanups, `ARCHITECTURE.md` & απλά contract tests. |
+   | **2. Medium** | Standard Implementation | Standard CRUD services & `def` routers, Presenters, Vanilla ES6+ views/modals, SQLAlchemy queries & unit/API tests χωρίς σύνθετους επιχειρησιακούς κανόνες. |
+   | **3. Medium-High** | Security / Math | IAM / 3-Silo RBAC / 2FA, `FieldCryptoService`, μεμονωμένοι `Decimal` αλγόριθμοι (`1000‰`, Mod 97), SSRF/OCR sanitization pipelines. |
+   | **4. High** | Complex Refactor | Πολύπλοκο multi-file refactoring ή δύσκολα integration tests με listeners/mocks, χωρίς κρίσιμη αλλαγή σχήματος ΒΔ. |
+   | **5. High** | Migrations / State / Engines | Alembic migrations (`render_as_batch=True`, constraints, FKs), state machines (`BreakGlass`, `Handover`, `OwnershipTransfer`), νέες πολυπαραγοντικές μηχανές (`app/engines/` με multi-currency/FIFO/escrow). |
+   | **6. Very High** | Architecture / Concurrency | Σύνθετες αρχιτεκτονικές αλλαγές, cross-domain invariants, επίμονα concurrency/race-condition bugs και κρίσιμες transactional απαιτήσεις. |
+
+   - **Κανόνες Κατάταξης:**
+     1. Αξιολόγησε τη λογική πολυπλοκότητα, τις εξαρτήσεις, το τεχνικό ρίσκο και τις συνέπειες πιθανής αστοχίας.
+     2. Μην αυξάνεις τη δυσκολία αποκλειστικά λόγω μεγέθους αρχείου ή πλήθους αλλαγών.
+     3. Αν ένα βήμα περιλαμβάνει απαιτήσεις διαφορετικής δυσκολίας, χρησιμοποίησε την υψηλότερη ουσιαστική δυσκολία.
+     4. Διάκρινε σαφώς τις δύο υποκατηγορίες του `High` μέσω του είδους απαίτησης και της τεχνικής αιτιολόγησης.
+     5. Μην επιλέγεις AI Provider, Model ή Effort. Η επιλογή τους αποτελεί αποκλειστική αρμοδιότητα του `/choose-model-effort`.
+
+## Εξαρτήσεις και παράλληλη εκτέλεση
+
+   Για κάθε βήμα καθόρισε:
+   - `Depends on`: IDs των βημάτων που πρέπει να ολοκληρωθούν πρώτα, ή `None`.
+   - `Write scope`: ακριβείς διαδρομές αρχείων που επιτρέπεται να τροποποιηθούν.
+   - `Read scope`: μόνο τα αναγκαία αρχεία, σύμβολα και συγκεκριμένες ενότητες του `ARCHITECTURE.md`. Ενσωμάτωσε τις απαραίτητες τεχνικές προδιαγραφές και κριτήρια αποδοχής, χωρίς να αντιγράφεις ολόκληρη την τεκμηρίωση. Ομαδοποίησε μικρά συναφή tasks που απαιτούν το ίδιο context, εφόσον παραμένουν διαχειρίσιμα ως ένα βήμα.
+   - `Parallel eligible`: `Yes` μόνο αν μπορεί να εκτελεστεί αυτόνομα χωρίς επικαλύψεις αρχείων, ασύμβατες αλλαγές συμβολαίων ή κοινόχρηστη μεταβαλλόμενη κατάσταση.
+
+   Κατάγραψε τις πραγματικές εξαρτήσεις, όχι απλώς τη σειρά του πλάνου. Η αρίθμηση είναι αναγνωριστικό βήματος, όχι υποχρεωτική σειρά εκτέλεσης. Οι εξαρτήσεις δεν επιτρέπεται να σχηματίζουν κύκλο.
+
+   Διατήρησε τη δυσκολία, τις οδηγίες υλοποίησης και επαλήθευσης κάθε βήματος. Βήματα που αλλάζουν κοινόχρηστα αρχεία, schema, migrations ή συμβόλαια πρέπει να συντονίζονται σειριακά όταν υπάρχει κίνδυνος σύγκρουσης.     
+
    - **Μορφή ετικέτας στον τίτλο κάθε βήματος:**
-     `[Δυσκολία: Low|Medium|Medium-High|High|Very High | Model: <Μοντέλο (Effort)>] | Αιτιολόγηση επιλογής: <Σύντομη τεχνική αιτιολόγηση>`
-
+     `[Δυσκολία: Low|Medium|Medium-High|High|Very High] | Αιτιολόγηση δυσκολίας: <Σύντομη τεχνική αιτιολόγηση>`
 
 4. **Πρότυπο Εγγραφής στο `PROGRESS.md`:**
    Γράψε το `PROGRESS.md` ακριβώς με την παρακάτω δομή:
@@ -55,27 +69,31 @@ metadata:
    ---
 
    ## Πλάνο Υλοποίησης (<N> Ατομικά Βήματα)
-
-      ### - [ ] Βήμα 1: <Σαφής Τίτλος Βήματος> `[Δυσκολία: Low|Medium|Medium-High|High|Very High] | Αιτιολόγηση επιλογής: <Σύντομη τεχνική αιτιολόγηση>`
-   - **Αρχεία:** `path/to/file1`, `path/to/file2`
-   - **Context (Στοχευμένο):** `ARCHITECTURE.md` (§<ενότητα>) *(μόνο αν χρειάζεται)*
-   - **Τι θα γίνει:**
-     - <Συγκεκριμένες τεχνικές οδηγίες, ακριβείς τύποι/ονόματα πεδίων, endpoints, HTML ids/classes, JS functions>
-     - *(Αν αφορά UI)* Συγχρονισμός `el.json` & `en.json` και έλεγχος mobile layout (table-to-card).
-   - **Επαλήθευση:** `[Fast Syntax: py_compile / node --check]` ή `[Pytest: python3.10.exe -m pytest tests/test_<relevant>.py -v]` *(βάλε pytest ΜΟΝΟ σε βήματα backend/logic ή στο συγκεντρωτικό βήμα tests)*.
+   
+   ### - [ ] Βήμα 1: <Σαφής Τίτλος Βήματος> `[Δυσκολία: Low|Medium|Medium-High|High|Very High] | Αιτιολόγηση δυσκολίας: <Σύντομη τεχνική αιτιολόγηση>`
+      - **Αρχεία:** `path/to/file1`, `path/to/file2`
+      - **Context (Στοχευμένο):** `ARCHITECTURE.md` (§<ενότητα>) *(μόνο αν χρειάζεται)*
+      - **Depends on:** 1
+      - **Parallel eligible:** Yes
+      - **Write scope:** `app/static/js/view.js`, `tests/test_view.js`
+      - **Τι θα γίνει:**
+        - <Συγκεκριμένες τεχνικές οδηγίες, ακριβείς τύποι/ονόματα πεδίων, endpoints, HTML ids/classes, JS functions>
+      - *(Αν αφορά UI)* Συγχρονισμός `el.json` & `en.json` και έλεγχος mobile layout (table-to-card).
+      - **Επαλήθευση:** `[Fast Syntax: py_compile / node --check]` ή `[Pytest: python3.10.exe -m pytest tests/test_<relevant>.py -v]` *(βάλε pytest ΜΟΝΟ σε βήματα backend/logic ή στο συγκεντρωτικό βήμα tests)*.
 
    ### - [ ] Βήμα 2: ...
 
    ---
 
-   ## Τρέχουσα Κατάσταση
-   - **Τελευταίο ολοκληρωμένο βήμα:** Κανένα (νέο πλάνο).
-   - **Επόμενο βήμα:** Βήμα 1 (`<αρχεία>`, `[Δυσκολία: Medium | Model: Gemini 4 Hydrogen (Medium)]` — `<σύντομη περιγραφή>`).
-
+## Τρέχουσα Κατάσταση
+- **Τελευταίο ολοκληρωμένο βήμα:** Κανένα (νέο πλάνο).
+- **Επόμενο βήμα:** Βήμα 1 (`<αρχεία>`, `[Δυσκολία: <Επίπεδο Δυσκολίας>]` — `<σύντομη περιγραφή>`).
+   ```
 
 5. **Αυστηροί Περιορισμοί & Τελική Παρουσίαση στον Χρήστη:**
    - **Μην τροποποιήσεις κανένα αρχείο κώδικα** (`app/`, `templates/`, `tests/`). Ενημέρωσε **μόνο** το `PROGRESS.md`.
    - Κράτα το `PROGRESS.md` συμπυκνωμένο και τεχνικά ακριβές.
+   - Μην αναθέτεις Model ή Effort σε κανένα βήμα.
    - Στο τέλος της απάντησής σου προς τον χρήστη, παρουσίασε υποχρεωτικά έναν **πίνακα σύνοψης** όλων των βημάτων με τις εξής στήλες:
-     `| Βήμα | Μοντέλο | Effort | Δυσκολία | Είδος Απαίτησης | Αιτιολόγηση Επιλογής |`
-   - Κλείσε προτείνοντας στον χρήστη να ανοίξει **νέο chat** (επιλέγοντας το προτεινόμενο μοντέλο & effort του Βήματος 1) και να εκτελέσει `/step`.
+     `| Βήμα | Δυσκολία | Είδος Απαίτησης | Αιτιολόγηση Δυσκολίας |`
+   - Κλείσε προτείνοντας στον χρήστη να εκτελέσει `/choose-model-effort antigravity` ή `/choose-model-effort chatgpt`, ανάλογα με το περιβάλλον στο οποίο θα υλοποιηθεί το πλάνο.

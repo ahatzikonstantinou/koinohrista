@@ -28,6 +28,15 @@ from app.services import _property_auth as _a
 from app.services import _property_helpers as _h
 from app.services._property_buildings import _PropertyBuildingsMixin
 from app.services._property_jurisdiction import JurisdictionChangePreview, JurisdictionChangeRequest
+from app.services._property_linking import (
+    AddressDiscoveryView,
+    BuildingLinkRequestView,
+    UnitJoinCodeIssuedView,
+    UnitJoinCodeRedeemView,
+    _PropertyLinkingMixin,
+    normalize_address_key,
+)
+from app.services._property_occupancy import _PropertyOccupancyMixin
 from app.services._property_owners import _PropertyUnitOwnersMixin
 from app.services._property_helpers import (
     PER_MILL_TARGET,
@@ -49,7 +58,7 @@ from app.services._property_helpers import (
 _ZERO = Decimal("0.0000")
 
 
-class PropertyService(_PropertyBuildingsMixin, _PropertyUnitOwnersMixin):
+class PropertyService(_PropertyBuildingsMixin, _PropertyUnitOwnersMixin, _PropertyOccupancyMixin, _PropertyLinkingMixin):
     """Hexagonal CRUD service for buildings, allocation profiles, apartments, and unit owners."""
     def __init__(
         self,
@@ -370,7 +379,7 @@ class PropertyService(_PropertyBuildingsMixin, _PropertyUnitOwnersMixin):
         floor: Any = UNSET, sqm: Any = UNSET, occupant_count: Any = UNSET, property_identifiers: Any = UNSET,
         ip_address: str | None = None,
     ) -> ApartmentView:
-        """Update apartment metadata (`BUILDING_SILO` full edit, or `OWNERSHIP_SILO` identifiers/meters)."""
+        """Authorize apartment updates in the silo responsible for each field."""
         org, user, role = _h.resolve_org_and_user(actor=actor, iam_repo=self._iam_repo)
         assert org.id is not None and user.id is not None
         now = self._now()
@@ -386,13 +395,25 @@ class PropertyService(_PropertyBuildingsMixin, _PropertyUnitOwnersMixin):
             )
             has_bld_write = True
         except SiloAccessDeniedError:
+            if any(val is not UNSET for val in (name, floor, sqm)):
+                raise
+        ownership_target = PolicyTarget(building_uuid=bld.public_uuid, apartment_uuid=existing.public_uuid)
+        can_view_ownership_fields = True
+        if not has_bld_write or any(val is not UNSET for val in (occupant_count, property_identifiers)):
             _h.authorize_silo(
                 actor=actor, org=org, user=user, normalized_role=role, silo=DataSilo.OWNERSHIP_SILO,
-                target=PolicyTarget(building_uuid=bld.public_uuid, apartment_uuid=existing.public_uuid),
+                target=ownership_target,
                 mode=AccessMode.WRITE, iam_repo=self._iam_repo, policy_engine=self._policy_engine, now=now, ip_address=ip_address,
             )
-        if not has_bld_write and any(val is not UNSET for val in (name, floor, sqm)):
-            raise SiloAccessDeniedError("Building-level apartment attributes require BUILDING_SILO write access.")
+        else:
+            try:
+                _h.authorize_silo(
+                    actor=actor, org=org, user=user, normalized_role=role, silo=DataSilo.OWNERSHIP_SILO,
+                    target=ownership_target, mode=AccessMode.READ, iam_repo=self._iam_repo,
+                    policy_engine=self._policy_engine, now=now, ip_address=ip_address,
+                )
+            except SiloAccessDeniedError:
+                can_view_ownership_fields = False
         candidate = _h.build_updated_apartment_record(
             existing, building=bld, org_id=org.id, building_repo=self._building_repo, name=name, floor=floor,
             sqm=sqm, occupant_count=occupant_count, property_identifiers=property_identifiers,
@@ -405,7 +426,10 @@ class PropertyService(_PropertyBuildingsMixin, _PropertyUnitOwnersMixin):
             entity_uuid=updated.public_uuid, ip=ip_address, old_val={"name": existing.name}, new_val={"name": updated.name},
         )
         occupied = {ls.apartment_id for ls in self._building_repo.get_active_leases_for_building(bld.id, on_date=now.date(), organization_id=org.id)}
-        return ApartmentView(apartment=updated, building_uuid=bld.public_uuid, is_closed=(updated.id not in occupied))
+        return ApartmentView(
+            apartment=updated, building_uuid=bld.public_uuid, is_closed=(updated.id not in occupied),
+            can_view_ownership_fields=can_view_ownership_fields,
+        )
 
     def delete_apartment(
         self, actor: ActorContext, building_uuid: str, apartment_uuid: str, *, ip_address: str | None = None

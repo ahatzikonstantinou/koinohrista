@@ -40,9 +40,9 @@ export function renderOilSettlementForm(ctx, {
   const initMethod = existing?.valuation_method === "fifo" ? "fifo_layers" : (existing?.valuation_method || "fifo_layers");
   ctx.methodSelect = createEl("select", { id: "oil-stl-method" }, [
     optEl("fifo_layers", t("oil_settlement.method_fifo_layers"), initMethod === "fifo_layers"),
-    optEl("weighted_average", t("oil_settlement.method_weighted_average"), initMethod === "weighted_average"),
-    optEl("manual", t("oil_settlement.method_manual"), initMethod === "manual"),
-  ]);
+    isMoveOut ? null : optEl("weighted_average", t("oil_settlement.method_weighted_average"), initMethod === "weighted_average"),
+    isMoveOut ? null : optEl("manual", t("oil_settlement.method_manual"), initMethod === "manual"),
+  ].filter(Boolean));
 
   const initLiters = fmtInput(existing?.remaining_liters, lang, 2);
   const initCm = initLiters && ctx.cmFactor > 0 ? fmtInput(Number(existing.remaining_liters) / ctx.cmFactor, lang, 1) : "";
@@ -51,11 +51,12 @@ export function renderOilSettlementForm(ctx, {
   ctx.litersInput = decInput("oil-stl-liters", { value: initLiters, placeholder: t("oil_settlement.remaining_liters_placeholder") });
   const hintText = ctx.cmFactor > 0 ? t("oil_settlement.cm_liters_factor_hint", { factor: formatDecimalDisplay(ctx.cmFactor, lang, { decimals: 2 }) }) : "";
   ctx.factorHintEl = createEl("p", { className: "text-xs text-muted", hidden: !(ctx.cmFactor > 0), text: hintText });
-  ctx.profileSelect = createEl("select", { id: "oil-stl-profile" }, [
-    optEl("", t("oil_settlement.default_profile_option")),
+  const isMoveIn = ctx.settlementType === "move_in";
+  ctx.profileSelect = isMoveIn ? createEl("select", { id: "oil-stl-profile" }, [
+    optEl("", t("oil_settlement.select_profile_option")),
     ...ctx.profiles.map((p) => optEl(p.public_uuid, p.name)),
-  ]);
-  ctx.sharePctInput = decInput("oil-stl-share-pct", { value: fmtInput(existing?.share_pct, lang, 2), placeholder: t("oil_settlement.share_pct_placeholder") });
+  ]) : null;
+  ctx.sharePctInput = isMoveIn ? decInput("oil-stl-share-pct", { value: fmtInput(existing?.share_pct, lang, 2), placeholder: t("oil_settlement.share_pct_placeholder") }) : null;
   ctx.unitPriceInput = decInput("oil-stl-unit-price", {
     dataset: { currency: ctx.currency, currencyDecimals: "4" },
     value: initMethod === "manual" ? fmtInput(existing?.effective_unit_price, lang, 4) : "",
@@ -77,7 +78,7 @@ export function renderOilSettlementForm(ctx, {
     createEl("label", { className: "cluster text-sm", for: "oil-stl-prio-oil" }, [ctx.prioritizeOilInput, createEl("span", { text: t("oil_settlement.prioritize_oil_debts_label") })]),
   ]) : null;
   ctx.notesInput = createEl("textarea", { id: "oil-stl-notes", rows: 2, maxlength: 500, value: existing?.notes || "" });
-  ctx.previewHost = createEl("section", { className: "card stack" }, [
+  ctx.previewHost = createEl("section", { className: "card stack oil-settlement-preview" }, [
     existing
       ? createEl("div", { className: "stack" }, renderPreviewBody(existing, ctx.settlementType, ctx.currency, lang))
       : createEl("p", { className: "text-sm text-secondary", text: t("oil_settlement.preview_idle_hint") }),
@@ -160,7 +161,11 @@ export function renderOilSettlementForm(ctx, {
     invalidateReview(ctx);
     scheduleLivePreview(ctx);
   };
-  for (const ctrl of [ctx.dateInput, ctx.dueDateInput, ctx.profileSelect, ctx.sharePctInput, ctx.unitPriceInput, ctx.fallbackPriceInput, ctx.allowOffsetInput, ctx.prioritizeOilInput, ctx.notesInput]) {
+  ctx.profileSelect?.addEventListener("change", () => {
+    if (ctx.profileSelect.value) ctx.sharePctInput.value = "";
+    onInputOrChange();
+  });
+  for (const ctrl of [ctx.dateInput, ctx.dueDateInput, ctx.sharePctInput, ctx.unitPriceInput, ctx.fallbackPriceInput, ctx.allowOffsetInput, ctx.prioritizeOilInput, ctx.notesInput].filter(Boolean)) {
     ctrl.addEventListener("input", onInputOrChange);
     ctrl.addEventListener("change", onInputOrChange);
   }
@@ -178,10 +183,10 @@ export function renderOilSettlementForm(ctx, {
     ]),
     ctx.factorHintEl,
     createEl("div", { className: "form-grid-3" }, [
-      makeField("oil-stl-profile", t("oil_settlement.allocation_profile_label"), ctx.profileSelect),
-      makeField("oil-stl-share-pct", t("oil_settlement.share_pct_label"), ctx.sharePctInput),
+      isMoveIn ? makeField("oil-stl-profile", t("oil_settlement.allocation_profile_label"), ctx.profileSelect) : null,
+      isMoveIn ? makeField("oil-stl-share-pct", t("oil_settlement.share_pct_label"), ctx.sharePctInput) : null,
       unitPriceField, fallbackPriceField,
-    ]),
+    ].filter(Boolean)),
     moveOutBox, editControls,
     makeField("oil-stl-notes", t("oil_settlement.notes_label"), ctx.notesInput),
   ].filter(Boolean));

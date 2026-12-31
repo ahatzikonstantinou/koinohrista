@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
 
@@ -26,6 +26,7 @@ from app.importer.schema import (
     ExpenseBillRow,
     ImportWarning,
     LeaseRow,
+    OccupancyPeriodRow,
     OilPurchaseRow,
     OilTankBalanceRow,
     OwnerRow,
@@ -569,6 +570,53 @@ def extract_leases(
             )
         )
     return result
+
+
+def derive_occupancy_from_leases(
+    leases: Sequence[LeaseRow],
+    *,
+    as_of: date | None = None,
+) -> tuple[OccupancyPeriodRow, ...]:
+    """Derive non-overlapping apartment occupancy periods from lease rows.
+
+    Includes historical dated lease intervals so billing recalculation for past
+    months resolves occupancy accurately (e.g. ``credit_offset`` matching).
+    When the latest lease has an ``end_date`` in the past, no open-ended period
+    is emitted, so the apartment resolves as vacant (``Κ``) after that date.
+    Explicitly inactive open-ended leases (``end_date is None and not is_active``)
+    are skipped so they do not keep an apartment occupied indefinitely.
+    """
+    _ = as_of
+    grouped: dict[tuple[str, str], list[LeaseRow]] = {}
+    for lease in leases:
+        grouped.setdefault((lease.building_address, lease.apartment_name), []).append(lease)
+
+    periods: list[OccupancyPeriodRow] = []
+    for apt_leases in grouped.values():
+        ordered = sorted(
+            (ls for ls in apt_leases if not (ls.end_date is None and not ls.is_active)),
+            key=lambda ls: (ls.start_date, ls.end_date is None, ls.end_date or date.min),
+        )
+        for idx, current in enumerate(ordered):
+            valid_to = current.end_date
+            if idx + 1 < len(ordered):
+                next_start = ordered[idx + 1].start_date
+                if valid_to is None or valid_to >= next_start:
+                    valid_to = next_start - timedelta(days=1)
+                    if valid_to < current.start_date:
+                        continue
+            periods.append(
+                OccupancyPeriodRow(
+                    building_address=current.building_address,
+                    apartment_name=current.apartment_name,
+                    valid_from=current.start_date,
+                    valid_to=valid_to,
+                    status="owner_occupied" if current.is_owner_occupied else "occupied",
+                    occupant_display_name=current.tenant_name,
+                    notes=current.notes,
+                )
+            )
+    return tuple(periods)
 
 
 def extract_expense_bills(

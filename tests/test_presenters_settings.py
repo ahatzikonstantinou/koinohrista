@@ -200,7 +200,10 @@ def test_settings_presenter_dual_role_vs_single_role_capabilities(db_session: Se
             role="unit_owner",
         )
     )
-    vm_dual = presenter.present(_actor(org, user, "building_admin"), building_uuid=bld.public_uuid)
+    vm_dual = presenter.present(ActorContext(
+        user_uuid=user.public_uuid, organization_uuid=org.public_uuid,
+        active_roles=("building_admin", "unit_owner"),
+    ), building_uuid=bld.public_uuid)
     assert vm_dual.capabilities.can_edit_notice_template is True
     assert vm_dual.capabilities.can_edit_receipt_template is True
     assert vm_dual.capabilities.is_dual_role_template_editor is True

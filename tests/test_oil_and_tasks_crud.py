@@ -324,6 +324,18 @@ def test_oil_settlements_move_in_move_out_update_and_reserve_fund_api(
     assert p2.status_code == 201, p2.text
 
     # 4. Move-Out Preview + Confirm (40 cm = 800 L -> 500 L @ 1.40 + 300 L @ 1.20)
+    rejected = client.post(
+        f"/api/v2/buildings/{b_uuid}/oil-settlements/move-out/preview",
+        json={
+            "lease_uuid": lease_uuid,
+            "settlement_date": "2025-03-01",
+            "level_cm": "40",
+            "allocation_profile_uuid": "profile-selection-is-not-supported",
+        },
+        headers=admin_hdr,
+    )
+    assert rejected.status_code == 422, rejected.text
+
     mo_preview = client.post(
         f"/api/v2/buildings/{b_uuid}/oil-settlements/move-out/preview",
         json={

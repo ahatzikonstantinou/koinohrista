@@ -46,6 +46,8 @@ def has_valid_iban_checksum(iban: str) -> bool:
 class PaymentProfileDestination:
     record: BuildingRecord | UnitOwnerRecord
     building: BuildingRecord
+    rent_only: bool = False
+    include_rent: bool = True
 
     @property
     def scope(self) -> dict[str, int | None]:
@@ -58,7 +60,11 @@ class PaymentProfileDestination:
 
     @property
     def domains(self) -> tuple[str, ...]:
-        return BUILDING_PAYMENT_DOMAINS if isinstance(self.record, BuildingRecord) else OWNER_PAYMENT_DOMAINS
+        if self.rent_only:
+            return ("rent",)
+        if isinstance(self.record, BuildingRecord):
+            return BUILDING_PAYMENT_DOMAINS
+        return tuple(domain for domain in OWNER_PAYMENT_DOMAINS if domain != "rent" or self.include_rent)
 
     @property
     def beneficiary(self) -> str | None:
@@ -152,94 +158,104 @@ class PaymentProfileService:
         self._crypto = crypto
 
     def update(
-        self, destination: PaymentProfileDestination, *, payment_domain: str, currency: str,
+        self, destination: PaymentProfileDestination, *, currency: str,
         approval: PaymentProfileApproval | None, user_id: int, now: datetime, ip_address: str | None,
-        apply_to_all_domains: bool = False,
     ) -> None:
-        if payment_domain not in destination.domains:
-            raise PaymentProfileError("payment_profiles.error_domain")
         currency_minor_units(currency)
-        scope = destination.scope
+        key = {**destination.scope, "currency": currency}
         iban = destination.verified_iban(self._crypto) if approval else None
         if approval:
             self._validate_approval(destination, approval, iban, currency)
-        if not self._rent.lock_payment_profile_destination(destination_hmac=destination.fingerprint, **scope):
+        if not self._rent.lock_payment_profile_destination(
+            destination_hmac=destination.fingerprint, **destination.scope,
+        ):
             raise PaymentProfileConflictError
-        target_domains = (
-            destination.domains
-            if apply_to_all_domains and isinstance(destination.record, BuildingRecord)
-            else (payment_domain,)
-        )
-        shared_iris: PaymentProfileRecord | None = None
-        if apply_to_all_domains and approval and approval.iris_mode == "keep":
-            primary_existing = self._rent.list_approved_payment_profiles(
-                **scope, payment_domain=payment_domain, currency=currency,
+        existing = [
+            profile for profile in self._rent.list_approved_payment_profiles(**key)
+            if profile.payment_domain in destination.domains
+        ]
+        iris_png = self._shared_iris_png(destination, approval, iban, currency, [
+            profile for profile in existing if profile.method == "iris_static"
+        ]) if approval else None
+        old_methods: dict[str, list[str]] = {}
+        for domain in destination.domains:
+            methods = {profile.method: profile for profile in existing if profile.payment_domain == domain}
+            domain_key = {**key, "payment_domain": domain}
+            desired = self._desired_methods(
+                methods, key=domain_key, fingerprint=destination.fingerprint,
+                approval=approval, iris_png=iris_png, user_id=user_id, now=now,
             )
-            shared_iris = next((p for p in primary_existing if p.method == "iris_static"), None)
-        for domain in target_domains:
-            self._update_domain(
-                destination=destination, scope=scope, payment_domain=domain, currency=currency,
-                approval=approval, iban=iban, user_id=user_id, now=now, ip_address=ip_address,
-                fallback_iris=shared_iris,
-            )
+            if methods != desired:
+                self._rent.replace_payment_profiles(tuple(desired.values()), **domain_key)
+                old_methods[domain] = sorted(methods)
+        if old_methods:
+            new_methods = [approval.bank_method] if approval else []
+            if iris_png:
+                new_methods.append("iris_static")
+            self._iam.append_audit_log(IamAuditLogRecord(
+                organization_id=destination.building.organization_id, actor_user_id=user_id, ip_address=ip_address,
+                action="payment_profile.approved" if approval else "payment_profile.revoked",
+                entity_type="payment_profile", entity_uuid=destination.record.public_uuid,
+                old_value_json={"methods_by_domain": old_methods},
+                new_value_json={
+                    "currency": currency, "methods": new_methods,
+                    "iris_verified": bool(approval and approval.iris_mode == "replace"),
+                },
+                created_at=now,
+            ))
 
-    def _update_domain(
-        self, *, destination: PaymentProfileDestination, scope: dict[str, int | None],
-        payment_domain: str, currency: str, approval: PaymentProfileApproval | None,
-        iban: str | None, user_id: int, now: datetime, ip_address: str | None,
-        fallback_iris: PaymentProfileRecord | None = None,
-    ) -> None:
-        key = {**scope, "payment_domain": payment_domain, "currency": currency}
-        existing = self._rent.list_approved_payment_profiles(**key)
-        methods = {profile.method: profile for profile in existing}
-        desired: dict[str, PaymentProfileRecord] = {}
-        if approval:
-            assert self._crypto is not None and destination.fingerprint is not None
-            name = approval.beneficiary_name
-            common = {
-                **key, "beneficiary_name": name, "destination_hmac": destination.fingerprint,
-                "approved_by_user_id": user_id, "approved_at": now,
-            }
-            bank = methods.get(approval.bank_method)
-            desired[approval.bank_method] = (
-                bank if bank and bank.beneficiary_name == name
-                else PaymentProfileRecord(**common, method=approval.bank_method)
-            )
-            iris = methods.get("iris_static") or fallback_iris
-            if approval.iris_mode == "replace":
-                assert approval.iris_png is not None
-                if iris and iris.beneficiary_name == name and self._same_qr(iris, approval.iris_png):
-                    desired["iris_static"] = (
-                        iris if iris.payment_domain == payment_domain
-                        else PaymentProfileRecord(**common, method="iris_static", static_qr_encrypted=iris.static_qr_encrypted)
-                    )
-                else:
-                    desired["iris_static"] = PaymentProfileRecord(
-                        **common, method="iris_static",
-                        static_qr_encrypted=self._crypto.encrypt_field(approval.iris_png),
-                    )
-            elif approval.iris_mode == "keep" and iris:
-                if iris.beneficiary_name != name or not destination.supports_iris(iban, currency):
-                    raise PaymentProfileError("payment_profiles.error_iris_reconfirm")
-                desired["iris_static"] = (
-                    iris if iris.payment_domain == payment_domain
-                    else PaymentProfileRecord(**common, method="iris_static", static_qr_encrypted=iris.static_qr_encrypted)
+    def _shared_iris_png(
+        self, destination: PaymentProfileDestination, approval: PaymentProfileApproval,
+        iban: str | None, currency: str, profiles: list[PaymentProfileRecord],
+    ) -> str | None:
+        if approval.iris_mode == "remove" or (approval.iris_mode == "keep" and not profiles):
+            return None
+        assert self._crypto is not None
+        if approval.iris_mode == "replace":
+            assert approval.iris_png is not None
+            for profile in profiles:
+                if self._same_qr(profile, approval.iris_png):
+                    return profile.static_qr_encrypted
+            return self._crypto.encrypt_field(approval.iris_png)
+
+        assert profiles[0].static_qr_encrypted is not None
+        if not destination.supports_iris(iban, currency) or any(
+            profile.beneficiary_name != approval.beneficiary_name for profile in profiles
+        ):
+            raise PaymentProfileError("payment_profiles.error_iris_reconfirm")
+        try:
+            png = self._crypto.decrypt_field(profiles[0].static_qr_encrypted)
+        except (CryptoError, ValueError) as exc:
+            raise PaymentProfileError("payment_profiles.error_iris_reconfirm") from exc
+        if any(not self._same_qr(profile, png) for profile in profiles[1:]):
+            raise PaymentProfileError("payment_profiles.error_iris_reconfirm")
+        return profiles[0].static_qr_encrypted
+
+    @staticmethod
+    def _desired_methods(
+        methods: dict[str, PaymentProfileRecord], *, key: dict,
+        fingerprint: str | None, approval: PaymentProfileApproval | None, iris_png: str | None,
+        user_id: int, now: datetime,
+    ) -> dict[str, PaymentProfileRecord]:
+        if approval is None:
+            return {}
+        assert fingerprint is not None
+        desired = {}
+        approved_methods = {approval.bank_method: None}
+        if iris_png:
+            approved_methods["iris_static"] = iris_png
+        for method, png in approved_methods.items():
+            saved = methods.get(method)
+            desired[method] = (
+                saved if saved and saved.beneficiary_name == approval.beneficiary_name
+                and saved.static_qr_encrypted == png
+                else PaymentProfileRecord(
+                    **key, method=method, beneficiary_name=approval.beneficiary_name,
+                    destination_hmac=fingerprint, static_qr_encrypted=png, approved_by_user_id=user_id,
+                    approved_at=now,
                 )
-
-        if methods == desired:
-            return
-        self._rent.replace_payment_profiles(tuple(desired.values()), **key)
-        self._iam.append_audit_log(IamAuditLogRecord(
-            organization_id=destination.building.organization_id, actor_user_id=user_id, ip_address=ip_address,
-            action="payment_profile.approved" if approval else "payment_profile.revoked",
-            entity_type="payment_profile", entity_uuid=destination.record.public_uuid,
-            old_value_json={"methods": sorted(methods)},
-            new_value_json={
-                "payment_domain": payment_domain, "currency": currency, "methods": sorted(desired),
-                "iris_verified": bool(approval and approval.iris_mode == "replace"),
-            },
-            created_at=now,
-        ))
+            )
+        return desired
 
     def _same_qr(self, profile: PaymentProfileRecord, verified_png: str) -> bool:
         assert self._crypto is not None and profile.static_qr_encrypted is not None

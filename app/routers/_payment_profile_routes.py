@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.domain.iam import IamUserRecord
+from app.domain.rent import PaymentProfileRecord
 from app.engines._common import EngineValidationError
 from app.iam._auth_helpers import Argon2PasswordService
 from app.iam.crypto import CryptoConfigurationError, FieldCryptoService, get_field_crypto_service
@@ -31,7 +32,6 @@ from app.services.payment_profiles import (
     PaymentProfileDestination, PaymentProfileError, PaymentProfileService,
 )
 
-PaymentDomain = Literal["common_charges", "oil", "reserve_fund", "rent", "deposit", "private_bill"]
 Currency = Annotated[str, StringConstraints(pattern=r"^[A-Z]{3}$")]
 _NO_STORE = {"Cache-Control": "no-store"}
 
@@ -57,28 +57,24 @@ class PaymentProfileApprovalIn(BaseModel):
 class PaymentProfileUpdateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    payment_domain: PaymentDomain
     currency: Currency
     approval: PaymentProfileApprovalIn | None
-    apply_to_all_domains: bool = False
     current_password: SecretStr | None = Field(default=None, max_length=1024)
     totp_code: SecretStr | None = Field(default=None, max_length=16)
 
 
 class PaymentProfileOut(BaseModel):
-    public_uuid: str
-    payment_domain: PaymentDomain
     currency: Currency
     method: Literal["bank_transfer", "epc_sct", "iris_static"]
     beneficiary_name: str
     approved_at: datetime
+    covers_all: bool
 
 
 class PaymentProfileTargetOut(BaseModel):
     target_uuid: str
     beneficiary_name: str | None
     currency: Currency
-    allowed_domains: tuple[PaymentDomain, ...]
     iban_masked: str | None
     can_edit: bool
     requires_totp: bool
@@ -101,6 +97,7 @@ class _RedactedValidationRoute(APIRoute):
 
 
 router = APIRouter(route_class=_RedactedValidationRoute)
+RENT_PROFILE_ROLES = frozenset({"org_admin", "unit_owner", "co_owner"})
 
 Actor = Annotated[ActorContext, Depends(get_current_actor)]
 Buildings = Annotated[BuildingRepositoryPort, Depends(get_building_repository)]
@@ -111,7 +108,7 @@ Policy = Annotated[SiloPolicyEngine, Depends(get_silo_policy_engine)]
 
 def _payment_destination(
     target_uuid: str, actor: ActorContext, iam: IAMRepositoryPort, buildings: BuildingRepositoryPort,
-    policy: SiloPolicyEngine, *, mode: AccessMode, now: datetime,
+    policy: SiloPolicyEngine, *, mode: AccessMode, now: datetime, rent_only: bool = False,
 ) -> tuple[PaymentProfileDestination, IamUserRecord, bool]:
     try:
         target_uuid = str(UUID(target_uuid))
@@ -120,19 +117,27 @@ def _payment_destination(
     org, user = resolve_org_and_user(iam_repo=iam, actor=actor)
     if actor.is_magic_link or actor.active_role == "emergency_delegate" or user is None:
         raise SiloAccessDeniedError("Target not found.")
+    if rent_only:
+        roles = tuple(role for role in actor.active_roles if role in RENT_PROFILE_ROLES)
+        if not roles:
+            raise SiloAccessDeniedError("Target not found.")
+        actor = actor.model_copy(update={"active_roles": roles})
     building = buildings.get_building_by_uuid(target_uuid, organization_id=org.id)
     if building is not None and building.is_active:
-        if actor.active_role == "field_staff":
+        if rent_only or actor.active_role == "field_staff":
             raise SiloAccessDeniedError("Target not found.")
         record = building
         silo, target = DataSilo.BUILDING_SILO, PolicyTarget(building_uuid=building.public_uuid)
-        can_manage = actor.active_role in {"org_admin", "building_admin"}
+        manager_roles = {"org_admin", "building_admin"}
     else:
         record = buildings.get_unit_owner_by_uuid(target_uuid, organization_id=org.id)
         if record is None or not record.is_active:
             raise SiloAccessDeniedError("Target not found.")
-        if actor.active_role in {"unit_owner", "co_owner"} and record.user_id != user.id:
-            raise SiloAccessDeniedError("Target not found.")
+        if record.user_id != user.id:
+            eligible_roles = tuple(role for role in actor.active_roles if role not in {"unit_owner", "co_owner"})
+            if not eligible_roles:
+                raise SiloAccessDeniedError("Target not found.")
+            actor = actor.model_copy(update={"active_roles": eligible_roles})
         apartment = buildings.get_apartment_by_id(record.apartment_id, organization_id=org.id)
         if apartment is None or not apartment.is_active:
             raise SiloAccessDeniedError("Target not found.")
@@ -142,11 +147,15 @@ def _payment_destination(
         silo, target = DataSilo.OWNERSHIP_SILO, PolicyTarget(
             building_uuid=building.public_uuid, apartment_uuid=apartment.public_uuid,
         )
-        can_manage = actor.active_role in {"org_admin", "property_manager", "unit_owner", "co_owner"}
+        manager_roles = {"org_admin", "property_manager", "unit_owner", "co_owner"}
+    decision = policy.evaluate(actor, silo, target, mode, as_of=now)
+    can_manage = decision.effective_role in manager_roles
     if mode == AccessMode.WRITE and not can_manage:
         raise SiloAccessDeniedError("Target not found.")
-    decision = policy.evaluate(actor, silo, target, mode, as_of=now)
-    return PaymentProfileDestination(record, building), user, can_manage and not decision.is_read_only
+    destination = PaymentProfileDestination(
+        record, building, rent_only=rent_only, include_rent=decision.effective_role in RENT_PROFILE_ROLES,
+    )
+    return destination, user, can_manage and not decision.is_read_only
 
 
 def _crypto_service() -> FieldCryptoService | None:
@@ -161,28 +170,40 @@ def _present(
     *, user: IamUserRecord, can_edit: bool,
 ) -> PaymentProfileTargetOut:
     iban = destination.verified_iban(crypto)
+    by_method: dict[tuple[str, str], list[PaymentProfileRecord]] = {}
+    for profile in rent.list_approved_payment_profiles(**destination.scope):
+        if profile.payment_domain in destination.domains:
+            by_method.setdefault((profile.currency, profile.method), []).append(profile)
+    profiles = []
+    for (currency, method), matching in sorted(by_method.items()):
+        latest = max(matching, key=lambda profile: profile.approved_at)
+        profiles.append(PaymentProfileOut(
+            currency=currency, method=method, beneficiary_name=latest.beneficiary_name,
+            approved_at=latest.approved_at, covers_all=(
+                {profile.payment_domain for profile in matching} == set(destination.domains)
+                and len({profile.beneficiary_name for profile in matching}) == 1
+            ),
+        ))
     return PaymentProfileTargetOut(
         target_uuid=destination.record.public_uuid,
         beneficiary_name=destination.beneficiary,
         currency=destination.building.base_currency,
-        allowed_domains=destination.domains,
         iban_masked=FieldCryptoService.mask_iban(iban) if iban else None,
         can_edit=can_edit,
         requires_totp=bool(user.totp_secret_enc),
         iris_available=destination.supports_iris(iban, "EUR"),
-        profiles=tuple(
-            PaymentProfileOut.model_validate(profile, from_attributes=True)
-            for profile in rent.list_approved_payment_profiles(**destination.scope)
-        ),
+        profiles=tuple(profiles),
     )
 
 
 @router.get("/payment-profiles/{target_uuid}", response_model=PaymentProfileTargetOut)
 def get_payment_profiles(
     target_uuid: str, response: Response, actor: Actor, buildings: Buildings, iam: Iam, rent: Rent, policy: Policy,
+    rent_only: bool = False,
 ) -> PaymentProfileTargetOut:
     destination, user, can_edit = _payment_destination(
         target_uuid, actor, iam, buildings, policy, mode=AccessMode.READ, now=datetime.now(timezone.utc),
+        rent_only=rent_only,
     )
     response.headers.update(_NO_STORE)
     return _present(destination, rent, _crypto_service(), user=user, can_edit=can_edit)
@@ -193,10 +214,11 @@ def put_payment_profiles(
     target_uuid: str, payload: PaymentProfileUpdateIn, request: Request, response: Response,
     actor: Actor, buildings: Buildings, iam: Iam, rent: Rent, policy: Policy,
     db: Annotated[Session, Depends(get_db)],
+    rent_only: bool = False,
 ) -> PaymentProfileTargetOut:
     now = datetime.now(timezone.utc)
     destination, user, can_edit = _payment_destination(
-        target_uuid, actor, iam, buildings, policy, mode=AccessMode.WRITE, now=now,
+        target_uuid, actor, iam, buildings, policy, mode=AccessMode.WRITE, now=now, rent_only=rent_only,
     )
     assert user.id is not None
     crypto = _crypto_service()
@@ -208,9 +230,8 @@ def put_payment_profiles(
         )
         approval = payload.approval
         PaymentProfileService(rent, iam, crypto).update(
-            destination, payment_domain=payload.payment_domain, currency=payload.currency, user_id=user.id, now=now,
+            destination, currency=payload.currency, user_id=user.id, now=now,
             ip_address=request.client.host if request.client else None,
-            apply_to_all_domains=payload.apply_to_all_domains,
             approval=PaymentProfileApproval(
                 beneficiary_name=approval.beneficiary_name, verified=approval.verified,
                 iban=approval.iban.get_secret_value(), bank_method=approval.bank_method, iris_mode=approval.iris_mode,

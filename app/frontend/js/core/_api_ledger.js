@@ -106,6 +106,10 @@ export function updateAdvanceRequest(advanceUuid, payload, options = {}) {
   return apiPatch(`/api/v2/expenses/advances/${encodeURIComponent(advanceUuid)}`, payload, options);
 }
 
+export function deleteAdvanceRequest(advanceUuid, options = {}) {
+  return apiDelete(`/api/v2/expenses/advances/${encodeURIComponent(advanceUuid)}`, options);
+}
+
 export function issueAdvanceRequest(advanceUuid, payload = {}, options = {}) {
   return apiPost(`/api/v2/expenses/advances/${encodeURIComponent(advanceUuid)}/issue`, payload, options);
 }
@@ -157,6 +161,10 @@ export function calculateCommonCharges(payload, options = {}) {
 
 export function issueCommonChargesStatement(statementUuid, payload = {}, options = {}) {
   return apiPost(`/api/v2/common-charges/${encodeURIComponent(statementUuid)}/issue`, payload, options);
+}
+
+export function reissueCommonChargesStatement(statementUuid, options = {}) {
+  return apiPost(`/api/v2/common-charges/statements/${encodeURIComponent(statementUuid)}/reissue`, {}, options);
 }
 
 export function recalculateCommonChargesAdjustment(payload, options = {}) {

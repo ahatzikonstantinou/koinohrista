@@ -11,6 +11,7 @@ from datetime import date
 from decimal import Decimal
 from typing import Any
 
+from app.services._expense_manual import resolve_manual_bill_amounts
 from app.domain.building import (
     AllocationProfileRecord,
     ApartmentRecord,
@@ -95,6 +96,17 @@ def resolve_bill_lease(
         return select_period_lease(leases, apartment.id, ref_date)
     except EngineValidationError as exc:
         raise ExpenseValidationError("Multiple leases cover the bill date; specify lease_uuid.") from exc
+
+
+def guard_advance_link(ledger_repo: LedgerRepositoryPort, bill: ExpenseBillRecord) -> None:
+    """Only advance settlement may issue the reserved expense or write its net shares."""
+    assert bill.id is not None
+    fresh = ledger_repo.lock_expense_bill(bill.id, organization_id=bill.organization_id)
+    if fresh != bill:
+        raise ExpenseConflictError("Expense changed. Reload before continuing.")
+    if ledger_repo.expense_has_advance(bill.id, organization_id=bill.organization_id):
+        raise ExpenseConflictError("Manage this expense through its linked advance.",
+                                   error_key="finance_v2.advance_linked_expense")
 
 
 def guard_oil_bill_immutable(bill: ExpenseBillRecord, *, action: str) -> None:
@@ -243,14 +255,11 @@ def _resolve_multi_unit_standalone_allocations(
                     "Submeter standalone bill requires frozen meter reading snapshots before generating allocations."
                 )
             active_apts = [a for a in apartments if a.is_active and a.id is not None]
-            all_leases: list[LeaseRecord] = []
-            for apt in active_apts:
-                assert apt.id is not None
-                apt_leases = list(building_repo.list_leases_for_apartment(apt.id, organization_id=org_id))
-                leases_cache[apt.id] = apt_leases
-                all_leases.extend(apt_leases)
+            occupancy_periods = building_repo.list_occupancy_periods_for_building(
+                bill.building_id, organization_id=org_id
+            )
             occupancies = resolve_apartment_occupancy(
-                active_apts, all_leases, ref_date.year, ref_date.month
+                active_apts, occupancy_periods, ref_date.year, ref_date.month
             )
             alloc_res = allocate_expense(
                 bill_total,
@@ -370,7 +379,8 @@ def sync_bill_expense_allocations(
 
     ref_date = bill.bill_date or date(bill.billing_year, bill.billing_month, 1)
     existing = ledger_repo.list_expense_allocations(organization_id=org_id, expense_bill_id=bill.id)
-
+    if bill.manual_amounts is not None:
+        amount_by_apartment = resolve_manual_bill_amounts(bill, building_repo, org_id)
     try:
         if bill.apartment_id is None or amount_by_apartment is not None:
             new_allocs = _resolve_multi_unit_standalone_allocations(
@@ -466,16 +476,57 @@ def sync_bill_expense_allocations(
 
 
 def check_bill_delete_allowed(
-    *, ledger_repo: LedgerRepositoryPort, org_id: int, bill: ExpenseBillRecord
+    *,
+    ledger_repo: LedgerRepositoryPort,
+    org_id: int,
+    bill: ExpenseBillRecord,
+    building_repo: BuildingRepositoryPort | None = None,
 ) -> None:
-    """Reject deleting a bill with linked payment allocations or settled expense allocations."""
-    guard_oil_bill_immutable(bill, action="delete")
+    """Reject deleting a bill linked to an oil purchase, payment allocations, or settled allocations."""
     assert bill.id is not None
+    if building_repo is not None and building_repo.get_oil_purchase_by_expense_bill_id(bill.id, organization_id=org_id) is not None:
+        raise ExpenseConflictError(
+            "Cannot delete an expense bill linked to an oil purchase; delete the oil purchase instead."
+        )
+    guard_oil_bill_immutable(bill, action="delete")
     if ledger_repo.list_allocations_for_target(expense_bill_id=bill.id, organization_id=org_id):
         raise ExpenseConflictError("Cannot delete an expense bill that has payment allocations.")
     for ea in ledger_repo.list_expense_allocations(organization_id=org_id, expense_bill_id=bill.id):
         if ea.amount_paid > _ZERO_MONEY:
             raise ExpenseConflictError("Cannot delete an expense bill that has settled allocations.")
+
+
+def guard_linked_oil_purchase_update(
+    *,
+    building_repo: BuildingRepositoryPort,
+    org_id: int,
+    bld: BuildingRecord,
+    bill: ExpenseBillRecord,
+    collection_mode: str | object,
+    amount_base: Decimal | int | str | float | object,
+    apartment_uuid: str | None | object,
+    allocation_profile_uuid: str | None | object,
+    require_apartment_fn: Callable[[int, BuildingRecord, str], ApartmentRecord],
+    require_profile_fn: Callable[[int, BuildingRecord, str], AllocationProfileRecord],
+) -> bool:
+    """Return True if bill is linked to an OilPurchase; reject structural/amount edits with 409."""
+    if bill.id is None:
+        return False
+    if building_repo.get_oil_purchase_by_expense_bill_id(bill.id, organization_id=org_id) is None:
+        return False
+    if collection_mode is not UNSET and collection_mode != bill.collection_mode:
+        raise ExpenseConflictError("Cannot change collection_mode of an oil-purchase expense bill; edit the oil purchase instead.")
+    if amount_base is not UNSET and parse_positive_money(amount_base, field_name="amount_base") != bill.amount_base:
+        raise ExpenseConflictError("Cannot change amount_base of an oil-purchase expense bill; edit the oil purchase instead.")
+    if apartment_uuid is not UNSET:
+        next_apt_id = None if apartment_uuid is None else require_apartment_fn(org_id, bld, str(apartment_uuid)).id
+        if next_apt_id != bill.apartment_id:
+            raise ExpenseConflictError("Cannot change apartment_uuid of an oil-purchase expense bill; edit the oil purchase instead.")
+    if allocation_profile_uuid is not UNSET:
+        next_prof_id = None if allocation_profile_uuid is None else require_profile_fn(org_id, bld, str(allocation_profile_uuid)).id
+        if next_prof_id != bill.allocation_profile_id:
+            raise ExpenseConflictError("Cannot change allocation_profile_uuid of an oil-purchase expense bill; edit the oil purchase instead.")
+    return True
 
 
 def enrich_expense_views(
@@ -573,11 +624,11 @@ def build_updated_bill_candidate(
     org_id: int,
     bill: ExpenseBillRecord,
     next_apt: ApartmentRecord | None,
+    next_mode: str,
     next_prof_id: int | None,
     next_amount: Decimal,
     lease_uuid: str | None | object,
     title: str | object,
-    category: str | object,
     billing_year: int | object,
     billing_month: int | object,
     payer_responsibility: str | object,
@@ -587,60 +638,52 @@ def build_updated_bill_candidate(
     provider_paid_date: date | None | object,
     notes: str | None | object,
     manual_override: bool | object,
+    manual_amounts: dict[str, str] | None = None,
 ) -> ExpenseBillRecord:
     """Validate updated bill fields, enforce oil manual_override guard, and build candidate."""
+    if next_apt is not None and next_prof_id is not None:
+        raise ExpenseValidationError("Specify either allocation_profile_uuid or apartment_uuid, not both.")
+    if next_mode == "standalone" and next_apt is None and next_prof_id is None and bill.origin_type == "manual" and manual_amounts is None:
+        raise ExpenseValidationError("Standalone expenses require either apartment_uuid or allocation_profile_uuid.")
     next_title = bill.title if title is UNSET else clean_required_str(title, max_len=200, field_name="title")  # type: ignore[arg-type]
-    next_cat = bill.category if category is UNSET else clean_required_str(category, max_len=64, field_name="category")  # type: ignore[arg-type]
     next_year = bill.billing_year if billing_year is UNSET else billing_year  # type: ignore[arg-type]
     next_month = bill.billing_month if billing_month is UNSET else billing_month  # type: ignore[arg-type]
     next_resp = bill.payer_responsibility if payer_responsibility is UNSET else payer_responsibility  # type: ignore[arg-type]
     next_bill_date = bill.bill_date if bill_date is UNSET else bill_date  # type: ignore[arg-type]
     next_lease_id = bill.lease_id
-    if lease_uuid is not UNSET:
-        if lease_uuid is None:
-            next_lease_id = None
-        elif not bill.track_settlement or next_apt is None:
-            raise ExpenseValidationError("common_charge bills cannot specify a lease_uuid.")
-        else:
-            resolved_lease = resolve_bill_lease(
-                building_repo=building_repo,
-                org_id=org_id,
-                apartment=next_apt,
-                payer_responsibility=next_resp,
-                bill_date=next_bill_date,
-                billing_year=next_year,
-                billing_month=next_month,
-                lease_uuid=str(lease_uuid),
-            )
-            next_lease_id = resolved_lease.id if resolved_lease is not None else None
-
-    core_changed = any(
-        (
-            next_amount != bill.amount_base,
-            next_title != bill.title,
-            next_cat != bill.category,
-            next_year != bill.billing_year,
-            next_month != bill.billing_month,
-            next_resp != bill.payer_responsibility,
-            next_bill_date != bill.bill_date,
-            (next_apt.id if next_apt else None) != bill.apartment_id,
-            next_lease_id != bill.lease_id,
+    apt_id = next_apt.id if next_apt else None
+    target_changed = (apt_id, next_mode, next_resp) != (bill.apartment_id, bill.collection_mode, bill.payer_responsibility)
+    if lease_uuid is None or next_apt is None or next_mode != "standalone":
+        if lease_uuid is not UNSET and lease_uuid is not None:
+            raise ExpenseValidationError("Only a standalone apartment charge can specify a lease_uuid.")
+        next_lease_id = None
+    elif lease_uuid is not UNSET or target_changed or (bill.status == "draft" and next_bill_date != bill.bill_date):
+        lease = resolve_bill_lease(
+            building_repo=building_repo, org_id=org_id, apartment=next_apt,
+            payer_responsibility=next_resp, bill_date=next_bill_date,
+            billing_year=next_year, billing_month=next_month,
+            lease_uuid=None if lease_uuid is UNSET else str(lease_uuid),
         )
+        next_lease_id = lease.id if lease else None
+    core_changed = (
+        target_changed or next_amount != bill.amount_base or next_title != bill.title
+        or (next_year, next_month) != (bill.billing_year, bill.billing_month)
+        or next_bill_date != bill.bill_date or next_lease_id != bill.lease_id
     )
     next_override = guard_and_propagate_oil_update(
-        building_repo=building_repo,
-        org_id=org_id,
-        bill=bill,
-        manual_override_arg=manual_override,
-        core_fields_changed=core_changed,
+        building_repo=building_repo, org_id=org_id, bill=bill,
+        manual_override_arg=manual_override, core_fields_changed=core_changed,
     )
     return replace(
         bill,
-        apartment_id=next_apt.id if next_apt else None,
+        apartment_id=apt_id,
         lease_id=next_lease_id,
         allocation_profile_id=next_prof_id,
+        collection_mode=next_mode,
+        include_in_monthly_sheet=next_mode == "common_charges",
+        track_settlement=next_mode == "standalone",
+        common_charge_statement_id=None if next_mode == "standalone" else bill.common_charge_statement_id,
         title=next_title,
-        category=next_cat,
         billing_year=next_year,
         billing_month=next_month,
         amount_base=next_amount,
@@ -652,4 +695,5 @@ def build_updated_bill_candidate(
         provider_paid_date=bill.provider_paid_date if provider_paid_date is UNSET else provider_paid_date,  # type: ignore[arg-type]
         notes=bill.notes if notes is UNSET else clean_optional_str(notes, max_len=2000, field_name="notes"),  # type: ignore[arg-type]
         manual_override=next_override,
+        manual_amounts=manual_amounts,
     )

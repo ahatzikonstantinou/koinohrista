@@ -14,7 +14,11 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from app.countries import CountryRegistry, EffectiveConfig
 from app.domain.building import BuildingRecord
 from app.domain.iam import IamUserRecord
-from app.iam.interfaces import ActorContext
+from app.iam.interfaces import (
+    MANAGEMENT_ROLES as _IAM_MANAGEMENT_ROLES,
+    PORTAL_ROLES,
+    ActorContext,
+)
 
 ShellType = Literal["main_workspace", "tenant_portal", "field_portal", "agent_portal"]
 ShellUrl = Literal["/", "/portal/tenant", "/portal/field", "/portal/agent"]
@@ -28,19 +32,9 @@ SiloName = Literal["BUILDING_SILO", "OWNERSHIP_SILO", "TENANCY_SILO"]
 HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 COMPACT_DENSITY_THRESHOLD = 5
 
-MANAGEMENT_ROLES: frozenset[str] = frozenset(
-    {
-        "org_admin",
-        "building_admin",
-        "unit_owner",
-        "co_owner",
-        "property_manager",
-        "accountant",
-        "emergency_delegate",
-    }
-)
+MANAGEMENT_ROLES: frozenset[str] = _IAM_MANAGEMENT_ROLES
 BUILDING_WIDE_ROLES: frozenset[str] = frozenset(
-    {"org_admin", "building_admin", "accountant", "emergency_delegate"}
+    {"org_admin", "building_admin", "accountant"}
 )
 RTL_LANG_PREFIXES: frozenset[str] = frozenset({"ar", "he", "iw", "fa", "ur"})
 
@@ -88,12 +82,15 @@ class WorkspaceOption(BaseModel):
 
 
 class WorkspaceSwitcherViewModel(BaseModel):
-    """Multi-role switcher visibility, distinct role options, and portal return link."""
+    """Multi-role switcher visibility, management checkboxes, and exclusive portal switches."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     show: bool
     active_role: str
+    active_roles: tuple[str, ...] = ()
+    management_role_options: tuple[WorkspaceOption, ...] = ()
+    portal_options: tuple[WorkspaceOption, ...] = ()
     options: tuple[WorkspaceOption, ...] = ()
     return_to_management_url: str | None = None
     return_to_management_role: str | None = None
@@ -153,6 +150,7 @@ class UIContextViewModel(BaseModel):
     organization_uuid: str
     user_uuid: str | None = None
     active_role: str
+    active_roles: tuple[str, ...] = ()
     is_magic_link: bool = False
     shell_type: ShellType
     shell_url: ShellUrl

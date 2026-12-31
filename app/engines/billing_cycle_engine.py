@@ -14,9 +14,9 @@ from typing import Literal
 from app.countries.registry import EffectiveConfig
 from app.domain.building import (
     AllocationProfileRecord,
+    ApartmentOccupancyPeriodRecord,
     ApartmentRecord,
     BuildingRecord,
-    LeaseRecord,
 )
 from app.domain.ledger import (
     CommonChargeStatementRecord,
@@ -72,6 +72,7 @@ class MonthlyStatementBillLine:
     bill: ExpenseBillRecord
     display_group: Literal["general", "heating"]
     allocation: ExpenseAllocationResult
+    category_key: str
     expense_allocations: tuple[ExpenseAllocationRecord, ...] = ()
 
 
@@ -302,7 +303,7 @@ def _allocation_result_from_records(
 def build_monthly_actual_statement(
     building: BuildingRecord,
     apartments: Sequence[ApartmentRecord],
-    leases: Sequence[LeaseRecord],
+    occupancy_periods: Sequence[ApartmentOccupancyPeriodRecord],
     bills: Sequence[ExpenseBillRecord],
     year: int,
     month: int,
@@ -345,7 +346,7 @@ def build_monthly_actual_statement(
     occ = (
         dict(occupancies)
         if occupancies is not None
-        else resolve_apartment_occupancy(apartments, leases, year, month)
+        else resolve_apartment_occupancy(apartments, occupancy_periods, year, month)
     )
     for apt_id in apt_ids:
         if apt_id not in occ:
@@ -442,14 +443,14 @@ def build_monthly_actual_statement(
         if has_precomputed:
             assert bill.id is not None and precomputed_allocations is not None
             alloc = _validate_precomputed_allocation(bill, precomputed_allocations[bill.id], apt_ids, decimals=decimals)
-            _, display_group, _ = classify_bill_group(bill, prof)
+            _, display_group, category_key = classify_bill_group(bill, prof)
         elif bill_records:
             alloc = _allocation_result_from_records(
                 bill, bill_records, apartments, occ, apt_ids, prof, currency=currency, decimals=decimals
             )
-            _, display_group, _ = classify_bill_group(bill, prof)
+            _, display_group, category_key = classify_bill_group(bill, prof)
         else:
-            alloc, display_group = allocate_single_bill(
+            alloc, display_group, category_key = allocate_single_bill(
                 bill,
                 apartments,
                 occ,
@@ -465,6 +466,7 @@ def build_monthly_actual_statement(
                 bill=bill,
                 display_group=display_group,
                 allocation=alloc,
+                category_key=category_key,
                 expense_allocations=bill_records,
             )
         )

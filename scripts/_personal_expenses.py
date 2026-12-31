@@ -6,6 +6,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 
 from app.importer import ExpenseBillRow, OilPurchaseRow, OilTankBalanceRow, PaymentRow, RawSheet
+from scripts._personal_ledger import identity
 from scripts._personal_cells import (
     _OIL_CM_TO_LITERS_DEFAULT, _ONE_FX, _ZERO, _clean_apt_name, _col_map, _dec, _dt,
     _extract_leading_date, _find_col, _find_header_row, _is_helper_header, _is_summary_row,
@@ -110,13 +111,29 @@ def _parse_oil_purchases(sheet: RawSheet | None, default_building: str) -> list[
     return purchases
 
 
-def _parse_oil_payments(sheet: RawSheet | None, default_building: str) -> list[PaymentRow]:
-    """Parse `Πληρωμές πετρελαίου` (`Προκαταβολή` / `Πληρωμή`)."""
+@dataclass(frozen=True, slots=True)
+class ParsedOilAdvance:
+    """Single `Προκαταβολή` entry extracted from `Πληρωμές πετρελαίου`."""
+
+    building_address: str
+    apartment_name: str
+    payer_name: str | None
+    payment_date: date
+    amount: Decimal
+    reference_purchase_date: date | None = None
+    currency: str = "EUR"
+
+
+def _parse_oil_payments(
+    sheet: RawSheet | None,
+    default_building: str,
+) -> tuple[list[PaymentRow], list[ParsedOilAdvance]]:
+    """Parse `Πληρωμές πετρελαίου`, splitting `Προκαταβολή` rows from regular `Πληρωμή` rows."""
     if sheet is None:
-        return []
+        return [], []
     h_idx = _find_header_row(sheet.rows, ("διαμερισμα", "ποσο"))
     if h_idx is None:
-        return []
+        return [], []
     cmap = _col_map(sheet.rows[h_idx])
     c_type = _find_col(cmap, "τυπος")
     c_addr = _find_col(cmap, "οδος")
@@ -127,6 +144,7 @@ def _parse_oil_payments(sheet: RawSheet | None, default_building: str) -> list[P
     c_ref = _find_col(cmap, "αγορα", "αφορα")
 
     payments: list[PaymentRow] = []
+    advances: list[ParsedOilAdvance] = []
     for row in sheet.rows[h_idx + 1 :]:
         if not row or _is_summary_row(row):
             continue
@@ -135,38 +153,63 @@ def _parse_oil_payments(sheet: RawSheet | None, default_building: str) -> list[P
         amt = _dec(row, c_amt)
         if not apt or p_date is None or amt is None or amt <= _ZERO:
             continue
+        b_addr = _text(row, c_addr) or default_building
+        payer_name = _text(row, c_payer)
+        ref_date = _dt(row, c_ref) or _extract_leading_date(_text(row, c_ref))
         p_type = _norm(_text(row, c_type))
-        notes = "Προκαταβολή πετρελαίου" if "προκαταβολ" in p_type else None
+        if "προκαταβολ" in p_type:
+            advances.append(
+                ParsedOilAdvance(
+                    building_address=b_addr,
+                    apartment_name=apt,
+                    payer_name=payer_name,
+                    payment_date=p_date,
+                    amount=amt,
+                    reference_purchase_date=ref_date,
+                    currency="EUR",
+                )
+            )
+            continue
         payments.append(
             PaymentRow(
-                building_address=_text(row, c_addr) or default_building,
+                building_address=b_addr,
                 apartment_name=apt,
                 payment_date=p_date,
                 amount_base=amt,
                 amount_original=amt,
-                payer_name=_text(row, c_payer),
+                payer_name=payer_name,
                 payer_type="tenant",
                 payment_method="bank_transfer",
                 target_type="oil",
                 billing_year=p_date.year,
                 billing_month=p_date.month,
-                reference_purchase_date=_dt(row, c_ref) or _extract_leading_date(_text(row, c_ref)),
+                reference_purchase_date=ref_date,
                 currency_original="EUR",
                 exchange_rate_to_base=_ONE_FX,
                 base_currency="EUR",
-                notes=notes,
+                notes=None,
             )
         )
-    return payments
+    return payments, advances
 
 
-def _parse_oil_tank_balances(sheet: RawSheet | None, default_building: str) -> list[OilTankBalanceRow]:
+@dataclass(frozen=True)
+class OilHandover:
+    balance: OilTankBalanceRow
+    apartment: str
+    tenant: str
+    share_pct: Decimal
+    amount: Decimal
+    paid_on: date | None
+
+
+def _parse_oil_tank_balances(sheet: RawSheet | None, default_building: str) -> tuple[list[OilTankBalanceRow], list[OilHandover]]:
     """Parse `Υπόλοιπο πετρελαίου` (A:E measurement + H:N tenant charge, ignoring Helper col F)."""
     if sheet is None:
-        return []
+        return [], []
     h_idx = _find_header_row(sheet.rows, ("λιτρα",))
     if h_idx is None:
-        return []
+        return [], []
     header = sheet.rows[h_idx]
     left_map = _col_map(header[:6])
     right_map = {
@@ -186,7 +229,10 @@ def _parse_oil_tank_balances(sheet: RawSheet | None, default_building: str) -> l
     c_tenant = _find_col(right_map, "ενοικος", "ενοικιαστης")
     c_settled = _find_col(right_map, "εξοφληση")
 
-    balances: list[OilTankBalanceRow] = []
+    balances: dict[str, OilTankBalanceRow] = {}
+    handovers: list[OilHandover] = []
+    share_col = _find_col(right_map, "ποσοστο")
+    amount_col = _find_col(right_map, "ποσο")
     for row in sheet.rows[h_idx + 1 :]:
         if not row or _is_summary_row(row):
             continue
@@ -205,22 +251,28 @@ def _parse_oil_tank_balances(sheet: RawSheet | None, default_building: str) -> l
         apt = _clean_apt_name(_text(row, c_apt))
         tenant = _text(row, c_tenant)
         unit_price = (est_val / liters).quantize(Decimal("0.0001")) if liters > _ZERO and est_val > _ZERO else None
-        balances.append(
-            OilTankBalanceRow(
-                building_address=_text(row, c_addr) or default_building,
-                measured_at=datetime(m_date.year, m_date.month, m_date.day, tzinfo=timezone.utc),
-                level_cm=cm,
-                liters=liters,
-                unit_price=unit_price,
-                estimated_value=est_val,
-                measurement_type="move_in" if (apt or tenant) else "periodic",
-                apartment_name=apt,
-                tenant_name=tenant,
-                reference_purchase_date=_dt(row, c_ref),
-                settled_date=_dt(row, c_settled),
-            )
+        address = _text(row, c_addr) or default_building
+        measurement_uuid = identity("tank-measurement", address, m_date)
+        balance = OilTankBalanceRow(
+            building_address=address, public_uuid=measurement_uuid,
+            measured_at=datetime(m_date.year, m_date.month, m_date.day, tzinfo=timezone.utc),
+            level_cm=cm, liters=liters, unit_price=unit_price, estimated_value=est_val,
+            measurement_type="periodic",
+            reference_purchase_date=_dt(row, c_ref) or _extract_leading_date(_text(row, c_ref)),
         )
-    return balances
+        if balances.setdefault(measurement_uuid, balance) != balance:
+            raise ValueError(f"Conflicting tank measurements for {address} on {m_date}")
+        if apt or tenant:
+            share = _dec(row, share_col)
+            amount = _dec(row, amount_col)
+            if not apt or not tenant or share is None or amount is None:
+                raise ValueError(f"Incomplete oil handover for {address} on {m_date}")
+            # ODS percentage cells store fractions; plain numeric cells can contain percent points.
+            pct = share
+            if 0 < share <= 1 and abs(est_val * share - amount) < abs(est_val * share / 100 - amount):
+                pct = share * 100
+            handovers.append(OilHandover(balance, apt, tenant, pct, amount.quantize(Decimal("0.01")), _dt(row, c_settled)))
+    return list(balances.values()), handovers
 
 
 @dataclass(frozen=True, slots=True)

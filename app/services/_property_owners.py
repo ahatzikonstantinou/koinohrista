@@ -8,7 +8,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
-from app.domain.building import ApartmentRecord, BuildingRecord, UnitOwnerRecord
+from app.domain.building import PREFERRED_DELIVERY_METHODS, ApartmentRecord, BuildingRecord, UnitOwnerRecord
 from app.domain.iam import IamOrganizationRecord, IamUserRecord
 from app.engines._common import quantize_money
 from app.iam.interfaces import ActorContext, SiloAccessDeniedError
@@ -88,18 +88,29 @@ class _PropertyUnitOwnersMixin:
         self, actor: ActorContext, building_uuid: str, apartment_uuid: str, *, full_name: str,
         email: str | None = None, phone: str | None = None, ownership_type: str = "full_ownership",
         ownership_pct: Decimal = Decimal("100"), valid_from: date | None = None, valid_to: date | None = None,
+        contact_email: str | None = None, contact_phone: str | None = None,
+        postal_address: str | None = None, preferred_delivery: str = "print",
         payout_iban: str | None = None, totp_code: str | None = None, current_password: str | None = None,
         ip_address: str | None = None,
     ) -> UnitOwnerView:
         """Create a unit owner/co-owner (`OWNERSHIP_SILO` WRITE, percentage/type check & IBAN step-up)."""
         org, user, _, apt, now = self._authorize_ownership_op(actor, building_uuid, apartment_uuid, mode=AccessMode.WRITE, ip_address=ip_address)
         assert org.id is not None and user.id is not None and apt.id is not None
+        clean_delivery = (preferred_delivery or "print").strip().lower()
+        if clean_delivery not in PREFERRED_DELIVERY_METHODS:
+            raise _h.PropertyValidationError(
+                f"Unsupported preferred_delivery {preferred_delivery!r}; expected one of {sorted(PREFERRED_DELIVERY_METHODS)}."
+            )
         candidate = UnitOwnerRecord(
             organization_id=org.id, apartment_id=apt.id,
             owner_name=_h.clean_required_text(full_name, field_name="full_name", max_length=200),
             user_id=self._resolve_linked_user_id(org_id=org.id, email=email),
             ownership_share_pct=quantize_money(_h.to_dec(ownership_pct, field_name="ownership_pct"), decimals=4),
             ownership_type=ownership_type, valid_from=valid_from, valid_to=valid_to,
+            contact_email=_h.clean_optional_text(contact_email, field_name="contact_email", max_length=254),
+            contact_phone=_h.clean_optional_text(contact_phone, field_name="contact_phone", max_length=64),
+            postal_address=_h.clean_optional_text(postal_address, field_name="postal_address", max_length=500),
+            preferred_delivery=clean_delivery,
         )
         _h.validate_owner_shares_and_dates(
             existing_owners=self._building_repo.list_unit_owners_for_apartment(apt.id, organization_id=org.id, active_only=True),
@@ -123,6 +134,8 @@ class _PropertyUnitOwnersMixin:
         self, actor: ActorContext, building_uuid: str, apartment_uuid: str, owner_uuid: str, *,
         full_name: Any = UNSET, email: Any = UNSET, phone: Any = UNSET, ownership_type: Any = UNSET,
         ownership_pct: Any = UNSET, valid_from: Any = UNSET, valid_to: Any = UNSET,
+        contact_email: Any = UNSET, contact_phone: Any = UNSET,
+        postal_address: Any = UNSET, preferred_delivery: Any = UNSET,
         payout_iban: str | None = None, clear_payout_iban: bool = False, totp_code: str | None = None,
         current_password: str | None = None, ip_address: str | None = None,
     ) -> UnitOwnerView:
@@ -132,6 +145,14 @@ class _PropertyUnitOwnersMixin:
         existing = self._building_repo.get_unit_owner_by_uuid(_h.normalize_uuid_or_404(owner_uuid), organization_id=org.id)
         if existing is None or existing.apartment_id != apt.id or not existing.is_active:
             raise SiloAccessDeniedError("Target not found.")
+        new_delivery = existing.preferred_delivery
+        if preferred_delivery is not UNSET and preferred_delivery is not None:
+            cleaned_delivery = str(preferred_delivery).strip().lower()
+            if cleaned_delivery not in PREFERRED_DELIVERY_METHODS:
+                raise _h.PropertyValidationError(
+                    f"Unsupported preferred_delivery {preferred_delivery!r}; expected one of {sorted(PREFERRED_DELIVERY_METHODS)}."
+                )
+            new_delivery = cleaned_delivery
         candidate = replace(
             existing,
             owner_name=existing.owner_name if full_name is UNSET or full_name is None else _h.clean_required_text(full_name, field_name="full_name", max_length=200),
@@ -140,6 +161,10 @@ class _PropertyUnitOwnersMixin:
             ownership_share_pct=existing.ownership_share_pct if ownership_pct is UNSET or ownership_pct is None else quantize_money(_h.to_dec(ownership_pct, field_name="ownership_pct"), decimals=4),
             valid_from=existing.valid_from if valid_from is UNSET else valid_from,
             valid_to=existing.valid_to if valid_to is UNSET else valid_to,
+            contact_email=existing.contact_email if contact_email is UNSET else _h.clean_optional_text(contact_email, field_name="contact_email", max_length=254),
+            contact_phone=existing.contact_phone if contact_phone is UNSET else _h.clean_optional_text(contact_phone, field_name="contact_phone", max_length=64),
+            postal_address=existing.postal_address if postal_address is UNSET else _h.clean_optional_text(postal_address, field_name="postal_address", max_length=500),
+            preferred_delivery=new_delivery,
         )
         _h.validate_owner_shares_and_dates(
             existing_owners=self._building_repo.list_unit_owners_for_apartment(apt.id, organization_id=org.id, active_only=True),

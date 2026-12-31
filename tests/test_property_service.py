@@ -210,7 +210,7 @@ def _create_user_with_role(
 
 def test_property_service_has_zero_framework_imports() -> None:
     for filename in ("property_service.py", "_property_buildings.py", "_property_jurisdiction.py",
-                     "_property_helpers.py", "_property_auth.py", "platform_org_service.py"):
+                     "_property_linking.py", "_property_helpers.py", "_property_auth.py", "platform_org_service.py"):
         source = (SERVICES_DIR / filename).read_text(encoding="utf-8")
         tree = ast.parse(source, filename=filename)
         for node in ast.walk(tree):
@@ -694,7 +694,7 @@ def test_unit_owners_silo_isolation_types_percentages_and_payout_iban(
 ) -> None:
     svc, _, iam_repo, crypto, pwd_svc = _make_service(db_session)
     _, admin = _create_user_with_role(
-        iam_repo, pwd_svc, crypto, org=default_org, email="org_adm@example.com", role="building_admin", scope_type="organization", password="AdmPass!1"
+        iam_repo, pwd_svc, crypto, org=default_org, email="org_adm@example.com", role="org_admin", scope_type="organization", password="AdmPass!1"
     )
     bld = svc.create_building(admin, name="Σιλό Κτήριο")
     apt1 = svc.create_apartment(admin, bld.building.public_uuid, name="Δ1")
@@ -804,9 +804,13 @@ def test_unit_owners_silo_isolation_types_percentages_and_payout_iban(
         owner_user_actor,
         bld.building.public_uuid,
         apt1.apartment.public_uuid,
-        property_identifiers={"kaek": "123456789012"},
+        occupant_count=3,
+        property_identifiers={"kaek": "123456789012", "atak": "12345678901", "property_number": "A1"},
     )
-    assert upd_apt1.apartment.property_identifiers == {"kaek": "123456789012"}
+    assert upd_apt1.apartment.occupant_count == 3
+    assert upd_apt1.apartment.property_identifiers == {
+        "kaek": "123456789012", "atak": "12345678901", "property_number": "A1",
+    }
     with pytest.raises(TypeError):
         svc.update_apartment(
             owner_user_actor,
@@ -990,3 +994,226 @@ def test_submeter_profile_rules_and_legacy_metered_rejection(
     assert switched_back.profile.allocation_method == "submeter"
     assert switched_back.profile.shares == ()
     assert len(switched_back.profile.participants) == 2
+
+
+# ---------------------------------------------------------------------------
+# 7. Occupancy Periods, Owner Contacts, Join Codes & Opt-in Discovery
+# ---------------------------------------------------------------------------
+
+
+def test_occupancy_periods_crud_and_overlap_validation(
+    db_session: Session, default_org: IamOrganization
+) -> None:
+    svc, _, iam_repo, crypto, pwd_svc = _make_service(db_session)
+    _, admin = _create_user_with_role(
+        iam_repo, pwd_svc, crypto, org=default_org, email="occ_adm@example.com", role="org_admin", scope_type="organization"
+    )
+    bld = svc.create_building(admin, name="Κτήριο Κατοίκησης", post_issue_correction_mode="carryover_adjustment")
+    assert bld.building.post_issue_correction_mode == "carryover_adjustment"
+    apt = svc.create_apartment(admin, bld.building.public_uuid, name="Α1")
+
+    # Update post_issue_correction_mode & invalid mode rejected
+    updated_bld = svc.update_building(admin, bld.building.public_uuid, post_issue_correction_mode="reissue")
+    assert updated_bld.building.post_issue_correction_mode == "reissue"
+    with pytest.raises(PropertyValidationError, match="post_issue_correction_mode"):
+        svc.update_building(admin, bld.building.public_uuid, post_issue_correction_mode="invalid")
+
+    # Owner contact fields persisted on create and update
+    owner = svc.create_unit_owner(
+        admin,
+        bld.building.public_uuid,
+        apt.apartment.public_uuid,
+        full_name="Γιάννης Ιδιοκτήτης",
+        ownership_pct=Decimal("100"),
+        contact_email="owner-contact@example.com",
+        contact_phone="+302101234567",
+        postal_address="Αθήνα 100",
+        preferred_delivery="email",
+    )
+    assert owner.owner.contact_email == "owner-contact@example.com"
+    assert owner.owner.contact_phone == "+302101234567"
+    assert owner.owner.postal_address == "Αθήνα 100"
+    assert owner.owner.preferred_delivery == "email"
+
+    owner_upd = svc.update_unit_owner(
+        admin,
+        bld.building.public_uuid,
+        apt.apartment.public_uuid,
+        owner.owner.public_uuid,
+        preferred_delivery="messaging",
+    )
+    assert owner_upd.owner.preferred_delivery == "messaging"
+
+    # Create first occupancy period (closed range)
+    p1 = svc.create_occupancy_period(
+        admin,
+        bld.building.public_uuid,
+        apt.apartment.public_uuid,
+        status="occupied",
+        valid_from=date(2026, 1, 1),
+        valid_to=date(2026, 6, 30),
+        occupant_display_name="Νίκος Παπαδάκης",
+        contact_email="nikos@example.com",
+        preferred_delivery="email",
+    )
+    assert p1.status == "occupied"
+    assert p1.occupant_display_name == "Νίκος Παπαδάκης"
+
+    # Overlapping inclusive boundary rejected (2026-06-30)
+    with pytest.raises(PropertyConflictError, match="overlaps"):
+        svc.create_occupancy_period(
+            admin,
+            bld.building.public_uuid,
+            apt.apartment.public_uuid,
+            status="vacant",
+            valid_from=date(2026, 6, 30),
+        )
+
+    # Non-overlapping period starting next day succeeds
+    p2 = svc.create_occupancy_period(
+        admin,
+        bld.building.public_uuid,
+        apt.apartment.public_uuid,
+        status="vacant",
+        valid_from=date(2026, 7, 1),
+    )
+    assert len(svc.list_occupancy_periods(admin, bld.building.public_uuid, apt.apartment.public_uuid)) == 2
+
+    # Updating p2 self does not conflict; extending backward into p1 conflicts
+    p2_upd = svc.update_occupancy_period(
+        admin,
+        bld.building.public_uuid,
+        apt.apartment.public_uuid,
+        p2.public_uuid,
+        status="owner_occupied",
+        occupant_display_name="Γιάννης",
+    )
+    assert p2_upd.status == "owner_occupied"
+    with pytest.raises(PropertyConflictError, match="overlaps"):
+        svc.update_occupancy_period(
+            admin,
+            bld.building.public_uuid,
+            apt.apartment.public_uuid,
+            p2.public_uuid,
+            valid_from=date(2026, 6, 15),
+        )
+
+    # Delete succeeds
+    assert svc.delete_occupancy_period(admin, bld.building.public_uuid, apt.apartment.public_uuid, p1.public_uuid) is True
+    assert len(svc.list_occupancy_periods(admin, bld.building.public_uuid, apt.apartment.public_uuid)) == 1
+
+
+def test_unit_join_codes_issue_redeem_expiry_and_double_use(
+    db_session: Session, default_org: IamOrganization, second_org: IamOrganization
+) -> None:
+    now = FIXED_NOW
+    svc, _, iam_repo, crypto, pwd_svc = _make_service(db_session, now_fn=lambda: now)
+    _, admin = _create_user_with_role(
+        iam_repo, pwd_svc, crypto, org=default_org, email="jc_adm@example.com", role="building_admin", scope_type="organization"
+    )
+    owner_user, owner_actor = _create_user_with_role(
+        iam_repo, pwd_svc, crypto, org=second_org, email="jc_owner@example.com", role="unit_owner", scope_type="organization"
+    )
+    bld = svc.create_building(admin, name="Κτήριο Κωδικών")
+    apt = svc.create_apartment(admin, bld.building.public_uuid, name="Β2")
+
+    # Issue code & redeem
+    issued = svc.create_unit_join_code(admin, bld.building.public_uuid, apt.apartment.public_uuid, expires_in_days=7)
+    assert issued.code
+    redeemed = svc.redeem_unit_join_code(owner_actor, code=issued.code)
+    assert redeemed.organization_uuid == default_org.public_uuid
+    assert redeemed.building_uuid == bld.building.public_uuid
+    assert redeemed.apartment_uuid == apt.apartment.public_uuid
+    assert redeemed.granted_role == "unit_owner"
+    assert redeemed.role_created is True
+
+    # Role was actually granted in target org for that unit
+    roles = iam_repo.list_active_user_roles(owner_user.id, organization_id=default_org.id, as_of=now)
+    assert any(r.role == "unit_owner" and r.scope_type == "unit" and r.scope_id == apt.apartment.id for r in roles)
+
+    # Double use rejected
+    with pytest.raises(PropertyConflictError, match="already been used"):
+        svc.redeem_unit_join_code(owner_actor, code=issued.code)
+
+    # Expired code rejected
+    exp_issued = svc.create_unit_join_code(admin, bld.building.public_uuid, apt.apartment.public_uuid, expires_in_days=1)
+    now = datetime(2026, 12, 20, 10, 0, 0, tzinfo=timezone.utc)
+    with pytest.raises(PropertyConflictError, match="expired"):
+        svc.redeem_unit_join_code(owner_actor, code=exp_issued.code)
+
+    # Unknown code returns Zero Enumeration 404
+    with pytest.raises(SiloAccessDeniedError):
+        svc.redeem_unit_join_code(owner_actor, code="nonexistent-code-xyz")
+
+
+def test_opt_in_address_discovery_zero_enumeration_and_link_requests(
+    db_session: Session, default_org: IamOrganization, second_org: IamOrganization
+) -> None:
+    svc, _, iam_repo, crypto, pwd_svc = _make_service(db_session)
+    _, admin1 = _create_user_with_role(
+        iam_repo, pwd_svc, crypto, org=default_org, email="disc_adm1@example.com", role="building_admin", scope_type="organization"
+    )
+    owner_user, owner2 = _create_user_with_role(
+        iam_repo, pwd_svc, crypto, org=second_org, email="disc_own2@example.com", role="unit_owner", scope_type="organization"
+    )
+    bld = svc.create_building(
+        admin1, name="Κρυφό Κτήριο", address="Ευδόξου 26", postal_code="11743", city="Αθήνα"
+    )
+    apt = svc.create_apartment(admin1, bld.building.public_uuid, name="Δ1")
+
+    # By default allow_address_discovery is False -> match_found=False
+    hidden = svc.discover_building_by_address(
+        owner2, address="ευδοξου 26", postal_code="11743", city="αθηνα"
+    )
+    assert hidden.match_found is False
+    assert hidden.request_token is None
+
+    # Enable opt-in address discovery on org1
+    org1 = iam_repo.get_organization_by_uuid(default_org.public_uuid)
+    iam_repo.update_organization(replace(org1, allow_address_discovery=True))
+
+    # Discovery returns ONLY match_found + opaque token (no names/UUIDs in token)
+    found = svc.discover_building_by_address(
+        owner2, address="ΕΥΔΟΞΟΥ 26,", postal_code="11743", city="Αθηνα"
+    )
+    assert found.match_found is True
+    assert found.request_token is not None
+    assert "Κρυφό Κτήριο" not in found.request_token
+    assert bld.building.public_uuid not in found.request_token
+
+    from starlette.requests import Request
+
+    from app.routers.buildings import create_building_link_request
+    from app.schemas.property import BuildingLinkRequestCreate
+
+    # The requester's receipt must not expose the matched workspace or building.
+    receipt = create_building_link_request(
+        Request({"type": "http"}),
+        BuildingLinkRequestCreate(request_token=found.request_token, apartment_label="Δ1"),
+        owner2, db_session, svc,
+    )
+    assert receipt.model_dump() == {"public_uuid": receipt.public_uuid, "status": "pending"}
+
+    # Non-admin in second_org cannot list org1 link requests
+    with pytest.raises(SiloAccessDeniedError):
+        svc.list_link_requests(owner2, bld.building.public_uuid)
+
+    # Admin1 lists and approves link request, linking requester to apartment
+    listed = svc.list_link_requests(admin1, bld.building.public_uuid, status="pending")
+    assert len(listed) == 1
+    decided = svc.decide_link_request(
+        admin1,
+        bld.building.public_uuid,
+        receipt.public_uuid,
+        decision="approved",
+        apartment_uuid=apt.apartment.public_uuid,
+    )
+    assert decided.request.status == "approved"
+    roles = iam_repo.list_active_user_roles(owner_user.id, organization_id=default_org.id, as_of=FIXED_NOW)
+    assert any(r.role == "unit_owner" and r.scope_type == "unit" and r.scope_id == apt.apartment.id for r in roles)
+
+    # Re-deciding an already approved request raises 409
+    with pytest.raises(PropertyConflictError, match="already"):
+        svc.decide_link_request(
+            admin1, bld.building.public_uuid, receipt.public_uuid, decision="rejected"
+        )

@@ -13,8 +13,22 @@ import {
   withButtonLock,
 } from "../core/api.js";
 import { getLanguage, t } from "../core/i18n.js";
-import { createEl, setChildren, showToast } from "../core/ui_primitives.js";
+import { createEl, openDialog, setChildren, showToast } from "../core/ui_primitives.js";
 import { formatCurrency, formatDecimalDisplay, parseDecimalInput } from "../utils.js";
+
+export async function withOwnerConfirmation(action, payload) {
+  try {
+    return await action(payload);
+  } catch (err) {
+    if (err?.detail?.error_key !== "finance_v2.advance_confirm_owners") throw err;
+    const apartments = err.detail.apartments;
+    if (!window.confirm(t("finance_v2.advance_confirm_owners", {
+      apartments: apartments.map((apartment) => apartment.name).join(", "),
+    }))) return null;
+    payload.confirmed_owner_apartments = apartments.map((apartment) => apartment.public_uuid);
+    return action(payload);
+  }
+}
 
 function mountDialog(dialogHost, ariaLabel, buildContent) {
   const dialog = createEl("dialog", { className: "modal", "aria-label": ariaLabel });
@@ -26,7 +40,7 @@ function mountDialog(dialogHost, ariaLabel, buildContent) {
   dialog.addEventListener("cancel", () => dialog.remove());
   setChildren(dialog, [buildContent(close)]);
   setChildren(dialogHost, [dialog]);
-  dialog.showModal();
+  openDialog(dialog);
 }
 
 export function openAdvancePurchaseSettleDialog({ dialogHost, req, onSaved }) {
@@ -41,7 +55,7 @@ export function openAdvancePurchaseSettleDialog({ dialogHost, req, onSaved }) {
       createEl("option", { value: "oil_purchase", selected: req.purpose_type === "oil_purchase", text: t("finance_v2.advance_purchase_kind_oil") }),
     ]);
     const dateInput = createEl("input", { type: "date", className: "input", required: true, value: today, "data-field": "purchase_date" });
-    const totalInput = createEl("input", { type: "text", inputmode: "decimal", className: "input", autocomplete: "off", value: formatDecimalDisplay(req.total_requested, 2, lang), "data-field": "total_cost" });
+    const totalInput = createEl("input", { type: "text", inputmode: "decimal", className: "input", autocomplete: "off", value: formatDecimalDisplay(req.expense_bill_amount ?? req.total_requested, lang, { decimals: 2, useGrouping: false }), "data-field": "total_cost" });
     const litersInput = createEl("input", { type: "text", inputmode: "decimal", className: "input", autocomplete: "off", "data-field": "liters" });
     const priceInput = createEl("input", { type: "text", inputmode: "decimal", className: "input", autocomplete: "off", "data-field": "price_per_liter" });
     const existingUuidInput = createEl("input", { type: "text", className: "input", maxlength: "64", "data-field": "existing_uuid" });
@@ -52,6 +66,13 @@ export function openAdvancePurchaseSettleDialog({ dialogHost, req, onSaved }) {
     kindSelect.addEventListener("change", () => { oilFields.hidden = kindSelect.value !== "oil_purchase"; });
 
     const settleBtn = createEl("button", { type: "button", className: "btn btn-primary", hidden: true, text: t("finance_v2.advance_settle_action") });
+    for (const field of [dateInput, kindSelect, totalInput, litersInput, priceInput, existingUuidInput]) {
+      field.addEventListener("input", () => {
+        linkedSource = null;
+        settleBtn.hidden = true;
+        setChildren(previewHost, []);
+      });
+    }
     const renderPreview = (preview) => {
       const headers = [
         t("payments.col_apartment"), t("payments.col_payer"), t("finance_v2.col_paid_collected"),
@@ -86,11 +107,25 @@ export function openAdvancePurchaseSettleDialog({ dialogHost, req, onSaved }) {
     const previewBtn = createEl("button", {
       type: "button",
       className: "btn btn-secondary",
-      text: t("finance_v2.advance_purchase_record_preview_btn"),
+      text: t(req.expense_bill_uuid ? "finance_v2.advance_preview" : "finance_v2.advance_purchase_record_preview_btn"),
       onClick: async (ev) => {
         errorBox.hidden = true;
         await withButtonLock(ev.currentTarget, async () => {
           try {
+            if (req.expense_bill_uuid) {
+              const actual = parseDecimalInput(totalInput.value);
+              if (!actual || Number(actual) <= 0 || !dateInput.reportValidity()) {
+                errorBox.hidden = false;
+                errorBox.textContent = t("finance_v2.validation_positive_amount");
+                return;
+              }
+              linkedSource = { expense_bill_uuid: req.expense_bill_uuid, actual_total_amount: actual, settlement_date: dateInput.value };
+              const preview = await withOwnerConfirmation(
+                (source) => previewAdvanceSettlement(req.public_uuid, source), linkedSource,
+              );
+              if (linkedSource && preview) renderPreview(preview);
+              return;
+            }
             const existingUuid = existingUuidInput.value.trim();
             if (existingUuid) {
               linkedSource = kindSelect.value === "oil_purchase" ? { oil_purchase_uuid: existingUuid } : { expense_bill_uuid: existingUuid };
@@ -125,7 +160,16 @@ export function openAdvancePurchaseSettleDialog({ dialogHost, req, onSaved }) {
       errorBox.hidden = true;
       await withButtonLock(settleBtn, async () => {
         try {
-          await settleAdvanceRequest(req.public_uuid, { ...linkedSource, settlement_date: dateInput.value || today });
+          if (req.expense_bill_uuid && kindSelect.value === "oil_purchase") {
+            await recordAdvancePurchase(req.public_uuid, {
+              purchase_kind: "oil_purchase", purchase_date: dateInput.value,
+              confirmed_owner_apartments: linkedSource.confirmed_owner_apartments,
+              total_cost: linkedSource.actual_total_amount, liters: parseDecimalInput(litersInput.value),
+              price_per_liter: parseDecimalInput(priceInput.value), auto_settle: true,
+            });
+          } else {
+            await settleAdvanceRequest(req.public_uuid, { ...linkedSource, settlement_date: dateInput.value || today });
+          }
           showToast(t("finance_v2.advance_settled_toast"), { variant: "success" });
           close();
           await onSaved?.();
@@ -149,10 +193,12 @@ export function openAdvancePurchaseSettleDialog({ dialogHost, req, onSaved }) {
       oilFields,
       createEl("div", { className: "grid-2" }, [
         createEl("label", { className: "stack" }, [createEl("span", { className: "text-sm", text: t("expenses.field_amount") }), totalInput]),
-        createEl("label", { className: "stack" }, [createEl("span", { className: "text-sm", text: t("finance_v2.advance_existing_purchase_uuid") }), existingUuidInput]),
+        req.expense_bill_uuid
+          ? createEl("span", { className: "text-sm", text: req.expense_bill_title })
+          : createEl("label", { className: "stack" }, [createEl("span", { className: "text-sm", text: t("finance_v2.advance_existing_purchase_uuid") }), existingUuidInput]),
       ]),
       previewHost,
-      createEl("div", { className: "cluster" }, [
+      createEl("div", { className: "dialog-footer" }, [
         previewBtn,
         settleBtn,
         createEl("button", { type: "button", className: "btn btn-ghost", text: t("actions.cancel"), onClick: close }),
@@ -189,7 +235,7 @@ export function openAdvanceCancelDialog({ dialogHost, req, onSaved }) {
       createEl("h2", { className: "section-title", text: `${t("finance_v2.advance_cancel_action")} — ${req.title}` }),
       errorBox,
       createEl("label", { className: "stack" }, [createEl("span", { className: "text-sm", text: t("finance_v2.advance_cancel_reason_label") }), reasonInput]),
-      createEl("div", { className: "cluster" }, [
+      createEl("div", { className: "dialog-footer" }, [
         submitBtn,
         createEl("button", { type: "button", className: "btn btn-secondary", text: t("actions.cancel"), onClick: close }),
       ]),

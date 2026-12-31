@@ -74,6 +74,8 @@ export function generateIdempotencyKey() {
  * @returns {string}
  */
 export function mapHttpErrorToMessage(status, payload = null, context = {}) {
+  const errorKey = payload?.detail?.error_key;
+  if (typeof errorKey === "string" && errorKey.startsWith("finance_v2.advance_")) return t(errorKey);
   const path = String(context?.path || "");
   const detailText =
     payload && typeof payload === "object" && "detail" in payload && typeof payload.detail === "string"
